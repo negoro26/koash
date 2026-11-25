@@ -38,6 +38,7 @@ pub(crate) fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
         if is_globstar(segment) {
             tail_is_literal = false;
             if i != last && is_globstar(segments[i + 1]) {
+                prefix_literal = false;
                 continue;
             }
             let mut next = Vec::new();
@@ -122,9 +123,12 @@ fn globstar_dirs(cwd: &Path, base: &str, symlink_leaves: bool, out: &mut Vec<Str
     }
     let mut stack = vec![base.to_string()];
     while let Some(dir) = stack.pop() {
-        out.push(dir.clone());
         let dir_path = cwd.join(if dir.is_empty() { "." } else { &dir });
-        let Ok(entries) = fs::read_dir(&dir_path) else {
+        let entries = fs::read_dir(&dir_path);
+        if entries.is_ok() || dir != base {
+            out.push(dir.clone());
+        }
+        let Ok(entries) = entries else {
             continue;
         };
         for entry in entries.flatten() {
