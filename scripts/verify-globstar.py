@@ -105,6 +105,33 @@ for script in SCRIPTS:
             f"{script!r}:\n  bash rc={want.returncode} {want.stdout.decode(errors='replace')!r}\n"
             f"  koa  rc={got.returncode} {got.stdout.decode(errors='replace')!r}"
         )
+
+PERMS = [
+    'printf "[%s]" d000/** d100/** d300/** d500/**',
+    'printf "[%s]" d000/**/ d300/**/ d500/**/',
+    'printf "[%s]" d000/**/f d300/**/f d500/**/f',
+    'printf "[%s]" n/** n/**/ n/**/y',
+    'printf "[%s]" a/**/** a/** a/**/ a/**/**/',
+]
+for mode in (0o000, 0o100, 0o300, 0o500):
+    d = os.path.join(root, f"d{mode:03o}")
+    os.makedirs(os.path.join(d, "sub"))
+    open(os.path.join(d, "f"), "w").close()
+    os.chmod(d, mode)
+os.makedirs(os.path.join(root, "n", "x"))
+open(os.path.join(root, "n", "x", "y"), "w").close()
+os.chmod(os.path.join(root, "n", "x"), 0o000)
+for script in PERMS:
+    checked += 1
+    want = run(["bash", "-O", "globstar", "-c"], script, root)
+    got = run([koa, "-c"], script, root)
+    if want.stdout != got.stdout:
+        bad.append(f"{script!r}:\n  bash {want.stdout!r}\n  koa  {got.stdout!r}")
+for dirpath, dirnames, _ in os.walk(root):
+    for name in dirnames:
+        os.chmod(os.path.join(dirpath, name), 0o755)
+for name in ("d000", "d100", "d300", "n/x"):
+    os.chmod(os.path.join(root, name), 0o755)
 shutil.rmtree(root)
 
 print(f"checked {checked} globstar scripts against bash")
