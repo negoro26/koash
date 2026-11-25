@@ -20,11 +20,15 @@ Run `koa` for an interactive shell, or `koa -c '...'` to run one line. In the in
 koa -c 'ls -t | first 5'
 koa -c 'ls | where size > 1000 | sort-by size | select name size'
 koa -c 'find src | where ext == rs | first 5'
+koa -c 'ls | stats size | to md'
+koa -c 'find crates | group-by ext'
 koa -c 'cat notes.txt | where text =~ todo'
 koa -c 'ps | where name == bash | to json'
 ```
 
-`ls`, `find`, `stat`, `ps`, `cat`, `grep` and `env` return tables. `where`, `select`, `sort-by`, `first`, `last` and `to json` work on those tables.
+`ls`, `find`, `stat`, `ps`, `cat`, `grep` and `env` return tables. `where`, `select`, `reject`, `sort-by`, `reverse`, `first`, `last`, `skip`, `count` (`length`), `group-by`, `schema` (`describe`), `stats` (`measure`), `from` (`json`, `csv`, `tsv`, `lines`) and `to` (`json`, `compact`, `csv`, `tsv`, `md`) work on those tables.
+
+`uniq` and `tee` also work on tables such as `ls` or `group-by` output, as in `ls | uniq name`. On text they are GNU `uniq` and `tee`. Text means bytes from a program, `cat`, `grep`, `head` and `tail` rows, and file arguments, so `sort w | uniq -c` and `tee /bad/path` print what bash prints.
 
 Normal programs still work. When a table goes into one, it gets the text bash would send:
 
@@ -84,6 +88,10 @@ On a terminal a table never runs past the screen. The widest columns are cut fir
 ## Aliases and startup file
 
 `alias ll='ls -la'` works as in bash, including an alias whose value ends in a space expanding the next word. `alias` lists your aliases, and `unalias ll` removes one. Aliases are not expanded inside `$(...)` or backticks, and Tab completion does not know alias names yet.
+
+`pushd`, `popd` and `dirs` manage a directory stack, and `type` classifies names as `alias`, `builtin` or `external` (`type -t` prints `alias`, `builtin` or `file`). `pushd -` goes to `$OLDPWD` and `pushd DIR` looks `DIR` up through `CDPATH` like `cd`.
+
+`set -e` (`errexit`) stops a command list on the first unguarded failure, `set -f` (`noglob`) disables pathname expansion, `set -u` (`nounset`) ends a non-interactive shell when a command expands an unset variable, `set -o pipefail` fails a pipeline if any stage fails (evaluated at pipeline start per POSIX.1-2024), `set -o` lists options as a table, `!` negates a pipeline's exit status, and `$PIPESTATUS` records every stage's exit code without exporting it. Flags combine as in bash (`set -euo pipefail`). Bash options koa does not implement that only change output, such as `-x` or `-a`, print one notice and are ignored. `-C` (`noclobber`) is not implemented, so turning it on is refused with status 2 and a script stops there rather than overwrite files it meant to protect. `-n`, `-t` and positional parameters are refused with status 2.
 
 The interactive shell runs `~/.koarc` when it starts. Set `KOA_RC` to use another file, or start with `koa --norc` to skip it. `koa -c`, piped scripts, `--rpc`, `--socket` and `--acp` never read it.
 
