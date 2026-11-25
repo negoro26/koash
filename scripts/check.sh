@@ -35,6 +35,7 @@ python3 scripts/verify-fit.py "$koa"
 python3 scripts/verify-typeahead.py "$koa"
 python3 scripts/verify-formats.py "$koa"
 python3 scripts/verify-table-verbs.py "$koa"
+python3 scripts/verify-fallback.py "$koa"
 step "cargo-deny"
 cargo deny --locked check
 step "cargo-machete"
