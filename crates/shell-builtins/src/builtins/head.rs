@@ -3,7 +3,7 @@ use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::{HASHLINE_COLUMNS, operands_read_stdin};
 use super::slice::{self, End};
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, InputMode, Placement, ReadBound, Signature, TxPolicy};
 
 pub(super) struct Head;
 
@@ -26,6 +26,10 @@ impl Builtin for Head {
 
     fn reads_input(&self, args: &[String]) -> bool {
         operands_read_stdin(&SIGNATURE, args)
+    }
+
+    fn read_bound(&self, args: &[String]) -> Option<ReadBound> {
+        slice::head_read_bound(&SIGNATURE, args)
     }
 
     fn run(

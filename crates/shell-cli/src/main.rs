@@ -43,7 +43,7 @@ BASH TRANSITION QUICK GUIDE:
     from json|csv|tsv|lines, to json|compact|csv|tsv|md.
   * Undo & code intel: tx-log, undo, redo, rollback <id>, prewalk, ast, diag, refs, rename.
   * Startup file: interactive koa runs ~/.koarc (or $KOA_RC) line by line; -c and --rpc never do.
-  * Shell state: alias/unalias, history [N], export, unset.
+  * Shell state: alias/unalias, history [N], export, unset, set [-e|+e] [-o|+o pipefail].
   * Sub-kernels & discovery: @sql \"...\", @py \"...\", @js \"...\", discover \"<intent>\".",
         env!("CARGO_PKG_VERSION")
     );
@@ -142,10 +142,6 @@ fn main() -> ExitCode {
 
     let force_tsp = args.iter().any(|a| a == "--tsp");
 
-    if let Ok(cwd) = std::env::current_dir() {
-        CowWorkspace::sweep_orphans(&cwd);
-    }
-
     if let Some(pos) = find_command_flag(&args) {
         if pos + 1 >= args.len() {
             eprintln!("koa: -c requires a command string");
@@ -176,8 +172,10 @@ fn run_oneshot(
             return ExitCode::from(1);
         }
     };
+    CowWorkspace::sweep_orphans(&session.cwd);
     shell_kernel::forward_to_jobs(false);
     session.last_status = last_status.unwrap_or(0);
+    session.unbound_status = 127;
     if let Some(pid) = last_bg {
         session.env.set_last_background(pid);
     }
@@ -211,6 +209,7 @@ fn run_interactive_repl(force_tsp: bool, read_rc: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    CowWorkspace::sweep_orphans(&session.cwd);
     shell_kernel::forward_to_jobs(session.interactive);
 
     if session.interactive {
@@ -231,7 +230,7 @@ fn run_interactive_repl(force_tsp: bool, read_rc: bool) -> ExitCode {
                     .and_then(|n| n.to_str())
                     .unwrap_or("/")
             );
-            match editor.read_line(&prompt, &session.cwd) {
+            match editor.read_line_with_aliases(&prompt, &session.cwd, &session.aliases) {
                 Ok(ReadLineResult::Eof) => break,
                 Ok(ReadLineResult::Line(raw)) => {
                     let trimmed = raw.trim();
