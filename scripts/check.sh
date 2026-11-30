@@ -42,6 +42,7 @@ run_build_and_test() {
     scripts/verify-hangup.py \
     scripts/verify-typeahead.py \
     scripts/verify-ls-cells.py \
+    scripts/verify-ps-ls.py \
     scripts/verify-fallback.py \
     scripts/verify-posix-params.py \
     scripts/verify-flags.py \

@@ -55,6 +55,7 @@ mod stats;
 mod tail;
 mod tee;
 mod to;
+mod truth;
 mod tx_log;
 mod type_;
 mod unalias;
@@ -79,6 +80,8 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &stat::Stat,
     &cat::Cat,
     &echo::Echo,
+    &truth::True,
+    &truth::False,
     &head::Head,
     &tail::Tail,
     &find::Find,
