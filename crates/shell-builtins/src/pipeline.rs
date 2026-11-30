@@ -367,6 +367,9 @@ fn option_flags(session: &Session, shell: &str) -> Vec<String> {
     if session.pipefail && shell == "bash" {
         flags.extend(["-o".to_string(), "pipefail".to_string()]);
     }
+    if shell == "bash" {
+        flags.extend(["-O".to_string(), "globstar".to_string()]);
+    }
     flags
 }
 
