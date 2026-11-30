@@ -5,33 +5,49 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete,taplo-cli,typos-cli
+      - run: scripts/check.sh --lint-only
+
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest,cargo-deny,cargo-machete,taplo-cli,typos-cli
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
-      - name: Use GNU coreutils, which scripts/verify-flags.py compares against
-        run: |
-          if ! ls --version | grep -q 'GNU coreutils'; then
-            sudo apt-get update
-            sudo apt-get install -y --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-
-          fi
-          ls --version | head -1
-      - run: scripts/check.sh
-      - name: Mount a btrfs volume
+      - name: Install GNU coreutils (if needed) and btrfs-progs
         run: |
           sudo apt-get update
-          sudo apt-get install -y btrfs-progs
+          pkgs=(btrfs-progs)
+          if ! ls --version | grep -q 'GNU coreutils'; then
+            pkgs+=(coreutils-from-gnu coreutils-from-uutils-)
+          fi
+          sudo apt-get install -y --allow-remove-essential "${pkgs[@]}"
+          ls --version | head -1
+      - run: scripts/check.sh --build-only
+      - name: Mount a btrfs volume
+        run: |
           truncate -s 2G "$RUNNER_TEMP/btrfs.img"
           mkfs.btrfs -q "$RUNNER_TEMP/btrfs.img"
           sudo mkdir -p /mnt/btrfs
