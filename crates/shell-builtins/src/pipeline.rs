@@ -38,6 +38,7 @@ pub(crate) struct Stage<'a> {
     pub display: Option<String>,
     pub env: Vec<(String, String)>,
     pub redirs: &'a [Redirection],
+    pub pipe_both: bool,
     pub stage_count: usize,
 }
 
@@ -199,6 +200,7 @@ fn detached_stage<'a>(
         display: Some(text),
         env: Vec::new(),
         redirs: &[],
+        pipe_both: false,
         stage_count: 1,
     })
 }
@@ -292,7 +294,8 @@ fn build_stages<'a>(
     capture: Option<&EnvCapture>,
 ) -> Vec<Stage<'a>> {
     let mut stages = Vec::with_capacity(pipeline.commands.len());
-    for cmd in &pipeline.commands {
+    for (idx, cmd) in pipeline.commands.iter().enumerate() {
+        let pipe_both = pipeline.pipe_both.get(idx).copied().unwrap_or(false);
         let stage = match cmd {
             Command::PosixFallback { raw, .. } => {
                 let shell = if find_executable(session, "bash").is_some() {
@@ -312,6 +315,7 @@ fn build_stages<'a>(
                     display: Some(format!("{shell} -c {raw}")),
                     env: capture.map(EnvCapture::env).unwrap_or_default(),
                     redirs: &[],
+                    pipe_both,
                     stage_count: 1,
                 }
             }
@@ -344,6 +348,7 @@ fn build_stages<'a>(
                             display: None,
                             env: Vec::new(),
                             redirs: &simple.redirections,
+                            pipe_both,
                             stage_count: 1,
                         }
                     }
@@ -354,6 +359,7 @@ fn build_stages<'a>(
                         display: None,
                         env,
                         redirs: &simple.redirections,
+                        pipe_both,
                         stage_count: 1,
                     },
                     (Some(name), None) => {
@@ -367,6 +373,7 @@ fn build_stages<'a>(
                             display: None,
                             env,
                             redirs: &simple.redirections,
+                            pipe_both,
                             stage_count: 1,
                         }
                     }
@@ -694,6 +701,7 @@ fn fuse_cat_slice(session: &Session, stages: &mut Vec<Stage<'_>>) {
         stages[i].argv = vec![target.to_string(), "-n".to_string(), n.to_string(), file];
         stages[i].display = Some(shown);
         stages[i].redirs = next.redirs;
+        stages[i].pipe_both = next.pipe_both;
         stages[i].stage_count += next.stage_count;
     }
 }

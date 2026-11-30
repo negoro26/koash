@@ -43,6 +43,7 @@ run_build_and_test() {
     scripts/verify-typeahead.py \
     scripts/verify-ls-cells.py \
     scripts/verify-fallback.py \
+    scripts/verify-posix-params.py \
     scripts/verify-flags.py \
     scripts/verify-formats.py \
     scripts/verify-type-dirstack.py \

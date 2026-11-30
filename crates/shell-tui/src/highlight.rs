@@ -30,6 +30,7 @@ pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, Strin
         let slice = tok.span.slice(input);
         match &tok.kind {
             TokenKind::Pipe
+            | TokenKind::PipeBoth
             | TokenKind::AndIf
             | TokenKind::OrIf
             | TokenKind::Semi
