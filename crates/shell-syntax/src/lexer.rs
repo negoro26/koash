@@ -139,24 +139,9 @@ impl<'a> Lexer<'a> {
             });
         }
 
-        if self.starts_with("2>&1") {
-            self.pos += 4;
+        if let Some(kind) = self.lex_redirect_operator() {
             return Ok(Token {
-                kind: TokenKind::RedirectErrToOut,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("2>>") {
-            self.pos += 3;
-            return Ok(Token {
-                kind: TokenKind::RedirectErrAppend,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("2>") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::RedirectErrOut,
+                kind,
                 span: Span::new(start, self.pos),
             });
         }
@@ -254,6 +239,37 @@ impl<'a> Lexer<'a> {
             span: word.span,
             kind: TokenKind::Word(word),
         })
+    }
+
+    fn lex_redirect_operator(&mut self) -> Option<TokenKind> {
+        let digits = self.bytes[self.pos..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits > 0 {
+            if !matches!(self.peek_at(digits), Some(b'<' | b'>')) {
+                return None;
+            }
+            let (kind, len) = if self.starts_with("2>&1")
+                && self.peek_at(4).is_none_or(Self::is_word_delimiter)
+            {
+                (TokenKind::RedirectErrToOut, 4)
+            } else if self.starts_with("2>>") {
+                (TokenKind::RedirectErrAppend, 3)
+            } else if self.starts_with("2>") && !matches!(self.peek_at(2), Some(b'&' | b'|')) {
+                (TokenKind::RedirectErrOut, 2)
+            } else {
+                (TokenKind::PosixConstruct, digits + 1)
+            };
+            self.pos += len;
+            return Some(kind);
+        }
+        let len = ["&>>", ">&", ">|", "<&", "<>"]
+            .iter()
+            .find(|op| self.starts_with(op))?
+            .len();
+        self.pos += len;
+        Some(TokenKind::PosixConstruct)
     }
 
     fn is_word_delimiter(b: u8) -> bool {

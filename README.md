@@ -14,18 +14,19 @@ cargo install --git https://github.com/negoro26/koash
 
 ## Use
 
-Run `koa` for an interactive shell, or `koa -c '...'` to run one line. In the interactive shell, Up and Down step through history, Ctrl-R searches it, and Tab completes commands and paths. The usual readline keys work: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B and Alt-F.
+Run `koa` for an interactive shell, or `koa -c '...'` to run one line. In the interactive shell, Up and Down step through history, Ctrl-R searches it, ghost autosuggestions appear from history (Right, End, or Ctrl-E accepts the line; Alt-F accepts one word), and Tab completes commands, aliases, flags, table columns and paths. The usual readline keys work: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B and Alt-F.
 
 ```bash
 koa -c 'ls -t | first 5'
 koa -c 'ls | where size > 1000 | sort-by size | select name size'
 koa -c 'find src | where ext == rs | first 5'
+koa -c 'ls | stats size | to md'
 koa -c 'find crates | group-by ext'
 koa -c 'cat notes.txt | where text =~ todo'
 koa -c 'ps | where name == bash | to json'
 ```
 
-`ls`, `find`, `stat`, `ps`, `cat`, `grep` and `env` return tables. `where`, `select`, `reject`, `sort-by`, `reverse`, `first`, `last`, `skip`, `count` (`length`), `group-by`, `schema` (`describe`), `stats` (`measure`) and `to json` work on those tables.
+`ls`, `find`, `stat`, `ps`, `cat`, `grep` and `env` return tables. `where`, `select`, `reject`, `sort-by`, `reverse`, `first`, `last`, `skip`, `count` (`length`), `group-by`, `schema` (`describe`), `stats` (`measure`), `from` (`json`, `csv`, `tsv`, `lines`) and `to` (`json`, `compact`, `csv`, `tsv`, `md`) work on those tables.
 
 `uniq` and `tee` also work on tables such as `ls` or `group-by` output, as in `ls | uniq name`. On text they are GNU `uniq` and `tee`. Text means bytes from a program, `cat`, `grep`, `head` and `tail` rows, and file arguments, so `sort w | uniq -c` and `tee /bad/path` print what bash prints.
 
@@ -36,7 +37,7 @@ koa -c 'ls | wc -l'
 koa -c 'find . -name "*.log" | xargs rm'
 ```
 
-Wildcards and braces expand as in bash: `rm *.log`, `cat src/*.rs`, `mkdir -p app/{src,test}`. A pattern that matches nothing stays as typed.
+Wildcards, recursive `**` globs and braces expand as in zsh and bash: `rm *.log`, `cat crates/**/*.rs`, `mkdir -p app/{src,test}`. A pattern that matches nothing stays as typed.
 
 `grep` works on tables too. It matches the name for `ls`, the path for `find` and the line for `cat`, and keeps the whole row:
 
@@ -86,7 +87,11 @@ On a terminal a table never runs past the screen. The widest columns are cut fir
 
 ## Aliases and startup file
 
-`alias ll='ls -la'` works as in bash, including an alias whose value ends in a space expanding the next word. `alias` lists your aliases, and `unalias ll` removes one. Aliases are not expanded inside `$(...)` or backticks, and Tab completion does not know alias names yet.
+`alias ll='ls -la'` works as in bash, including an alias whose value ends in a space expanding the next word. `alias` lists your aliases, and `unalias ll` removes one. Aliases highlight in green and complete with Tab in the interactive shell. Aliases are not expanded inside `$(...)` or backticks.
+
+`pushd`, `popd` and `dirs` manage a directory stack, and `type` classifies names as `alias`, `builtin` or `external` (`type -t` prints `alias`, `builtin` or `file`). `pushd -` goes to `$OLDPWD` and `pushd DIR` looks `DIR` up through `CDPATH` like `cd`.
+
+`set -e` (`errexit`) stops a command list on the first unguarded failure, `set -f` (`noglob`) disables pathname expansion, `set -u` (`nounset`) ends a non-interactive shell when a command expands an unset variable, `set -o pipefail` fails a pipeline if any stage fails (evaluated at pipeline start per POSIX.1-2024), `set -o` lists options as a table, `!` negates a pipeline's exit status, and `$PIPESTATUS` records every stage's exit code without exporting it. Flags combine as in bash (`set -euo pipefail`). Bash options koa does not implement that only change output, such as `-x` or `-a`, print one notice and are ignored. `-C` (`noclobber`) is not implemented, so turning it on is refused with status 2 and a script stops there rather than overwrite files it meant to protect. `-n`, `-t` and positional parameters are refused with status 2.
 
 `$'...'` decodes POSIX.1-2024 C-style escapes.
 

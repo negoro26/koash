@@ -28,6 +28,7 @@ pub enum ListOp {
 pub struct Pipeline {
     pub commands: Vec<Command>,
     pub pipe_both: Vec<bool>,
+    pub negated: bool,
     pub span: Span,
 }
 
