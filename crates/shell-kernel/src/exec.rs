@@ -1,7 +1,7 @@
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use nix::libc;
@@ -164,14 +164,18 @@ pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, Sp
 pub fn find_executable(session: &Session, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
+    let is_executable = |candidate: &Path| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        return is_executable(&session.cwd.join(name)).then(|| PathBuf::from(name));
+    }
     let path = session.env.get("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(name))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|candidate| is_executable(candidate))
 }
 
 #[derive(Debug)]
@@ -183,6 +187,7 @@ pub struct Stopped {
 #[derive(Debug)]
 pub struct ForegroundOutcome {
     pub watched: Option<i32>,
+    pub exits: Vec<(Pid, i32)>,
     pub stopped: Option<Stopped>,
 }
 
@@ -190,16 +195,19 @@ pub struct ForegroundOutcome {
 pub fn wait_foreground(pgid: Pid, pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
     let mut alive = pids.to_vec();
     let mut watched = None;
+    let mut exits = Vec::with_capacity(pids.len());
     while !alive.is_empty() {
         match wait_group(pgid, true) {
             Ok(Some(WaitStatus::Exited(pid, code))) => {
                 alive.retain(|&p| p != pid);
+                exits.push((pid, code));
                 if Some(pid) == watch {
                     watched = Some(code);
                 }
             }
             Ok(Some(WaitStatus::Signaled(pid, sig, _))) => {
                 alive.retain(|&p| p != pid);
+                exits.push((pid, 128 + sig as i32));
                 if Some(pid) == watch {
                     watched = Some(128 + sig as i32);
                 }
@@ -207,6 +215,7 @@ pub fn wait_foreground(pgid: Pid, pids: &[Pid], watch: Option<Pid>) -> Foregroun
             Ok(Some(WaitStatus::Stopped(_, sig))) => {
                 return ForegroundOutcome {
                     watched,
+                    exits,
                     stopped: Some(Stopped {
                         signal: sig as i32,
                         alive,
@@ -219,6 +228,7 @@ pub fn wait_foreground(pgid: Pid, pids: &[Pid], watch: Option<Pid>) -> Foregroun
     }
     ForegroundOutcome {
         watched,
+        exits,
         stopped: None,
     }
 }

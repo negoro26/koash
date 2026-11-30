@@ -153,6 +153,11 @@ if fused_out.stdout != unfused_out.stdout:
 if fused_time * 5 > unfused_time:
     bad.append(f"cat | first 3 on a 512 MiB sparse file took {fused_time:.2f}s, unfused {unfused_time:.2f}s: the file was read in full")
 
+checked += 1
+ps_out = run("cat ten | first 3 > /dev/null; echo $PIPESTATUS", root)
+if ps_out.returncode != 0 or ps_out.stdout != b"0 0\n":
+    bad.append(f"fused cat | first PIPESTATUS: rc={ps_out.returncode} stdout={ps_out.stdout!r}")
+
 if os.geteuid() != 0:
     os.chmod(os.path.join(root, "locked"), 0o600)
 shutil.rmtree(root)
