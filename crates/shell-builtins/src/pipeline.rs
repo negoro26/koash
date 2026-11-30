@@ -483,7 +483,9 @@ fn run_stages(
                         soft_failure
                     }
                     Err(diag) => {
-                        plan.sink.diag(&diag);
+                        if !diag.message.is_empty() {
+                            plan.sink.diag(&diag);
+                        }
                         flow = Flow::Value(Value::Empty);
                         diag_status(&diag)
                     }

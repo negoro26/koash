@@ -188,8 +188,10 @@ fn run_oneshot(
         }
     };
 
+    let color = std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && std::env::var_os("NO_COLOR").is_none();
     let sink = Sink::Tty {
-        mode: SurfaceMode::detect(force_tsp, false),
+        mode: SurfaceMode::detect(force_tsp, color),
     };
     let code = run_program(&mut session, &program, &sink);
     ExitCode::from((code & 0xff) as u8)
@@ -262,8 +264,10 @@ fn run_interactive_repl(force_tsp: bool, read_rc: bool) -> ExitCode {
     }
 
     let stdin = io::stdin();
+    let color = std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && std::env::var_os("NO_COLOR").is_none();
     let sink = Sink::Tty {
-        mode: SurfaceMode::detect(force_tsp, false),
+        mode: SurfaceMode::detect(force_tsp, color),
     };
     let mut line = String::new();
 

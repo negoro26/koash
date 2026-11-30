@@ -28,6 +28,22 @@ impl UnixTime {
         text.push(b'Z');
         text
     }
+
+    pub(crate) fn human_datetime(self) -> ShortText {
+        let (days, rem) = (self.0 / 86_400, self.0 % 86_400);
+        let (year, month, day) = civil_from_days(days as i64);
+        let mut text = ShortText::default();
+        text.push_decimal(year as u64, 4);
+        text.push(b'-');
+        text.push_decimal(month as u64, 2);
+        text.push(b'-');
+        text.push_decimal(day as u64, 2);
+        text.push(b' ');
+        text.push_decimal(rem / 3600, 2);
+        text.push(b':');
+        text.push_decimal(rem % 3600 / 60, 2);
+        text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +64,41 @@ impl FileMode {
         }
         let mut text = ShortText::default();
         digits[at..].iter().for_each(|&digit| text.push(digit));
+        text
+    }
+
+    pub(crate) fn unix_mode(self, kind: &str) -> ShortText {
+        let m = self.0;
+        let mut text = ShortText::default();
+        text.push(match kind {
+            "dir" => b'd',
+            "symlink" => b'l',
+            _ => b'-',
+        });
+        text.push(if m & 0o400 != 0 { b'r' } else { b'-' });
+        text.push(if m & 0o200 != 0 { b'w' } else { b'-' });
+        text.push(match (m & 0o100 != 0, m & 0o4000 != 0) {
+            (true, true) => b's',
+            (false, true) => b'S',
+            (true, false) => b'x',
+            (false, false) => b'-',
+        });
+        text.push(if m & 0o040 != 0 { b'r' } else { b'-' });
+        text.push(if m & 0o020 != 0 { b'w' } else { b'-' });
+        text.push(match (m & 0o010 != 0, m & 0o2000 != 0) {
+            (true, true) => b's',
+            (false, true) => b'S',
+            (true, false) => b'x',
+            (false, false) => b'-',
+        });
+        text.push(if m & 0o004 != 0 { b'r' } else { b'-' });
+        text.push(if m & 0o002 != 0 { b'w' } else { b'-' });
+        text.push(match (m & 0o001 != 0, m & 0o1000 != 0) {
+            (true, true) => b't',
+            (false, true) => b'T',
+            (true, false) => b'x',
+            (false, false) => b'-',
+        });
         text
     }
 }
