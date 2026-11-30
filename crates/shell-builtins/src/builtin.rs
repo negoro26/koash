@@ -132,11 +132,21 @@ impl Signature {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBound {
+    Bytes(u64),
+    Lines(u64),
+}
+
 pub trait Builtin: Sync {
     fn signature(&self) -> &'static Signature;
 
     fn reads_input(&self, _args: &[String]) -> bool {
         self.signature().input != InputMode::None
+    }
+
+    fn read_bound(&self, _args: &[String]) -> Option<ReadBound> {
+        None
     }
 
     fn text_writes(&self, _args: &[String]) -> Option<Vec<String>> {

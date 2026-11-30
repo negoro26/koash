@@ -17,8 +17,8 @@ use crate::builtins::lookup;
 use crate::env_capture::EnvCapture;
 use crate::sink::{Sink, diag_status};
 use crate::wiring::{
-    Flow, LaunchError, Launched, Plan, finish_foreground, launch_external, read_all,
-    read_all_watching, read_redirect_file, resolve_redirs,
+    Flow, LaunchError, Launched, Plan, finish_foreground, launch_external, read_bounded, read_pipe,
+    read_pipe_watching, read_redirect_file, resolve_redirs,
 };
 
 pub const KILLED_STATUS: i32 = 124;
@@ -247,6 +247,24 @@ fn defers_to_executable(
     true
 }
 
+fn defers_non_regular_cat(session: &Session, builtin: &dyn Builtin, argv: &[String]) -> bool {
+    let sig = builtin.signature();
+    if sig.name != "cat" || find_executable(session, "cat").is_none() {
+        return false;
+    }
+    let Ok(parsed) = Args::parse(sig, &argv[1..]) else {
+        return false;
+    };
+    if parsed.has("raw") {
+        return false;
+    }
+    parsed.operands.iter().any(|op| {
+        *op != "-"
+            && std::fs::metadata(resolve_path(session, op))
+                .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+    })
+}
+
 fn run_alone(session: &mut Session, simple: &SimpleCommand, sink: &Sink) -> Option<i32> {
     let builtin = lookup(&command_word(&simple.words, session)?)?;
     if builtin.signature().placement != Placement::SoleStage {
@@ -312,7 +330,8 @@ fn build_stages<'a>(
                 let builtin = argv
                     .first()
                     .and_then(|name| stage_builtin(name))
-                    .filter(|b| !defers_to_executable(session, *b, &argv, sink));
+                    .filter(|b| !defers_to_executable(session, *b, &argv, sink))
+                    .filter(|b| !defers_non_regular_cat(session, *b, &argv));
                 match (argv.first(), builtin) {
                     (None, _) => {
                         for (name, value) in env {
@@ -597,6 +616,8 @@ fn take_builtin_input(
     launched: &Launched,
     plan: &Plan,
 ) -> Result<Value, StructuredDiagnostic> {
+    let reads = builtin.reads_input(&stage.argv[1..]);
+    let bound = builtin.read_bound(&stage.argv[1..]);
     let from_file = stage
         .redirs
         .iter()
@@ -604,23 +625,30 @@ fn take_builtin_input(
         .find(|r| r.kind == RedirectKind::Stdin);
     let flowed = std::mem::replace(flow, Flow::None);
     if let Some(redir) = from_file {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut read_redirect_file(session, redir)?, &mut bytes)
-            .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)))?;
-        return Ok(Value::Bytes(bytes));
+        let file = read_redirect_file(session, redir)?;
+        if !reads {
+            return Ok(Value::Empty);
+        }
+        return read_bounded(file, bound)
+            .map(Value::Bytes)
+            .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)));
+    }
+    if !reads {
+        return Ok(Value::Empty);
     }
     match flowed {
         Flow::None if reads_shell_stdin(builtin, stage, plan) => {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes)
-                .map_err(|e| StructuredDiagnostic::from_io("E_STDIN", &e, None))?;
-            Ok(Value::Bytes(bytes))
+            read_bounded(std::io::stdin().lock(), bound)
+                .map(Value::Bytes)
+                .map_err(|e| StructuredDiagnostic::from_io("E_STDIN", &e, None))
         }
         Flow::None => Ok(Value::Empty),
         Flow::Value(value) => Ok(value),
         Flow::Pipe(fd) => match launched.pgid {
-            Some(producers) if session.interactive => read_all_watching(plan, fd, producers),
-            _ => read_all(fd),
+            Some(producers) if session.interactive => {
+                read_pipe_watching(plan, fd, producers, bound)
+            }
+            _ => read_pipe(fd, bound),
         }
         .map(Value::Bytes)
         .map_err(|e| StructuredDiagnostic::from_io("E_PIPE", &e, None)),

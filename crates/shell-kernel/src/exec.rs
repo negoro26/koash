@@ -61,6 +61,7 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
             for sig in [
                 libc::SIGINT,
                 libc::SIGQUIT,
+                libc::SIGPIPE,
                 libc::SIGTSTP,
                 libc::SIGTTIN,
                 libc::SIGTTOU,

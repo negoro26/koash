@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use shell_kernel::{
 use shell_syntax::{RedirectKind, Redirection};
 use shell_value::{StructuredDiagnostic, Value};
 
+use crate::builtin::ReadBound;
 use crate::pipeline::{Stage, StageKind};
 use crate::sink::{Chunk, Sink};
 
@@ -244,10 +245,15 @@ fn feed<'scope, 'env>(
 }
 
 /// Reads on a helper thread: a producer stopped by Ctrl-Z would leave an inline read blocked.
-pub(crate) fn read_all_watching(plan: &Plan, fd: OwnedFd, producers: Pid) -> io::Result<Vec<u8>> {
+pub(crate) fn read_pipe_watching(
+    plan: &Plan,
+    fd: OwnedFd,
+    producers: Pid,
+    bound: Option<ReadBound>,
+) -> io::Result<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().spawn_scoped(plan.scope, move || {
-        let _ = tx.send(read_all(fd));
+        let _ = tx.send(read_pipe(fd, bound));
     })?;
     loop {
         match rx.recv_timeout(STOP_POLL) {
@@ -286,10 +292,29 @@ fn drain<'scope, 'env>(
     })
 }
 
-pub(crate) fn read_all(fd: OwnedFd) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(mut reader: impl Read, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::from(fd).read_to_end(&mut bytes)?;
+    match bound {
+        None => {
+            reader.read_to_end(&mut bytes)?;
+        }
+        Some(ReadBound::Bytes(n)) => {
+            reader.take(n).read_to_end(&mut bytes)?;
+        }
+        Some(ReadBound::Lines(n)) => {
+            let mut buf = BufReader::new(reader);
+            for _ in 0..n {
+                if buf.read_until(b'\n', &mut bytes)? == 0 {
+                    break;
+                }
+            }
+        }
+    }
     Ok(bytes)
+}
+
+pub(crate) fn read_pipe(fd: OwnedFd, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
+    read_bounded(File::from(fd), bound)
 }
 
 fn default_stdout(plan: &Plan, last: bool) -> Result<(Fd, Option<OwnedFd>), LaunchError> {
