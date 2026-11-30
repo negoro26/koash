@@ -6,7 +6,7 @@ use crate::lexer::{Lexer, SyntaxError, Token, TokenKind};
 use crate::span::Span;
 
 const POSIX_KEYWORDS: &[&str] = &[
-    "if", "for", "while", "until", "case", "{", "function", "source", ".", "eval",
+    "if", "for", "while", "until", "case", "{", "function", "[[", "!", "source", ".", "eval",
 ];
 
 pub struct Parser<'a> {
@@ -20,11 +20,7 @@ impl<'a> Parser<'a> {
         let mut lexer = Lexer::new(src);
         let tokens = match lexer.tokenize_all() {
             Ok(toks) => toks,
-            Err(err)
-                if err.code == "E_POSIX_SUBST"
-                    || err.code == "E_POSIX_BACKTICK"
-                    || err.code == "E_POSIX_PARAM_EXP" =>
-            {
+            Err(err) if err.code.starts_with("E_POSIX_") => {
                 return Ok(Self::posix_fallback_program(src));
             }
             Err(err) => return Err(err),
@@ -39,7 +35,10 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
         };
-        parser.parse_program()
+        match parser.parse_program() {
+            Err(err) if err.code.starts_with("E_POSIX_") => Ok(Self::posix_fallback_program(src)),
+            result => result,
+        }
     }
 
     fn posix_fallback_program(src: &str) -> Program {
@@ -89,13 +88,6 @@ impl<'a> Parser<'a> {
 
         while !self.is_at_eof() {
             let pipeline = self.parse_pipeline()?;
-
-            if let Some(Command::Simple(cmd)) = pipeline.commands.first()
-                && let Some(first_word) = cmd.words.first()
-                && Self::is_plain_keyword(first_word)
-            {
-                return Ok(Self::posix_fallback_program(self.src));
-            }
 
             let (op, op_span) = match self.peek().map(|t| (&t.kind, t.span)) {
                 Some((TokenKind::Semi, sp)) => {
@@ -157,15 +149,33 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn is_plain_keyword(word: &Word) -> bool {
-        if word.parts.len() != 1 {
+    fn plain_text(word: &Word) -> Option<&str> {
+        match word.parts.as_slice() {
+            [WordPart::Literal { text, .. }] => Some(text),
+            _ => None,
+        }
+    }
+
+    fn starts_posix_construct(&self, word: &Word) -> bool {
+        match Self::plain_text(word) {
+            Some("select") => self.select_loop_follows(),
+            Some(text) => POSIX_KEYWORDS.contains(&text),
+            None => false,
+        }
+    }
+
+    fn select_loop_follows(&self) -> bool {
+        let rest = self.tokens.get(self.pos + 1..).unwrap_or_default();
+        let Some(header_end) = rest
+            .iter()
+            .position(|t| matches!(t.kind, TokenKind::Semi | TokenKind::Newline))
+        else {
             return false;
-        }
-        if let Some(WordPart::Literal { text, .. }) = word.parts.first() {
-            POSIX_KEYWORDS.contains(&text.as_str())
-        } else {
-            false
-        }
+        };
+        let next = rest[header_end..]
+            .iter()
+            .find(|t| !matches!(t.kind, TokenKind::Semi | TokenKind::Newline));
+        matches!(next, Some(Token { kind: TokenKind::Word(w), .. }) if Self::plain_text(w) == Some("do"))
     }
 
     fn is_where_cmd(words: &[Word]) -> bool {
@@ -294,6 +304,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_command(&mut self) -> Result<Command, SyntaxError> {
+        if let Some(Token {
+            kind: TokenKind::Word(word),
+            span,
+        }) = self.peek()
+            && self.starts_posix_construct(word)
+        {
+            return Err(SyntaxError::new(
+                "E_POSIX_KEYWORD",
+                "shell keyword requires POSIX fallback",
+                *span,
+                None,
+            ));
+        }
         let mut assignments = Vec::new();
         let mut words = Vec::new();
         let mut redirections = Vec::new();
