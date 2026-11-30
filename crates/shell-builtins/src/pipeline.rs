@@ -38,6 +38,7 @@ pub(crate) struct Stage<'a> {
     pub display: Option<String>,
     pub env: Vec<(String, String)>,
     pub redirs: &'a [Redirection],
+    pub stage_count: usize,
 }
 
 pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32 {
@@ -198,6 +199,7 @@ fn detached_stage<'a>(
         display: Some(text),
         env: Vec::new(),
         redirs: &[],
+        stage_count: 1,
     })
 }
 
@@ -292,6 +294,7 @@ fn build_stages<'a>(
                     display: Some(format!("{shell} -c {raw}")),
                     env: capture.map(EnvCapture::env).unwrap_or_default(),
                     redirs: &[],
+                    stage_count: 1,
                 }
             }
             Command::Simple(simple) => {
@@ -322,6 +325,7 @@ fn build_stages<'a>(
                             display: None,
                             env: Vec::new(),
                             redirs: &simple.redirections,
+                            stage_count: 1,
                         }
                     }
                     (Some(name), Some(builtin)) => Stage {
@@ -331,6 +335,7 @@ fn build_stages<'a>(
                         display: None,
                         env,
                         redirs: &simple.redirections,
+                        stage_count: 1,
                     },
                     (Some(name), None) => {
                         if NETWORK_COMMANDS.contains(&name.as_str()) {
@@ -343,6 +348,7 @@ fn build_stages<'a>(
                             display: None,
                             env,
                             redirs: &simple.redirections,
+                            stage_count: 1,
                         }
                     }
                 }
@@ -350,6 +356,7 @@ fn build_stages<'a>(
         };
         stages.push(stage);
     }
+    fuse_cat_slice(session, &mut stages);
     stages
 }
 
@@ -487,7 +494,11 @@ fn run_stages(
     let tracked = launched.tracked;
     let summary = summarize(stages);
     let Some(pgid) = launched.pgid else {
-        let codes: Vec<i32> = stage_statuses.iter().map(|s| s.unwrap_or(0)).collect();
+        let codes: Vec<i32> = stages
+            .iter()
+            .zip(&stage_statuses)
+            .flat_map(|(stage, s)| std::iter::repeat_n(s.unwrap_or(0), stage.stage_count))
+            .collect();
         let status = record_pipestatus(session, &codes, final_status.unwrap_or(0), pipefail);
         return (status, tracked);
     };
@@ -516,11 +527,11 @@ fn run_stages(
         None,
     );
     let waited = finished.status;
-    let codes: Vec<i32> = stage_statuses
+    let codes: Vec<i32> = stages
         .iter()
-        .zip(&stage_pids)
-        .map(|(status, pid)| {
-            status
+        .zip(stage_statuses.iter().zip(&stage_pids))
+        .flat_map(|(stage, (status, pid))| {
+            let code = status
                 .or_else(|| {
                     let pid = (*pid)?;
                     finished
@@ -529,7 +540,8 @@ fn run_stages(
                         .find(|(p, _)| *p == pid)
                         .map(|(_, code)| *code)
                 })
-                .unwrap_or(waited)
+                .unwrap_or(waited);
+            std::iter::repeat_n(code, stage.stage_count)
         })
         .collect();
     let status = record_pipestatus(session, &codes, final_status.unwrap_or(waited), pipefail);
@@ -612,6 +624,49 @@ fn take_builtin_input(
         }
         .map(Value::Bytes)
         .map_err(|e| StructuredDiagnostic::from_io("E_PIPE", &e, None)),
+    }
+}
+
+fn fuse_cat_slice(session: &Session, stages: &mut Vec<Stage<'_>>) {
+    let mut i = 0;
+    while i + 1 < stages.len() {
+        let can_fuse = matches!(stages[i].kind, StageKind::Builtin(_))
+            && matches!(stages[i + 1].kind, StageKind::Builtin(_))
+            && stages[i].label == "cat"
+            && stages[i].redirs.is_empty()
+            && stages[i].argv.len() == 2
+            && !stages[i].argv[1].starts_with('-')
+            && matches!(stages[i + 1].label.as_str(), "first" | "last")
+            && std::fs::File::open(resolve_path(session, &stages[i].argv[1]))
+                .and_then(|file| file.metadata())
+                .is_ok_and(|meta| meta.is_file());
+        if !can_fuse {
+            i += 1;
+            continue;
+        }
+        let target = if stages[i + 1].label == "first" {
+            "head"
+        } else {
+            "tail"
+        };
+        let Some(replacement) = stage_builtin(target) else {
+            i += 1;
+            continue;
+        };
+        let n = stages[i + 1]
+            .argv
+            .get(1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        let file = stages[i].argv[1].clone();
+        let next = stages.remove(i + 1);
+        let shown = format!("{} | {}", stages[i].argv.join(" "), next.argv.join(" "));
+        stages[i].kind = StageKind::Builtin(replacement);
+        stages[i].label = target.to_string();
+        stages[i].argv = vec![target.to_string(), "-n".to_string(), n.to_string(), file];
+        stages[i].display = Some(shown);
+        stages[i].redirs = next.redirs;
+        stages[i].stage_count += next.stage_count;
     }
 }
 
