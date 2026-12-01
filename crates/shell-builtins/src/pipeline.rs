@@ -9,11 +9,13 @@ use shell_kernel::{
     expand_word_with, expand_words_with, find_executable, reap_background_jobs, unbound_variable,
 };
 use shell_surface::SurfaceMode;
-use shell_syntax::{Command, ListOp, Pipeline, Program, RedirectKind, Redirection, SimpleCommand};
+use shell_syntax::{
+    Command, ListOp, Pipeline, Program, RedirectKind, Redirection, SimpleCommand, WordPart,
+};
 use shell_value::{RecordBatch, StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
-use crate::builtin::{Builtin, Placement, TxPolicy};
+use crate::builtin::{Builtin, InputMode, Placement, TxPolicy};
 use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::builtins::source::run_source;
@@ -69,8 +71,10 @@ fn is_special_builtin(name: &str) -> bool {
 }
 
 pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32 {
-    for notice in reap_background_jobs(session) {
-        sink.stderr_line(&notice);
+    if !session.jobs.is_empty() {
+        for notice in reap_background_jobs(session) {
+            sink.stderr_line(&notice);
+        }
     }
 
     let mut status = session.last_status;
@@ -158,6 +162,159 @@ fn run_pipeline(
     }
 }
 
+fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) -> Option<i32> {
+    match cmd {
+        Command::DoubleBracket { .. } | Command::FuncDef { .. } => {
+            let code = exec_compound(session, cmd, sink);
+            session.env.set_pipestatus_single(code);
+            Some(code)
+        }
+        Command::If { redirections, .. }
+        | Command::For { redirections, .. }
+        | Command::While { redirections, .. }
+        | Command::Group { redirections, .. }
+            if redirections.is_empty() =>
+        {
+            let started_tx = if session.tx_depth == 0 {
+                let summary = command_name(session, cmd).unwrap_or_else(|| "compound".to_string());
+                session.begin_tx(summary);
+                session.tx_depth += 1;
+                true
+            } else {
+                false
+            };
+            let code = exec_compound(session, cmd, sink);
+            if started_tx {
+                session.tx_depth = session.tx_depth.saturating_sub(1);
+                session.finish_tx();
+            }
+            session.env.set_pipestatus_single(code);
+            Some(code)
+        }
+        Command::Simple(simple) => {
+            if let Some(status) = run_alone(session, simple, sink) {
+                return Some(status);
+            }
+            if !simple.redirections.is_empty() {
+                return None;
+            }
+            if simple.words.is_empty() {
+                let mut subst_status = None;
+                for a in &simple.assignments {
+                    let val = match expand_word_with(&a.value, session, &mut |s, src| {
+                        run_cmd_subst(s, src, sink, &mut subst_status)
+                    }) {
+                        Ok(v) => v,
+                        Err(diag) => {
+                            sink.diag(&diag);
+                            session.env.set_pipestatus_single(1);
+                            return Some(1);
+                        }
+                    };
+                    session.env.insert(a.name.clone(), val);
+                }
+                let code = subst_status.unwrap_or(0);
+                session.env.set_pipestatus_single(code);
+                return Some(code);
+            }
+            if !simple.assignments.is_empty() {
+                return None;
+            }
+            let [WordPart::Literal { text: name, .. }] = simple.words[0].parts.as_slice() else {
+                return None;
+            };
+            if name == "source" || name == "." {
+                let mut subst_status = None;
+                let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
+                    run_cmd_subst(s, src, sink, &mut subst_status)
+                }) {
+                    Ok(v) => v,
+                    Err(diag) => {
+                        sink.diag(&diag);
+                        session.env.set_pipestatus_single(1);
+                        return Some(1);
+                    }
+                };
+                let code = run_source(session, argv.get(1..).unwrap_or(&[]), sink);
+                session.env.set_pipestatus_single(code);
+                return Some(code);
+            }
+            if !is_special_builtin(name)
+                && let Some(body) = session.functions.get(name.as_str()).cloned()
+            {
+                let mut subst_status = None;
+                let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
+                    run_cmd_subst(s, src, sink, &mut subst_status)
+                }) {
+                    Ok(v) => v,
+                    Err(diag) => {
+                        sink.diag(&diag);
+                        session.env.set_pipestatus_single(1);
+                        return Some(1);
+                    }
+                };
+                let started_tx = if session.tx_depth == 0 {
+                    session.begin_tx(name.clone());
+                    session.tx_depth += 1;
+                    true
+                } else {
+                    false
+                };
+                let code = exec_function(session, &body, argv.get(1..).unwrap_or(&[]), &[], sink);
+                if started_tx {
+                    session.tx_depth = session.tx_depth.saturating_sub(1);
+                    session.finish_tx();
+                }
+                session.env.set_pipestatus_single(code);
+                return Some(code);
+            }
+            let builtin = stage_builtin(name)?;
+            let sig = builtin.signature();
+            if sig.tx != TxPolicy::Skip || sig.strict_options || sig.input != InputMode::None {
+                return None;
+            }
+            let mut subst_status = None;
+            let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
+                run_cmd_subst(s, src, sink, &mut subst_status)
+            }) {
+                Ok(v) => v,
+                Err(diag) => {
+                    sink.diag(&diag);
+                    session.env.set_pipestatus_single(1);
+                    return Some(1);
+                }
+            };
+            let rest = argv.get(1..).unwrap_or(&[]);
+            if builtin.text_writes(rest).is_some() {
+                return None;
+            }
+            let result = builtin.run(session, rest, Value::Empty);
+            let reports = session.take_reports();
+            for report in &reports {
+                sink.diag(report);
+            }
+            let soft_failure = i32::from(reports.iter().any(|r| !r.code.starts_with("W_")));
+            let status = match result {
+                Ok(Value::Empty) => soft_failure,
+                Ok(value) => {
+                    let columns = session.env.get("COLUMNS");
+                    sink.emit(value, columns.as_deref());
+                    soft_failure
+                }
+                Err(diag) => {
+                    if !diag.message.is_empty() {
+                        sink.diag(&diag);
+                    }
+                    diag_status(&diag)
+                }
+            };
+            session.env.set_pipestatus_single(status);
+            Some(status)
+        }
+        _ => None,
+    }
+}
+
 fn run_pipeline_inner(
     session: &mut Session,
     pipeline: &Pipeline,
@@ -166,8 +323,8 @@ fn run_pipeline_inner(
     sink: &Sink,
 ) -> i32 {
     if !background
-        && let [Command::Simple(simple)] = pipeline.commands.as_slice()
-        && let Some(status) = run_alone(session, simple, sink)
+        && let [cmd] = pipeline.commands.as_slice()
+        && let Some(status) = try_run_single_stage_fast(session, cmd, sink)
     {
         return status;
     }
