@@ -129,8 +129,23 @@ def test_p5_cow_undo_redo():
 
         run_koa("cp a.txt before_ext.txt", cwd=work, env=senv)
         run_koa("/usr/bin/env true", cwd=work, env=senv)
+        rclean = run_koa("undo", cwd=work, env=senv)
+        check(
+            "P5 verified undo succeeds after read-only external",
+            rclean.returncode == 0 and not os.path.exists(os.path.join(work, "before_ext.txt")),
+            rclean.stderr,
+        )
+
+        run_koa("cp a.txt ext_mut.txt", cwd=work, env=senv)
+        run_koa("/bin/sh -c 'echo external >> ext_mut.txt'", cwd=work, env=senv)
         ropq = run_koa("undo", cwd=work, env=senv)
-        check("P5 opaque guard blocks undo", ropq.returncode != 0, f"expected E_TX_OPAQUE, got rc=0")
+        check("P5 opaque guard blocks undo after external file mutation", ropq.returncode != 0 and "E_TX_OPAQUE" in ropq.stderr, ropq.stderr)
+        rforce = run_koa("undo --force", cwd=work, env=senv)
+        check(
+            "P5 undo --force rewinds externally mutated tx",
+            rforce.returncode == 0 and not os.path.exists(os.path.join(work, "ext_mut.txt")),
+            rforce.stderr,
+        )
     finally:
         if daemon is not None:
             daemon.terminate()

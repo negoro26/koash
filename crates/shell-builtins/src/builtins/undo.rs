@@ -4,7 +4,7 @@ use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct Undo;
 
@@ -12,7 +12,11 @@ static SIGNATURE: Signature = Signature {
     name: "undo",
     aliases: &[],
     description: "Undo the most recent transactional micro-commit",
-    flags: &[],
+    flags: &[Flag::switch(
+        'f',
+        "force",
+        "rewind even if an opaque command modified tracked files",
+    )],
     columns: crate::builtin::columns!["tx_id", "restored_files"],
     input: InputMode::None,
     placement: Placement::Any,
@@ -31,13 +35,14 @@ impl Builtin for Undo {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        if let Some(extra) = Args::parse(&SIGNATURE, args)?.operands.first() {
+        let parsed = Args::parse(&SIGNATURE, args)?;
+        if let Some(extra) = parsed.operands.first() {
             return Err(usage_error(
                 format!("undo takes no arguments, got '{extra}'"),
-                "undo",
+                "undo [--force]",
             ));
         }
-        match session.undo_last()? {
+        match session.undo_last_force(parsed.has("force"))? {
             Some((tx_id, count)) => {
                 let mut rec = StructuredRecord::new();
                 rec.insert("tx_id".to_string(), JsonVal::String(tx_id));

@@ -101,13 +101,15 @@ fn a_fallback_stage_is_opaque_to_undo() {
             "echo k > {}; cp -a {} {}; undo",
             s.q("k"),
             s.q("src"),
-            s.q("dst")
+            s.q("k")
         ),
     );
-    assert_eq!(fs::read(s.path("dst")).expect("dst copied"), b"payload");
+    assert_eq!(fs::read(s.path("k")).expect("k overwritten"), b"payload");
     assert!(r.stderr.contains("E_TX_OPAQUE"), "{}", r.stderr);
-    assert!(s.path("dst").exists(), "refused undo must leave the copy");
-    assert!(s.path("k").exists(), "refused undo must leave earlier work");
+    assert_eq!(
+        fs::read(s.path("k")).expect("refused undo preserves fallback copy"),
+        b"payload"
+    );
 }
 
 #[test]

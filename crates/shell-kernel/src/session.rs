@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -143,12 +145,92 @@ const TX_CAPTURE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const TX_CAPTURE_MAX_ENTRIES: usize = 10_000;
 const LEDGER_MAX_RECORDS: usize = 50;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostFingerprint {
+    Absent,
+    File { len: u64, mode: u32, hash: u128 },
+    Dir { mode: u32, entries: Vec<OsString> },
+    Unverifiable,
+}
+
+fn hash_file_128(path: &Path) -> std::io::Result<u128> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.wrapping_add(n as u64);
+        for &b in &buf[..n] {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_add(u64::from(b) ^ 0x9e37_79b9_7f4a_7c15);
+            h2 = (h2 ^ (h2 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+    h2 ^= total;
+    h2 = (h2 ^ (h2 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    Ok((u128::from(h1) << 64) | u128::from(h2))
+}
+
+fn capture_fingerprint(path: &Path, remaining_bytes: &mut u64) -> PostFingerprint {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PostFingerprint::Absent,
+        Err(_) => return PostFingerprint::Unverifiable,
+    };
+    let mode = meta.mode() & 0o7777;
+    if meta.is_dir() {
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return PostFingerprint::Unverifiable;
+        };
+        let mut entries = Vec::new();
+        for item in rd {
+            let Ok(entry) = item else {
+                return PostFingerprint::Unverifiable;
+            };
+            if entries.len() >= TX_CAPTURE_MAX_ENTRIES {
+                return PostFingerprint::Unverifiable;
+            }
+            entries.push(entry.file_name());
+        }
+        entries.sort();
+        return PostFingerprint::Dir { mode, entries };
+    }
+    if !meta.is_file() || meta.len() > *remaining_bytes {
+        return PostFingerprint::Unverifiable;
+    }
+    *remaining_bytes -= meta.len();
+    match hash_file_128(path) {
+        Ok(hash) => PostFingerprint::File {
+            len: meta.len(),
+            mode,
+            hash,
+        },
+        Err(_) => PostFingerprint::Unverifiable,
+    }
+}
+
+fn fingerprint_matches(path: &Path, expected: &PostFingerprint) -> bool {
+    if matches!(expected, PostFingerprint::Unverifiable) {
+        return false;
+    }
+    let mut budget = TX_CAPTURE_MAX_COPY_BYTES;
+    capture_fingerprint(path, &mut budget) == *expected
+}
+
 #[derive(Debug)]
 pub struct TxRecord {
     pub id: String,
     pub command: String,
     pub preimages: Vec<(PathBuf, Preimage)>,
     pub opaque_after: Option<String>,
+    opaque_capture_failed: bool,
+    postimages: Option<Vec<(PathBuf, PostFingerprint)>>,
     index: HashMap<PathBuf, usize>,
     copied_bytes: u64,
 }
@@ -574,6 +656,8 @@ impl Session {
             command: command.into(),
             preimages: Vec::new(),
             opaque_after: None,
+            opaque_capture_failed: false,
+            postimages: None,
             index: HashMap::new(),
             copied_bytes: 0,
         });
@@ -665,13 +749,20 @@ impl Session {
             .last()
             .map(|t| t.command.clone())
             .unwrap_or_default();
-        self.mark_opaque(format!("{command}: {reason}"));
+        self.mark_opaque_inner(format!("{command}: {reason}"), true);
     }
 
     pub fn mark_opaque(&mut self, what: String) {
+        self.mark_opaque_inner(what, false);
+    }
+
+    fn mark_opaque_inner(&mut self, what: String, capture_failed: bool) {
         self.redo_log.clear();
         match self.tx_log.last_mut() {
             Some(tx) => {
+                if capture_failed {
+                    tx.opaque_capture_failed = true;
+                }
                 if tx.opaque_after.is_none() {
                     tx.opaque_after = Some(what);
                 }
@@ -687,9 +778,23 @@ impl Session {
     pub fn finish_tx(&mut self) {
         if self.tx_log.last().is_some_and(|t| t.preimages.is_empty())
             && let Some(empty) = self.tx_log.pop()
-            && let Some(what) = empty.opaque_after
         {
-            self.mark_opaque(what);
+            if let Some(what) = empty.opaque_after {
+                self.mark_opaque_inner(what, empty.opaque_capture_failed);
+            }
+            return;
+        }
+        if let Some(tx) = self.tx_log.last_mut()
+            && tx.postimages.is_none()
+            && tx.opaque_after.is_none()
+        {
+            let mut budget = TX_CAPTURE_MAX_COPY_BYTES;
+            let posts = tx
+                .preimages
+                .iter()
+                .map(|(p, _)| (p.clone(), capture_fingerprint(p, &mut budget)))
+                .collect();
+            tx.postimages = Some(posts);
         }
     }
 
@@ -706,10 +811,19 @@ impl Session {
                     None,
                 )
             })?;
+        for tx in self.tx_log[pos..].iter().rev() {
+            for (path, _) in tx.preimages.iter().rev() {
+                self.sandbox.check_write(path)?;
+            }
+        }
         let drained: Vec<TxRecord> = self.tx_log.drain(pos..).collect();
         // Rollback does not undo what an external did after these records, so the marker keeps guarding the new top.
-        if let Some(what) = drained.iter().rev().find_map(|t| t.opaque_after.clone()) {
-            self.mark_opaque(what);
+        if let Some((what, cap_failed)) = drained
+            .iter()
+            .rev()
+            .find_map(|t| t.opaque_after.clone().map(|w| (w, t.opaque_capture_failed)))
+        {
+            self.mark_opaque_inner(what, cap_failed);
         }
         let replaced = self.save_replaced(&drained);
         let mut restored = 0usize;
@@ -774,6 +888,12 @@ impl Session {
 
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
+        let Some(record) = self.redo_log.last() else {
+            return Ok(None);
+        };
+        for (path, _) in record.replaced.iter().rev() {
+            self.sandbox.check_write(path)?;
+        }
         let Some(record) = self.redo_log.pop() else {
             return Ok(None);
         };
@@ -795,6 +915,13 @@ impl Session {
     }
 
     pub fn undo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
+        self.undo_last_force(false)
+    }
+
+    pub fn undo_last_force(
+        &mut self,
+        force: bool,
+    ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
         let Some(last) = self.tx_log.last() else {
             if let Some(cmd) = &self.opaque_floor {
@@ -807,16 +934,39 @@ impl Session {
             }
             return Ok(None);
         };
-        if let Some(cmd) = &last.opaque_after {
-            return Err(StructuredDiagnostic::new(
-                "E_TX_OPAQUE",
-                format!(
-                    "\"{cmd}\" ran after {id} and is not undoable; run \"rollback {id}\" to revert {id} anyway",
-                    id = last.id
-                ),
-                None,
-                None,
-            ));
+        if let Some(cmd) = &last.opaque_after
+            && !force
+        {
+            let verified_clean = !last.opaque_capture_failed
+                && last.postimages.as_ref().is_some_and(|posts| {
+                    posts.iter().all(|(path, fp)| fingerprint_matches(path, fp))
+                });
+            if !verified_clean {
+                let drifted: Vec<String> = last
+                    .postimages
+                    .as_ref()
+                    .map(|posts| {
+                        posts
+                            .iter()
+                            .filter(|(path, fp)| !fingerprint_matches(path, fp))
+                            .map(|(path, _)| path.display().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let detail = if drifted.is_empty() {
+                    format!(
+                        "\"{cmd}\" ran after {id} and is not undoable; run \"undo --force\" or \"rollback {id}\" to revert {id} anyway",
+                        id = last.id
+                    )
+                } else {
+                    format!(
+                        "\"{cmd}\" modified {} after {id}; run \"undo --force\" or \"rollback {id}\" to overwrite external changes",
+                        drifted.join(", "),
+                        id = last.id
+                    )
+                };
+                return Err(StructuredDiagnostic::new("E_TX_OPAQUE", detail, None, None));
+            }
         }
         let last = last.id.clone();
         let count = self.rollback_tx(&last)?;

@@ -299,22 +299,72 @@ fn undo_after_builtin_rm_r_restores_the_tree() {
 #[test]
 fn undo_refuses_after_external_mutation() {
     let dir = scratch_dir("undo-opaque");
-    std::fs::write(dir.join("pre.txt"), "original\n").expect("write pre.txt");
+    std::fs::write(dir.join("keep.txt"), "original\n").expect("write keep.txt");
     let out = koa_c(
         &dir,
-        "echo keep > keep.txt; /bin/rm pre.txt; undo",
+        "echo edited > keep.txt; /bin/sh -c 'echo external > keep.txt'; undo",
         Duration::from_secs(10),
     )
     .expect("koa -c finishes");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("E_TX_OPAQUE"),
-        "undo must refuse, stderr: {stderr}"
+        "undo must refuse when tracked file changed externally, stderr: {stderr}"
     );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("keep.txt")).expect("read keep.txt"),
+        "external\n",
+        "refused undo must preserve external change"
+    );
+
+    let out_force = koa_c(
+        &dir,
+        "echo edited > keep.txt; /bin/sh -c 'echo external > keep.txt'; undo --force",
+        Duration::from_secs(10),
+    )
+    .expect("koa -c finishes");
     assert!(
-        dir.join("keep.txt").exists(),
-        "refused undo must not touch earlier work"
+        out_force.status.success(),
+        "undo --force must succeed, stderr: {}",
+        String::from_utf8_lossy(&out_force.stderr)
     );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("keep.txt")).expect("read keep.txt"),
+        "external\n",
+        "undo --force restores preimage of the forced tx"
+    );
+
+    let dir2 = scratch_dir("undo-verified-clean");
+    std::fs::write(dir2.join("a.txt"), "before\n").expect("write a.txt");
+    let out_clean = koa_c(
+        &dir2,
+        "echo after > a.txt; /bin/sh -c 'mkdir -p __pycache__ && echo cache > __pycache__/x.pyc'; undo; cat -r a.txt",
+        Duration::from_secs(10),
+    )
+    .expect("koa -c finishes");
+    assert!(
+        out_clean.status.success(),
+        "verified undo after non-mutating external must succeed, stderr: {}",
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+    assert_eq!(out_text(&out_clean).lines().last(), Some("before"));
+    assert!(
+        dir2.join("__pycache__/x.pyc").exists(),
+        "verified undo must leave unrelated external artifacts intact"
+    );
+
+    let dir3 = scratch_dir("undo-dir-child-opaque");
+    let out_dir = koa_c(
+        &dir3,
+        "mkdir newdir; /bin/sh -c 'echo hi > newdir/extra.txt'; undo",
+        Duration::from_secs(10),
+    )
+    .expect("koa -c finishes");
+    assert!(
+        String::from_utf8_lossy(&out_dir.stderr).contains("E_TX_OPAQUE"),
+        "undo must refuse to delete a new dir populated externally"
+    );
+    assert!(dir3.join("newdir/extra.txt").exists());
 }
 
 #[test]
