@@ -46,6 +46,7 @@ run_build_and_test() {
     scripts/verify-fallback.py \
     scripts/verify-posix-params.py \
     scripts/verify-subst-arith.py \
+    scripts/verify-control-flow.py \
     scripts/verify-flags.py \
     scripts/verify-formats.py \
     scripts/verify-type-dirstack.py \

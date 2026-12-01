@@ -1,19 +1,23 @@
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    JobState, Session, command_word, expand_word, expand_word_with, expand_words_with,
-    find_executable, reap_background_jobs, unbound_variable,
+    FlowControl, JobState, Session, command_word, expand_for_words_with, expand_word,
+    expand_word_with, expand_words_with, find_executable, reap_background_jobs, unbound_variable,
 };
 use shell_surface::SurfaceMode;
 use shell_syntax::{Command, ListOp, Pipeline, Program, RedirectKind, Redirection, SimpleCommand};
-use shell_value::{StructuredDiagnostic, TaintLevel, Value};
+use shell_value::{RecordBatch, StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
 use crate::builtin::{Builtin, Placement, TxPolicy};
 use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
+use crate::builtins::source::run_source;
+use crate::builtins::test_cmd::eval_double_bracket;
 use crate::env_capture::EnvCapture;
 use crate::sink::{Chunk, Sink, diag_status};
 use crate::wiring::{
@@ -25,14 +29,17 @@ pub const KILLED_STATUS: i32 = 124;
 
 const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
 
-pub(crate) enum StageKind {
+pub(crate) enum StageKind<'a> {
     Assign,
     Builtin(&'static dyn Builtin),
+    Compound(&'a Command),
+    Function(Command),
+    Source,
     External,
 }
 
 pub(crate) struct Stage<'a> {
-    pub kind: StageKind,
+    pub kind: StageKind<'a>,
     pub label: String,
     pub argv: Vec<String>,
     pub display: Option<String>,
@@ -41,6 +48,24 @@ pub(crate) struct Stage<'a> {
     pub pipe_both: bool,
     pub stage_count: usize,
     pub assign_status: i32,
+}
+
+fn is_special_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "break"
+            | "continue"
+            | "return"
+            | "local"
+            | "shift"
+            | "source"
+            | "."
+            | "exit"
+            | "export"
+            | "unset"
+            | "set"
+            | ":"
+    )
 }
 
 pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32 {
@@ -52,6 +77,9 @@ pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32
     let mut prev_op: Option<ListOp> = None;
 
     for item in &program.items {
+        if session.flow_control.is_some() || session.should_exit.is_some() {
+            break;
+        }
         let skip = match prev_op {
             Some(ListOp::And) => status != 0,
             Some(ListOp::Or) => status == 0,
@@ -65,7 +93,7 @@ pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32
             let background = matches!(item.op, Some(ListOp::Background));
             let unbound = session
                 .nounset
-                .then(|| unbound_variable(&item.pipeline, &session.env))
+                .then(|| unbound_variable(&item.pipeline, session))
                 .flatten();
             let fatal = unbound.is_some() && item.pipeline.commands.len() == 1;
             status = match unbound {
@@ -85,10 +113,11 @@ pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32
                 }
                 break;
             }
-            if session.should_exit.is_some() {
+            if session.should_exit.is_some() || session.flow_control.is_some() {
                 break;
             }
             if session.errexit
+                && session.errexit_guard == 0
                 && status != 0
                 && !item.pipeline.negated
                 && !matches!(item.op, Some(ListOp::And | ListOp::Or))
@@ -115,19 +144,43 @@ fn run_pipeline(
     if pipeline.commands.is_empty() {
         return i32::from(pipeline.negated);
     }
+    if pipeline.negated {
+        session.errexit_guard += 1;
+    }
+    let result = run_pipeline_inner(session, pipeline, background, source, sink);
+    if pipeline.negated {
+        session.errexit_guard = session.errexit_guard.saturating_sub(1);
+    }
+    if pipeline.negated {
+        i32::from(result == 0)
+    } else {
+        result
+    }
+}
+
+fn run_pipeline_inner(
+    session: &mut Session,
+    pipeline: &Pipeline,
+    background: bool,
+    source: &str,
+    sink: &Sink,
+) -> i32 {
     if !background
         && let [Command::Simple(simple)] = pipeline.commands.as_slice()
         && let Some(status) = run_alone(session, simple, sink)
     {
-        return if pipeline.negated {
-            i32::from(status == 0)
-        } else {
-            status
-        };
+        return status;
     }
 
     let pipefail = session.pipefail;
-    begin_pipeline_tx(session, pipeline);
+    let started_tx = if session.tx_depth == 0 {
+        begin_pipeline_tx(session, pipeline)
+    } else {
+        false
+    };
+    if started_tx {
+        session.tx_depth += 1;
+    }
     let capture = match pipeline.commands.as_slice() {
         [Command::PosixFallback { .. }] if !background => EnvCapture::create(session),
         _ => None,
@@ -136,25 +189,31 @@ fn run_pipeline(
         Ok(stages) => stages,
         Err(diag) => {
             sink.diag(&diag);
-            session.finish_tx();
-            return if pipeline.negated { 0 } else { 1 };
+            if started_tx {
+                session.tx_depth = session.tx_depth.saturating_sub(1);
+                session.finish_tx();
+            }
+            return 1;
         }
     };
     if background
         && stages
             .iter()
-            .any(|s| matches!(s.kind, StageKind::Builtin(_)))
+            .any(|s| !matches!(s.kind, StageKind::External | StageKind::Assign))
     {
         match detached_stage(session, pipeline, source, sink) {
             Ok(stage) => stages = vec![stage],
             Err(diag) => {
                 sink.diag(&diag);
-                session.finish_tx();
-                return if pipeline.negated { 0 } else { 1 };
+                if started_tx {
+                    session.tx_depth = session.tx_depth.saturating_sub(1);
+                    session.finish_tx();
+                }
+                return 1;
             }
         }
     }
-    let (mut status, tracked) = std::thread::scope(|scope| {
+    let (status, tracked) = std::thread::scope(|scope| {
         let plan = Plan {
             sink,
             scope,
@@ -165,12 +224,12 @@ fn run_pipeline(
     if let Some(pgid) = tracked {
         session.kill.untrack(pgid);
     }
-    session.finish_tx();
+    if started_tx {
+        session.tx_depth = session.tx_depth.saturating_sub(1);
+        session.finish_tx();
+    }
     if let Some(capture) = capture {
         capture.apply(session);
-    }
-    if pipeline.negated {
-        status = i32::from(status == 0);
     }
     status
 }
@@ -217,15 +276,22 @@ fn detached_stage<'a>(
 fn command_name(session: &Session, cmd: &Command) -> Option<String> {
     match cmd {
         Command::Simple(simple) => command_word(&simple.words, session),
+        Command::If { .. } => Some("if".to_string()),
+        Command::For { .. } => Some("for".to_string()),
+        Command::While { until, .. } => Some(if *until { "until" } else { "while" }.to_string()),
+        Command::Group { .. } => Some("group".to_string()),
+        Command::DoubleBracket { .. } => Some("[[".to_string()),
+        Command::FuncDef { .. } => Some("function".to_string()),
         Command::PosixFallback { .. } => None,
     }
 }
 
 fn skips_tx(name: &str) -> bool {
-    lookup(name).is_some_and(|b| {
-        let sig = b.signature();
-        sig.tx == TxPolicy::Skip && sig.name == name
-    })
+    matches!(name, "[[" | "function")
+        || lookup(name).is_some_and(|b| {
+            let sig = b.signature();
+            sig.tx == TxPolicy::Skip && sig.name == name
+        })
 }
 
 fn stage_builtin(name: &str) -> Option<&'static dyn Builtin> {
@@ -282,7 +348,7 @@ fn run_cmd_subst(
     parent_sink: &Sink,
     last_status: &mut Option<i32>,
 ) -> Result<String, StructuredDiagnostic> {
-    let program = shell_syntax::parse(src)?;
+    let program = session.parse(src)?;
     let mut sub = session.fork_detached();
     sub.errexit = false;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(256);
@@ -323,7 +389,11 @@ fn run_cmd_subst(
 }
 
 fn run_alone(session: &mut Session, simple: &SimpleCommand, sink: &Sink) -> Option<i32> {
-    let builtin = lookup(&command_word(&simple.words, session)?)?;
+    let name = command_word(&simple.words, session)?;
+    if !is_special_builtin(&name) && session.functions.contains_key(&name) {
+        return None;
+    }
+    let builtin = lookup(&name)?;
     if builtin.signature().placement != Placement::SoleStage {
         return None;
     }
@@ -340,7 +410,7 @@ fn run_alone(session: &mut Session, simple: &SimpleCommand, sink: &Sink) -> Opti
     Some(builtin.run_alone(session, args.get(1..)?, sink))
 }
 
-fn begin_pipeline_tx(session: &mut Session, pipeline: &Pipeline) {
+fn begin_pipeline_tx(session: &mut Session, pipeline: &Pipeline) -> bool {
     let first_cmd_name = pipeline
         .commands
         .first()
@@ -348,6 +418,9 @@ fn begin_pipeline_tx(session: &mut Session, pipeline: &Pipeline) {
     if !first_cmd_name.as_deref().is_some_and(skips_tx) {
         let summary = first_cmd_name.unwrap_or_else(|| "pipeline".to_string());
         session.begin_tx(summary);
+        true
+    } else {
+        false
     }
 }
 
@@ -361,6 +434,31 @@ fn build_stages<'a>(
     for (idx, cmd) in pipeline.commands.iter().enumerate() {
         let pipe_both = pipeline.pipe_both.get(idx).copied().unwrap_or(false);
         let stage = match cmd {
+            Command::If { redirections, .. }
+            | Command::For { redirections, .. }
+            | Command::While { redirections, .. }
+            | Command::Group { redirections, .. } => Stage {
+                kind: StageKind::Compound(cmd),
+                label: command_name(session, cmd).unwrap_or_else(|| "compound".to_string()),
+                argv: Vec::new(),
+                display: None,
+                env: Vec::new(),
+                redirs: redirections,
+                pipe_both,
+                stage_count: 1,
+                assign_status: 0,
+            },
+            Command::DoubleBracket { .. } | Command::FuncDef { .. } => Stage {
+                kind: StageKind::Compound(cmd),
+                label: command_name(session, cmd).unwrap_or_else(|| "compound".to_string()),
+                argv: Vec::new(),
+                display: None,
+                env: Vec::new(),
+                redirs: &[],
+                pipe_both,
+                stage_count: 1,
+                assign_status: 0,
+            },
             Command::PosixFallback { raw, .. } => {
                 let shell = if find_executable(session, "bash").is_some() {
                     "bash"
@@ -396,45 +494,10 @@ fn build_stages<'a>(
                     })?;
                     env.push((a.name.clone(), val));
                 }
-                let builtin = argv
-                    .first()
-                    .and_then(|name| stage_builtin(name))
-                    .filter(|b| !defers_to_executable(session, *b, &argv, sink))
-                    .filter(|b| !defers_non_regular_cat(session, *b, &argv));
-                match (argv.first(), builtin) {
-                    (None, _) => {
-                        for (name, value) in env {
-                            session.env.insert(name, value);
-                        }
+                if let Some(name) = argv.first() {
+                    if name == "source" || name == "." {
                         Stage {
-                            kind: StageKind::Assign,
-                            label: String::new(),
-                            argv,
-                            display: None,
-                            env: Vec::new(),
-                            redirs: &simple.redirections,
-                            pipe_both,
-                            stage_count: 1,
-                            assign_status: subst_status.unwrap_or(0),
-                        }
-                    }
-                    (Some(name), Some(builtin)) => Stage {
-                        kind: StageKind::Builtin(builtin),
-                        label: name.clone(),
-                        argv,
-                        display: None,
-                        env,
-                        redirs: &simple.redirections,
-                        pipe_both,
-                        stage_count: 1,
-                        assign_status: 0,
-                    },
-                    (Some(name), None) => {
-                        if NETWORK_COMMANDS.contains(&name.as_str()) {
-                            session.taint = TaintLevel::UntrustedExternal;
-                        }
-                        Stage {
-                            kind: StageKind::External,
+                            kind: StageKind::Source,
                             label: name.clone(),
                             argv,
                             display: None,
@@ -444,6 +507,68 @@ fn build_stages<'a>(
                             stage_count: 1,
                             assign_status: 0,
                         }
+                    } else if !is_special_builtin(name)
+                        && let Some(body) = session.functions.get(name).cloned()
+                    {
+                        Stage {
+                            kind: StageKind::Function(body),
+                            label: name.clone(),
+                            argv,
+                            display: None,
+                            env,
+                            redirs: &simple.redirections,
+                            pipe_both,
+                            stage_count: 1,
+                            assign_status: 0,
+                        }
+                    } else {
+                        let builtin = stage_builtin(name)
+                            .filter(|b| !defers_to_executable(session, *b, &argv, sink))
+                            .filter(|b| !defers_non_regular_cat(session, *b, &argv));
+                        match builtin {
+                            Some(builtin) => Stage {
+                                kind: StageKind::Builtin(builtin),
+                                label: name.clone(),
+                                argv,
+                                display: None,
+                                env,
+                                redirs: &simple.redirections,
+                                pipe_both,
+                                stage_count: 1,
+                                assign_status: 0,
+                            },
+                            None => {
+                                if NETWORK_COMMANDS.contains(&name.as_str()) {
+                                    session.taint = TaintLevel::UntrustedExternal;
+                                }
+                                Stage {
+                                    kind: StageKind::External,
+                                    label: name.clone(),
+                                    argv,
+                                    display: None,
+                                    env,
+                                    redirs: &simple.redirections,
+                                    pipe_both,
+                                    stage_count: 1,
+                                    assign_status: 0,
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (name, value) in env {
+                        session.env.insert(name, value);
+                    }
+                    Stage {
+                        kind: StageKind::Assign,
+                        label: String::new(),
+                        argv,
+                        display: None,
+                        env: Vec::new(),
+                        redirs: &simple.redirections,
+                        pipe_both,
+                        stage_count: 1,
+                        assign_status: subst_status.unwrap_or(0),
                     }
                 }
             }
@@ -477,9 +602,481 @@ fn option_flags(session: &Session, shell: &str) -> Vec<String> {
 fn summarize(stages: &[Stage]) -> String {
     stages
         .iter()
-        .map(|s| s.display.clone().unwrap_or_else(|| s.argv.join(" ")))
+        .map(|s| {
+            s.display.clone().unwrap_or_else(|| {
+                if s.argv.is_empty() {
+                    s.label.clone()
+                } else {
+                    s.argv.join(" ")
+                }
+            })
+        })
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+fn combine_output(out_bytes: &[u8], batches: &[RecordBatch]) -> Vec<u8> {
+    let mut buf = out_bytes.to_vec();
+    for b in batches {
+        buf.extend_from_slice(&Value::Batch(b.clone()).into_text_bytes());
+    }
+    buf
+}
+
+fn has_output_redirs(redirs: &[Redirection]) -> bool {
+    redirs.iter().any(|r| {
+        matches!(
+            r.kind,
+            RedirectKind::StdoutTrunc
+                | RedirectKind::StdoutAppend
+                | RedirectKind::StderrTrunc
+                | RedirectKind::StderrAppend
+                | RedirectKind::StderrToStdout
+                | RedirectKind::StdoutAndStderrTrunc
+        )
+    })
+}
+
+fn split_lines_preserving_nl(bytes: &[u8]) -> VecDeque<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut queue = VecDeque::new();
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        if ch == '\n' {
+            queue.push_back(text[start..=i].to_string());
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        queue.push_back(text[start..].to_string());
+    }
+    queue
+}
+
+fn write_redir_file(
+    session: &mut Session,
+    redir: &Redirection,
+    append: bool,
+    bytes: &[u8],
+) -> Result<(), StructuredDiagnostic> {
+    let Some(target) = &redir.target else {
+        return Err(StructuredDiagnostic::new(
+            "E_REDIR",
+            "missing redirection target",
+            Some(redir.span),
+            None,
+        ));
+    };
+    let raw = expand_word(target, &session.env, session.last_status);
+    let path = session.cwd.join(raw);
+    session.check_write_allowed(&path)?;
+    session.record_output_target(&path);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(!append)
+        .append(append)
+        .open(&path)
+        .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)))?;
+    file.write_all(bytes)
+        .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)))?;
+    session.record_mutation(path.to_string_lossy().to_string());
+    Ok(())
+}
+
+fn run_inprocess_stage<F>(
+    session: &mut Session,
+    stage: &Stage,
+    flow: &mut Flow,
+    launched: &Launched,
+    plan: &Plan,
+    last: bool,
+    body_fn: F,
+) -> i32
+where
+    F: FnOnce(&mut Session, &Sink) -> i32,
+{
+    let from_file = stage
+        .redirs
+        .iter()
+        .rev()
+        .find(|r| r.kind == RedirectKind::Stdin);
+    let flowed = std::mem::replace(flow, Flow::None);
+    let incoming_bytes: Option<Vec<u8>> = if let Some(redir) = from_file {
+        match read_redirect_file(session, redir).and_then(|f| {
+            read_bounded(f, None)
+                .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)))
+        }) {
+            Ok(bytes) => Some(bytes),
+            Err(diag) => {
+                plan.sink.diag(&diag);
+                return 1;
+            }
+        }
+    } else {
+        match flowed {
+            Flow::None => None,
+            Flow::Value(val) => Some(val.into_text_bytes()),
+            Flow::Pipe(fd) => {
+                let res = match launched.pgid {
+                    Some(producers) if session.interactive => {
+                        read_pipe_watching(plan, fd, producers, None)
+                    }
+                    _ => read_pipe(fd, None),
+                };
+                match res {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        plan.sink
+                            .diag(&StructuredDiagnostic::from_io("E_PIPE", &e, None));
+                        return 1;
+                    }
+                }
+            }
+        }
+    };
+
+    let mut replaced_stdin = false;
+    let mut prev_stdin = None;
+    if let Some(bytes) = incoming_bytes {
+        prev_stdin = session
+            .stdin_lines
+            .replace(split_lines_preserving_nl(&bytes));
+        replaced_stdin = true;
+    }
+
+    let needs_capture = !last || has_output_redirs(stage.redirs);
+    let status = if !needs_capture {
+        body_fn(session, plan.sink)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(256);
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+        let mut batches: Vec<RecordBatch> = Vec::new();
+        let mut diags: Vec<StructuredDiagnostic> = Vec::new();
+        let code = std::thread::scope(|scope| {
+            let drain = scope.spawn(|| {
+                let mut ob = Vec::new();
+                let mut eb = Vec::new();
+                let mut bs = Vec::new();
+                let mut ds = Vec::new();
+                for chunk in rx {
+                    match chunk {
+                        Chunk::Stdout(b) => ob.extend_from_slice(&b),
+                        Chunk::Stderr(b) => eb.extend_from_slice(&b),
+                        Chunk::Batch(b) => bs.push(b),
+                        Chunk::Diag(d) => ds.push(*d),
+                    }
+                }
+                (ob, eb, bs, ds)
+            });
+            let cap_sink = Sink::Capture(tx);
+            let code = body_fn(session, &cap_sink);
+            drop(cap_sink);
+            if let Ok((ob, eb, bs, ds)) = drain.join() {
+                out_bytes = ob;
+                err_bytes = eb;
+                batches = bs;
+                diags = ds;
+            }
+            code
+        });
+
+        let mut stderr_to_stdout = false;
+        let mut stdout_redir: Option<(&Redirection, bool)> = None;
+        let mut stderr_redir: Option<(&Redirection, bool)> = None;
+        let mut both_redir: Option<&Redirection> = None;
+        for r in stage.redirs {
+            match r.kind {
+                RedirectKind::StdoutTrunc => stdout_redir = Some((r, false)),
+                RedirectKind::StdoutAppend => stdout_redir = Some((r, true)),
+                RedirectKind::StderrTrunc => {
+                    stderr_to_stdout = false;
+                    stderr_redir = Some((r, false));
+                }
+                RedirectKind::StderrAppend => {
+                    stderr_to_stdout = false;
+                    stderr_redir = Some((r, true));
+                }
+                RedirectKind::StderrToStdout => {
+                    stderr_to_stdout = true;
+                    stderr_redir = None;
+                }
+                RedirectKind::StdoutAndStderrTrunc => {
+                    both_redir = Some(r);
+                    stdout_redir = None;
+                    stderr_redir = None;
+                }
+                RedirectKind::Stdin => {}
+            }
+        }
+
+        let mut redir_failed = false;
+        if let Some(r) = both_redir {
+            let mut all = combine_output(&out_bytes, &batches);
+            all.extend_from_slice(&err_bytes);
+            if let Err(d) = write_redir_file(session, r, false, &all) {
+                plan.sink.diag(&d);
+                redir_failed = true;
+            }
+            out_bytes.clear();
+            batches.clear();
+            err_bytes.clear();
+        } else {
+            if stderr_to_stdout {
+                out_bytes.extend_from_slice(&err_bytes);
+                err_bytes.clear();
+            } else if let Some((r, append)) = stderr_redir {
+                if let Err(d) = write_redir_file(session, r, append, &err_bytes) {
+                    plan.sink.diag(&d);
+                    redir_failed = true;
+                }
+                err_bytes.clear();
+            }
+            if let Some((r, append)) = stdout_redir {
+                let all = combine_output(&out_bytes, &batches);
+                if let Err(d) = write_redir_file(session, r, append, &all) {
+                    plan.sink.diag(&d);
+                    redir_failed = true;
+                }
+                out_bytes.clear();
+                batches.clear();
+            }
+        }
+
+        for d in diags {
+            plan.sink.diag(&d);
+        }
+        if !err_bytes.is_empty() {
+            if !last && stage.pipe_both {
+                out_bytes.extend_from_slice(&err_bytes);
+            } else {
+                plan.sink.stderr(err_bytes);
+            }
+        }
+        if !last {
+            if out_bytes.is_empty() && batches.len() == 1 {
+                if let Some(batch) = batches.into_iter().next() {
+                    *flow = Flow::Value(Value::Batch(batch));
+                }
+            } else {
+                for b in batches {
+                    out_bytes.extend_from_slice(&Value::Batch(b).into_text_bytes());
+                }
+                *flow = if out_bytes.is_empty() {
+                    Flow::Value(Value::Empty)
+                } else {
+                    Flow::Value(Value::Bytes(out_bytes))
+                };
+            }
+        } else {
+            if !out_bytes.is_empty() {
+                plan.sink.stdout(out_bytes);
+            }
+            let columns = session.env.get("COLUMNS");
+            for b in batches {
+                plan.sink.emit(Value::Batch(b), columns.as_deref());
+            }
+        }
+        if redir_failed { 1 } else { code }
+    };
+
+    if replaced_stdin {
+        session.stdin_lines = prev_stdin;
+    }
+    status
+}
+
+fn exec_compound(session: &mut Session, cmd: &Command, sink: &Sink) -> i32 {
+    match cmd {
+        Command::FuncDef { name, body, .. } => {
+            session.functions.insert(name.clone(), (**body).clone());
+            0
+        }
+        Command::DoubleBracket { tokens, .. } => {
+            let mut subst_status = None;
+            match eval_double_bracket(session, tokens, &mut |s, src| {
+                run_cmd_subst(s, src, sink, &mut subst_status)
+            }) {
+                Ok(true) => 0,
+                Ok(false) => 1,
+                Err(diag) => {
+                    sink.diag(&diag);
+                    diag_status(&diag)
+                }
+            }
+        }
+        Command::Group { body, .. } => run_program(session, body, sink),
+        Command::If {
+            branches,
+            else_branch,
+            ..
+        } => {
+            for (cond, body) in branches {
+                session.errexit_guard += 1;
+                let cond_status = run_program(session, cond, sink);
+                session.errexit_guard = session.errexit_guard.saturating_sub(1);
+                if session.flow_control.is_some() || session.should_exit.is_some() {
+                    return cond_status;
+                }
+                if cond_status == 0 {
+                    return run_program(session, body, sink);
+                }
+            }
+            match else_branch {
+                Some(eb) => run_program(session, eb, sink),
+                None => 0,
+            }
+        }
+        Command::For {
+            var, words, body, ..
+        } => {
+            let items = match words {
+                Some(ws) => {
+                    let mut subst_status = None;
+                    match expand_for_words_with(ws, session, &mut |s, src| {
+                        run_cmd_subst(s, src, sink, &mut subst_status)
+                    }) {
+                        Ok(v) => v,
+                        Err(diag) => {
+                            sink.diag(&diag);
+                            return diag_status(&diag);
+                        }
+                    }
+                }
+                None => session.positional().to_vec(),
+            };
+            let mut status = 0;
+            session.loop_depth += 1;
+            for item in items {
+                if session.kill.is_killed() {
+                    status = KILLED_STATUS;
+                    break;
+                }
+                session.env.insert(var.clone(), item);
+                status = run_program(session, body, sink);
+                if session.should_exit.is_some() {
+                    break;
+                }
+                match session.flow_control {
+                    Some(FlowControl::Break(n)) => {
+                        session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
+                        break;
+                    }
+                    Some(FlowControl::Continue(n)) => {
+                        if n > 1 {
+                            session.flow_control = Some(FlowControl::Continue(n - 1));
+                            break;
+                        }
+                        session.flow_control = None;
+                    }
+                    Some(FlowControl::Return(_)) => break,
+                    None => {}
+                }
+            }
+            session.loop_depth = session.loop_depth.saturating_sub(1);
+            status
+        }
+        Command::While {
+            until, cond, body, ..
+        } => {
+            let mut status = 0;
+            session.loop_depth += 1;
+            loop {
+                if session.kill.is_killed() {
+                    status = KILLED_STATUS;
+                    break;
+                }
+                session.errexit_guard += 1;
+                let cond_status = run_program(session, cond, sink);
+                session.errexit_guard = session.errexit_guard.saturating_sub(1);
+                if session.should_exit.is_some() {
+                    status = cond_status;
+                    break;
+                }
+                match session.flow_control {
+                    Some(FlowControl::Break(n)) => {
+                        session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
+                        break;
+                    }
+                    Some(FlowControl::Continue(n)) => {
+                        if n > 1 {
+                            session.flow_control = Some(FlowControl::Continue(n - 1));
+                            break;
+                        }
+                        session.flow_control = None;
+                        continue;
+                    }
+                    Some(FlowControl::Return(_)) => break,
+                    None => {}
+                }
+                let keep_going = if *until {
+                    cond_status != 0
+                } else {
+                    cond_status == 0
+                };
+                if !keep_going {
+                    break;
+                }
+                status = run_program(session, body, sink);
+                if session.should_exit.is_some() {
+                    break;
+                }
+                match session.flow_control {
+                    Some(FlowControl::Break(n)) => {
+                        session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
+                        break;
+                    }
+                    Some(FlowControl::Continue(n)) => {
+                        if n > 1 {
+                            session.flow_control = Some(FlowControl::Continue(n - 1));
+                            break;
+                        }
+                        session.flow_control = None;
+                    }
+                    Some(FlowControl::Return(_)) => break,
+                    None => {}
+                }
+            }
+            session.loop_depth = session.loop_depth.saturating_sub(1);
+            status
+        }
+        Command::Simple(_) | Command::PosixFallback { .. } => 0,
+    }
+}
+
+fn exec_function(
+    session: &mut Session,
+    body: &Command,
+    args: &[String],
+    prefix_env: &[(String, String)],
+    sink: &Sink,
+) -> i32 {
+    let saved_env: Vec<(String, Option<String>)> = prefix_env
+        .iter()
+        .map(|(k, _)| (k.clone(), session.env.get(k)))
+        .collect();
+    for (k, v) in prefix_env {
+        session.env.insert(k.clone(), v.clone());
+    }
+    session.push_frame(args.to_vec());
+    let mut status = exec_compound(session, body, sink);
+    if let Some(FlowControl::Return(code)) = session.flow_control {
+        session.flow_control = None;
+        status = code;
+    }
+    session.pop_frame();
+    for (k, prev) in saved_env {
+        match prev {
+            Some(v) => {
+                session.env.insert(k, v);
+            }
+            None => {
+                session.env.remove(&k);
+            }
+        }
+    }
+    status
 }
 
 fn run_stages(
@@ -507,7 +1104,7 @@ fn run_stages(
             StageKind::Builtin(builtin) => text_twin(session, builtin, stage, &flow),
             _ => None,
         };
-        match stage.kind {
+        match &stage.kind {
             StageKind::Assign => {
                 flow = Flow::Value(Value::Empty);
                 let code = match resolve_redirs(session, stage.redirs) {
@@ -520,7 +1117,50 @@ fn run_stages(
                 final_status = Some(code);
                 stage_statuses[idx] = Some(code);
             }
+            StageKind::Compound(cmd) => {
+                let code = run_inprocess_stage(
+                    session,
+                    stage,
+                    &mut flow,
+                    &launched,
+                    plan,
+                    last,
+                    |s, sink| exec_compound(s, cmd, sink),
+                );
+                final_status = Some(code);
+                stage_statuses[idx] = Some(code);
+            }
+            StageKind::Function(body) => {
+                let args = stage.argv.get(1..).unwrap_or(&[]);
+                let env = &stage.env;
+                let code = run_inprocess_stage(
+                    session,
+                    stage,
+                    &mut flow,
+                    &launched,
+                    plan,
+                    last,
+                    |s, sink| exec_function(s, body, args, env, sink),
+                );
+                final_status = Some(code);
+                stage_statuses[idx] = Some(code);
+            }
+            StageKind::Source => {
+                let args = stage.argv.get(1..).unwrap_or(&[]);
+                let code = run_inprocess_stage(
+                    session,
+                    stage,
+                    &mut flow,
+                    &launched,
+                    plan,
+                    last,
+                    |s, sink| run_source(s, args, sink),
+                );
+                final_status = Some(code);
+                stage_statuses[idx] = Some(code);
+            }
             StageKind::Builtin(builtin) if twin.is_none() => {
+                let builtin = *builtin;
                 let input = take_builtin_input(session, builtin, stage, &mut flow, &launched, plan);
                 let result = input.and_then(|value| builtin.run(session, &stage.argv[1..], value));
                 let reports = session.take_reports();
@@ -714,6 +1354,19 @@ fn take_builtin_input(
         return Ok(Value::Empty);
     }
     match flowed {
+        Flow::None if session.stdin_lines.is_some() => {
+            if builtin.signature().name == "read" {
+                Ok(Value::Empty)
+            } else {
+                let mut bytes = Vec::new();
+                if let Some(queue) = session.stdin_lines.as_mut() {
+                    while let Some(line) = queue.pop_front() {
+                        bytes.extend_from_slice(line.as_bytes());
+                    }
+                }
+                Ok(Value::Bytes(bytes))
+            }
+        }
         Flow::None if reads_shell_stdin(builtin, stage, plan) => {
             read_bounded(std::io::stdin().lock(), bound)
                 .map(Value::Bytes)
@@ -803,7 +1456,7 @@ fn finish_builtin_output(
         session.check_write_allowed(&path)?;
         let bytes = current.into_raw_bytes();
         session.record_output_target(&path);
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(redir.kind == RedirectKind::StdoutTrunc)

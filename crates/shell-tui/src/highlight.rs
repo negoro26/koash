@@ -60,7 +60,10 @@ pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, Strin
                 });
 
                 if expect_cmd {
-                    expect_cmd = false;
+                    expect_cmd = matches!(
+                        slice,
+                        "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "!"
+                    );
                     if aliases.contains_key(slice) || command_exists(slice) {
                         out.push_str("\x1b[32m");
                     } else {
@@ -97,7 +100,26 @@ pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, Strin
 }
 
 fn command_exists(name: &str) -> bool {
-    if lookup(name).is_some() {
+    if matches!(
+        name,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "for"
+            | "in"
+            | "do"
+            | "done"
+            | "while"
+            | "until"
+            | "function"
+            | "{"
+            | "}"
+            | "[["
+            | "]]"
+            | "!"
+    ) || lookup(name).is_some()
+    {
         return true;
     }
     if name.contains('/') {

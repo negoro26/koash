@@ -54,6 +54,8 @@ impl Builtin for TypeCmd {
         for &name in &parsed.operands {
             let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
                 Some(("alias", Cow::Borrowed(val.as_str())))
+            } else if session.functions.contains_key(name) {
+                Some(("function", Cow::Borrowed("shell function")))
             } else if let Some(b) = lookup(name) {
                 Some(("builtin", Cow::Borrowed(b.signature().description)))
             } else {

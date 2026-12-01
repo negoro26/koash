@@ -1,12 +1,15 @@
 pub(crate) mod common;
 mod fs_ops;
 mod slice;
+pub(crate) mod source;
+pub(crate) mod test_cmd;
 
 mod alias;
 mod ast;
 mod bg;
 mod cat;
 mod cd;
+mod control;
 mod count;
 mod cp;
 mod diag;
@@ -82,6 +85,15 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &echo::Echo,
     &truth::True,
     &truth::False,
+    &test_cmd::TestCmd,
+    &test_cmd::BracketCmd,
+    &control::Break,
+    &control::Continue,
+    &control::Return,
+    &control::Local,
+    &control::Shift,
+    &control::Read,
+    &source::Source,
     &head::Head,
     &tail::Tail,
     &find::Find,

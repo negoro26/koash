@@ -10,7 +10,7 @@ use shell_kernel::{
     CowWorkspace, KillSwitch, LandlockStatus, SandboxPolicy, Session, expand_word, expand_words,
     normalize_path, probe_landlock_abi,
 };
-use shell_syntax::{Command, Program, RedirectKind};
+use shell_syntax::{Command, Program, RedirectKind, Redirection};
 use shell_value::{
     RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
 };
@@ -689,90 +689,145 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
 }
 
 fn check_policy(session: &Session, program: &Program, policy: &PolicyConfig) -> Option<String> {
-    let network_cmds = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
-    let mutating_cmds = [
-        "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
-    ];
-    let restricted = policy.dry_run || !policy.allow_network || !policy.writable_paths.is_empty();
-
     for item in &program.items {
         for cmd in &item.pipeline.commands {
-            let simple = match cmd {
-                Command::Simple(simple) => simple,
-                Command::PosixFallback { .. } if restricted => {
-                    return Some(
-                        "opaque shell construct blocked by policy (dry_run/allow_network/writable_paths cannot be checked inside it)"
-                            .to_string(),
-                    );
-                }
-                Command::PosixFallback { .. } => continue,
-            };
-            let args = expand_words(&simple.words, session);
-            let prog = args.first().map(|s| s.as_str()).unwrap_or("");
-
-            if !policy.allow_network && network_cmds.contains(&prog) {
-                return Some(format!("network command `{prog}` blocked by policy"));
+            if let Some(reason) = check_command_policy(session, cmd, policy) {
+                return Some(reason);
             }
+        }
+    }
+    None
+}
 
-            let has_write_redir = simple.redirections.iter().any(|r| {
-                matches!(
-                    r.kind,
+fn check_redirs_policy(
+    session: &Session,
+    redirs: &[Redirection],
+    prog: &str,
+    policy: &PolicyConfig,
+) -> Option<String> {
+    let has_write_redir = redirs.iter().any(|r| {
+        matches!(
+            r.kind,
+            RedirectKind::StdoutTrunc
+                | RedirectKind::StdoutAppend
+                | RedirectKind::StderrTrunc
+                | RedirectKind::StderrAppend
+                | RedirectKind::StdoutAndStderrTrunc
+        )
+    });
+    if policy.dry_run && has_write_redir {
+        return Some(format!(
+            "mutating operation `{prog}` blocked in dry_run mode"
+        ));
+    }
+    if !policy.writable_paths.is_empty() {
+        for redir in redirs {
+            if let Some(ref target) = redir.target
+                && matches!(
+                    redir.kind,
                     RedirectKind::StdoutTrunc
                         | RedirectKind::StdoutAppend
                         | RedirectKind::StderrTrunc
                         | RedirectKind::StderrAppend
                         | RedirectKind::StdoutAndStderrTrunc
                 )
-            });
-
-            if policy.dry_run && (mutating_cmds.contains(&prog) || has_write_redir) {
-                return Some(format!(
-                    "mutating operation `{prog}` blocked in dry_run mode"
-                ));
-            }
-
-            if !policy.writable_paths.is_empty() {
-                for redir in &simple.redirections {
-                    if let Some(ref target) = redir.target
-                        && matches!(
-                            redir.kind,
-                            RedirectKind::StdoutTrunc
-                                | RedirectKind::StdoutAppend
-                                | RedirectKind::StderrTrunc
-                                | RedirectKind::StderrAppend
-                                | RedirectKind::StdoutAndStderrTrunc
-                        )
-                    {
-                        let p = resolve_abs(
-                            session,
-                            &expand_word(target, &session.env, session.last_status),
-                        );
-                        if !is_path_allowed(&p, &policy.writable_paths) {
-                            return Some(format!(
-                                "write to `{}` outside writable_paths",
-                                p.display()
-                            ));
-                        }
-                    }
-                }
-                if mutating_cmds.contains(&prog) {
-                    for arg in args.iter().skip(1) {
-                        if arg.starts_with('-') {
-                            continue;
-                        }
-                        let p = resolve_abs(session, arg);
-                        if !is_path_allowed(&p, &policy.writable_paths) {
-                            return Some(format!(
-                                "mutation of `{}` outside writable_paths",
-                                p.display()
-                            ));
-                        }
-                    }
+            {
+                let p = resolve_abs(
+                    session,
+                    &expand_word(target, &session.env, session.last_status),
+                );
+                if !is_path_allowed(&p, &policy.writable_paths) {
+                    return Some(format!("write to `{}` outside writable_paths", p.display()));
                 }
             }
         }
     }
     None
+}
+
+fn check_command_policy(session: &Session, cmd: &Command, policy: &PolicyConfig) -> Option<String> {
+    let network_cmds = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
+    let mutating_cmds = [
+        "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
+    ];
+    let restricted = policy.dry_run || !policy.allow_network || !policy.writable_paths.is_empty();
+
+    match cmd {
+        Command::PosixFallback { .. } if restricted => Some(
+            "opaque shell construct blocked by policy (dry_run/allow_network/writable_paths cannot be checked inside it)"
+                .to_string(),
+        ),
+        Command::PosixFallback { .. } | Command::DoubleBracket { .. } => None,
+        Command::If {
+            branches,
+            else_branch,
+            redirections,
+            ..
+        } => {
+            if let Some(r) = check_redirs_policy(session, redirections, "if", policy) {
+                return Some(r);
+            }
+            for (cond, body) in branches {
+                if let Some(r) = check_policy(session, cond, policy) {
+                    return Some(r);
+                }
+                if let Some(r) = check_policy(session, body, policy) {
+                    return Some(r);
+                }
+            }
+            else_branch
+                .as_ref()
+                .and_then(|eb| check_policy(session, eb, policy))
+        }
+        Command::For {
+            body, redirections, ..
+        } => check_redirs_policy(session, redirections, "for", policy)
+            .or_else(|| check_policy(session, body, policy)),
+        Command::While {
+            cond,
+            body,
+            redirections,
+            ..
+        } => check_redirs_policy(session, redirections, "while", policy)
+            .or_else(|| check_policy(session, cond, policy))
+            .or_else(|| check_policy(session, body, policy)),
+        Command::Group {
+            body, redirections, ..
+        } => check_redirs_policy(session, redirections, "{", policy)
+            .or_else(|| check_policy(session, body, policy)),
+        Command::FuncDef { body, .. } => check_command_policy(session, body, policy),
+        Command::Simple(simple) => {
+            let args = expand_words(&simple.words, session);
+            let prog = args.first().map(|s| s.as_str()).unwrap_or("");
+
+            if !policy.allow_network && network_cmds.contains(&prog) {
+                return Some(format!("network command `{prog}` blocked by policy"));
+            }
+            if policy.dry_run && mutating_cmds.contains(&prog) {
+                return Some(format!(
+                    "mutating operation `{prog}` blocked in dry_run mode"
+                ));
+            }
+            if let Some(r) = check_redirs_policy(session, &simple.redirections, prog, policy) {
+                return Some(r);
+            }
+            if !policy.writable_paths.is_empty() && mutating_cmds.contains(&prog) {
+                for arg in args.iter().skip(1) {
+                    if arg.starts_with('-') {
+                        continue;
+                    }
+                    let p = resolve_abs(session, arg);
+                    if !is_path_allowed(&p, &policy.writable_paths) {
+                        return Some(format!(
+                            "mutation of `{}` outside writable_paths",
+                            p.display()
+                        ));
+                    }
+                }
+            }
+            None
+        }
+    }
 }
 
 fn resolve_abs(session: &Session, raw: &str) -> PathBuf {

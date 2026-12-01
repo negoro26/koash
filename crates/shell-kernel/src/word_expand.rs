@@ -35,11 +35,11 @@ impl Field {
         }
     }
 
-    fn new(word: &Word, env: &SessionEnv, last_status: i32) -> Self {
+    fn new(word: &Word, env: &SessionEnv, last_status: i32, positional: &[String]) -> Self {
         let mut field = Field::empty(word.parts.iter().any(kept_when_empty));
         let mut env_clone = env.clone();
         for part in &word.parts {
-            field.push_part_static(part, false, &mut env_clone, last_status);
+            field.push_part_static(part, false, &mut env_clone, last_status, positional);
         }
         field
     }
@@ -62,6 +62,7 @@ impl Field {
         quoted: bool,
         env: &mut SessionEnv,
         last_status: i32,
+        positional: &[String],
     ) {
         let unquoted = |kind| if quoted { Kind::Quoted } else { kind };
         match part {
@@ -70,23 +71,25 @@ impl Field {
             WordPart::Escaped { ch, .. } => self.push(ch.encode_utf8(&mut [0; 4]), Kind::Quoted),
             WordPart::DoubleQuoted { parts, .. } => {
                 for p in parts {
-                    self.push_part_static(p, true, env, last_status);
+                    self.push_part_static(p, true, env, last_status, positional);
                 }
             }
             WordPart::Var { name, .. } => {
                 let kind = unquoted(Kind::Value);
-                if let Some(val) = lookup_var(name, env, last_status) {
+                if let Some(val) = lookup_var(name, env, last_status, positional) {
                     self.push(&val, kind);
                 }
             }
             WordPart::ParamExp { name, op, word, .. } => {
                 let kind = unquoted(Kind::Value);
-                if let Some(out) = eval_param_exp(name, *op, word.as_deref(), env, last_status) {
+                if let Some(out) =
+                    eval_param_exp(name, *op, word.as_deref(), env, last_status, positional)
+                {
                     self.push(&out, kind);
                 }
             }
             WordPart::Arith { expr, .. } => {
-                if let Ok(val) = eval_arith(expr, env, last_status) {
+                if let Ok(val) = eval_arith(expr, env) {
                     self.push(&val.to_string(), unquoted(Kind::Value));
                 }
             }
@@ -128,8 +131,9 @@ fn eval_param_exp(
     word: Option<&str>,
     env: &SessionEnv,
     last_status: i32,
+    positional: &[String],
 ) -> Option<String> {
-    let val = lookup_var(name, env, last_status);
+    let val = lookup_var(name, env, last_status, positional);
     match op {
         ParamOp::Len => Some(val.as_deref().map_or(0, |s| s.chars().count()).to_string()),
         ParamOp::Default { colon } => {
@@ -167,21 +171,73 @@ fn expand_arith_expr<F>(
 where
     F: FnMut(&mut Session, &str) -> Result<String, StructuredDiagnostic>,
 {
-    if !expr.contains('$') {
+    if !expr.contains(['$', '"']) {
         return Ok(expr.to_string());
     }
-    let wrapped = format!("\"{}\"", expr.replace('"', "\\\""));
+    let stripped = expr.replace('"', "");
+    if !stripped.contains('$') {
+        return Ok(stripped);
+    }
+    let wrapped = format!("\"{stripped}\"");
     let Ok(tokens) = tokenize(&wrapped) else {
-        return Ok(expr.to_string());
+        return Ok(stripped);
     };
     let Some(shell_syntax::Token {
         kind: shell_syntax::TokenKind::Word(word),
         ..
     }) = tokens.first()
     else {
-        return Ok(expr.to_string());
+        return Ok(stripped);
     };
     expand_word_with(word, session, eval_subst)
+}
+
+fn push_split_value(fields: &mut Vec<Field>, value: &str, ifs: &str) {
+    if ifs.is_empty() {
+        if let Some(f) = fields.last_mut() {
+            f.push(value, Kind::Value);
+        }
+        return;
+    }
+    let mut cur = String::new();
+    let mut saw_ws = false;
+    for ch in value.chars() {
+        let is_ifs = ifs.contains(ch);
+        let is_ifs_ws = is_ifs && matches!(ch, ' ' | '\t' | '\n');
+        if is_ifs_ws {
+            if !cur.is_empty() {
+                if let Some(f) = fields.last_mut() {
+                    f.push(&cur, Kind::Value);
+                }
+                cur.clear();
+                fields.push(Field::empty(false));
+            } else if !saw_ws
+                && fields
+                    .last()
+                    .is_some_and(|f| !f.text.is_empty() || f.keep_empty)
+            {
+                fields.push(Field::empty(false));
+            }
+            saw_ws = true;
+        } else if is_ifs {
+            if !cur.is_empty() {
+                if let Some(f) = fields.last_mut() {
+                    f.push(&cur, Kind::Value);
+                }
+                cur.clear();
+            }
+            fields.push(Field::empty(false));
+            saw_ws = false;
+        } else {
+            saw_ws = false;
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty()
+        && let Some(f) = fields.last_mut()
+    {
+        f.push(&cur, Kind::Value);
+    }
 }
 
 fn push_part_live<F>(
@@ -189,6 +245,7 @@ fn push_part_live<F>(
     part: &WordPart,
     quoted: bool,
     split_subst: bool,
+    split_vars: bool,
     session: &mut Session,
     eval_subst: &mut F,
 ) -> Result<(), StructuredDiagnostic>
@@ -220,15 +277,43 @@ where
                 f.keep_empty = true;
             }
             for p in parts {
-                push_part_live(fields, p, true, false, session, eval_subst)?;
+                push_part_live(fields, p, true, false, false, session, eval_subst)?;
+            }
+        }
+        WordPart::Var { name, .. } if name == "@" => {
+            let args = session.positional().to_vec();
+            let kind = unquoted(Kind::Value);
+            if let Some((first, rest)) = args.split_first() {
+                if let Some(f) = fields.last_mut() {
+                    if quoted {
+                        f.keep_empty = true;
+                    }
+                    f.push(first, kind);
+                }
+                for arg in rest {
+                    let mut next = Field::empty(quoted);
+                    next.push(arg, kind);
+                    fields.push(next);
+                }
             }
         }
         WordPart::Var { name, .. } => {
             let kind = unquoted(Kind::Value);
-            if let Some(val) = lookup_var(name, &session.env, session.last_status)
-                && let Some(f) = fields.last_mut()
-            {
-                f.push(&val, kind);
+            if let Some(val) = lookup_var(
+                name,
+                &session.env,
+                session.last_status,
+                session.positional(),
+            ) {
+                if split_vars && !quoted {
+                    let ifs = session
+                        .env
+                        .get("IFS")
+                        .unwrap_or_else(|| " \t\n".to_string());
+                    push_split_value(fields, &val, &ifs);
+                } else if let Some(f) = fields.last_mut() {
+                    f.push(&val, kind);
+                }
             }
         }
         WordPart::ParamExp { name, op, word, .. } => {
@@ -239,14 +324,22 @@ where
                 word.as_deref(),
                 &session.env,
                 session.last_status,
-            ) && let Some(f) = fields.last_mut()
-            {
-                f.push(&out, kind);
+                session.positional(),
+            ) {
+                if split_vars && !quoted {
+                    let ifs = session
+                        .env
+                        .get("IFS")
+                        .unwrap_or_else(|| " \t\n".to_string());
+                    push_split_value(fields, &out, &ifs);
+                } else if let Some(f) = fields.last_mut() {
+                    f.push(&out, kind);
+                }
             }
         }
         WordPart::Arith { expr, .. } => {
             let expanded = expand_arith_expr(expr, session, eval_subst)?;
-            let val = eval_arith(&expanded, &mut session.env, session.last_status)?;
+            let val = eval_arith(&expanded, &mut session.env)?;
             if let Some(f) = fields.last_mut() {
                 f.push(&val.to_string(), unquoted(Kind::Value));
             }
@@ -258,34 +351,11 @@ where
                     f.push(&out, if quoted { Kind::Quoted } else { Kind::Value });
                 }
             } else {
-                let mut cur = String::new();
-                let mut saw_ws = false;
-                for ch in out.chars() {
-                    if matches!(ch, ' ' | '\t' | '\n') {
-                        if !cur.is_empty() {
-                            if let Some(f) = fields.last_mut() {
-                                f.push(&cur, Kind::Value);
-                            }
-                            cur.clear();
-                            fields.push(Field::empty(false));
-                        } else if !saw_ws
-                            && fields
-                                .last()
-                                .is_some_and(|f| !f.text.is_empty() || f.keep_empty)
-                        {
-                            fields.push(Field::empty(false));
-                        }
-                        saw_ws = true;
-                    } else {
-                        saw_ws = false;
-                        cur.push(ch);
-                    }
-                }
-                if !cur.is_empty()
-                    && let Some(f) = fields.last_mut()
-                {
-                    f.push(&cur, Kind::Value);
-                }
+                let ifs = session
+                    .env
+                    .get("IFS")
+                    .unwrap_or_else(|| " \t\n".to_string());
+                push_split_value(fields, &out, &ifs);
             }
         }
         WordPart::Tilde { .. } => {
@@ -302,7 +372,7 @@ where
 }
 
 pub fn expand_word(word: &Word, env: &SessionEnv, last_status: i32) -> String {
-    Field::new(word, env, last_status).text
+    Field::new(word, env, last_status, &[]).text
 }
 
 pub fn expand_word_with<F>(
@@ -315,12 +385,17 @@ where
 {
     let mut fields = vec![Field::empty(word.parts.iter().any(kept_when_empty))];
     for part in &word.parts {
-        push_part_live(&mut fields, part, false, false, session, eval_subst)?;
+        push_part_live(&mut fields, part, false, false, false, session, eval_subst)?;
     }
-    Ok(fields.into_iter().next().map_or_default(|f| f.text))
+    let sep = ifs_sep(&session.env);
+    Ok(fields
+        .into_iter()
+        .map(|f| f.text)
+        .collect::<Vec<_>>()
+        .join(&sep))
 }
 
-pub fn unbound_variable<'a>(pipeline: &'a Pipeline, env: &SessionEnv) -> Option<&'a str> {
+pub fn unbound_variable<'a>(pipeline: &'a Pipeline, session: &Session) -> Option<&'a str> {
     pipeline.commands.iter().find_map(|command| {
         let Command::Simple(simple) = command else {
             return None;
@@ -330,11 +405,15 @@ pub fn unbound_variable<'a>(pipeline: &'a Pipeline, env: &SessionEnv) -> Option<
         assigned
             .chain(&simple.words)
             .chain(redirected)
-            .find_map(|word| unbound_in(&word.parts, env))
+            .find_map(|word| unbound_in(&word.parts, &session.env, session.positional()))
     })
 }
 
-fn unbound_in<'a>(parts: &'a [WordPart], env: &SessionEnv) -> Option<&'a str> {
+fn unbound_in<'a>(
+    parts: &'a [WordPart],
+    env: &SessionEnv,
+    positional: &[String],
+) -> Option<&'a str> {
     parts.iter().find_map(|part| match part {
         WordPart::Var { name, .. }
         | WordPart::ParamExp {
@@ -342,11 +421,11 @@ fn unbound_in<'a>(parts: &'a [WordPart], env: &SessionEnv) -> Option<&'a str> {
             op: ParamOp::Len,
             ..
         } if !matches!(name.as_str(), "?" | "$" | "@" | "*" | "#" | "-" | "0" | "_")
-            && env.get(name).is_none() =>
+            && lookup_var(name, env, 0, positional).is_none() =>
         {
             Some(name.as_str())
         }
-        WordPart::DoubleQuoted { parts, .. } => unbound_in(parts, env),
+        WordPart::DoubleQuoted { parts, .. } => unbound_in(parts, env, positional),
         _ => None,
     })
 }
@@ -355,7 +434,12 @@ pub fn expand_words(words: &[Word], session: &Session) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let sigil = Parser::is_sigil_cmd(words);
     for (i, word) in words.iter().enumerate() {
-        let field = Field::new(word, &session.env, session.last_status);
+        let field = Field::new(
+            word,
+            &session.env,
+            session.last_status,
+            session.positional(),
+        );
         if (sigil && i > 0) || !field.needs_expansion() {
             if !field.text.is_empty() || field.keep_empty {
                 out.push(field.text);
@@ -377,13 +461,44 @@ pub fn expand_words_with<F>(
 where
     F: FnMut(&mut Session, &str) -> Result<String, StructuredDiagnostic>,
 {
+    expand_words_mode(words, session, eval_subst, false)
+}
+
+pub fn expand_for_words_with<F>(
+    words: &[Word],
+    session: &mut Session,
+    eval_subst: &mut F,
+) -> Result<Vec<String>, StructuredDiagnostic>
+where
+    F: FnMut(&mut Session, &str) -> Result<String, StructuredDiagnostic>,
+{
+    expand_words_mode(words, session, eval_subst, true)
+}
+
+fn expand_words_mode<F>(
+    words: &[Word],
+    session: &mut Session,
+    eval_subst: &mut F,
+    split_vars: bool,
+) -> Result<Vec<String>, StructuredDiagnostic>
+where
+    F: FnMut(&mut Session, &str) -> Result<String, StructuredDiagnostic>,
+{
     let mut out: Vec<String> = Vec::with_capacity(words.len());
-    let sigil = Parser::is_sigil_cmd(words);
+    let sigil = !split_vars && Parser::is_sigil_cmd(words);
     for (i, word) in words.iter().enumerate() {
         let mut fields = vec![Field::empty(false)];
         let split_subst = !(sigil && i > 0);
         for part in &word.parts {
-            push_part_live(&mut fields, part, false, split_subst, session, eval_subst)?;
+            push_part_live(
+                &mut fields,
+                part,
+                false,
+                split_subst,
+                split_vars,
+                session,
+                eval_subst,
+            )?;
         }
         for field in fields {
             if (sigil && i > 0) || !field.needs_expansion() {
@@ -402,7 +517,12 @@ where
 
 pub fn command_word(words: &[Word], session: &Session) -> Option<String> {
     words.iter().find_map(|word| {
-        let field = Field::new(word, &session.env, session.last_status);
+        let field = Field::new(
+            word,
+            &session.env,
+            session.last_status,
+            session.positional(),
+        );
         let first = if field.needs_expansion() {
             let syms = brace::expand(&field.syms()).into_iter().next()?;
             syms.iter().map(|s| s.ch).collect()
@@ -427,11 +547,38 @@ fn push_pathname(syms: &[Sym], keep_empty: bool, session: &Session, out: &mut Ve
     }
 }
 
-fn lookup_var(name: &str, env: &SessionEnv, last_status: i32) -> Option<String> {
+fn ifs_sep(env: &SessionEnv) -> String {
+    match env.get("IFS") {
+        Some(ifs) => ifs
+            .chars()
+            .next()
+            .map_or_else(String::new, |c| c.to_string()),
+        None => " ".to_string(),
+    }
+}
+
+fn lookup_var(
+    name: &str,
+    env: &SessionEnv,
+    last_status: i32,
+    positional: &[String],
+) -> Option<String> {
     match name {
         "?" => Some(last_status.to_string()),
         "$" => Some(std::process::id().to_string()),
-        _ => env.get(name),
+        "#" => Some(positional.len().to_string()),
+        "*" | "@" => (!positional.is_empty()).then(|| positional.join(&ifs_sep(env))),
+        "0" => env.get("0").or_else(|| Some("koa".to_string())),
+        _ => {
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                return name
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|idx| positional.get(idx).cloned());
+            }
+            env.get(name)
+        }
     }
 }
 
