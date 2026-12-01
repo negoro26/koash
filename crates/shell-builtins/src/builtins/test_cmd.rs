@@ -348,7 +348,7 @@ fn eval_file_binary(session: &Session, lhs: &str, op: &str, rhs: &str) -> bool {
     }
 }
 
-fn eval_binary_test(
+pub(crate) fn eval_binary_test(
     session: &Session,
     lhs: &str,
     op: &str,
@@ -504,26 +504,53 @@ where
                 if !eval {
                     return Ok(false);
                 }
-                let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
                 match op {
                     "=" | "==" => {
+                        let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
+                        if let [WordPart::Literal { text: pat_s, .. }] = rhs_word.parts.as_slice()
+                            && lhs.is_ascii()
+                            && pat_s.is_ascii()
+                        {
+                            return Ok(glob_match_ascii(lhs.as_bytes(), pat_s.as_bytes()));
+                        }
                         let pat = expand_pattern_word(rhs_word, self.session, self.eval_subst)?;
                         Ok(glob_match(&lhs, &pat))
                     }
                     "!=" => {
+                        let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
+                        if let [WordPart::Literal { text: pat_s, .. }] = rhs_word.parts.as_slice()
+                            && lhs.is_ascii()
+                            && pat_s.is_ascii()
+                        {
+                            return Ok(!glob_match_ascii(lhs.as_bytes(), pat_s.as_bytes()));
+                        }
                         let pat = expand_pattern_word(rhs_word, self.session, self.eval_subst)?;
                         Ok(!glob_match(&lhs, &pat))
                     }
                     "=~" => {
+                        let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
                         let rhs = expand_regex_word(rhs_word, self.session, self.eval_subst)?;
                         let matcher = RegexMatcher::new(&rhs)
                             .map_err(|e| test_syntax_err(format!("invalid regex `{rhs}`: {e}")))?;
                         Ok(matcher.is_match(lhs.as_bytes()).unwrap_or(false))
                     }
                     "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                        let rhs = expand_word_with(rhs_word, self.session, self.eval_subst)?;
-                        let a = eval_arith(&lhs, &mut self.session.env)?;
-                        let b = eval_arith(&rhs, &mut self.session.env)?;
+                        let a = match eval_arith_word_fast(lhs_word, self.session) {
+                            Some(v) => v,
+                            None => {
+                                let lhs =
+                                    expand_word_with(lhs_word, self.session, self.eval_subst)?;
+                                eval_arith(&lhs, &mut self.session.env)?
+                            }
+                        };
+                        let b = match eval_arith_word_fast(rhs_word, self.session) {
+                            Some(v) => v,
+                            None => {
+                                let rhs =
+                                    expand_word_with(rhs_word, self.session, self.eval_subst)?;
+                                eval_arith(&rhs, &mut self.session.env)?
+                            }
+                        };
                         Ok(match op {
                             "-eq" => a == b,
                             "-ne" => a != b,
@@ -535,6 +562,7 @@ where
                         })
                     }
                     "-nt" | "-ot" | "-ef" => {
+                        let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
                         let rhs = expand_word_with(rhs_word, self.session, self.eval_subst)?;
                         Ok(eval_file_binary(self.session, &lhs, op, &rhs))
                     }
@@ -616,6 +644,76 @@ where
         }
     }
     Ok(out)
+}
+
+fn eval_arith_word_fast(word: &Word, session: &Session) -> Option<i64> {
+    match word.parts.as_slice() {
+        [WordPart::Literal { text, .. }] => {
+            if text.len() > 1 && text.starts_with('0') {
+                return None;
+            }
+            if let Ok(n) = text.parse::<i64>() {
+                return Some(n);
+            }
+            if !text.is_empty()
+                && text.bytes().enumerate().all(|(i, b)| {
+                    (i == 0 && (b.is_ascii_alphabetic() || b == b'_'))
+                        || (i > 0 && (b.is_ascii_alphanumeric() || b == b'_'))
+                })
+            {
+                return session.env.get_i64_fast(text).map(|opt| opt.unwrap_or(0));
+            }
+            None
+        }
+        [WordPart::Var { name, .. }] if !matches!(name.as_str(), "?" | "$" | "@" | "*" | "#") => {
+            session.env.get_i64_fast(name).map(|opt| opt.unwrap_or(0))
+        }
+        _ => None,
+    }
+}
+
+fn glob_match_ascii(s: &[u8], pat: &[u8]) -> bool {
+    if pat.contains(&b'[') {
+        let chars: Vec<(char, bool)> = pat.iter().map(|&b| (b as char, false)).collect();
+        return glob_match(std::str::from_utf8(s).unwrap_or(""), &chars);
+    }
+    let (mut si, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < pat.len() {
+            match pat[pi] {
+                b'*' => {
+                    star_pi = Some(pi);
+                    star_si = si;
+                    pi += 1;
+                    continue;
+                }
+                b'?' => {
+                    si += 1;
+                    pi += 1;
+                    continue;
+                }
+                b if b == s[si] => {
+                    si += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn glob_match(text: &str, pat: &[(char, bool)]) -> bool {

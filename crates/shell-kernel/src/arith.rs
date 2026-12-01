@@ -3,7 +3,107 @@ use shell_value::StructuredDiagnostic;
 use crate::env::SessionEnv;
 
 pub fn eval_arith(expr: &str, env: &mut SessionEnv) -> Result<i64, StructuredDiagnostic> {
+    if let Some(res) = try_eval_fast(expr, env) {
+        return res;
+    }
     eval_arith_depth(expr, env, 0)
+}
+
+fn is_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn fast_atom(s: &str, env: &SessionEnv) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0].is_ascii_digit() {
+        if bytes.len() > 1 && bytes[0] == b'0' {
+            return None;
+        }
+        return s.parse::<i64>().ok();
+    }
+    if is_ident(s) {
+        return env.get_i64_fast(s).map(|opt| opt.unwrap_or(0));
+    }
+    None
+}
+
+fn try_eval_fast(expr: &str, env: &mut SessionEnv) -> Option<Result<i64, StructuredDiagnostic>> {
+    let s = expr.trim();
+    if s.is_empty() {
+        return Some(Ok(0));
+    }
+    if let Some(v) = fast_atom(s, env) {
+        return Some(Ok(v));
+    }
+    if let Some(var) = s.strip_prefix("++").map(str::trim)
+        && is_ident(var)
+    {
+        let next = fast_atom(var, env)?.wrapping_add(1);
+        env.set_i64(var, next);
+        return Some(Ok(next));
+    }
+    if let Some(var) = s.strip_suffix("++").map(str::trim)
+        && is_ident(var)
+    {
+        let cur = fast_atom(var, env)?;
+        env.set_i64(var, cur.wrapping_add(1));
+        return Some(Ok(cur));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == 0 || i == bytes.len() {
+        return None;
+    }
+    let lhs_s = &s[..i];
+    let rest = s[i..].trim_start();
+    let (op, rhs_s) = if let Some(r) = rest.strip_prefix("+=") {
+        (0u8, r.trim())
+    } else if let Some(r) = rest.strip_prefix("-=") {
+        (1u8, r.trim())
+    } else if let Some(r) = rest.strip_prefix('+')
+        && !r.starts_with(['+', '='])
+    {
+        (2u8, r.trim())
+    } else if let Some(r) = rest.strip_prefix('-')
+        && !r.starts_with(['-', '='])
+    {
+        (3u8, r.trim())
+    } else if let Some(r) = rest.strip_prefix('*')
+        && !r.starts_with(['*', '='])
+    {
+        (4u8, r.trim())
+    } else {
+        return None;
+    };
+    let lhs = fast_atom(lhs_s, env)?;
+    let rhs = fast_atom(rhs_s, env)?;
+    match op {
+        0 if is_ident(lhs_s) => {
+            let next = lhs.wrapping_add(rhs);
+            env.set_i64(lhs_s, next);
+            Some(Ok(next))
+        }
+        1 if is_ident(lhs_s) => {
+            let next = lhs.wrapping_sub(rhs);
+            env.set_i64(lhs_s, next);
+            Some(Ok(next))
+        }
+        2 => Some(Ok(lhs.wrapping_add(rhs))),
+        3 => Some(Ok(lhs.wrapping_sub(rhs))),
+        4 => Some(Ok(lhs.wrapping_mul(rhs))),
+        _ => None,
+    }
 }
 
 fn eval_arith_depth(
@@ -250,7 +350,7 @@ impl<'a, 'src> ArithParser<'a, 'src> {
         if self.depth >= 128 {
             return Err(arith_err(format!("recursive variable `{name}`")));
         }
-        let Some(raw) = self.env.get(name) else {
+        let Some(raw) = self.env.get_ref(name) else {
             return Ok(0);
         };
         let trimmed = raw.trim();
@@ -260,7 +360,8 @@ impl<'a, 'src> ArithParser<'a, 'src> {
         if let Ok(n) = parse_int(trimmed) {
             return Ok(n);
         }
-        eval_arith_depth(trimmed, self.env, self.depth + 1)
+        let owned = trimmed.to_string();
+        eval_arith_depth(&owned, self.env, self.depth + 1)
     }
 
     fn parse_comma(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
@@ -313,7 +414,7 @@ impl<'a, 'src> ArithParser<'a, 'src> {
                 Tok::PipeEq => cur | rhs,
                 _ => rhs,
             };
-            self.env.insert(name.to_string(), next.to_string());
+            self.env.set_i64(name, next);
             return Ok(next);
         }
         self.parse_ternary(eval)
@@ -521,7 +622,7 @@ impl<'a, 'src> ArithParser<'a, 'src> {
                 } else {
                     cur.wrapping_sub(1)
                 };
-                self.env.insert(name.to_string(), next.to_string());
+                self.env.set_i64(name, next);
                 Ok(next)
             }
             _ => self.parse_primary(eval),
@@ -547,7 +648,7 @@ impl<'a, 'src> ArithParser<'a, 'src> {
                     } else {
                         cur.wrapping_sub(1)
                     };
-                    self.env.insert(name.to_string(), next.to_string());
+                    self.env.set_i64(name, next);
                     return Ok(cur);
                 }
                 if !eval {
