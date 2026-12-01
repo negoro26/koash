@@ -232,6 +232,19 @@ impl<'a> Parser<'a> {
             && matches!(first.parts.first(), Some(WordPart::Literal { text, .. }) if text == "where")
     }
 
+    fn is_where_combinator(word: &Word) -> bool {
+        word.parts.len() == 1
+            && matches!(word.parts.first(), Some(WordPart::Literal { text, .. }) if matches!(text.as_str(), "and" | "or"))
+    }
+
+    fn expects_where_op(words: &[Word]) -> bool {
+        Self::is_where_cmd(words)
+            && (words.len() == 2
+                || (words.len() >= 6
+                    && words.len() % 4 == 2
+                    && Self::is_where_combinator(&words[words.len() - 2])))
+    }
+
     pub fn is_sigil_cmd(words: &[Word]) -> bool {
         let Some(first) = words.first() else {
             return false;
@@ -471,7 +484,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::RedirectIn => {
                     self.advance();
-                    if Self::is_where_cmd(&words) && words.len() == 2 {
+                    if Self::expects_where_op(&words) {
                         let op = self.comparison_operator(tok_span);
                         overall_span = Some(overall_span.map_or(op.span, |s| s.merge(op.span)));
                         words.push(op);
@@ -486,7 +499,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::RedirectOut => {
                     self.advance();
-                    if Self::is_where_cmd(&words) && words.len() == 2 {
+                    if Self::expects_where_op(&words) {
                         let op = self.comparison_operator(tok_span);
                         overall_span = Some(overall_span.map_or(op.span, |s| s.merge(op.span)));
                         words.push(op);
@@ -502,7 +515,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::RedirectAppend => {
                     self.advance();
-                    if Self::is_where_cmd(&words) && words.len() == 2 {
+                    if Self::expects_where_op(&words) {
                         let op = self.comparison_operator(tok_span);
                         overall_span = Some(overall_span.map_or(op.span, |s| s.merge(op.span)));
                         words.push(op);
