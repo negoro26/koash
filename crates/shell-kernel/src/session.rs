@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
@@ -169,7 +169,7 @@ pub enum FlowControl {
 #[derive(Debug, Clone, Default)]
 pub struct CallFrame {
     pub positional: Vec<String>,
-    pub saved_locals: BTreeMap<String, Option<String>>,
+    pub saved_locals: Vec<(String, Option<String>)>,
 }
 
 pub struct Session {
@@ -204,7 +204,7 @@ pub struct Session {
     reports: Vec<StructuredDiagnostic>,
     fallback_noticed: HashSet<String>,
     pub aliases: BTreeMap<String, String>,
-    pub functions: BTreeMap<String, shell_syntax::Command>,
+    pub functions: BTreeMap<String, Arc<shell_syntax::Command>>,
     pub call_stack: Vec<CallFrame>,
     pub loop_depth: usize,
     pub source_depth: usize,
@@ -363,7 +363,7 @@ impl Session {
     pub fn push_frame(&mut self, positional: Vec<String>) {
         self.call_stack.push(CallFrame {
             positional,
-            saved_locals: BTreeMap::new(),
+            saved_locals: Vec::new(),
         });
     }
 
@@ -383,14 +383,14 @@ impl Session {
     }
 
     pub fn declare_local(&mut self, name: &str, value: Option<String>) {
-        if let Some(frame) = self.call_stack.last_mut() {
-            frame
-                .saved_locals
-                .entry(name.to_string())
-                .or_insert_with(|| self.env.get(name));
+        if let Some(frame) = self.call_stack.last_mut()
+            && !frame.saved_locals.iter().any(|(k, _)| k == name)
+        {
+            let prev = self.env.get(name);
+            frame.saved_locals.push((name.to_string(), prev));
         }
         if let Some(val) = value {
-            self.env.insert(name.to_string(), val);
+            self.env.insert_str(name, &val);
         }
     }
 

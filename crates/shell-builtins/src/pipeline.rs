@@ -1,16 +1,19 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nix::unistd::Pid;
+use shell_kernel::arith::eval_arith;
 use shell_kernel::{
     FlowControl, JobState, Session, command_word, expand_for_words_with, expand_word,
     expand_word_with, expand_words_with, find_executable, reap_background_jobs, unbound_variable,
 };
 use shell_surface::SurfaceMode;
 use shell_syntax::{
-    Command, ListOp, Pipeline, Program, RedirectKind, Redirection, SimpleCommand, WordPart,
+    Command, ListOp, Pipeline, Program, RedirectKind, Redirection, SimpleCommand, Word, WordPart,
 };
 use shell_value::{RecordBatch, StructuredDiagnostic, TaintLevel, Value};
 
@@ -19,7 +22,7 @@ use crate::builtin::{Builtin, InputMode, Placement, TxPolicy};
 use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::builtins::source::run_source;
-use crate::builtins::test_cmd::eval_double_bracket;
+use crate::builtins::test_cmd::{eval_binary_test, eval_double_bracket};
 use crate::env_capture::EnvCapture;
 use crate::sink::{Chunk, Sink, diag_status};
 use crate::wiring::{
@@ -35,7 +38,7 @@ pub(crate) enum StageKind<'a> {
     Assign,
     Builtin(&'static dyn Builtin),
     Compound(&'a Command),
-    Function(Command),
+    Function(Arc<Command>),
     Source,
     External,
 }
@@ -162,6 +165,83 @@ fn run_pipeline(
     }
 }
 
+fn simple_word_ref<'a>(word: &'a Word, session: &'a Session) -> Option<Cow<'a, str>> {
+    match word.parts.as_slice() {
+        [WordPart::Literal { text, .. }] if !text.contains(['{', '*', '?', '[']) => {
+            Some(Cow::Borrowed(text.as_str()))
+        }
+        [WordPart::SingleQuoted { text, .. }] => Some(Cow::Borrowed(text.as_str())),
+        [WordPart::Var { name, .. }] if !matches!(name.as_str(), "?" | "$" | "@" | "*" | "#") => {
+            let val = session.env.get_ref(name)?;
+            if val.is_empty() || val.contains(['*', '?', '[']) {
+                return None;
+            }
+            Some(val)
+        }
+        _ => None,
+    }
+}
+
+fn word_as_i64_fast(word: &Word, session: &Session) -> Option<i64> {
+    match word.parts.as_slice() {
+        [WordPart::Literal { text, .. }] => text.parse::<i64>().ok(),
+        [WordPart::Var { name, .. }] if !matches!(name.as_str(), "?" | "$" | "@" | "*" | "#") => {
+            session.env.get_i64_fast(name).flatten()
+        }
+        _ => None,
+    }
+}
+
+fn try_eval_bracket_binary(session: &Session, words: &[Word], is_bracket: bool) -> Option<i32> {
+    let args = if is_bracket {
+        if words.len() != 5 {
+            return None;
+        }
+        if !matches!(words[4].parts.as_slice(), [WordPart::Literal { text, .. }] if text == "]") {
+            return None;
+        }
+        &words[1..4]
+    } else {
+        if words.len() != 4 {
+            return None;
+        }
+        &words[1..4]
+    };
+    let [WordPart::Literal { text: op, .. }] = args[1].parts.as_slice() else {
+        return None;
+    };
+    if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+        && let (Some(a), Some(b)) = (
+            word_as_i64_fast(&args[0], session),
+            word_as_i64_fast(&args[2], session),
+        )
+    {
+        let ok = match op.as_str() {
+            "-eq" => a == b,
+            "-ne" => a != b,
+            "-lt" => a < b,
+            "-le" => a <= b,
+            "-gt" => a > b,
+            "-ge" => a >= b,
+            _ => false,
+        };
+        return Some(i32::from(!ok));
+    }
+    if !matches!(
+        op.as_str(),
+        "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+    ) {
+        return None;
+    }
+    let lhs = simple_word_ref(&args[0], session)?;
+    let rhs = simple_word_ref(&args[2], session)?;
+    match eval_binary_test(session, &lhs, op, &rhs) {
+        Ok(true) => Some(0),
+        Ok(false) => Some(1),
+        Err(_) => None,
+    }
+}
+
 fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) -> Option<i32> {
     match cmd {
         Command::DoubleBracket { .. } | Command::FuncDef { .. } => {
@@ -201,6 +281,21 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
             if simple.words.is_empty() {
                 let mut subst_status = None;
                 for a in &simple.assignments {
+                    if let [WordPart::Arith { expr, .. }] = a.value.parts.as_slice()
+                        && !expr.contains(['$', '"'])
+                    {
+                        match eval_arith(expr, &mut session.env) {
+                            Ok(val) => {
+                                session.env.set_i64(&a.name, val);
+                                continue;
+                            }
+                            Err(diag) => {
+                                sink.diag(&diag);
+                                session.env.set_pipestatus_single(1);
+                                return Some(1);
+                            }
+                        }
+                    }
                     let val = match expand_word_with(&a.value, session, &mut |s, src| {
                         run_cmd_subst(s, src, sink, &mut subst_status)
                     }) {
@@ -211,7 +306,7 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
                             return Some(1);
                         }
                     };
-                    session.env.insert(a.name.clone(), val);
+                    session.env.insert_str(&a.name, &val);
                 }
                 let code = subst_status.unwrap_or(0);
                 session.env.set_pipestatus_single(code);
@@ -223,6 +318,12 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
             let [WordPart::Literal { text: name, .. }] = simple.words[0].parts.as_slice() else {
                 return None;
             };
+            if (name == "[" || name == "test")
+                && let Some(code) = try_eval_bracket_binary(session, &simple.words, name == "[")
+            {
+                session.env.set_pipestatus_single(code);
+                return Some(code);
+            }
             if name == "source" || name == "." {
                 let mut subst_status = None;
                 let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
@@ -1047,7 +1148,9 @@ where
 fn exec_compound(session: &mut Session, cmd: &Command, sink: &Sink) -> i32 {
     match cmd {
         Command::FuncDef { name, body, .. } => {
-            session.functions.insert(name.clone(), (**body).clone());
+            session
+                .functions
+                .insert(name.clone(), Arc::new((**body).clone()));
             0
         }
         Command::DoubleBracket { tokens, .. } => {
