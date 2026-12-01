@@ -71,7 +71,17 @@ static SIGNATURE: Signature = Signature {
         Flag::switch(
             'E',
             "extended-regexp",
-            "accepted; patterns are always extended regular expressions",
+            "interpret pattern as an extended regular expression",
+        ),
+        Flag::switch(
+            'G',
+            "basic-regexp",
+            "interpret pattern as a basic regular expression (default)",
+        ),
+        Flag::switch(
+            'P',
+            "perl-regexp",
+            "interpret pattern as an extended/Perl regular expression",
         ),
         Flag::switch('F', "fixed-strings", "match the pattern as plain text"),
         Flag::switch('w', "word-regexp", "match whole words only"),
@@ -128,11 +138,19 @@ impl Builtin for Grep {
             ));
         };
 
+        let compiled_pat;
+        let pattern_str = if opts.fixed_strings || opts.extended {
+            pattern.as_str()
+        } else {
+            compiled_pat = basic_to_extended_regex(pattern);
+            compiled_pat.as_str()
+        };
+
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(opts.case_insensitive)
             .fixed_strings(opts.fixed_strings)
             .word(opts.word_match)
-            .build(pattern)
+            .build(pattern_str)
             .map_err(|e| StructuredDiagnostic::new("E_REGEX", e.to_string(), None, None))?;
 
         let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
@@ -232,8 +250,48 @@ impl Builtin for Grep {
     }
 }
 
+fn basic_to_extended_regex(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len() + 8);
+    let mut chars = pat.chars().peekable();
+    let mut in_bracket = false;
+    let mut bracket_pos = 0usize;
+    while let Some(c) = chars.next() {
+        if in_bracket {
+            out.push(c);
+            if c == ']' && !(bracket_pos == 0 || (bracket_pos == 1 && out.ends_with("^]"))) {
+                in_bracket = false;
+            } else {
+                bracket_pos += 1;
+            }
+            continue;
+        }
+        match c {
+            '[' => {
+                in_bracket = true;
+                bracket_pos = 0;
+                out.push('[');
+            }
+            '\\' => match chars.next() {
+                Some(next @ ('|' | '(' | ')' | '+' | '?' | '{' | '}')) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '|' | '(' | ')' | '+' | '?' | '{' | '}' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 struct GrepOpts {
     case_insensitive: bool,
+    extended: bool,
     fixed_strings: bool,
     word_match: bool,
     invert: bool,
@@ -268,6 +326,7 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     let patterns = |key: &str| args.values(key).map(str::to_string).collect::<Vec<_>>();
     Ok(GrepOpts {
         case_insensitive: args.has("ignore-case"),
+        extended: args.has("extended-regexp") || args.has("perl-regexp"),
         fixed_strings: args.has("fixed-strings"),
         word_match: args.has("word-regexp"),
         invert: args.has("invert-match"),

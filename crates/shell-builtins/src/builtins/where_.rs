@@ -66,31 +66,60 @@ impl Builtin for Where {
         args: &[String],
         input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        let [field, op, rhs_raw] = args else {
+        if args.len() < 3 || args.len() % 4 != 3 {
             return Err(StructuredDiagnostic::new(
                 "E_ARGS",
-                "where requires `<field> <op> <value>`",
+                "where requires `<field> <op> <value> [(and|or) <field> <op> <value>]*`",
                 None,
-                Some("example: ls | where size > 10kb".to_string()),
+                Some("example: ls | where size > 10kb and type == file".to_string()),
             ));
-        };
-        let Some(cmp) = Cmp::parse(op) else {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                format!("where: unknown operator `{op}`"),
-                None,
-                Some("operators: == != < <= > >= =~".to_string()),
-            ));
-        };
+        }
         let mut batch = input.into_batch()?;
-        let Some(col_idx) = batch.col_index(field) else {
-            batch.truncate_rows(0);
-            return Ok(Value::from_batch(batch));
-        };
+        let mut or_groups: Vec<Vec<(Option<usize>, Predicate<'_>)>> = Vec::new();
+        let mut cur_and: Vec<(Option<usize>, Predicate<'_>)> = Vec::new();
+        let mut idx = 0;
+        while idx < args.len() {
+            let field = &args[idx];
+            let op = &args[idx + 1];
+            let rhs_raw = &args[idx + 2];
+            let Some(cmp) = Cmp::parse(op) else {
+                return Err(StructuredDiagnostic::new(
+                    "E_ARGS",
+                    format!("where: unknown operator `{op}`"),
+                    None,
+                    Some("operators: == != < <= > >= =~".to_string()),
+                ));
+            };
+            cur_and.push((batch.col_index(field), Predicate::new(cmp, rhs_raw)));
+            idx += 3;
+            if idx < args.len() {
+                match args[idx].as_str() {
+                    "and" => {}
+                    "or" => {
+                        or_groups.push(std::mem::take(&mut cur_and));
+                    }
+                    other => {
+                        return Err(StructuredDiagnostic::new(
+                            "E_ARGS",
+                            format!("where: expected `and` or `or`, got `{other}`"),
+                            None,
+                            None,
+                        ));
+                    }
+                }
+                idx += 1;
+            }
+        }
+        or_groups.push(cur_and);
 
-        let predicate = Predicate::new(cmp, rhs_raw);
         let mut scratch = String::new();
-        batch.retain_rows(|row| predicate.matches(row.get(col_idx), &mut scratch));
+        batch.retain_rows(|row| {
+            or_groups.iter().any(|and_group| {
+                and_group.iter().all(|(col_idx, pred)| {
+                    col_idx.is_some_and(|ci| pred.matches(row.get(ci), &mut scratch))
+                })
+            })
+        });
         Ok(Value::from_batch(batch))
     }
 }

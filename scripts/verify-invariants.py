@@ -303,6 +303,81 @@ def test_p11_rpc_symlink_escape_blocked():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_p12_agent_ergonomics():
+    tmp = tempfile.mkdtemp(prefix="koa-inv-ergo-")
+    try:
+        src = os.path.join(tmp, "sample.py")
+        with open(src, "w") as fh:
+            fh.write("line1 alpha\nline2 beta\nline3 gamma(\nline4 delta\nline5 epsilon\n")
+
+        r = run_koa(f"cat -L 2:4 {src} | to json", cwd=tmp)
+        rows = json.loads(r.stdout) if r.returncode == 0 else []
+        check(
+            "P12 cat -L 2:4 preserves 1-based lines and hashes",
+            r.returncode == 0 and [row["line"] for row in rows] == [2, 3, 4] and all(len(row["hash"]) == 3 for row in rows),
+            f"rc={r.returncode} rows={rows}",
+        )
+
+        r_raw = run_koa(f"cat -r --lines 2..3 {src}", cwd=tmp)
+        check("P12 cat -r --lines 2..3 raw bytes", r_raw.returncode == 0 and r_raw.stdout == "line2 beta\nline3 gamma(\n", repr(r_raw.stdout))
+
+        r_w = run_koa(f"cat {src} | where line >= 2 and line <= 4 | to json", cwd=tmp)
+        w_rows = json.loads(r_w.stdout) if r_w.returncode == 0 else []
+        check(
+            "P12 where unquoted >= and <= compound",
+            r_w.returncode == 0 and [row["line"] for row in w_rows] == [2, 3, 4],
+            f"rc={r_w.returncode} err={r_w.stderr!r}",
+        )
+
+        r_or = run_koa(f"cat {src} | where line == 1 or line >= 5 | to json", cwd=tmp)
+        or_rows = json.loads(r_or.stdout) if r_or.returncode == 0 else []
+        check(
+            "P12 where compound or with >=",
+            r_or.returncode == 0 and [row["line"] for row in or_rows] == [1, 5],
+            f"rc={r_or.returncode} err={r_or.stderr!r}",
+        )
+
+        r_redir = run_koa(f"cat {src} | where line >= 4 > out.txt", cwd=tmp)
+        check(
+            "P12 where >= still allows trailing > redirect",
+            r_redir.returncode == 0 and open(os.path.join(tmp, "out.txt")).read() == "line4 delta\nline5 epsilon\n",
+            r_redir.stderr,
+        )
+
+        r_basic = run_koa(f"grep 'alpha\\|gamma(' {src} | to json", cwd=tmp)
+        basic_rows = json.loads(r_basic.stdout) if r_basic.returncode == 0 else []
+        check(
+            "P12 grep GNU basic-regexp default handles \\| and literal (",
+            r_basic.returncode == 0 and [row["line"] for row in basic_rows] == [1, 3],
+            f"rc={r_basic.returncode} rows={basic_rows} err={r_basic.stderr!r}",
+        )
+
+        r_ext = run_koa(f"grep -E 'alpha|delta' {src} | to json", cwd=tmp)
+        ext_rows = json.loads(r_ext.stdout) if r_ext.returncode == 0 else []
+        check(
+            "P12 grep -E uses extended-regexp alternation",
+            r_ext.returncode == 0 and [row["line"] for row in ext_rows] == [1, 4],
+            f"rc={r_ext.returncode} err={r_ext.stderr!r}",
+        )
+
+        a2 = f"2:{rows[0]['hash']}"
+        a4 = f"4:{rows[2]['hash']}"
+        r_bad = run_koa(f"printf 'x\\n' | patch {src} {a2}..4:zzz --stdin", cwd=tmp)
+        check("P12 range patch rejects stale end hash", r_bad.returncode != 0 and "E_HASH_MISMATCH" in r_bad.stderr, r_bad.stderr)
+
+        r_wi = run_koa(f"printf 'newA\\nnewB\\n' | patch --what-if {src} {a2}..{a4} --stdin | to json", cwd=tmp)
+        check("P12 range patch --what-if succeeds without mutating", r_wi.returncode == 0 and "line3 gamma(" in open(src).read(), r_wi.stderr)
+
+        r_patch = run_koa(f"printf 'newA\\nnewB\\n' | patch {src} {a2}..{a4} --stdin", cwd=tmp)
+        check(
+            "P12 range patch --stdin replaces lines 2..4",
+            r_patch.returncode == 0 and open(src).read() == "line1 alpha\nnewA\nnewB\nline5 epsilon\n",
+            f"rc={r_patch.returncode} content={open(src).read()!r} err={r_patch.stderr!r}",
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_p2_diff_arith()
     test_p5_cow_undo_redo()
@@ -312,5 +387,6 @@ if __name__ == "__main__":
     test_p9_set_contracts()
     test_p10_table_algebra()
     test_p11_rpc_symlink_escape_blocked()
+    test_p12_agent_ergonomics()
     print(f"invariants: {passed} passed, {failed} failed")
     sys.exit(0 if failed == 0 else 1)
