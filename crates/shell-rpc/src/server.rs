@@ -12,7 +12,8 @@ use shell_kernel::{
 };
 use shell_syntax::{Command, Program, RedirectKind, Redirection};
 use shell_value::{
-    RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
+    RecordBatch, Records, StructuredDiagnostic, TaintLevel, Value, batch_to_compact_sigil,
+    redact_secrets,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -210,7 +211,8 @@ impl RpcServer {
         match req.method.as_str() {
             "session.create" => {
                 let outcome = match Session::new(false) {
-                    Ok(session) => {
+                    Ok(mut session) => {
+                        session.env.remove("KOA_SOCK");
                         let sid = self.alloc_session_id().await;
                         self.sessions
                             .lock()
@@ -619,6 +621,24 @@ impl Drop for Lease {
 
 fn admit(sessions: &Sessions, slots: &mut HashMap<String, Slot>, params: &ExecParams) -> Admission {
     let id = &params.session_id;
+    if !slots.contains_key(id) && (params.auto_create || id == "default") {
+        let mut session = match Session::new(false) {
+            Ok(s) => s,
+            Err(diag) => return Admission::Reject(diag),
+        };
+        session.env.remove("KOA_SOCK");
+        if let Some(dir) = &params.initial_cwd {
+            let path = PathBuf::from(dir);
+            if path.is_dir() {
+                session.cwd = path;
+                session.env.insert(
+                    "PWD".to_string(),
+                    session.cwd.to_string_lossy().into_owned(),
+                );
+            }
+        }
+        slots.insert(id.clone(), Slot::Ready(Box::new(session)));
+    }
     let program = {
         let session = match ready_mut(slots, id) {
             Ok(s) => s,
@@ -941,27 +961,49 @@ async fn send_output<W: AsyncWrite + Unpin>(
             }
         }
         if kept > 0 {
-            let chunk = if params.format.as_deref() == Some("compact") {
-                let sigil = batch_to_compact_sigil(&RecordBatch::merged(&out.batches, kept));
-                let safe = match redact_env {
-                    Some(env) => redact_secrets(&sigil, env),
-                    None => sigil,
-                };
-                RpcEvent::StreamChunk {
-                    id: id.clone(),
-                    records: None,
-                    compact: Some(safe),
-                    stdout: None,
-                    stderr: None,
+            let chunk = match params.format.as_deref() {
+                Some("compact") => {
+                    let sigil = batch_to_compact_sigil(&RecordBatch::merged(&out.batches, kept));
+                    let safe = match redact_env {
+                        Some(env) => redact_secrets(&sigil, env),
+                        None => sigil,
+                    };
+                    RpcEvent::StreamChunk {
+                        id: id.clone(),
+                        records: None,
+                        compact: Some(safe),
+                        stdout: None,
+                        stderr: None,
+                    }
                 }
-            } else {
-                RpcEvent::StreamChunk {
+                Some("text") => {
+                    let mut buf = Vec::new();
+                    let batch = if out.batches.len() == 1 && out.batches[0].nrows() == kept {
+                        out.batches[0].clone()
+                    } else {
+                        RecordBatch::merged(&out.batches, kept)
+                    };
+                    Value::Batch(batch).render_tty(&mut buf, false, None);
+                    let rendered = String::from_utf8_lossy(&buf).into_owned();
+                    let safe = match redact_env {
+                        Some(env) => redact_secrets(&rendered, env),
+                        None => rendered,
+                    };
+                    RpcEvent::StreamChunk {
+                        id: id.clone(),
+                        records: None,
+                        compact: None,
+                        stdout: Some(safe),
+                        stderr: None,
+                    }
+                }
+                _ => RpcEvent::StreamChunk {
                     id: id.clone(),
                     records: Some(records.take(kept)),
                     compact: None,
                     stdout: None,
                     stderr: None,
-                }
+                },
             };
             send_json(writer, &chunk).await?;
         }

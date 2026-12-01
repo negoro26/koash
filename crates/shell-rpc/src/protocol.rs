@@ -57,6 +57,10 @@ pub struct ExecParams {
     pub stream_rules: Vec<StreamRule>,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub auto_create: bool,
+    #[serde(default)]
+    pub initial_cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
