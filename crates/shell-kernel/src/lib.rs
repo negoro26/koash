@@ -1,3 +1,4 @@
+pub mod arith;
 mod brace;
 pub mod cow;
 pub mod env;
@@ -25,4 +26,6 @@ pub use kill::KillSwitch;
 pub use landlock::{LandlockStatus, SandboxPolicy, normalize_path, probe_landlock_abi};
 pub use session::{Job, JobState, Preimage, Session, TxRecord};
 pub use undo_store::Snapshot;
-pub use word_expand::{command_word, expand_word, expand_words, unbound_variable};
+pub use word_expand::{
+    command_word, expand_word, expand_word_with, expand_words, expand_words_with, unbound_variable,
+};

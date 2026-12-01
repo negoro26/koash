@@ -578,12 +578,7 @@ impl<'a> Lexer<'a> {
         self.pos += 1;
 
         match self.peek() {
-            Some(b'(') => Err(SyntaxError::new(
-                "E_POSIX_SUBST",
-                "command substitution `$(...)` requires POSIX fallback",
-                Span::new(start, self.pos + 1),
-                None,
-            )),
+            Some(b'(') => self.lex_dollar_paren(start),
             Some(b'{') => {
                 self.pos += 1;
                 let inner_start = self.pos;
@@ -647,6 +642,164 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn lex_dollar_paren(&mut self, start: usize) -> Result<WordPart, SyntaxError> {
+        if self.starts_with("((")
+            && let Some(part) = self.try_lex_arith(start)
+        {
+            return Ok(part);
+        }
+        self.lex_cmd_subst(start)
+    }
+
+    fn try_lex_arith(&mut self, start: usize) -> Option<WordPart> {
+        let save = self.pos;
+        self.pos += 2;
+        let expr_start = self.pos;
+        let mut depth = 0usize;
+        let mut single = false;
+        let mut double = false;
+        while let Some(b) = self.peek() {
+            if single {
+                if b == b'\'' {
+                    single = false;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.peek().is_some() {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if double {
+                if b == b'"' {
+                    double = false;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match b {
+                b'\'' => {
+                    single = true;
+                    self.pos += 1;
+                }
+                b'"' => {
+                    double = true;
+                    self.pos += 1;
+                }
+                b'(' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b')' if depth > 0 => {
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                b')' => {
+                    if self.peek_at(1) == Some(b')') {
+                        let expr = self.src.get(expr_start..self.pos).unwrap_or("").to_string();
+                        self.pos += 2;
+                        return Some(WordPart::Arith {
+                            expr,
+                            span: Span::new(start, self.pos),
+                        });
+                    }
+                    self.pos = save;
+                    return None;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        self.pos = save;
+        None
+    }
+
+    fn lex_cmd_subst(&mut self, start: usize) -> Result<WordPart, SyntaxError> {
+        self.pos += 1;
+        let body_start = self.pos;
+        let mut depth = 1usize;
+        let mut single = false;
+        let mut double = false;
+        while let Some(b) = self.peek() {
+            if single {
+                if b == b'\'' {
+                    single = false;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.peek().is_some() {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if double {
+                if b == b'"' {
+                    double = false;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match b {
+                b'\'' => {
+                    single = true;
+                    self.pos += 1;
+                }
+                b'"' => {
+                    double = true;
+                    self.pos += 1;
+                }
+                b'#' if self.pos == body_start
+                    || matches!(self.bytes[self.pos - 1], b' ' | b'\t' | b'\n' | b';' | b'(') =>
+                {
+                    while let Some(c) = self.peek() {
+                        if c == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let body = self.src.get(body_start..self.pos).unwrap_or("");
+                        self.pos += 1;
+                        let span = Span::new(start, self.pos);
+                        if body.contains("<<") || body.contains('`') || contains_case_keyword(body)
+                        {
+                            return Err(SyntaxError::new(
+                                "E_POSIX_SUBST",
+                                "complex command substitution requires POSIX fallback",
+                                span,
+                                None,
+                            ));
+                        }
+                        return Ok(WordPart::CmdSubst {
+                            src: body.to_string(),
+                            span,
+                        });
+                    }
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(SyntaxError::new(
+            "E_UNCLOSED_SUBST",
+            "unterminated `$(...)` command substitution",
+            Span::new(start, self.pos),
+            Some("add a closing `)`".to_string()),
+        ))
+    }
+
     fn lex_escape(&mut self) -> Option<WordPart> {
         let start = self.pos;
         self.pos += 1;
@@ -694,6 +847,11 @@ fn is_valid_var_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'?' || c == b'$')
+}
+
+fn contains_case_keyword(body: &str) -> bool {
+    body.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "case")
 }
 
 fn parse_brace_param(inner: &str, span: Span) -> Option<WordPart> {
