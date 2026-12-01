@@ -87,50 +87,35 @@ impl SessionEnv {
         self.get_ref(key).map(Cow::into_owned)
     }
 
+    fn parse_plain_decimal(s: &str) -> Option<i64> {
+        let t = s.trim();
+        if t.is_empty() {
+            return Some(0);
+        }
+        let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        t.parse::<i64>().ok()
+    }
+
     pub fn get_i64_fast(&self, key: &str) -> Option<Option<i64>> {
         if let Some(entry) = self.overlay.get(key) {
             return match entry {
                 Some(EnvVal::Int(n)) => Some(Some(*n)),
-                Some(EnvVal::Str(s)) => {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        Some(Some(0))
-                    } else if t.len() > 1 && t.starts_with('0') {
-                        None
-                    } else {
-                        t.parse::<i64>().ok().map(Some)
-                    }
-                }
+                Some(EnvVal::Str(s)) => Self::parse_plain_decimal(s).map(Some),
                 None => Some(None),
             };
         }
         if let Some(ref b) = self.base {
             return match b.get(key) {
                 None => Some(None),
-                Some(s) => {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        Some(Some(0))
-                    } else if t.len() > 1 && t.starts_with('0') {
-                        None
-                    } else {
-                        t.parse::<i64>().ok().map(Some)
-                    }
-                }
+                Some(s) => Self::parse_plain_decimal(s).map(Some),
             };
         }
         match std::env::var(key) {
             Err(_) => Some(None),
-            Ok(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Some(Some(0))
-                } else if t.len() > 1 && t.starts_with('0') {
-                    None
-                } else {
-                    t.parse::<i64>().ok().map(Some)
-                }
-            }
+            Ok(s) => Self::parse_plain_decimal(&s).map(Some),
         }
     }
 

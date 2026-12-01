@@ -1,4 +1,5 @@
-use std::ffi::CString;
+use std::collections::VecDeque;
+use std::ffi::{CString, OsString};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -109,33 +110,90 @@ pub fn probe_landlock_abi() -> Option<i32> {
     (ver >= 1).then_some(ver as i32)
 }
 
-pub fn normalize_path(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    let mut base = path;
-    loop {
-        if let Ok(mut real) = base.canonicalize() {
-            real.extend(missing.iter().rev());
-            return real;
-        }
-        match (base.file_name(), base.parent()) {
-            (Some(name), Some(parent)) => {
-                missing.push(name);
-                base = parent;
-            }
-            _ => break,
-        }
-    }
-    let mut out = PathBuf::new();
+const MAX_SYMLINKS: usize = 40;
+
+fn enqueue_components(path: &Path, pending: &mut VecDeque<OsString>, prepend: bool) {
+    let mut parts = Vec::new();
     for comp in path.components() {
         match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+            Component::RootDir => parts.push(OsString::from("/")),
+            Component::CurDir => parts.push(OsString::from(".")),
+            Component::ParentDir => parts.push(OsString::from("..")),
+            Component::Normal(s) => parts.push(s.to_os_string()),
+            Component::Prefix(p) => parts.push(p.as_os_str().to_os_string()),
         }
     }
-    out
+    if prepend {
+        for part in parts.into_iter().rev() {
+            pending.push_front(part);
+        }
+    } else {
+        for part in parts {
+            pending.push_back(part);
+        }
+    }
+}
+
+fn resolve_path_impl(path: &Path) -> (PathBuf, bool) {
+    if path.as_os_str().is_empty() {
+        return (PathBuf::new(), false);
+    }
+    let mut pending = VecDeque::new();
+    let mut cur = PathBuf::new();
+    if path.is_absolute() {
+        enqueue_components(path, &mut pending, false);
+    } else if let Ok(cwd) = std::env::current_dir() {
+        enqueue_components(&cwd, &mut pending, false);
+        enqueue_components(path, &mut pending, false);
+    } else {
+        enqueue_components(path, &mut pending, false);
+    }
+    let mut symlinks = 0usize;
+    let mut loop_detected = false;
+    while let Some(raw) = pending.pop_front() {
+        if raw == "/" {
+            cur.clear();
+            cur.push("/");
+            continue;
+        }
+        if raw == "." {
+            continue;
+        }
+        if raw == ".." {
+            cur.pop();
+            continue;
+        }
+        cur.push(&raw);
+        if !loop_detected
+            && let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            if symlinks >= MAX_SYMLINKS {
+                loop_detected = true;
+                continue;
+            }
+            if let Ok(target) = std::fs::read_link(&cur) {
+                symlinks += 1;
+                if target.is_absolute() {
+                    cur.clear();
+                    cur.push("/");
+                } else {
+                    cur.pop();
+                }
+                enqueue_components(&target, &mut pending, true);
+            }
+        }
+    }
+    (cur, loop_detected)
+}
+
+pub fn normalize_path_checked(path: &Path) -> Option<PathBuf> {
+    let (resolved, looped) = resolve_path_impl(path);
+    (!looped).then_some(resolved)
+}
+
+pub fn normalize_path(path: &Path) -> PathBuf {
+    resolve_path_impl(path).0
 }
 
 impl SandboxPolicy {
@@ -154,11 +212,19 @@ impl SandboxPolicy {
         if self.writable_paths.is_empty() {
             return Ok(());
         }
-        let norm_target = normalize_path(target);
+        let Some(norm_target) = normalize_path_checked(target) else {
+            return Err(StructuredDiagnostic::new(
+                "E_POLICY",
+                format!("symlink loop while resolving `{}`", target.display()),
+                None,
+                None,
+            ));
+        };
         let allowed = self
             .writable_paths
             .iter()
-            .any(|p| norm_target.starts_with(normalize_path(p)));
+            .filter_map(|p| normalize_path_checked(p))
+            .any(|p| norm_target.starts_with(p));
         if allowed {
             Ok(())
         } else {

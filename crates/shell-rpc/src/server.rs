@@ -8,7 +8,7 @@ use shell_builtins::{
 };
 use shell_kernel::{
     CowWorkspace, KillSwitch, LandlockStatus, SandboxPolicy, Session, expand_word, expand_words,
-    normalize_path, probe_landlock_abi,
+    normalize_path_checked, probe_landlock_abi,
 };
 use shell_syntax::{Command, Program, RedirectKind, Redirection};
 use shell_value::{
@@ -860,10 +860,13 @@ fn resolve_abs(session: &Session, raw: &str) -> PathBuf {
 }
 
 fn is_path_allowed(target: &Path, allowed: &[String]) -> bool {
-    let norm = normalize_path(target);
+    let Some(norm) = normalize_path_checked(target) else {
+        return false;
+    };
     allowed
         .iter()
-        .any(|prefix| norm.starts_with(normalize_path(Path::new(prefix))))
+        .filter_map(|prefix| normalize_path_checked(Path::new(prefix)))
+        .any(|prefix| norm.starts_with(prefix))
 }
 
 struct RunOutput {
