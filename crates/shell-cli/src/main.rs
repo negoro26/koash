@@ -11,10 +11,31 @@ use shell_tui::{LineEditor, ReadLineResult};
 mod attach;
 mod rc;
 
-fn build_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
-    tokio::runtime::Builder::new_current_thread()
+fn run_rpc_server<F, Fut, E>(f: F) -> ExitCode
+where
+    F: FnOnce(RpcServer) -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("koa: runtime error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        match f(RpcServer::new()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(diag) => {
+                eprintln!("koa: {diag}");
+                ExitCode::from(1)
+            }
+        }
+    })
 }
 
 fn print_help() {
@@ -25,7 +46,7 @@ USAGE:
   koa                         Interactive TUI shell (or read script from stdin)
   koa --norc                  Interactive shell without reading the startup file
   koa -c <script>             Execute command string and exit (-lc/-ic also supported)
-  koa --rpc | --acp           Run headless NDJSON-RPC or ACP server on stdio
+  koa --rpc                   Run headless NDJSON-RPC server on stdio
   koa --socket <path>         Run headless NDJSON-RPC server on Unix socket
   koa --tsp                   Force Tern Surface Protocol (TSP) JSON frames
   koa -V, --version           Print version
@@ -76,44 +97,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args.iter().any(|a| a == "--acp") {
-        let rt = match build_runtime() {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("koa: runtime error: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        return rt.block_on(async {
-            let server = shell_rpc::AcpServer::new();
-            match server.serve_stdio().await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(diag) => {
-                    eprintln!("koa: {diag}");
-                    ExitCode::from(1)
-                }
-            }
-        });
-    }
-
     if args.iter().any(|a| a == "--rpc") {
-        let rt = match build_runtime() {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("koa: runtime error: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        return rt.block_on(async {
-            let server = RpcServer::new();
-            match server.serve_stdio().await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(diag) => {
-                    eprintln!("koa: {diag}");
-                    ExitCode::from(1)
-                }
-            }
-        });
+        return run_rpc_server(|server| async move { server.serve_stdio().await });
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--socket") {
@@ -122,23 +107,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         let path = Path::new(sock_path).to_path_buf();
-        let rt = match build_runtime() {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("koa: runtime error: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        return rt.block_on(async move {
-            let server = RpcServer::new();
-            match server.serve_socket(&path).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(diag) => {
-                    eprintln!("koa: {diag}");
-                    ExitCode::from(1)
-                }
-            }
-        });
+        return run_rpc_server(|server| async move { server.serve_socket(&path).await });
     }
 
     let force_tsp = args.iter().any(|a| a == "--tsp");
@@ -196,8 +165,8 @@ fn run_oneshot(
         }
     };
 
-    let color = std::io::IsTerminal::is_terminal(&std::io::stdout())
-        && std::env::var_os("NO_COLOR").is_none();
+    let color =
+        io::IsTerminal::is_terminal(&io::stdout()) && std::env::var_os("NO_COLOR").is_none();
     let sink = Sink::Tty {
         mode: SurfaceMode::detect(force_tsp, color),
     };
@@ -272,8 +241,8 @@ fn run_interactive_repl(force_tsp: bool, read_rc: bool) -> ExitCode {
     }
 
     let stdin = io::stdin();
-    let color = std::io::IsTerminal::is_terminal(&std::io::stdout())
-        && std::env::var_os("NO_COLOR").is_none();
+    let color =
+        io::IsTerminal::is_terminal(&io::stdout()) && std::env::var_os("NO_COLOR").is_none();
     let sink = Sink::Tty {
         mode: SurfaceMode::detect(force_tsp, color),
     };

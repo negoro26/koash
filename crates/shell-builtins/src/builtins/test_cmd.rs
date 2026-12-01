@@ -505,27 +505,19 @@ where
                     return Ok(false);
                 }
                 match op {
-                    "=" | "==" => {
+                    "=" | "==" | "!=" => {
                         let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
-                        if let [WordPart::Literal { text: pat_s, .. }] = rhs_word.parts.as_slice()
+                        let matched = if let [WordPart::Literal { text: pat_s, .. }] =
+                            rhs_word.parts.as_slice()
                             && lhs.is_ascii()
                             && pat_s.is_ascii()
                         {
-                            return Ok(glob_match_ascii(lhs.as_bytes(), pat_s.as_bytes()));
-                        }
-                        let pat = expand_pattern_word(rhs_word, self.session, self.eval_subst)?;
-                        Ok(glob_match(&lhs, &pat))
-                    }
-                    "!=" => {
-                        let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
-                        if let [WordPart::Literal { text: pat_s, .. }] = rhs_word.parts.as_slice()
-                            && lhs.is_ascii()
-                            && pat_s.is_ascii()
-                        {
-                            return Ok(!glob_match_ascii(lhs.as_bytes(), pat_s.as_bytes()));
-                        }
-                        let pat = expand_pattern_word(rhs_word, self.session, self.eval_subst)?;
-                        Ok(!glob_match(&lhs, &pat))
+                            glob_match_ascii(lhs.as_bytes(), pat_s.as_bytes())
+                        } else {
+                            let pat = expand_pattern_word(rhs_word, self.session, self.eval_subst)?;
+                            glob_match(&lhs, &pat)
+                        };
+                        Ok(if op == "!=" { !matched } else { matched })
                     }
                     "=~" => {
                         let lhs = expand_word_with(lhs_word, self.session, self.eval_subst)?;
@@ -535,22 +527,8 @@ where
                         Ok(matcher.is_match(lhs.as_bytes()).unwrap_or(false))
                     }
                     "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                        let a = match eval_arith_word_fast(lhs_word, self.session) {
-                            Some(v) => v,
-                            None => {
-                                let lhs =
-                                    expand_word_with(lhs_word, self.session, self.eval_subst)?;
-                                eval_arith(&lhs, &mut self.session.env)?
-                            }
-                        };
-                        let b = match eval_arith_word_fast(rhs_word, self.session) {
-                            Some(v) => v,
-                            None => {
-                                let rhs =
-                                    expand_word_with(rhs_word, self.session, self.eval_subst)?;
-                                eval_arith(&rhs, &mut self.session.env)?
-                            }
-                        };
+                        let a = eval_db_arith_operand(lhs_word, self.session, self.eval_subst)?;
+                        let b = eval_db_arith_operand(rhs_word, self.session, self.eval_subst)?;
                         Ok(match op {
                             "-eq" => a == b,
                             "-ne" => a != b,
@@ -646,10 +624,26 @@ where
     Ok(out)
 }
 
+fn eval_db_arith_operand<F>(
+    word: &Word,
+    session: &mut Session,
+    eval_subst: &mut F,
+) -> Result<i64, StructuredDiagnostic>
+where
+    F: FnMut(&mut Session, &str) -> Result<String, StructuredDiagnostic>,
+{
+    if let Some(v) = eval_arith_word_fast(word, session) {
+        return Ok(v);
+    }
+    let expanded = expand_word_with(word, session, eval_subst)?;
+    eval_arith(&expanded, &mut session.env)
+}
+
 fn eval_arith_word_fast(word: &Word, session: &Session) -> Option<i64> {
     match word.parts.as_slice() {
         [WordPart::Literal { text, .. }] => {
-            if text.len() > 1 && text.starts_with('0') {
+            let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+            if digits.len() > 1 && digits.starts_with('0') {
                 return None;
             }
             if let Ok(n) = text.parse::<i64>() {

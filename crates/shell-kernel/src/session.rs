@@ -118,7 +118,7 @@ pub struct Job {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub cwd: PathBuf,
-    pub env: std::collections::BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
     pub last_status: i32,
     pub mutated_files: Vec<String>,
 }
@@ -860,7 +860,7 @@ impl Session {
     }
 
     pub fn publish_job_groups(&self) {
-        let own = nix::unistd::getpgrp();
+        let own = getpgrp();
         crate::job_signals::publish(
             self.jobs
                 .iter()

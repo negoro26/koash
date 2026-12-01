@@ -265,9 +265,9 @@ impl SandboxPolicy {
             handled_access_net: handled_net,
         };
         let attr_size = if abi >= 4 {
-            std::mem::size_of::<LandlockRulesetAttr>()
+            size_of::<LandlockRulesetAttr>()
         } else {
-            std::mem::size_of::<u64>()
+            size_of::<u64>()
         };
         let raw_fd = unsafe {
             libc::syscall(

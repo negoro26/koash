@@ -70,6 +70,27 @@ def run_pytest(py, workdir, tests):
     return subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, timeout=120)
 
 
+def extract_cmd_stats(conv_id):
+    if not conv_id:
+        return 0, 0
+    path = os.path.expanduser(
+        f"~/.gemini/antigravity-cli/brain/{conv_id}/.system_generated/logs/transcript.jsonl"
+    )
+    if not os.path.exists(path):
+        return 0, 0
+    cmds = 0
+    nonzero = 0
+    with open(path) as fh:
+        for line in fh:
+            if '"name":"run_command"' in line or '"name": "run_command"' in line:
+                cmds += 1
+            if "Command exited with code " in line:
+                m = re.search(r"Command exited with code (\d+)", line)
+                if m and int(m.group(1)) != 0:
+                    nonzero += 1
+    return cmds, nonzero
+
+
 def parse_list(val):
     return json.loads(val) if isinstance(val, str) else list(val)
 
@@ -221,6 +242,8 @@ def run_arm(inst, arm, model, timeout_s):
         diff = subprocess.run(["git", "diff"], cwd=workdir, capture_output=True, text=True).stdout
         grade = grade_patch(inst, diff)
         usage = meta.get("usage", {})
+        conv_id = meta.get("conversation_id", "")
+        cmd_count, non_zero_exits = extract_cmd_stats(conv_id)
         sock_entries = [json.loads(l) for l in open(meta_log) if l.strip()] if os.path.exists(meta_log) else []
         read_files = sorted({p for e in sock_entries for p in (e.get("read_files_manifest") or [])})
         return {
@@ -234,10 +257,12 @@ def run_arm(inst, arm, model, timeout_s):
             "output_tokens": usage.get("output_tokens", 0),
             "thinking_tokens": usage.get("thinking_tokens", 0),
             "total_tokens": usage.get("total_tokens", 0),
+            "command_count": cmd_count,
+            "non_zero_exits": non_zero_exits,
             "koa_sock_cmds": len(sock_entries),
             "koa_read_files": len(read_files),
             "patch_bytes": len(diff),
-            "conversation_id": meta.get("conversation_id", ""),
+            "conversation_id": conv_id,
         }
     finally:
         if daemon is not None:
@@ -273,9 +298,9 @@ def main():
             r = run_arm(inst, arm, args.model, args.timeout)
             results.append(r)
             verdict = "RESOLVED" if r["resolved"] else "FAILED"
-            extra = f" sock_cmds={r['koa_sock_cmds']} read={r['koa_read_files']}" if arm == "koa" else ""
+            extra = f" sock={r['koa_sock_cmds']} read={r['koa_read_files']}" if arm == "koa" else ""
             print(
-                f"    {verdict} time={r['duration_s']}s total_tok={r['total_tokens']} out_tok={r['output_tokens']}{extra}",
+                f"    {verdict} time={r['duration_s']}s cmds={r['command_count']} nz={r['non_zero_exits']} total_tok={r['total_tokens']} out_tok={r['output_tokens']}{extra}",
                 flush=True,
             )
             if not r["resolved"]:
@@ -286,8 +311,8 @@ def main():
 
     if "bash" in args.arms and "koa" in args.arms:
         print("\n=== SWE-bench Verified Pure Shell-Only A/B Summary ===")
-        print("| Instance | bash | koa (KOA_SOCK+compact) | bash Time | koa Time | bash Tok | koa Tok |")
-        print("|----------|------|------------------------|-----------|----------|----------|---------|")
+        print("| Instance | bash | koa | bash Time | koa Time | bash Cmds (nz) | koa Cmds (nz) | bash Tok (out) | koa Tok (out) |")
+        print("|----------|------|-----|-----------|----------|----------------|---------------|----------------|---------------|")
         by_id = {}
         for r in results:
             by_id.setdefault(r["instance_id"], {})[r["arm"]] = r
@@ -295,7 +320,9 @@ def main():
             b, k = by_id[iid]["bash"], by_id[iid]["koa"]
             print(
                 f"| {iid} | {'PASS' if b['resolved'] else 'FAIL'} | {'PASS' if k['resolved'] else 'FAIL'} | "
-                f"{b['duration_s']:.1f}s | {k['duration_s']:.1f}s | {b['total_tokens']} | {k['total_tokens']} |"
+                f"{b['duration_s']:.1f}s | {k['duration_s']:.1f}s | "
+                f"{b['command_count']} ({b['non_zero_exits']}) | {k['command_count']} ({k['non_zero_exits']}) | "
+                f"{b['total_tokens']} ({b['output_tokens']}) | {k['total_tokens']} ({k['output_tokens']}) |"
             )
 
 

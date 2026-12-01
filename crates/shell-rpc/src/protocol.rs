@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use shell_builtins::LspDiagnostic;
 use shell_kernel::LandlockStatus;
 use shell_value::{Records, StructuredDiagnostic};
 
@@ -136,7 +135,5 @@ pub enum RpcEvent<'a> {
         truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         spill_uri: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        lsp_diagnostics: Vec<LspDiagnostic>,
     },
 }

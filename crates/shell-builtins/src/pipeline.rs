@@ -242,6 +242,40 @@ fn try_eval_bracket_binary(session: &Session, words: &[Word], is_bracket: bool) 
     }
 }
 
+fn with_tx_guard<F: FnOnce(&mut Session) -> i32>(
+    session: &mut Session,
+    summary: impl FnOnce(&Session) -> String,
+    f: F,
+) -> i32 {
+    let started = if session.tx_depth == 0 {
+        session.begin_tx(summary(session));
+        session.tx_depth += 1;
+        true
+    } else {
+        false
+    };
+    let code = f(session);
+    if started {
+        session.tx_depth = session.tx_depth.saturating_sub(1);
+        session.finish_tx();
+    }
+    code
+}
+
+fn expand_words_fast(session: &mut Session, words: &[Word], sink: &Sink) -> Option<Vec<String>> {
+    let mut subst_status = None;
+    match expand_words_with(words, session, &mut |s, src| {
+        run_cmd_subst(s, src, sink, &mut subst_status)
+    }) {
+        Ok(v) => Some(v),
+        Err(diag) => {
+            sink.diag(&diag);
+            session.env.set_pipestatus_single(1);
+            None
+        }
+    }
+}
+
 fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) -> Option<i32> {
     match cmd {
         Command::DoubleBracket { .. } | Command::FuncDef { .. } => {
@@ -255,19 +289,11 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
         | Command::Group { redirections, .. }
             if redirections.is_empty() =>
         {
-            let started_tx = if session.tx_depth == 0 {
-                let summary = command_name(session, cmd).unwrap_or_else(|| "compound".to_string());
-                session.begin_tx(summary);
-                session.tx_depth += 1;
-                true
-            } else {
-                false
-            };
-            let code = exec_compound(session, cmd, sink);
-            if started_tx {
-                session.tx_depth = session.tx_depth.saturating_sub(1);
-                session.finish_tx();
-            }
+            let code = with_tx_guard(
+                session,
+                |s| command_name(s, cmd).unwrap_or_else(|| "compound".to_string()),
+                |s| exec_compound(s, cmd, sink),
+            );
             session.env.set_pipestatus_single(code);
             Some(code)
         }
@@ -325,16 +351,8 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
                 return Some(code);
             }
             if name == "source" || name == "." {
-                let mut subst_status = None;
-                let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
-                    run_cmd_subst(s, src, sink, &mut subst_status)
-                }) {
-                    Ok(v) => v,
-                    Err(diag) => {
-                        sink.diag(&diag);
-                        session.env.set_pipestatus_single(1);
-                        return Some(1);
-                    }
+                let Some(argv) = expand_words_fast(session, &simple.words, sink) else {
+                    return Some(1);
                 };
                 let code = run_source(session, argv.get(1..).unwrap_or(&[]), sink);
                 session.env.set_pipestatus_single(code);
@@ -343,29 +361,14 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
             if !is_special_builtin(name)
                 && let Some(body) = session.functions.get(name.as_str()).cloned()
             {
-                let mut subst_status = None;
-                let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
-                    run_cmd_subst(s, src, sink, &mut subst_status)
-                }) {
-                    Ok(v) => v,
-                    Err(diag) => {
-                        sink.diag(&diag);
-                        session.env.set_pipestatus_single(1);
-                        return Some(1);
-                    }
+                let Some(argv) = expand_words_fast(session, &simple.words, sink) else {
+                    return Some(1);
                 };
-                let started_tx = if session.tx_depth == 0 {
-                    session.begin_tx(name.clone());
-                    session.tx_depth += 1;
-                    true
-                } else {
-                    false
-                };
-                let code = exec_function(session, &body, argv.get(1..).unwrap_or(&[]), &[], sink);
-                if started_tx {
-                    session.tx_depth = session.tx_depth.saturating_sub(1);
-                    session.finish_tx();
-                }
+                let code = with_tx_guard(
+                    session,
+                    |_| name.clone(),
+                    |s| exec_function(s, &body, argv.get(1..).unwrap_or(&[]), &[], sink),
+                );
                 session.env.set_pipestatus_single(code);
                 return Some(code);
             }
@@ -374,16 +377,8 @@ fn try_run_single_stage_fast(session: &mut Session, cmd: &Command, sink: &Sink) 
             if sig.tx != TxPolicy::Skip || sig.strict_options || sig.input != InputMode::None {
                 return None;
             }
-            let mut subst_status = None;
-            let argv = match expand_words_with(&simple.words, session, &mut |s, src| {
-                run_cmd_subst(s, src, sink, &mut subst_status)
-            }) {
-                Ok(v) => v,
-                Err(diag) => {
-                    sink.diag(&diag);
-                    session.env.set_pipestatus_single(1);
-                    return Some(1);
-                }
+            let Some(argv) = expand_words_fast(session, &simple.words, sink) else {
+                return Some(1);
             };
             let rest = argv.get(1..).unwrap_or(&[]);
             if builtin.text_writes(rest).is_some() {
@@ -1145,6 +1140,32 @@ where
     status
 }
 
+enum LoopStep {
+    Next,
+    Continue,
+    Break,
+}
+
+fn consume_loop_flow(session: &mut Session) -> LoopStep {
+    match session.flow_control {
+        Some(FlowControl::Break(n)) => {
+            session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
+            LoopStep::Break
+        }
+        Some(FlowControl::Continue(n)) => {
+            if n > 1 {
+                session.flow_control = Some(FlowControl::Continue(n - 1));
+                LoopStep::Break
+            } else {
+                session.flow_control = None;
+                LoopStep::Continue
+            }
+        }
+        Some(FlowControl::Return(_)) => LoopStep::Break,
+        None => LoopStep::Next,
+    }
+}
+
 fn exec_compound(session: &mut Session, cmd: &Command, sink: &Sink) -> i32 {
     match cmd {
         Command::FuncDef { name, body, .. } => {
@@ -1215,23 +1236,10 @@ fn exec_compound(session: &mut Session, cmd: &Command, sink: &Sink) -> i32 {
                 }
                 session.env.insert(var.clone(), item);
                 status = run_program(session, body, sink);
-                if session.should_exit.is_some() {
+                if session.should_exit.is_some()
+                    || matches!(consume_loop_flow(session), LoopStep::Break)
+                {
                     break;
-                }
-                match session.flow_control {
-                    Some(FlowControl::Break(n)) => {
-                        session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
-                        break;
-                    }
-                    Some(FlowControl::Continue(n)) => {
-                        if n > 1 {
-                            session.flow_control = Some(FlowControl::Continue(n - 1));
-                            break;
-                        }
-                        session.flow_control = None;
-                    }
-                    Some(FlowControl::Return(_)) => break,
-                    None => {}
                 }
             }
             session.loop_depth = session.loop_depth.saturating_sub(1);
@@ -1254,21 +1262,10 @@ fn exec_compound(session: &mut Session, cmd: &Command, sink: &Sink) -> i32 {
                     status = cond_status;
                     break;
                 }
-                match session.flow_control {
-                    Some(FlowControl::Break(n)) => {
-                        session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
-                        break;
-                    }
-                    Some(FlowControl::Continue(n)) => {
-                        if n > 1 {
-                            session.flow_control = Some(FlowControl::Continue(n - 1));
-                            break;
-                        }
-                        session.flow_control = None;
-                        continue;
-                    }
-                    Some(FlowControl::Return(_)) => break,
-                    None => {}
+                match consume_loop_flow(session) {
+                    LoopStep::Break => break,
+                    LoopStep::Continue => continue,
+                    LoopStep::Next => {}
                 }
                 let keep_going = if *until {
                     cond_status != 0
@@ -1279,23 +1276,10 @@ fn exec_compound(session: &mut Session, cmd: &Command, sink: &Sink) -> i32 {
                     break;
                 }
                 status = run_program(session, body, sink);
-                if session.should_exit.is_some() {
+                if session.should_exit.is_some()
+                    || matches!(consume_loop_flow(session), LoopStep::Break)
+                {
                     break;
-                }
-                match session.flow_control {
-                    Some(FlowControl::Break(n)) => {
-                        session.flow_control = (n > 1).then_some(FlowControl::Break(n - 1));
-                        break;
-                    }
-                    Some(FlowControl::Continue(n)) => {
-                        if n > 1 {
-                            session.flow_control = Some(FlowControl::Continue(n - 1));
-                            break;
-                        }
-                        session.flow_control = None;
-                    }
-                    Some(FlowControl::Return(_)) => break,
-                    None => {}
                 }
             }
             session.loop_depth = session.loop_depth.saturating_sub(1);
