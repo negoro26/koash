@@ -284,6 +284,7 @@ fn run_cmd_subst(
 ) -> Result<String, StructuredDiagnostic> {
     let program = shell_syntax::parse(src)?;
     let mut sub = session.fork_detached();
+    sub.errexit = false;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(256);
     let mut captured = Vec::new();
     let code = std::thread::scope(|scope| {
