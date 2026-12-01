@@ -93,9 +93,7 @@ pub fn run_sql_inprocess(session: &Session, query: &str) -> Result<Value, Struct
 
     let upper = trimmed.get(..6).unwrap_or(trimmed).to_ascii_uppercase();
     if upper.starts_with("SELECT") || upper.starts_with("PRAGMA") || upper.starts_with("WITH") {
-        let mut stmt = conn
-            .prepare_cached(trimmed)
-            .map_err(|e| sql_error(session, e))?;
+        let mut stmt = conn.prepare(trimmed).map_err(|e| sql_error(session, e))?;
         let col_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let mut rows = stmt.query([]).map_err(|e| sql_error(session, e))?;
         let mut records = Vec::new();

@@ -300,7 +300,7 @@ fn path_matches_filters(opts: &GrepOpts, path: &Path) -> bool {
 
 fn search_target_file(
     searcher: &mut Searcher,
-    matcher: &grep_regex::RegexMatcher,
+    matcher: &RegexMatcher,
     path: &Path,
     label: &str,
     found: &mut Found,
