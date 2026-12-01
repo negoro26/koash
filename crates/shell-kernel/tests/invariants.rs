@@ -3,7 +3,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Component, PathBuf};
 
 use shell_kernel::arith::eval_arith;
-use shell_kernel::{SandboxPolicy, SessionEnv, normalize_path, normalize_path_checked};
+use shell_kernel::{SandboxPolicy, Session, SessionEnv, normalize_path, normalize_path_checked};
 
 struct Rng(u64);
 
@@ -378,4 +378,58 @@ fn prop_session_env_local_scope_restoration() {
             );
         }
     }
+}
+
+#[test]
+fn prop_undo_fingerprint_and_sandbox_enforcement() {
+    let root = temp_dir("undo-fp");
+    let box_dir = root.join("box");
+    assert!(std::fs::create_dir_all(&box_dir).is_ok());
+    let f1 = box_dir.join("a.txt");
+    let f2 = box_dir.join("b.txt");
+    assert!(std::fs::write(&f1, "v0\n").is_ok());
+    assert!(std::fs::write(&f2, "b0\n").is_ok());
+
+    let mut session = Session::new(false).ok();
+    assert!(session.is_some());
+    if let Some(ref mut s) = session {
+        s.cwd = box_dir.clone();
+        s.begin_tx("edit-both");
+        assert!(s.record_preimage(&f1));
+        assert!(s.record_preimage(&f2));
+        assert!(std::fs::write(&f1, "v1\n").is_ok());
+        assert!(std::fs::write(&f2, "b1\n").is_ok());
+        s.finish_tx();
+
+        s.mark_opaque("pytest".to_string());
+        assert!(std::fs::write(&f2, "ext_b\n").is_ok());
+        let err = s.undo_last();
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(&f1).ok().as_deref(), Some("v1\n"));
+        assert_eq!(
+            std::fs::read_to_string(&f2).ok().as_deref(),
+            Some("ext_b\n")
+        );
+
+        s.sandbox = SandboxPolicy {
+            enabled: true,
+            writable_paths: vec![box_dir.clone()],
+            allow_network: false,
+            dry_run: true,
+        };
+        assert!(s.undo_last_force(true).is_err());
+        assert_eq!(std::fs::read_to_string(&f1).ok().as_deref(), Some("v1\n"));
+
+        s.sandbox.dry_run = false;
+        assert!(s.undo_last_force(true).is_ok());
+        assert_eq!(std::fs::read_to_string(&f1).ok().as_deref(), Some("v0\n"));
+        assert_eq!(std::fs::read_to_string(&f2).ok().as_deref(), Some("b0\n"));
+
+        s.sandbox.dry_run = true;
+        assert!(s.redo_last().is_err());
+        s.sandbox.dry_run = false;
+        assert!(s.redo_last().is_ok());
+        assert_eq!(std::fs::read_to_string(&f1).ok().as_deref(), Some("v1\n"));
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
