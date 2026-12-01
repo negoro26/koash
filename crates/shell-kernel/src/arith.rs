@@ -285,6 +285,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok<'_>>, StructuredDiagnostic> {
 }
 
 fn parse_int(raw: &str) -> Result<i64, StructuredDiagnostic> {
+    if !raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Err(arith_err(format!("invalid integer literal `{raw}`")));
+    }
     if let Some((base_s, digits)) = raw.split_once('#') {
         let base = base_s
             .parse::<u32>()
@@ -330,6 +333,8 @@ fn parse_int(raw: &str) -> Result<i64, StructuredDiagnostic> {
         .map_err(|_| arith_err(format!("invalid integer literal `{raw}`")))
 }
 
+const MAX_ARITH_DEPTH: usize = 32;
+
 struct ArithParser<'a, 'src> {
     tokens: &'a [Tok<'src>],
     pos: usize,
@@ -347,7 +352,7 @@ impl<'a, 'src> ArithParser<'a, 'src> {
     }
 
     fn read_var(&mut self, name: &str) -> Result<i64, StructuredDiagnostic> {
-        if self.depth >= 128 {
+        if self.depth >= MAX_ARITH_DEPTH {
             return Err(arith_err(format!("recursive variable `{name}`")));
         }
         let Some(raw) = self.env.get_ref(name) else {
@@ -657,8 +662,14 @@ impl<'a, 'src> ArithParser<'a, 'src> {
                 self.read_var(name)
             }
             Some(Tok::LParen) => {
+                if self.depth >= MAX_ARITH_DEPTH {
+                    return Err(arith_err("arithmetic nesting depth exceeded"));
+                }
                 self.pos += 1;
-                let val = self.parse_comma(eval)?;
+                self.depth += 1;
+                let res = self.parse_comma(eval);
+                self.depth -= 1;
+                let val = res?;
                 if !matches!(self.peek(), Some(Tok::RParen)) {
                     return Err(arith_err("missing closing `)` in arithmetic expression"));
                 }

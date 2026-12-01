@@ -23,7 +23,9 @@ pub use exec::{
 pub use history::{History, HistoryEntry};
 pub use job_signals::forward_to_jobs;
 pub use kill::KillSwitch;
-pub use landlock::{LandlockStatus, SandboxPolicy, normalize_path, probe_landlock_abi};
+pub use landlock::{
+    LandlockStatus, SandboxPolicy, normalize_path, normalize_path_checked, probe_landlock_abi,
+};
 pub use session::{CallFrame, FlowControl, Job, JobState, Preimage, Session, TxRecord};
 pub use undo_store::Snapshot;
 pub use word_expand::{
