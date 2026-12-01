@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use shell_builtins::LspDiagnostic;
+use shell_kernel::LandlockStatus;
 use shell_value::{Records, StructuredDiagnostic};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +126,9 @@ pub enum RpcEvent<'a> {
         exit_code: i32,
         duration_ms: u64,
         mutated_files_manifest: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        read_files_manifest: Vec<String>,
+        landlock_status: LandlockStatus,
         truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         spill_uri: Option<String>,

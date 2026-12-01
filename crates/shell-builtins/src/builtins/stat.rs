@@ -66,6 +66,7 @@ impl Builtin for Stat {
                     continue;
                 }
             };
+            session.record_read(&p);
             let perms = meta.permissions();
             rows.push(&StatRow {
                 kind: kind_of(&meta),

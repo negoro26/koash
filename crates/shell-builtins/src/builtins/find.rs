@@ -102,6 +102,7 @@ impl Builtin for Find {
                 Rows::<FindRow<'static>>::new().finish_or_empty()?,
             ));
         }
+        session.record_read(&root);
 
         let mut builder = WalkBuilder::new(&root);
         builder.hidden(!args.has("hidden"));

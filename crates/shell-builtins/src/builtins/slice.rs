@@ -237,7 +237,10 @@ fn open(session: &mut Session, sig: &Signature, operand: &str, streaming: bool) 
         }
     });
     match opened {
-        Ok(source) => Some(source),
+        Ok(source) => {
+            session.record_read(&path);
+            Some(source)
+        }
         Err(e) => {
             fail(
                 session,

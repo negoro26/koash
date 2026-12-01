@@ -3,7 +3,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
@@ -16,6 +16,7 @@ use crate::cow::CowWorkspace;
 use crate::env::SessionEnv;
 use crate::fs_util::reflink_or_copy;
 use crate::kill::KillSwitch;
+use crate::landlock::{LandlockStatus, SandboxPolicy};
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
 
 fn restore_mode(path: &Path, mode: u32) -> Result<(), StructuredDiagnostic> {
@@ -171,6 +172,9 @@ pub struct Session {
     pub next_job_id: usize,
     pub should_exit: Option<i32>,
     pub mutated_files: Vec<String>,
+    pub read_files: Vec<String>,
+    pub sandbox: SandboxPolicy,
+    landlock_status: AtomicU8,
     pub tx_log: Vec<TxRecord>,
     redo_log: Vec<RedoRecord>,
     opaque_floor: Option<String>,
@@ -258,6 +262,9 @@ impl Session {
             next_job_id: 1,
             should_exit: None,
             mutated_files: Vec::new(),
+            read_files: Vec::new(),
+            sandbox: SandboxPolicy::default(),
+            landlock_status: AtomicU8::new(LandlockStatus::NotRequested.to_u8()),
             tx_log: Vec::new(),
             redo_log: Vec::new(),
             opaque_floor: None,
@@ -285,6 +292,26 @@ impl Session {
 
     pub fn report(&mut self, diag: StructuredDiagnostic) {
         self.reports.push(diag);
+    }
+
+    pub fn record_read(&mut self, path: &Path) {
+        let entry = path.to_string_lossy().into_owned();
+        if !self.read_files.contains(&entry) {
+            self.read_files.push(entry);
+        }
+    }
+
+    pub fn check_write_allowed(&self, path: &Path) -> Result<(), StructuredDiagnostic> {
+        self.sandbox.check_write(path)
+    }
+
+    pub fn record_landlock_status(&self, status: LandlockStatus) {
+        self.landlock_status
+            .store(status.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn landlock_status(&self) -> LandlockStatus {
+        LandlockStatus::from_u8(self.landlock_status.load(Ordering::Relaxed))
     }
 
     pub fn take_reports(&mut self) -> Vec<StructuredDiagnostic> {
@@ -324,6 +351,9 @@ impl Session {
             next_job_id: 1,
             should_exit: None,
             mutated_files: Vec::new(),
+            read_files: Vec::new(),
+            sandbox: SandboxPolicy::default(),
+            landlock_status: AtomicU8::new(LandlockStatus::NotRequested.to_u8()),
             tx_log: Vec::new(),
             redo_log: Vec::new(),
             opaque_floor: None,
@@ -397,6 +427,9 @@ impl Session {
             next_job_id: 1,
             should_exit: None,
             mutated_files: snap.mutated_files,
+            read_files: Vec::new(),
+            sandbox: SandboxPolicy::default(),
+            landlock_status: AtomicU8::new(LandlockStatus::NotRequested.to_u8()),
             tx_log: Vec::new(),
             redo_log: Vec::new(),
             opaque_floor: None,

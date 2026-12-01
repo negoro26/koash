@@ -25,6 +25,7 @@ pub struct ChildSetup {
     pub group: ChildGroup,
     pub tty: Option<RawFd>,
     pub die_with_parent: bool,
+    pub landlock_fd: Option<RawFd>,
 }
 
 pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
@@ -41,6 +42,7 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
     let ChildSetup {
         tty,
         die_with_parent,
+        landlock_fd,
         ..
     } = setup;
     let parent = std::process::id() as libc::pid_t;
@@ -56,6 +58,14 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
                 // The parent may already be gone, in which case the signal never comes.
                 if libc::getppid() != parent {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+            }
+            if let Some(fd) = landlock_fd {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0usize) != 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
             for sig in [
@@ -123,6 +133,8 @@ pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, Sp
         .stdin(spec.stdin)
         .stdout(spec.stdout)
         .stderr(spec.stderr);
+    let (landlock_ruleset, landlock_status) = session.sandbox.build_ruleset();
+    session.record_landlock_status(landlock_status);
     let tty = spec
         .claim_terminal
         .then(|| session.tty.as_ref().map(AsRawFd::as_raw_fd))
@@ -133,6 +145,7 @@ pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, Sp
             group: spec.group,
             tty,
             die_with_parent: false,
+            landlock_fd: landlock_ruleset.as_ref().map(AsRawFd::as_raw_fd),
         },
     );
 

@@ -2,7 +2,7 @@ use serde_json::{Value as JsonVal, json};
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, StructuredRecord, Value, hashline_tag};
 
-use super::common::resolve_path;
+use super::common::{WhatIfRow, WhatIfRows, resolve_path};
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct Patch;
@@ -11,10 +11,13 @@ static SIGNATURE: Signature = Signature {
     name: "patch",
     aliases: &[],
     description: "Apply hash-verified line edit using line:hash anchor",
-    flags: &[Flag::long_switch(
-        "delete",
-        "remove the line; written in place of the new text, which may itself start with a dash",
-    )],
+    flags: &[
+        Flag::long_switch(
+            "delete",
+            "remove the line; written in place of the new text, which may itself start with a dash",
+        ),
+        Flag::long_switch("what-if", "verify anchor and preview edit without writing"),
+    ],
     columns: crate::builtin::columns!["file", "line", "old_hash", "new_hash", "status"],
     input: InputMode::None,
     placement: Placement::Any,
@@ -33,10 +36,14 @@ impl Builtin for Patch {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
+        let (what_if, args) = match args.first().map(String::as_str) {
+            Some("--what-if") => (true, &args[1..]),
+            _ => (false, args),
+        };
         if args.len() < 2 {
             return Err(StructuredDiagnostic::new(
                 "E_ARGS",
-                "patch requires <file> <line:hash> [<new_text> | --delete]",
+                "patch requires [--what-if] <file> <line:hash> [<new_text> | --delete]",
                 None,
                 Some("example: patch src/main.rs 42:a9f \"let x = 1;\"".to_string()),
             ));
@@ -86,6 +93,7 @@ impl Builtin for Patch {
         let path = resolve_path(session, file_arg);
         let content = std::fs::read_to_string(&path)
             .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_READ", &e, None))?;
+        session.record_read(&path);
         let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
 
         if line_num > lines.len() {
@@ -113,6 +121,25 @@ impl Builtin for Patch {
             ));
         }
 
+        if what_if {
+            let detail = if is_delete {
+                format!("delete line {line_num} ({actual_hash})")
+            } else {
+                format!(
+                    "line {line_num}: {actual_hash} -> {}",
+                    hashline_tag(&new_text)
+                )
+            };
+            let mut rows = WhatIfRows::new();
+            rows.push(&WhatIfRow {
+                action: "patch",
+                path: file_arg,
+                detail: &detail,
+            });
+            return Ok(Value::from_batch(rows.finish_or_empty()?));
+        }
+
+        session.check_write_allowed(&path)?;
         let new_hash = if is_delete {
             lines.remove(line_num - 1);
             String::new()

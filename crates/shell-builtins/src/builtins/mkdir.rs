@@ -4,7 +4,7 @@ use std::path::Path;
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::common::resolve_path;
+use super::common::{WhatIfRow, WhatIfRows, resolve_path};
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
@@ -22,6 +22,10 @@ static SIGNATURE: Signature = Signature {
             "create missing parents; existing directories are fine",
         ),
         Flag::switch('v', "verbose", "say what was created"),
+        Flag::long_switch(
+            "what-if",
+            "preview directories to create without modifying disk",
+        ),
     ],
     columns: &[],
     input: InputMode::None,
@@ -47,11 +51,34 @@ impl Builtin for Mkdir {
                 "E_ARGS",
                 "mkdir: missing operand",
                 None,
-                Some("usage: mkdir [-pv] DIRECTORY...".to_string()),
+                Some("usage: mkdir [-pv] [--what-if] DIRECTORY...".to_string()),
             ));
         }
         let parents = args.has("p");
         let verbose = args.has("v");
+        if args.has("what-if") {
+            let mut rows = WhatIfRows::new();
+            for operand in &args.operands {
+                let path = resolve_path(session, operand);
+                let detail = if fs::symlink_metadata(&path).is_ok() {
+                    if parents {
+                        "already exists (ok with -p)"
+                    } else {
+                        "error: file exists"
+                    }
+                } else if parents {
+                    "create directory and parents"
+                } else {
+                    "create directory"
+                };
+                rows.push(&WhatIfRow {
+                    action: "mkdir",
+                    path: operand,
+                    detail,
+                });
+            }
+            return Ok(Value::from_batch(rows.finish_or_empty()?));
+        }
         let mut out = Vec::new();
         for operand in &args.operands {
             if operand.is_empty() {
@@ -63,6 +90,10 @@ impl Builtin for Mkdir {
                 continue;
             }
             let path = resolve_path(session, operand);
+            if let Err(diag) = session.check_write_allowed(&path) {
+                session.report(diag);
+                continue;
+            }
             let missing: Vec<&Path> = path
                 .ancestors()
                 .take_while(|a| fs::symlink_metadata(a).is_err())

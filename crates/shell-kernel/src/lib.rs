@@ -6,6 +6,7 @@ mod fs_util;
 pub mod history;
 mod job_signals;
 pub mod kill;
+pub mod landlock;
 mod pathname;
 pub mod session;
 mod undo_store;
@@ -21,6 +22,7 @@ pub use exec::{
 pub use history::{History, HistoryEntry};
 pub use job_signals::forward_to_jobs;
 pub use kill::KillSwitch;
+pub use landlock::{LandlockStatus, SandboxPolicy, normalize_path, probe_landlock_abi};
 pub use session::{Job, JobState, Preimage, Session, TxRecord};
 pub use undo_store::Snapshot;
 pub use word_expand::{command_word, expand_word, expand_words, unbound_variable};

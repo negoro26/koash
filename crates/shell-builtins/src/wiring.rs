@@ -141,6 +141,7 @@ fn open_for_write(
     append: bool,
 ) -> Result<File, StructuredDiagnostic> {
     let path = target_path(session, redir)?;
+    session.check_write_allowed(&path)?;
     session.record_output_target(&path);
     let file = OpenOptions::new()
         .create(true)
@@ -155,11 +156,13 @@ fn open_for_write(
 }
 
 pub(crate) fn read_redirect_file(
-    session: &Session,
+    session: &mut Session,
     redir: &Redirection,
 ) -> Result<File, StructuredDiagnostic> {
     let path = target_path(session, redir)?;
-    File::open(&path).map_err(|e| redir_error(&path, redir, &e))
+    let file = File::open(&path).map_err(|e| redir_error(&path, redir, &e))?;
+    session.record_read(&path);
+    Ok(file)
 }
 
 pub(crate) fn resolve_redirs(
