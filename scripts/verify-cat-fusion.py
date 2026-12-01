@@ -11,7 +11,7 @@ koa = os.path.abspath(sys.argv[1])
 bad = []
 checked = 0
 ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}
-BARRIER = "select file line hash text"
+BARRIER = "skip 0"
 
 BIG_LINES = 200_000
 WORDS = ["alpha", "beta", "gamma", "delta", "\u00e9t\u00e9", "\u65e5\u672c\u8a9e", "", "tab\there", "quote\"s", "back\\slash", "x" * 300]

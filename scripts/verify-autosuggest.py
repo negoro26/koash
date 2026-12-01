@@ -132,7 +132,7 @@ case("Tab completes a column after select", [SEED, (b"ls | select na" + TAB + b"
 case("Tab completes a column after sort-by",
      [(b"echo x > aaa_col\r", 0.5), (b"echo x > zzz_col\r", 0.5),
       (b"ls | sort-by --desc na" + TAB + b" | select name > m9\r", 0.6)],
-     wrote("m9", b'{"name":"zzz_col"}\n{"name":"aaa_col"}\n'))
+     wrote("m9", b"zzz_col\naaa_col\n"))
 case("Tab completes a column after where",
      [SEED, (b"ls | where na" + TAB + b" == seed_col | select name > m10\r", 0.6)],
      lambda files, raw: None if b"seed_col" in files.get("m10", b"") else f"m10={files.get('m10')!r}")

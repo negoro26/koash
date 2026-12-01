@@ -1601,7 +1601,9 @@ fn finish_builtin_output(
     for redir in stage.redirs {
         if !matches!(
             redir.kind,
-            RedirectKind::StdoutTrunc | RedirectKind::StdoutAppend
+            RedirectKind::StdoutTrunc
+                | RedirectKind::StdoutAppend
+                | RedirectKind::StdoutAndStderrTrunc
         ) {
             continue;
         }
@@ -1611,12 +1613,12 @@ fn finish_builtin_output(
         let raw = expand_word(target, &session.env, session.last_status);
         let path = session.cwd.join(raw);
         session.check_write_allowed(&path)?;
-        let bytes = current.into_raw_bytes();
+        let bytes = current.into_text_bytes();
         session.record_output_target(&path);
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(redir.kind == RedirectKind::StdoutTrunc)
+            .truncate(redir.kind != RedirectKind::StdoutAppend)
             .append(redir.kind == RedirectKind::StdoutAppend)
             .open(&path)
             .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)))?;

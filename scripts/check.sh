@@ -57,6 +57,7 @@ run_build_and_test() {
     scripts/verify-stream.py \
     scripts/verify-agent-safety.py \
     scripts/verify-koa-sock.py \
+    scripts/verify-redirect-text.py \
     scripts/verify-json.py <<'PY'
 import concurrent.futures
 import os
