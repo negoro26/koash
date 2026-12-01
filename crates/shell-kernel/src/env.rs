@@ -43,6 +43,13 @@ impl SessionEnv {
         self.pipestatus = Some(codes);
     }
 
+    pub fn set_pipestatus_single(&mut self, code: i32) {
+        use std::fmt::Write;
+        let buf = self.pipestatus.get_or_insert_with(String::new);
+        buf.clear();
+        let _ = write!(buf, "{code}");
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
         if key == "!" {
             return self.last_background.map(|pid| pid.to_string());

@@ -37,9 +37,9 @@ impl Field {
 
     fn new(word: &Word, env: &SessionEnv, last_status: i32, positional: &[String]) -> Self {
         let mut field = Field::empty(word.parts.iter().any(kept_when_empty));
-        let mut env_clone = env.clone();
+        let mut env_clone: Option<SessionEnv> = None;
         for part in &word.parts {
-            field.push_part_static(part, false, &mut env_clone, last_status, positional);
+            field.push_part_static(part, false, env, &mut env_clone, last_status, positional);
         }
         field
     }
@@ -60,7 +60,8 @@ impl Field {
         &mut self,
         part: &WordPart,
         quoted: bool,
-        env: &mut SessionEnv,
+        env: &SessionEnv,
+        env_clone: &mut Option<SessionEnv>,
         last_status: i32,
         positional: &[String],
     ) {
@@ -71,33 +72,39 @@ impl Field {
             WordPart::Escaped { ch, .. } => self.push(ch.encode_utf8(&mut [0; 4]), Kind::Quoted),
             WordPart::DoubleQuoted { parts, .. } => {
                 for p in parts {
-                    self.push_part_static(p, true, env, last_status, positional);
+                    self.push_part_static(p, true, env, env_clone, last_status, positional);
                 }
             }
             WordPart::Var { name, .. } => {
                 let kind = unquoted(Kind::Value);
-                if let Some(val) = lookup_var(name, env, last_status, positional) {
+                let cur = env_clone.as_ref().unwrap_or(env);
+                if let Some(val) = lookup_var(name, cur, last_status, positional) {
                     self.push(&val, kind);
                 }
             }
             WordPart::ParamExp { name, op, word, .. } => {
                 let kind = unquoted(Kind::Value);
+                let cur = env_clone.as_ref().unwrap_or(env);
                 if let Some(out) =
-                    eval_param_exp(name, *op, word.as_deref(), env, last_status, positional)
+                    eval_param_exp(name, *op, word.as_deref(), cur, last_status, positional)
                 {
                     self.push(&out, kind);
                 }
             }
             WordPart::Arith { expr, .. } => {
-                if let Ok(val) = eval_arith(expr, env) {
+                let target = env_clone.get_or_insert_with(|| env.clone());
+                if let Ok(val) = eval_arith(expr, target) {
                     self.push(&val.to_string(), unquoted(Kind::Value));
                 }
             }
             WordPart::CmdSubst { .. } => {}
-            WordPart::Tilde { .. } => match env.get("HOME") {
-                Some(home) => self.push(&home, Kind::Quoted),
-                None => self.push("~", Kind::Quoted),
-            },
+            WordPart::Tilde { .. } => {
+                let cur = env_clone.as_ref().unwrap_or(env);
+                match cur.get("HOME") {
+                    Some(home) => self.push(&home, Kind::Quoted),
+                    None => self.push("~", Kind::Quoted),
+                }
+            }
         }
     }
 
@@ -383,6 +390,27 @@ pub fn expand_word_with<F>(
 where
     F: FnMut(&mut Session, &str) -> Result<String, StructuredDiagnostic>,
 {
+    match word.parts.as_slice() {
+        [] => return Ok(String::new()),
+        [WordPart::Literal { text, .. }] | [WordPart::SingleQuoted { text, .. }] => {
+            return Ok(text.clone());
+        }
+        [WordPart::Var { name, .. }] if name != "@" => {
+            return Ok(lookup_var(
+                name,
+                &session.env,
+                session.last_status,
+                session.positional(),
+            )
+            .unwrap_or_default());
+        }
+        [WordPart::Arith { expr, .. }] => {
+            let expanded = expand_arith_expr(expr, session, eval_subst)?;
+            let val = eval_arith(&expanded, &mut session.env)?;
+            return Ok(val.to_string());
+        }
+        _ => {}
+    }
     let mut fields = vec![Field::empty(word.parts.iter().any(kept_when_empty))];
     for part in &word.parts {
         push_part_live(&mut fields, part, false, false, false, session, eval_subst)?;
@@ -487,6 +515,37 @@ where
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let sigil = !split_vars && Parser::is_sigil_cmd(words);
     for (i, word) in words.iter().enumerate() {
+        if !split_vars && !(sigil && i > 0) {
+            match word.parts.as_slice() {
+                [WordPart::Literal { text, .. }] if !text.contains(['{', '*', '?', '[']) => {
+                    if !text.is_empty() {
+                        out.push(text.clone());
+                    }
+                    continue;
+                }
+                [WordPart::SingleQuoted { text, .. }] => {
+                    out.push(text.clone());
+                    continue;
+                }
+                [WordPart::Var { name, .. }] if name != "@" => {
+                    if let Some(val) = lookup_var(
+                        name,
+                        &session.env,
+                        session.last_status,
+                        session.positional(),
+                    ) && !val.is_empty()
+                    {
+                        if !val.contains(['*', '?', '[']) {
+                            out.push(val);
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut fields = vec![Field::empty(false)];
         let split_subst = !(sigil && i > 0);
         for part in &word.parts {
