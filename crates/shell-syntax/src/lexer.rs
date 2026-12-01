@@ -46,6 +46,7 @@ pub enum TokenKind {
     RedirectErrAppend,
     RedirectErrToOut,
     RedirectBothOut,
+    FuncParens,
     PosixConstruct,
     Eof,
 }
@@ -184,6 +185,13 @@ impl<'a> Lexer<'a> {
             self.pos += 2;
             return Ok(Token {
                 kind: TokenKind::PosixConstruct,
+                span: Span::new(start, self.pos),
+            });
+        }
+        if self.starts_with("()") {
+            self.pos += 2;
+            return Ok(Token {
+                kind: TokenKind::FuncParens,
                 span: Span::new(start, self.pos),
             });
         }

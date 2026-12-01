@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -159,6 +159,19 @@ struct RedoRecord {
     replaced: Vec<(PathBuf, Preimage)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowControl {
+    Break(usize),
+    Continue(usize),
+    Return(i32),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallFrame {
+    pub positional: Vec<String>,
+    pub saved_locals: BTreeMap<String, Option<String>>,
+}
+
 pub struct Session {
     pub cwd: PathBuf,
     pub env: SessionEnv,
@@ -191,6 +204,14 @@ pub struct Session {
     reports: Vec<StructuredDiagnostic>,
     fallback_noticed: HashSet<String>,
     pub aliases: BTreeMap<String, String>,
+    pub functions: BTreeMap<String, shell_syntax::Command>,
+    pub call_stack: Vec<CallFrame>,
+    pub loop_depth: usize,
+    pub source_depth: usize,
+    pub errexit_guard: usize,
+    pub tx_depth: usize,
+    pub flow_control: Option<FlowControl>,
+    pub stdin_lines: Option<VecDeque<String>>,
     pub dir_stack: Vec<PathBuf>,
     pub errexit: bool,
     pub pipefail: bool,
@@ -206,6 +227,14 @@ impl Session {
         let mut env = SessionEnv::new();
         if env.get("PWD").is_none() {
             env.insert("PWD".to_string(), cwd.to_string_lossy().into_owned());
+        }
+        if env.get("HOSTNAME").is_none()
+            && let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        {
+            let trimmed = host.trim();
+            if !trimmed.is_empty() {
+                env.insert("HOSTNAME".to_string(), trimmed.to_string());
+            }
         }
 
         let stdin = std::io::stdin();
@@ -284,6 +313,14 @@ impl Session {
             reports: Vec::new(),
             fallback_noticed: HashSet::new(),
             aliases: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            call_stack: Vec::new(),
+            loop_depth: 0,
+            source_depth: 0,
+            errexit_guard: 0,
+            tx_depth: 0,
+            flow_control: None,
+            stdin_lines: None,
             dir_stack: Vec::new(),
             errexit: false,
             pipefail: false,
@@ -315,6 +352,57 @@ impl Session {
 
     pub fn landlock_status(&self) -> LandlockStatus {
         LandlockStatus::from_u8(self.landlock_status.load(Ordering::Relaxed))
+    }
+
+    pub fn positional(&self) -> &[String] {
+        self.call_stack
+            .last()
+            .map_or(&[], |frame| frame.positional.as_slice())
+    }
+
+    pub fn push_frame(&mut self, positional: Vec<String>) {
+        self.call_stack.push(CallFrame {
+            positional,
+            saved_locals: BTreeMap::new(),
+        });
+    }
+
+    pub fn pop_frame(&mut self) {
+        if let Some(frame) = self.call_stack.pop() {
+            for (name, prev) in frame.saved_locals {
+                match prev {
+                    Some(val) => {
+                        self.env.insert(name, val);
+                    }
+                    None => {
+                        self.env.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn declare_local(&mut self, name: &str, value: Option<String>) {
+        if let Some(frame) = self.call_stack.last_mut() {
+            frame
+                .saved_locals
+                .entry(name.to_string())
+                .or_insert_with(|| self.env.get(name));
+        }
+        if let Some(val) = value {
+            self.env.insert(name.to_string(), val);
+        }
+    }
+
+    pub fn shift_positional(&mut self, n: usize) -> bool {
+        let Some(frame) = self.call_stack.last_mut() else {
+            return n == 0;
+        };
+        if n > frame.positional.len() {
+            return false;
+        }
+        frame.positional.drain(..n);
+        true
     }
 
     pub fn take_reports(&mut self) -> Vec<StructuredDiagnostic> {
@@ -373,6 +461,14 @@ impl Session {
             reports: Vec::new(),
             fallback_noticed: HashSet::new(),
             aliases: self.aliases.clone(),
+            functions: self.functions.clone(),
+            call_stack: self.call_stack.clone(),
+            loop_depth: 0,
+            source_depth: 0,
+            errexit_guard: 0,
+            tx_depth: 0,
+            flow_control: None,
+            stdin_lines: None,
             dir_stack: self.dir_stack.clone(),
             errexit: self.errexit,
             pipefail: self.pipefail,
@@ -449,6 +545,14 @@ impl Session {
             reports: Vec::new(),
             fallback_noticed: HashSet::new(),
             aliases: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            call_stack: Vec::new(),
+            loop_depth: 0,
+            source_depth: 0,
+            errexit_guard: 0,
+            tx_depth: 0,
+            flow_control: None,
+            stdin_lines: None,
             dir_stack: Vec::new(),
             errexit: false,
             pipefail: false,

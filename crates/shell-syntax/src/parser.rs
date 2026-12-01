@@ -1,12 +1,37 @@
 use crate::ast::{
-    Assignment, Command, ListItem, ListOp, Pipeline, Program, RedirectKind, Redirection,
-    SimpleCommand, Word, WordPart,
+    Assignment, BracketToken, Command, ListItem, ListOp, Pipeline, Program, RedirectKind,
+    Redirection, SimpleCommand, Word, WordPart,
 };
 use crate::lexer::{Lexer, SyntaxError, Token, TokenKind};
 use crate::span::Span;
 
 const POSIX_KEYWORDS: &[&str] = &[
-    "if", "for", "while", "until", "case", "{", "function", "[[", "!", "source", ".", "eval",
+    "case",
+    "!",
+    "eval",
+    "shopt",
+    "declare",
+    "typeset",
+    "readonly",
+    "let",
+    "trap",
+    "mapfile",
+    "readarray",
+    "complete",
+    "compgen",
+    "compopt",
+    "umask",
+    "ulimit",
+    "exec",
+    "getopts",
+    "command",
+    "builtin",
+    "caller",
+    "hash",
+    "enable",
+    "times",
+    "fc",
+    "setopt",
 ];
 
 pub struct Parser<'a> {
@@ -85,10 +110,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_program(&mut self) -> Result<Program, SyntaxError> {
+        self.parse_list_until(&[])
+    }
+
+    fn peek_plain_word(&self) -> Option<&str> {
+        match self.peek() {
+            Some(Token {
+                kind: TokenKind::Word(word),
+                ..
+            }) => Self::plain_text(word),
+            _ => None,
+        }
+    }
+
+    fn parse_list_until(&mut self, stop: &[&str]) -> Result<Program, SyntaxError> {
         let mut items = Vec::new();
         self.skip_newlines();
 
         while !self.is_at_eof() {
+            if let Some(kw) = self.peek_plain_word()
+                && stop.contains(&kw)
+            {
+                break;
+            }
             let pipeline = self.parse_pipeline()?;
 
             let (op, op_span) = match self.peek().map(|t| (&t.kind, t.span)) {
@@ -353,14 +397,37 @@ impl<'a> Parser<'a> {
             kind: TokenKind::Word(word),
             span,
         }) = self.peek()
-            && self.starts_posix_construct(word)
         {
-            return Err(SyntaxError::new(
-                "E_POSIX_KEYWORD",
-                "shell keyword requires POSIX fallback",
-                *span,
-                None,
-            ));
+            let span = *span;
+            if self.starts_posix_construct(word) {
+                return Err(SyntaxError::new(
+                    "E_POSIX_KEYWORD",
+                    "shell keyword requires POSIX fallback",
+                    span,
+                    None,
+                ));
+            }
+            if let Some(kw) = Self::plain_text(word) {
+                match kw {
+                    "if" => return self.parse_if(span),
+                    "for" => return self.parse_for(span),
+                    "while" => return self.parse_while(false, span),
+                    "until" => return self.parse_while(true, span),
+                    "{" => return self.parse_group(span),
+                    "[[" => return self.parse_double_bracket(span),
+                    "function" => return self.parse_function_keyword(span),
+                    name if is_valid_ident(name)
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::FuncParens)
+                        ) =>
+                    {
+                        let name = name.to_string();
+                        return self.parse_func_parens(name, span);
+                    }
+                    _ => {}
+                }
+            }
         }
         let mut assignments = Vec::new();
         let mut words = Vec::new();
@@ -379,6 +446,14 @@ impl<'a> Parser<'a> {
             let Some(tok) = self.peek() else { break };
             let tok_span = tok.span;
             match &tok.kind {
+                TokenKind::FuncParens => {
+                    return Err(SyntaxError::new(
+                        "E_POSIX_SYNTAX",
+                        "unexpected `()` requires POSIX fallback",
+                        tok_span,
+                        None,
+                    ));
+                }
                 TokenKind::Word(word) => {
                     let word = word.clone();
                     self.advance();
@@ -509,6 +584,324 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn posix_compound_err(&self, span: Span) -> SyntaxError {
+        SyntaxError::new(
+            "E_POSIX_COMPOUND",
+            "compound syntax requires POSIX fallback",
+            span,
+            None,
+        )
+    }
+
+    fn consume_keyword(&mut self, expected: &str) -> Result<Span, SyntaxError> {
+        self.skip_newlines();
+        if let Some(tok) = self.peek()
+            && let TokenKind::Word(w) = &tok.kind
+            && Self::plain_text(w) == Some(expected)
+        {
+            let span = tok.span;
+            self.advance();
+            return Ok(span);
+        }
+        let span = self
+            .peek()
+            .map(|t| t.span)
+            .unwrap_or_else(|| Span::empty(self.src.len()));
+        Err(self.posix_compound_err(span))
+    }
+
+    fn parse_trailing_redirections(&mut self) -> Result<Vec<Redirection>, SyntaxError> {
+        let mut redirs = Vec::new();
+        while let Some(tok) = self.peek() {
+            let tok_span = tok.span;
+            let redir = match &tok.kind {
+                TokenKind::RedirectIn => {
+                    self.advance();
+                    self.parse_redir_with_target(RedirectKind::Stdin, tok_span)?
+                }
+                TokenKind::RedirectOut => {
+                    self.advance();
+                    self.parse_redir_with_target(RedirectKind::StdoutTrunc, tok_span)?
+                }
+                TokenKind::RedirectAppend => {
+                    self.advance();
+                    self.parse_redir_with_target(RedirectKind::StdoutAppend, tok_span)?
+                }
+                TokenKind::RedirectErrOut => {
+                    self.advance();
+                    self.parse_redir_with_target(RedirectKind::StderrTrunc, tok_span)?
+                }
+                TokenKind::RedirectErrAppend => {
+                    self.advance();
+                    self.parse_redir_with_target(RedirectKind::StderrAppend, tok_span)?
+                }
+                TokenKind::RedirectBothOut => {
+                    self.advance();
+                    self.parse_redir_with_target(RedirectKind::StdoutAndStderrTrunc, tok_span)?
+                }
+                TokenKind::RedirectErrToOut => {
+                    self.advance();
+                    Redirection {
+                        kind: RedirectKind::StderrToStdout,
+                        target: None,
+                        span: tok_span,
+                    }
+                }
+                _ => break,
+            };
+            redirs.push(redir);
+        }
+        Ok(redirs)
+    }
+
+    fn parse_if(&mut self, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        let mut branches = Vec::new();
+        let cond = self.parse_list_until(&["then"])?;
+        if cond.items.is_empty() {
+            return Err(self.posix_compound_err(start));
+        }
+        self.consume_keyword("then")?;
+        let body = self.parse_list_until(&["elif", "else", "fi"])?;
+        if body.items.is_empty() {
+            return Err(self.posix_compound_err(start));
+        }
+        branches.push((cond, body));
+
+        while self.peek_plain_word() == Some("elif") {
+            self.advance();
+            let elif_cond = self.parse_list_until(&["then"])?;
+            if elif_cond.items.is_empty() {
+                return Err(self.posix_compound_err(start));
+            }
+            self.consume_keyword("then")?;
+            let elif_body = self.parse_list_until(&["elif", "else", "fi"])?;
+            if elif_body.items.is_empty() {
+                return Err(self.posix_compound_err(start));
+            }
+            branches.push((elif_cond, elif_body));
+        }
+
+        let else_branch = if self.peek_plain_word() == Some("else") {
+            self.advance();
+            let eb = self.parse_list_until(&["fi"])?;
+            if eb.items.is_empty() {
+                return Err(self.posix_compound_err(start));
+            }
+            Some(eb)
+        } else {
+            None
+        };
+
+        let end = self.consume_keyword("fi")?;
+        let redirections = self.parse_trailing_redirections()?;
+        let span = redirections
+            .last()
+            .map_or(start.merge(end), |r| start.merge(r.span));
+        Ok(Command::If {
+            branches,
+            else_branch,
+            redirections,
+            span,
+        })
+    }
+
+    fn parse_for(&mut self, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        let Some(var) = self.peek_plain_word().map(str::to_string) else {
+            return Err(self.posix_compound_err(start));
+        };
+        if !is_valid_ident(&var) {
+            return Err(self.posix_compound_err(start));
+        }
+        self.advance();
+        self.skip_newlines();
+        let words = if self.peek_plain_word() == Some("in") {
+            self.advance();
+            let mut list = Vec::new();
+            while let Some(tok) = self.peek() {
+                match &tok.kind {
+                    TokenKind::Word(w) => {
+                        list.push(w.clone());
+                        self.advance();
+                    }
+                    TokenKind::Semi | TokenKind::Newline => {
+                        self.advance();
+                        break;
+                    }
+                    _ => return Err(self.posix_compound_err(tok.span)),
+                }
+            }
+            Some(list)
+        } else {
+            if matches!(
+                self.peek().map(|t| &t.kind),
+                Some(TokenKind::Semi | TokenKind::Newline)
+            ) {
+                self.advance();
+            }
+            None
+        };
+        self.consume_keyword("do")?;
+        let body = self.parse_list_until(&["done"])?;
+        if body.items.is_empty() {
+            return Err(self.posix_compound_err(start));
+        }
+        let end = self.consume_keyword("done")?;
+        let redirections = self.parse_trailing_redirections()?;
+        let span = redirections
+            .last()
+            .map_or(start.merge(end), |r| start.merge(r.span));
+        Ok(Command::For {
+            var,
+            words,
+            body,
+            redirections,
+            span,
+        })
+    }
+
+    fn parse_while(&mut self, until: bool, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        let cond = self.parse_list_until(&["do"])?;
+        if cond.items.is_empty() {
+            return Err(self.posix_compound_err(start));
+        }
+        self.consume_keyword("do")?;
+        let body = self.parse_list_until(&["done"])?;
+        if body.items.is_empty() {
+            return Err(self.posix_compound_err(start));
+        }
+        let end = self.consume_keyword("done")?;
+        let redirections = self.parse_trailing_redirections()?;
+        let span = redirections
+            .last()
+            .map_or(start.merge(end), |r| start.merge(r.span));
+        Ok(Command::While {
+            until,
+            cond,
+            body,
+            redirections,
+            span,
+        })
+    }
+
+    fn parse_group(&mut self, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        let body = self.parse_list_until(&["}"])?;
+        if body.items.is_empty() {
+            return Err(self.posix_compound_err(start));
+        }
+        let end = self.consume_keyword("}")?;
+        let redirections = self.parse_trailing_redirections()?;
+        let span = redirections
+            .last()
+            .map_or(start.merge(end), |r| start.merge(r.span));
+        Ok(Command::Group {
+            body,
+            redirections,
+            span,
+        })
+    }
+
+    fn parse_double_bracket(&mut self, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        let mut tokens = Vec::new();
+        while let Some(tok) = self.peek() {
+            match &tok.kind {
+                TokenKind::Word(w) if Self::plain_text(w) == Some("]]") => {
+                    let end = tok.span;
+                    self.advance();
+                    if !valid_double_bracket(&tokens) {
+                        return Err(self.posix_compound_err(start.merge(end)));
+                    }
+                    return Ok(Command::DoubleBracket {
+                        tokens,
+                        span: start.merge(end),
+                    });
+                }
+                TokenKind::Word(w)
+                    if Self::plain_text(w) == Some("!")
+                        && matches!(
+                            tokens.last(),
+                            None | Some(BracketToken::And | BracketToken::Or | BracketToken::Not)
+                        ) =>
+                {
+                    tokens.push(BracketToken::Not);
+                    self.advance();
+                }
+                TokenKind::Word(w) => {
+                    tokens.push(BracketToken::Word(w.clone()));
+                    self.advance();
+                }
+                TokenKind::AndIf => {
+                    tokens.push(BracketToken::And);
+                    self.advance();
+                }
+                TokenKind::OrIf => {
+                    tokens.push(BracketToken::Or);
+                    self.advance();
+                }
+                TokenKind::RedirectIn => {
+                    tokens.push(BracketToken::Lt);
+                    self.advance();
+                }
+                TokenKind::RedirectOut => {
+                    tokens.push(BracketToken::Gt);
+                    self.advance();
+                }
+                TokenKind::Newline => {
+                    self.advance();
+                }
+                _ => return Err(self.posix_compound_err(tok.span)),
+            }
+        }
+        Err(self.posix_compound_err(start))
+    }
+
+    fn parse_function_keyword(&mut self, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        let Some(name) = self.peek_plain_word().map(str::to_string) else {
+            return Err(self.posix_compound_err(start));
+        };
+        if !is_valid_ident(&name) {
+            return Err(self.posix_compound_err(start));
+        }
+        self.advance();
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::FuncParens)) {
+            self.advance();
+        }
+        self.skip_newlines();
+        if self.peek_plain_word() != Some("{") {
+            return Err(self.posix_compound_err(start));
+        }
+        let body_start = self.peek().map(|t| t.span).unwrap_or(start);
+        let body = self.parse_group(body_start)?;
+        let span = start.merge(body.span());
+        Ok(Command::FuncDef {
+            name,
+            body: Box::new(body),
+            span,
+        })
+    }
+
+    fn parse_func_parens(&mut self, name: String, start: Span) -> Result<Command, SyntaxError> {
+        self.advance();
+        self.advance();
+        self.skip_newlines();
+        if self.peek_plain_word() != Some("{") {
+            return Err(self.posix_compound_err(start));
+        }
+        let body_start = self.peek().map(|t| t.span).unwrap_or(start);
+        let body = self.parse_group(body_start)?;
+        let span = start.merge(body.span());
+        Ok(Command::FuncDef {
+            name,
+            body: Box::new(body),
+            span,
+        })
+    }
+
     fn parse_redir_with_target(
         &mut self,
         kind: RedirectKind,
@@ -574,5 +967,117 @@ impl<'a> Parser<'a> {
             },
             span: word.span,
         })
+    }
+}
+
+fn is_valid_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(i, b)| {
+            (i == 0 && (b.is_ascii_alphabetic() || b == b'_'))
+                || (i > 0 && (b.is_ascii_alphanumeric() || b == b'_'))
+        })
+}
+
+fn plain_bracket_word(tok: &BracketToken) -> Option<&str> {
+    match tok {
+        BracketToken::Word(w) => match w.parts.as_slice() {
+            [WordPart::Literal { text, .. }] => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_db_unary(op: &str) -> bool {
+    matches!(
+        op,
+        "-z" | "-n"
+            | "-e"
+            | "-f"
+            | "-d"
+            | "-L"
+            | "-h"
+            | "-r"
+            | "-w"
+            | "-x"
+            | "-s"
+            | "-p"
+            | "-S"
+            | "-b"
+            | "-c"
+            | "-u"
+            | "-g"
+            | "-k"
+            | "-O"
+            | "-G"
+            | "-t"
+            | "-v"
+    )
+}
+
+fn is_db_binary(op: &str) -> bool {
+    matches!(
+        op,
+        "=" | "=="
+            | "!="
+            | "=~"
+            | "-eq"
+            | "-ne"
+            | "-lt"
+            | "-le"
+            | "-gt"
+            | "-ge"
+            | "-nt"
+            | "-ot"
+            | "-ef"
+    )
+}
+
+fn valid_double_bracket(tokens: &[BracketToken]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    loop {
+        while matches!(tokens.get(pos), Some(BracketToken::Not)) {
+            pos += 1;
+        }
+        let Some(first) = tokens.get(pos) else {
+            return false;
+        };
+        if let Some(op) = plain_bracket_word(first)
+            && is_db_unary(op)
+        {
+            if !matches!(tokens.get(pos + 1), Some(BracketToken::Word(_))) {
+                return false;
+            }
+            pos += 2;
+        } else if matches!(first, BracketToken::Word(_)) {
+            match tokens.get(pos + 1) {
+                Some(BracketToken::Lt | BracketToken::Gt) => {
+                    if !matches!(tokens.get(pos + 2), Some(BracketToken::Word(_))) {
+                        return false;
+                    }
+                    pos += 3;
+                }
+                Some(op) if plain_bracket_word(op).is_some_and(is_db_binary) => {
+                    if !matches!(tokens.get(pos + 2), Some(BracketToken::Word(_))) {
+                        return false;
+                    }
+                    pos += 3;
+                }
+                None | Some(BracketToken::And | BracketToken::Or) => {
+                    pos += 1;
+                }
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+        match tokens.get(pos) {
+            None => return true,
+            Some(BracketToken::And | BracketToken::Or) => pos += 1,
+            _ => return false,
+        }
     }
 }

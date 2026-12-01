@@ -74,6 +74,8 @@ ARITH_CASES = [
     "echo $(( ${unset:-10} * 3 ))",
     "echo $((1 / 0))",
     "echo $((1 % 0))",
+    "echo $((64#@)) $((64#_)) $((64#a)) $((64#A))",
+    "a=b; b=a; echo $((a))",
 ]
 for script in ARITH_CASES:
     agree(script, root)

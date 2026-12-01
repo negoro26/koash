@@ -2,10 +2,14 @@ use shell_value::StructuredDiagnostic;
 
 use crate::env::SessionEnv;
 
-pub fn eval_arith(
+pub fn eval_arith(expr: &str, env: &mut SessionEnv) -> Result<i64, StructuredDiagnostic> {
+    eval_arith_depth(expr, env, 0)
+}
+
+fn eval_arith_depth(
     expr: &str,
     env: &mut SessionEnv,
-    last_status: i32,
+    depth: usize,
 ) -> Result<i64, StructuredDiagnostic> {
     let tokens = tokenize(expr)?;
     if tokens.is_empty() {
@@ -15,7 +19,7 @@ pub fn eval_arith(
         tokens: &tokens,
         pos: 0,
         env,
-        last_status,
+        depth,
     };
     let val = parser.parse_comma(true)?;
     if parser.pos < parser.tokens.len() {
@@ -28,10 +32,10 @@ fn arith_err(msg: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new("E_ARITH", msg, None, None)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok<'a> {
     Num(i64),
-    Ident(String),
+    Ident(&'a str),
     Plus,
     Minus,
     Star,
@@ -73,104 +77,105 @@ enum Tok {
     PipeEq,
 }
 
-fn tokenize(src: &str) -> Result<Vec<Tok>, StructuredDiagnostic> {
+fn tokenize(src: &str) -> Result<Vec<Tok<'_>>, StructuredDiagnostic> {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'#' || bytes[i] == b'_')
-            {
+        let next = bytes.get(i + 1).copied();
+        let next2 = bytes.get(i + 2).copied();
+        let (tok, len) = match b {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
                 i += 1;
+                continue;
             }
-            let raw = &src[start..i];
-            out.push(Tok::Num(parse_int(raw)?));
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            out.push(Tok::Ident(src[start..i].to_string()));
-            continue;
-        }
-        let rest = &src[i..];
-        let (tok, len) = if rest.starts_with("<<=") {
-            (Tok::ShlEq, 3)
-        } else if rest.starts_with(">>=") {
-            (Tok::ShrEq, 3)
-        } else if rest.starts_with("**") {
-            (Tok::StarStar, 2)
-        } else if rest.starts_with("++") {
-            (Tok::PlusPlus, 2)
-        } else if rest.starts_with("--") {
-            (Tok::MinusMinus, 2)
-        } else if rest.starts_with("<<") {
-            (Tok::Shl, 2)
-        } else if rest.starts_with(">>") {
-            (Tok::Shr, 2)
-        } else if rest.starts_with("<=") {
-            (Tok::Le, 2)
-        } else if rest.starts_with(">=") {
-            (Tok::Ge, 2)
-        } else if rest.starts_with("==") {
-            (Tok::EqEq, 2)
-        } else if rest.starts_with("!=") {
-            (Tok::Ne, 2)
-        } else if rest.starts_with("&&") {
-            (Tok::AmpAmp, 2)
-        } else if rest.starts_with("||") {
-            (Tok::PipePipe, 2)
-        } else if rest.starts_with("+=") {
-            (Tok::PlusEq, 2)
-        } else if rest.starts_with("-=") {
-            (Tok::MinusEq, 2)
-        } else if rest.starts_with("*=") {
-            (Tok::StarEq, 2)
-        } else if rest.starts_with("/=") {
-            (Tok::SlashEq, 2)
-        } else if rest.starts_with("%=") {
-            (Tok::PercentEq, 2)
-        } else if rest.starts_with("&=") {
-            (Tok::AmpEq, 2)
-        } else if rest.starts_with("^=") {
-            (Tok::CaretEq, 2)
-        } else if rest.starts_with("|=") {
-            (Tok::PipeEq, 2)
-        } else {
-            match b {
-                b'+' => (Tok::Plus, 1),
-                b'-' => (Tok::Minus, 1),
-                b'*' => (Tok::Star, 1),
-                b'/' => (Tok::Slash, 1),
-                b'%' => (Tok::Percent, 1),
-                b'~' => (Tok::Tilde, 1),
-                b'!' => (Tok::Bang, 1),
-                b'(' => (Tok::LParen, 1),
-                b')' => (Tok::RParen, 1),
-                b'?' => (Tok::Question, 1),
-                b':' => (Tok::Colon, 1),
-                b',' => (Tok::Comma, 1),
-                b'<' => (Tok::Lt, 1),
-                b'>' => (Tok::Gt, 1),
-                b'&' => (Tok::Amp, 1),
-                b'^' => (Tok::Caret, 1),
-                b'|' => (Tok::Pipe, 1),
-                b'=' => (Tok::Eq, 1),
-                _ => {
-                    return Err(arith_err(format!(
-                        "invalid arithmetic token `{}` in `{src}`",
-                        b as char
-                    )));
+            b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'#' | b'_' | b'@'))
+                {
+                    i += 1;
                 }
+                out.push(Tok::Num(parse_int(&src[start..i])?));
+                continue;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(Tok::Ident(&src[start..i]));
+                continue;
+            }
+            b'<' => match (next, next2) {
+                (Some(b'<'), Some(b'=')) => (Tok::ShlEq, 3),
+                (Some(b'<'), _) => (Tok::Shl, 2),
+                (Some(b'='), _) => (Tok::Le, 2),
+                _ => (Tok::Lt, 1),
+            },
+            b'>' => match (next, next2) {
+                (Some(b'>'), Some(b'=')) => (Tok::ShrEq, 3),
+                (Some(b'>'), _) => (Tok::Shr, 2),
+                (Some(b'='), _) => (Tok::Ge, 2),
+                _ => (Tok::Gt, 1),
+            },
+            b'*' => match next {
+                Some(b'*') => (Tok::StarStar, 2),
+                Some(b'=') => (Tok::StarEq, 2),
+                _ => (Tok::Star, 1),
+            },
+            b'+' => match next {
+                Some(b'+') => (Tok::PlusPlus, 2),
+                Some(b'=') => (Tok::PlusEq, 2),
+                _ => (Tok::Plus, 1),
+            },
+            b'-' => match next {
+                Some(b'-') => (Tok::MinusMinus, 2),
+                Some(b'=') => (Tok::MinusEq, 2),
+                _ => (Tok::Minus, 1),
+            },
+            b'=' => match next {
+                Some(b'=') => (Tok::EqEq, 2),
+                _ => (Tok::Eq, 1),
+            },
+            b'!' => match next {
+                Some(b'=') => (Tok::Ne, 2),
+                _ => (Tok::Bang, 1),
+            },
+            b'&' => match next {
+                Some(b'&') => (Tok::AmpAmp, 2),
+                Some(b'=') => (Tok::AmpEq, 2),
+                _ => (Tok::Amp, 1),
+            },
+            b'|' => match next {
+                Some(b'|') => (Tok::PipePipe, 2),
+                Some(b'=') => (Tok::PipeEq, 2),
+                _ => (Tok::Pipe, 1),
+            },
+            b'/' => match next {
+                Some(b'=') => (Tok::SlashEq, 2),
+                _ => (Tok::Slash, 1),
+            },
+            b'%' => match next {
+                Some(b'=') => (Tok::PercentEq, 2),
+                _ => (Tok::Percent, 1),
+            },
+            b'^' => match next {
+                Some(b'=') => (Tok::CaretEq, 2),
+                _ => (Tok::Caret, 1),
+            },
+            b'~' => (Tok::Tilde, 1),
+            b'(' => (Tok::LParen, 1),
+            b')' => (Tok::RParen, 1),
+            b'?' => (Tok::Question, 1),
+            b':' => (Tok::Colon, 1),
+            b',' => (Tok::Comma, 1),
+            _ => {
+                return Err(arith_err(format!(
+                    "invalid arithmetic token `{}` in `{src}`",
+                    b as char
+                )));
             }
         };
         out.push(tok);
@@ -225,24 +230,24 @@ fn parse_int(raw: &str) -> Result<i64, StructuredDiagnostic> {
         .map_err(|_| arith_err(format!("invalid integer literal `{raw}`")))
 }
 
-struct ArithParser<'a> {
-    tokens: &'a [Tok],
+struct ArithParser<'a, 'src> {
+    tokens: &'a [Tok<'src>],
     pos: usize,
     env: &'a mut SessionEnv,
-    last_status: i32,
+    depth: usize,
 }
 
-impl<'a> ArithParser<'a> {
-    fn peek(&self) -> Option<&Tok> {
-        self.tokens.get(self.pos)
+impl<'a, 'src> ArithParser<'a, 'src> {
+    fn peek(&self) -> Option<Tok<'src>> {
+        self.tokens.get(self.pos).copied()
     }
 
-    fn peek_at(&self, offset: usize) -> Option<&Tok> {
-        self.tokens.get(self.pos + offset)
+    fn peek_at(&self, offset: usize) -> Option<Tok<'src>> {
+        self.tokens.get(self.pos + offset).copied()
     }
 
-    fn read_var(&mut self, name: &str, depth: usize) -> Result<i64, StructuredDiagnostic> {
-        if depth > 16 {
+    fn read_var(&mut self, name: &str) -> Result<i64, StructuredDiagnostic> {
+        if self.depth >= 128 {
             return Err(arith_err(format!("recursive variable `{name}`")));
         }
         let Some(raw) = self.env.get(name) else {
@@ -255,18 +260,7 @@ impl<'a> ArithParser<'a> {
         if let Ok(n) = parse_int(trimmed) {
             return Ok(n);
         }
-        let tokens = tokenize(trimmed)?;
-        if tokens.is_empty() {
-            return Ok(0);
-        }
-        let mut sub = ArithParser {
-            tokens: &tokens,
-            pos: 0,
-            env: self.env,
-            last_status: self.last_status,
-        };
-        let _ = depth;
-        sub.parse_comma(true)
+        eval_arith_depth(trimmed, self.env, self.depth + 1)
     }
 
     fn parse_comma(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
@@ -279,7 +273,7 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_assign(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
-        if let (Some(Tok::Ident(name)), Some(op)) = (self.peek().cloned(), self.peek_at(1).cloned())
+        if let (Some(Tok::Ident(name)), Some(op)) = (self.peek(), self.peek_at(1))
             && matches!(
                 op,
                 Tok::Eq
@@ -303,7 +297,7 @@ impl<'a> ArithParser<'a> {
             let cur = if op == Tok::Eq {
                 0
             } else {
-                self.read_var(&name, 0)?
+                self.read_var(name)?
             };
             let next = match op {
                 Tok::Eq => rhs,
@@ -319,7 +313,7 @@ impl<'a> ArithParser<'a> {
                 Tok::PipeEq => cur | rhs,
                 _ => rhs,
             };
-            self.env.insert(name, next.to_string());
+            self.env.insert(name.to_string(), next.to_string());
             return Ok(next);
         }
         self.parse_ternary(eval)
@@ -392,7 +386,7 @@ impl<'a> ArithParser<'a> {
 
     fn parse_eq(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
         let mut lhs = self.parse_cmp(eval)?;
-        while let Some(op @ (Tok::EqEq | Tok::Ne)) = self.peek().cloned() {
+        while let Some(op @ (Tok::EqEq | Tok::Ne)) = self.peek() {
             self.pos += 1;
             let rhs = self.parse_cmp(eval)?;
             lhs = i64::from(if op == Tok::EqEq {
@@ -406,7 +400,7 @@ impl<'a> ArithParser<'a> {
 
     fn parse_cmp(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
         let mut lhs = self.parse_shift(eval)?;
-        while let Some(op @ (Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge)) = self.peek().cloned() {
+        while let Some(op @ (Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge)) = self.peek() {
             self.pos += 1;
             let rhs = self.parse_shift(eval)?;
             lhs = i64::from(match op {
@@ -422,7 +416,7 @@ impl<'a> ArithParser<'a> {
 
     fn parse_shift(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
         let mut lhs = self.parse_add(eval)?;
-        while let Some(op @ (Tok::Shl | Tok::Shr)) = self.peek().cloned() {
+        while let Some(op @ (Tok::Shl | Tok::Shr)) = self.peek() {
             self.pos += 1;
             let rhs = self.parse_add(eval)?;
             lhs = if op == Tok::Shl {
@@ -436,7 +430,7 @@ impl<'a> ArithParser<'a> {
 
     fn parse_add(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
         let mut lhs = self.parse_mul(eval)?;
-        while let Some(op @ (Tok::Plus | Tok::Minus)) = self.peek().cloned() {
+        while let Some(op @ (Tok::Plus | Tok::Minus)) = self.peek() {
             self.pos += 1;
             let rhs = self.parse_mul(eval)?;
             lhs = if op == Tok::Plus {
@@ -450,7 +444,7 @@ impl<'a> ArithParser<'a> {
 
     fn parse_mul(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
         let mut lhs = self.parse_pow(eval)?;
-        while let Some(op @ (Tok::Star | Tok::Slash | Tok::Percent)) = self.peek().cloned() {
+        while let Some(op @ (Tok::Star | Tok::Slash | Tok::Percent)) = self.peek() {
             self.pos += 1;
             let rhs = self.parse_pow(eval)?;
             if !eval {
@@ -493,7 +487,7 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_unary(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
-        match self.peek().cloned() {
+        match self.peek() {
             Some(Tok::Plus) => {
                 self.pos += 1;
                 self.parse_unary(eval)
@@ -512,7 +506,7 @@ impl<'a> ArithParser<'a> {
             }
             Some(op @ (Tok::PlusPlus | Tok::MinusMinus)) => {
                 self.pos += 1;
-                let Some(Tok::Ident(name)) = self.peek().cloned() else {
+                let Some(Tok::Ident(name)) = self.peek() else {
                     return Err(arith_err(
                         "expected variable after prefix increment/decrement",
                     ));
@@ -521,13 +515,13 @@ impl<'a> ArithParser<'a> {
                 if !eval {
                     return Ok(0);
                 }
-                let cur = self.read_var(&name, 0)?;
+                let cur = self.read_var(name)?;
                 let next = if op == Tok::PlusPlus {
                     cur.wrapping_add(1)
                 } else {
                     cur.wrapping_sub(1)
                 };
-                self.env.insert(name, next.to_string());
+                self.env.insert(name.to_string(), next.to_string());
                 Ok(next)
             }
             _ => self.parse_primary(eval),
@@ -535,31 +529,31 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_primary(&mut self, eval: bool) -> Result<i64, StructuredDiagnostic> {
-        match self.peek().cloned() {
+        match self.peek() {
             Some(Tok::Num(n)) => {
                 self.pos += 1;
                 Ok(n)
             }
             Some(Tok::Ident(name)) => {
                 self.pos += 1;
-                if let Some(op @ (Tok::PlusPlus | Tok::MinusMinus)) = self.peek().cloned() {
+                if let Some(op @ (Tok::PlusPlus | Tok::MinusMinus)) = self.peek() {
                     self.pos += 1;
                     if !eval {
                         return Ok(0);
                     }
-                    let cur = self.read_var(&name, 0)?;
+                    let cur = self.read_var(name)?;
                     let next = if op == Tok::PlusPlus {
                         cur.wrapping_add(1)
                     } else {
                         cur.wrapping_sub(1)
                     };
-                    self.env.insert(name, next.to_string());
+                    self.env.insert(name.to_string(), next.to_string());
                     return Ok(cur);
                 }
                 if !eval {
                     return Ok(0);
                 }
-                self.read_var(&name, 0)
+                self.read_var(name)
             }
             Some(Tok::LParen) => {
                 self.pos += 1;

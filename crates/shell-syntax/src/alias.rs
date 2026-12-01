@@ -77,6 +77,7 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                 | TokenKind::RedirectErrAppend
                 | TokenKind::RedirectBothOut => redirect_target = true,
                 TokenKind::RedirectErrToOut => {}
+                TokenKind::FuncParens => eligible = true,
                 TokenKind::PosixConstruct => match span.slice(src) {
                     "(" => eligible = true,
                     "<<" => {

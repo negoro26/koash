@@ -373,6 +373,15 @@ pub(crate) fn launch_external(
         None => match std::mem::replace(flow, Flow::None) {
             Flow::Pipe(fd) => Stdio::from(fd),
             Flow::Value(value) => feed(plan.scope, value.into_text_bytes())?,
+            Flow::None if session.stdin_lines.is_some() => {
+                let mut bytes = Vec::new();
+                if let Some(queue) = session.stdin_lines.as_mut() {
+                    while let Some(line) = queue.pop_front() {
+                        bytes.extend_from_slice(line.as_bytes());
+                    }
+                }
+                feed(plan.scope, bytes)?
+            }
             Flow::None if plan.background || plan.sink.is_capture() => Stdio::null(),
             Flow::None => Stdio::inherit(),
         },

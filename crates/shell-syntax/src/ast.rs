@@ -33,16 +33,69 @@ pub struct Pipeline {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BracketToken {
+    Word(Word),
+    And,
+    Or,
+    Not,
+    Lt,
+    Gt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Simple(SimpleCommand),
-    PosixFallback { raw: String, span: Span },
+    If {
+        branches: Vec<(Program, Program)>,
+        else_branch: Option<Program>,
+        redirections: Vec<Redirection>,
+        span: Span,
+    },
+    For {
+        var: String,
+        words: Option<Vec<Word>>,
+        body: Program,
+        redirections: Vec<Redirection>,
+        span: Span,
+    },
+    While {
+        until: bool,
+        cond: Program,
+        body: Program,
+        redirections: Vec<Redirection>,
+        span: Span,
+    },
+    Group {
+        body: Program,
+        redirections: Vec<Redirection>,
+        span: Span,
+    },
+    DoubleBracket {
+        tokens: Vec<BracketToken>,
+        span: Span,
+    },
+    FuncDef {
+        name: String,
+        body: Box<Command>,
+        span: Span,
+    },
+    PosixFallback {
+        raw: String,
+        span: Span,
+    },
 }
 
 impl Command {
     pub fn span(&self) -> Span {
         match self {
             Command::Simple(c) => c.span,
-            Command::PosixFallback { span, .. } => *span,
+            Command::If { span, .. }
+            | Command::For { span, .. }
+            | Command::While { span, .. }
+            | Command::Group { span, .. }
+            | Command::DoubleBracket { span, .. }
+            | Command::FuncDef { span, .. }
+            | Command::PosixFallback { span, .. } => *span,
         }
     }
 }

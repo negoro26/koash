@@ -34,8 +34,27 @@ impl Builtin for Unset {
     }
 
     fn run_alone(&self, session: &mut Session, args: &[String], _sink: &Sink) -> i32 {
+        let mut mode: Option<bool> = None;
         for arg in args {
-            session.env.remove(arg);
+            match arg.as_str() {
+                "-f" => mode = Some(true),
+                "-v" => mode = Some(false),
+                name => match mode {
+                    Some(true) => {
+                        session.functions.remove(name);
+                    }
+                    Some(false) => {
+                        session.env.remove(name);
+                    }
+                    None => {
+                        if session.env.get(name).is_some() {
+                            session.env.remove(name);
+                        } else {
+                            session.functions.remove(name);
+                        }
+                    }
+                },
+            }
         }
         0
     }
