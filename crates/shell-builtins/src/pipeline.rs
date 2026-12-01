@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    JobState, Session, command_word, expand_word, expand_words, find_executable,
-    reap_background_jobs, unbound_variable,
+    JobState, Session, command_word, expand_word, expand_word_with, expand_words_with,
+    find_executable, reap_background_jobs, unbound_variable,
 };
 use shell_surface::SurfaceMode;
 use shell_syntax::{Command, ListOp, Pipeline, Program, RedirectKind, Redirection, SimpleCommand};
@@ -15,7 +15,7 @@ use crate::builtin::{Builtin, Placement, TxPolicy};
 use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::env_capture::EnvCapture;
-use crate::sink::{Sink, diag_status};
+use crate::sink::{Chunk, Sink, diag_status};
 use crate::wiring::{
     Flow, LaunchError, Launched, Plan, finish_foreground, launch_external, read_bounded, read_pipe,
     read_pipe_watching, read_redirect_file, resolve_redirs,
@@ -40,6 +40,7 @@ pub(crate) struct Stage<'a> {
     pub redirs: &'a [Redirection],
     pub pipe_both: bool,
     pub stage_count: usize,
+    pub assign_status: i32,
 }
 
 pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32 {
@@ -131,7 +132,14 @@ fn run_pipeline(
         [Command::PosixFallback { .. }] if !background => EnvCapture::create(session),
         _ => None,
     };
-    let mut stages = build_stages(session, pipeline, sink, capture.as_ref());
+    let mut stages = match build_stages(session, pipeline, sink, capture.as_ref()) {
+        Ok(stages) => stages,
+        Err(diag) => {
+            sink.diag(&diag);
+            session.finish_tx();
+            return if pipeline.negated { 0 } else { 1 };
+        }
+    };
     if background
         && stages
             .iter()
@@ -202,6 +210,7 @@ fn detached_stage<'a>(
         redirs: &[],
         pipe_both: false,
         stage_count: 1,
+        assign_status: 0,
     })
 }
 
@@ -267,12 +276,67 @@ fn defers_non_regular_cat(session: &Session, builtin: &dyn Builtin, argv: &[Stri
     })
 }
 
+fn run_cmd_subst(
+    session: &mut Session,
+    src: &str,
+    parent_sink: &Sink,
+    last_status: &mut Option<i32>,
+) -> Result<String, StructuredDiagnostic> {
+    let program = shell_syntax::parse(src)?;
+    let mut sub = session.fork_detached();
+    sub.errexit = false;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(256);
+    let mut captured = Vec::new();
+    let code = std::thread::scope(|scope| {
+        let drain = scope.spawn(|| {
+            let mut out = Vec::new();
+            for chunk in rx {
+                match chunk {
+                    Chunk::Stdout(bytes) => out.extend_from_slice(&bytes),
+                    Chunk::Batch(batch) => {
+                        out.extend_from_slice(&Value::Batch(batch).into_text_bytes());
+                    }
+                    Chunk::Stderr(bytes) => parent_sink.stderr(bytes),
+                    Chunk::Diag(diag) => parent_sink.diag(&diag),
+                }
+            }
+            out
+        });
+        let sub_sink = Sink::Capture(tx);
+        let code = run_program(&mut sub, &program, &sub_sink);
+        drop(sub_sink);
+        if let Ok(bytes) = drain.join() {
+            captured = bytes;
+        }
+        code
+    });
+    for path in sub.read_files {
+        if !session.read_files.contains(&path) {
+            session.read_files.push(path);
+        }
+    }
+    *last_status = Some(code);
+    while captured.last() == Some(&b'\n') {
+        captured.pop();
+    }
+    Ok(String::from_utf8_lossy(&captured).into_owned())
+}
+
 fn run_alone(session: &mut Session, simple: &SimpleCommand, sink: &Sink) -> Option<i32> {
     let builtin = lookup(&command_word(&simple.words, session)?)?;
     if builtin.signature().placement != Placement::SoleStage {
         return None;
     }
-    let args = expand_words(&simple.words, session);
+    let mut subst_status = None;
+    let args = match expand_words_with(&simple.words, session, &mut |s, cmd| {
+        run_cmd_subst(s, cmd, sink, &mut subst_status)
+    }) {
+        Ok(args) => args,
+        Err(diag) => {
+            sink.diag(&diag);
+            return Some(1);
+        }
+    };
     Some(builtin.run_alone(session, args.get(1..)?, sink))
 }
 
@@ -292,7 +356,7 @@ fn build_stages<'a>(
     pipeline: &'a Pipeline,
     sink: &Sink,
     capture: Option<&EnvCapture>,
-) -> Vec<Stage<'a>> {
+) -> Result<Vec<Stage<'a>>, StructuredDiagnostic> {
     let mut stages = Vec::with_capacity(pipeline.commands.len());
     for (idx, cmd) in pipeline.commands.iter().enumerate() {
         let pipe_both = pipeline.pipe_both.get(idx).copied().unwrap_or(false);
@@ -317,20 +381,21 @@ fn build_stages<'a>(
                     redirs: &[],
                     pipe_both,
                     stage_count: 1,
+                    assign_status: 0,
                 }
             }
             Command::Simple(simple) => {
-                let argv = expand_words(&simple.words, session);
-                let env: Vec<(String, String)> = simple
-                    .assignments
-                    .iter()
-                    .map(|a| {
-                        (
-                            a.name.clone(),
-                            expand_word(&a.value, &session.env, session.last_status),
-                        )
-                    })
-                    .collect();
+                let mut subst_status = None;
+                let argv = expand_words_with(&simple.words, session, &mut |s, cmd| {
+                    run_cmd_subst(s, cmd, sink, &mut subst_status)
+                })?;
+                let mut env = Vec::with_capacity(simple.assignments.len());
+                for a in &simple.assignments {
+                    let val = expand_word_with(&a.value, session, &mut |s, cmd| {
+                        run_cmd_subst(s, cmd, sink, &mut subst_status)
+                    })?;
+                    env.push((a.name.clone(), val));
+                }
                 let builtin = argv
                     .first()
                     .and_then(|name| stage_builtin(name))
@@ -350,6 +415,7 @@ fn build_stages<'a>(
                             redirs: &simple.redirections,
                             pipe_both,
                             stage_count: 1,
+                            assign_status: subst_status.unwrap_or(0),
                         }
                     }
                     (Some(name), Some(builtin)) => Stage {
@@ -361,6 +427,7 @@ fn build_stages<'a>(
                         redirs: &simple.redirections,
                         pipe_both,
                         stage_count: 1,
+                        assign_status: 0,
                     },
                     (Some(name), None) => {
                         if NETWORK_COMMANDS.contains(&name.as_str()) {
@@ -375,6 +442,7 @@ fn build_stages<'a>(
                             redirs: &simple.redirections,
                             pipe_both,
                             stage_count: 1,
+                            assign_status: 0,
                         }
                     }
                 }
@@ -383,7 +451,7 @@ fn build_stages<'a>(
         stages.push(stage);
     }
     fuse_cat_slice(session, &mut stages);
-    stages
+    Ok(stages)
 }
 
 fn option_flags(session: &Session, shell: &str) -> Vec<String> {
@@ -443,7 +511,7 @@ fn run_stages(
             StageKind::Assign => {
                 flow = Flow::Value(Value::Empty);
                 let code = match resolve_redirs(session, stage.redirs) {
-                    Ok(_) => 0,
+                    Ok(_) => stage.assign_status,
                     Err(diag) => {
                         plan.sink.diag(&diag);
                         1

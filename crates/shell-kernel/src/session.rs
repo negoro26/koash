@@ -203,7 +203,10 @@ impl Session {
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
         let cwd = std::env::current_dir()
             .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None))?;
-        let env = SessionEnv::new();
+        let mut env = SessionEnv::new();
+        if env.get("PWD").is_none() {
+            env.insert("PWD".to_string(), cwd.to_string_lossy().into_owned());
+        }
 
         let stdin = std::io::stdin();
         let is_tty = isatty(0).unwrap_or(false);
@@ -352,7 +355,7 @@ impl Session {
             should_exit: None,
             mutated_files: Vec::new(),
             read_files: Vec::new(),
-            sandbox: SandboxPolicy::default(),
+            sandbox: self.sandbox.clone(),
             landlock_status: AtomicU8::new(LandlockStatus::NotRequested.to_u8()),
             tx_log: Vec::new(),
             redo_log: Vec::new(),

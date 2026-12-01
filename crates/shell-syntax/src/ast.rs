@@ -103,6 +103,14 @@ pub enum WordPart {
         word: Option<String>,
         span: Span,
     },
+    Arith {
+        expr: String,
+        span: Span,
+    },
+    CmdSubst {
+        src: String,
+        span: Span,
+    },
     Tilde {
         span: Span,
     },
