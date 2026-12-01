@@ -70,8 +70,12 @@ impl Builtin for Cat {
                 let bytes = stdin.take().map(Value::into_raw_bytes).unwrap_or_default();
                 ("<stdin>", bytes)
             } else {
-                match std::fs::read(resolve_path(session, operand)) {
-                    Ok(bytes) => (*operand, bytes),
+                let path = resolve_path(session, operand);
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        session.record_read(&path);
+                        (*operand, bytes)
+                    }
                     Err(e) => {
                         fail(
                             session,

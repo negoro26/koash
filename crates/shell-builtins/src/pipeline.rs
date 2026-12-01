@@ -618,7 +618,7 @@ fn text_twin(
 }
 
 fn take_builtin_input(
-    session: &Session,
+    session: &mut Session,
     builtin: &dyn Builtin,
     stage: &Stage,
     flow: &mut Flow,
@@ -732,6 +732,7 @@ fn finish_builtin_output(
         };
         let raw = expand_word(target, &session.env, session.last_status);
         let path = session.cwd.join(raw);
+        session.check_write_allowed(&path)?;
         let bytes = current.into_raw_bytes();
         session.record_output_target(&path);
         let mut file = std::fs::OpenOptions::new()

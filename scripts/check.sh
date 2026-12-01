@@ -53,6 +53,7 @@ run_build_and_test() {
     scripts/verify-globstar.py \
     scripts/verify-fit.py \
     scripts/verify-stream.py \
+    scripts/verify-agent-safety.py \
     scripts/verify-json.py <<'PY'
 import concurrent.futures
 import os

@@ -317,6 +317,7 @@ fn spawn_worker(kind: KernelKind) -> Result<Worker, StructuredDiagnostic> {
             group: ChildGroup::Leader,
             tty: None,
             die_with_parent: true,
+            landlock_fd: None,
         },
     );
     // SAFETY: only dup2 and fcntl run between fork and exec.

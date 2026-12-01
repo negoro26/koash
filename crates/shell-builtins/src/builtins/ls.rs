@@ -190,11 +190,13 @@ impl Builtin for Ls {
         for target in targets {
             let resolved = resolve_path(session, target);
             if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                session.record_read(&resolved);
                 list_dir(session, &resolved, target, "", 0, &opts, &mut listing);
                 continue;
             }
             match std::fs::symlink_metadata(&resolved) {
                 Ok(meta) => {
+                    session.record_read(&resolved);
                     let base = resolved
                         .file_name()
                         .and_then(|n| n.to_str())

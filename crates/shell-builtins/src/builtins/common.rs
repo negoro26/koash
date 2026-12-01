@@ -45,6 +45,16 @@ pub(crate) const HASHLINE_COLUMNS: &[Column] = <HashlineRow<'static> as Record>:
 
 pub(crate) type HashlineRows = Rows<HashlineRow<'static>>;
 
+record! {
+    pub(crate) struct WhatIfRow<'a> {
+        action: &'a str,
+        #[text] path: &'a str,
+        detail: &'a str,
+    }
+}
+
+pub(crate) type WhatIfRows = Rows<WhatIfRow<'static>>;
+
 pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
     batch
         .schema()

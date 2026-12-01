@@ -222,6 +222,7 @@ impl Builtin for Grep {
                 if !path_matches_filters(&opts, entry.path()) {
                     continue;
                 }
+                session.record_read(entry.path());
                 let p_str = entry.path().to_string_lossy();
                 search_target_file(&mut searcher, &matcher, entry.path(), &p_str, &mut found);
             }

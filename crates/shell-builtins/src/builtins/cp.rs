@@ -1,6 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
+use super::common::{WhatIfRow, WhatIfRows};
 use super::fs_ops::{CopyOpts, copy_operand, plan_transfers};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
@@ -20,6 +21,7 @@ static SIGNATURE: Signature = Signature {
         Flag::switch('L', "dereference", "follow every symlink in the source"),
         Flag::switch('P', "no-dereference", "copy symlinks as symlinks"),
         Flag::switch('v', "verbose", "say what was copied"),
+        Flag::long_switch("what-if", "preview copies without modifying disk"),
     ],
     columns: &[],
     input: InputMode::None,
@@ -41,6 +43,18 @@ impl Builtin for Cp {
     ) -> Result<Value, StructuredDiagnostic> {
         let args = Args::parse(&SIGNATURE, args)?;
         let transfers = plan_transfers(session, "cp", "E_CP", &args.operands)?;
+        if args.has("what-if") {
+            let mut rows = WhatIfRows::new();
+            for t in &transfers {
+                let detail = format!("from {}", t.src_label);
+                rows.push(&WhatIfRow {
+                    action: "copy",
+                    path: &t.dest_label,
+                    detail: &detail,
+                });
+            }
+            return Ok(Value::from_batch(rows.finish_or_empty()?));
+        }
         let recursive = args.has("r") || args.has("R");
         let deref = args.last_of(&["L", "P"]);
         let opts = CopyOpts {
@@ -54,6 +68,10 @@ impl Builtin for Cp {
         };
         let mut out = Vec::new();
         for t in &transfers {
+            if let Err(diag) = session.check_write_allowed(&t.dest) {
+                session.report(diag);
+                continue;
+            }
             copy_operand(
                 session,
                 "E_CP",

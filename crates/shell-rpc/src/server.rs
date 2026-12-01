@@ -6,7 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use shell_builtins::{
     Chunk, InputMode, Signature, Sink, catalog, flag_spellings, post_edit_diagnostics, run_program,
 };
-use shell_kernel::{CowWorkspace, KillSwitch, Session, expand_word, expand_words};
+use shell_kernel::{
+    CowWorkspace, KillSwitch, LandlockStatus, SandboxPolicy, Session, expand_word, expand_words,
+    normalize_path, probe_landlock_abi,
+};
 use shell_syntax::{Command, Program, RedirectKind};
 use shell_value::{
     RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
@@ -213,7 +216,10 @@ impl RpcServer {
                             .lock()
                             .await
                             .insert(sid.clone(), Slot::Ready(Box::new(session)));
-                        Ok(serde_json::json!({ "session_id": sid }))
+                        Ok(serde_json::json!({
+                            "session_id": sid,
+                            "landlock_abi": probe_landlock_abi(),
+                        }))
                     }
                     Err(diag) => Err(diag),
                 };
@@ -312,7 +318,10 @@ impl RpcServer {
                             .lock()
                             .await
                             .insert(sid.clone(), Slot::Ready(Box::new(session)));
-                        Ok(serde_json::json!({ "session_id": sid }))
+                        Ok(serde_json::json!({
+                            "session_id": sid,
+                            "landlock_abi": probe_landlock_abi(),
+                        }))
                     }
                     Err(diag) => Err(diag),
                 };
@@ -368,6 +377,8 @@ impl RpcServer {
                     exit_code: 1,
                     duration_ms: start.elapsed().as_millis() as u64,
                     mutated_files_manifest: Vec::new(),
+                    read_files_manifest: Vec::new(),
+                    landlock_status: LandlockStatus::NotRequested,
                     truncated: false,
                     spill_uri: None,
                     lsp_diagnostics: Vec::new(),
@@ -391,12 +402,20 @@ impl RpcServer {
             lease.run_blocking(|session| {
                 let sink = Sink::Capture(tx);
                 let code = run_program(session, &program, &sink);
+                let sandbox_enabled = session.sandbox.enabled;
+                let mut landlock_status = session.landlock_status();
+                if sandbox_enabled && landlock_status == LandlockStatus::NotRequested {
+                    landlock_status = session.sandbox.build_ruleset().1;
+                }
+                session.sandbox = SandboxPolicy::default();
                 RunSummary {
                     code,
                     redact_env: (session.taint == TaintLevel::UntrustedExternal)
                         .then(|| session.env.materialize()),
                     cwd: session.cwd.clone(),
                     mutated_files: session.mutated_files.clone(),
+                    read_files: session.read_files.clone(),
+                    landlock_status,
                 }
             })
         });
@@ -444,6 +463,8 @@ impl RpcServer {
                     exit_code: TIMEOUT_EXIT_CODE,
                     duration_ms: start.elapsed().as_millis() as u64,
                     mutated_files_manifest: Vec::new(),
+                    read_files_manifest: Vec::new(),
+                    landlock_status: LandlockStatus::NotRequested,
                     truncated: false,
                     spill_uri: None,
                     lsp_diagnostics: Vec::new(),
@@ -458,6 +479,8 @@ impl RpcServer {
             redact_env,
             cwd,
             mutated_files,
+            read_files,
+            landlock_status,
         } = run;
 
         let exit_code = if timed_out { TIMEOUT_EXIT_CODE } else { code };
@@ -475,6 +498,8 @@ impl RpcServer {
             exit_code: summary.exit_code,
             duration_ms: start.elapsed().as_millis() as u64,
             mutated_files_manifest: mutated_files,
+            read_files_manifest: read_files,
+            landlock_status,
             truncated: summary.truncated,
             spill_uri: summary.spill_uri,
             lsp_diagnostics,
@@ -541,6 +566,8 @@ struct RunSummary {
     redact_env: Option<BTreeMap<String, String>>,
     cwd: PathBuf,
     mutated_files: Vec<String>,
+    read_files: Vec<String>,
+    landlock_status: LandlockStatus,
 }
 
 struct Lease {
@@ -599,6 +626,8 @@ fn admit(sessions: &Sessions, slots: &mut HashMap<String, Slot>, params: &ExecPa
         };
         session.touch();
         session.mutated_files.clear();
+        session.read_files.clear();
+        session.record_landlock_status(LandlockStatus::NotRequested);
         session.taint = TaintLevel::TrustedLocal;
         session.should_exit = None;
         let program = match session.parse(&params.command) {
@@ -608,6 +637,20 @@ fn admit(sessions: &Sessions, slots: &mut HashMap<String, Slot>, params: &ExecPa
         if let Some(reason) = check_policy(session, &program, &params.policy) {
             return Admission::Blocked(reason);
         }
+        let restricted = params.policy.dry_run
+            || !params.policy.allow_network
+            || !params.policy.writable_paths.is_empty();
+        session.sandbox = SandboxPolicy {
+            enabled: restricted,
+            writable_paths: params
+                .policy
+                .writable_paths
+                .iter()
+                .map(|p| resolve_abs(session, p))
+                .collect(),
+            allow_network: params.policy.allow_network,
+            dry_run: params.policy.dry_run,
+        };
         program
     };
     match slots.insert(id.clone(), Slot::Busy) {
@@ -742,9 +785,10 @@ fn resolve_abs(session: &Session, raw: &str) -> PathBuf {
 }
 
 fn is_path_allowed(target: &Path, allowed: &[String]) -> bool {
+    let norm = normalize_path(target);
     allowed
         .iter()
-        .any(|prefix| target.starts_with(Path::new(prefix)))
+        .any(|prefix| norm.starts_with(normalize_path(Path::new(prefix))))
 }
 
 struct RunOutput {
