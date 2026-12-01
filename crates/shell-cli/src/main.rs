@@ -8,6 +8,7 @@ use shell_rpc::RpcServer;
 use shell_surface::SurfaceMode;
 use shell_tui::{LineEditor, ReadLineResult};
 
+mod attach;
 mod rc;
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
@@ -165,6 +166,13 @@ fn run_oneshot(
     last_status: Option<i32>,
     last_bg: Option<i32>,
 ) -> ExitCode {
+    if !force_tsp
+        && last_status.is_none()
+        && last_bg.is_none()
+        && let Some(code) = attach::try_attach_socket(script)
+    {
+        return code;
+    }
     let mut session = match Session::new(false) {
         Ok(s) => s,
         Err(diag) => {

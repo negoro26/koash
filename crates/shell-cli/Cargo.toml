@@ -20,6 +20,4 @@ shell-rpc.workspace = true
 shell-surface.workspace = true
 shell-tui.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
