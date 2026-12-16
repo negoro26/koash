@@ -526,7 +526,6 @@ impl<'a> Parser<'a> {
             Command::Simple(c) => c.redirections.push(redirect),
             Command::Compound(c) => c.redirections.push(redirect),
             Command::Function(f) => f.body.redirections.push(redirect),
-            _ => {}
         }
     }
 

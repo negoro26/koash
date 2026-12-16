@@ -98,6 +98,38 @@ fn restore_state(path: &Path, state: &Preimage) -> Result<(), StructuredDiagnost
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Flow {
+    #[default]
+    Next,
+    Break(u32),
+    Continue(u32),
+    Return,
+    Exit,
+}
+
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub def: Arc<FunctionDef>,
+    pub source: Arc<str>,
+}
+
+impl Function {
+    pub fn text(&self) -> &str {
+        self.def.span.slice(&self.source)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Options {
+    pub errexit: bool,
+    pub pipefail: bool,
+    pub noglob: bool,
+    pub nullglob: bool,
+    pub nounset: bool,
+    pub unbound_status: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
     Running,
@@ -164,7 +196,7 @@ pub struct Session {
     pub cwd: PathBuf,
     pub vars: Vars,
     pub fds: Fds,
-    pub functions: Arc<BTreeMap<Name, Arc<FunctionDef>>>,
+    pub functions: Arc<BTreeMap<Name, Function>>,
     pub traps: BTreeMap<String, String>,
     pub last_status: i32,
     pub interactive: bool,
@@ -174,7 +206,12 @@ pub struct Session {
     pub jobs: Vec<Job>,
     pub finished_jobs: Vec<(usize, Pid, i32)>,
     pub next_job_id: usize,
-    pub should_exit: Option<i32>,
+    pub(crate) exit_request: Option<i32>,
+    pub(crate) flow: Flow,
+    pub(crate) condition_depth: u32,
+    pub(crate) calls: u32,
+    pub(crate) loops: u32,
+    pub owns_process: bool,
     pub mutated_files: Vec<String>,
     pub tx_log: Vec<TxRecord>,
     redo_log: Vec<RedoRecord>,
@@ -196,11 +233,61 @@ pub struct Session {
     pub errexit: bool,
     pub pipefail: bool,
     pub noglob: bool,
+    pub nullglob: bool,
     pub nounset: bool,
     pub unbound_status: i32,
 }
 
 impl Session {
+    fn blank(cwd: PathBuf, vars: Vars) -> Self {
+        let uid = next_session_uid();
+        Self {
+            undo_store: undo_store_for(cwd.clone(), uid),
+            cwd,
+            vars,
+            fds: Fds::default(),
+            functions: Arc::default(),
+            traps: BTreeMap::new(),
+            last_status: 0,
+            interactive: false,
+            shell_pgid: getpgrp(),
+            saved_termios: Mutex::new(None),
+            tty: None,
+            jobs: Vec::new(),
+            finished_jobs: Vec::new(),
+            next_job_id: 1,
+            exit_request: None,
+            flow: Flow::Next,
+            condition_depth: 0,
+            calls: 0,
+            loops: 0,
+            owns_process: false,
+            mutated_files: Vec::new(),
+            tx_log: Vec::new(),
+            redo_log: Vec::new(),
+            opaque_floor: None,
+            next_tx_id: 1,
+            taint: TaintLevel::TrustedLocal,
+            cow: None,
+            last_active_at: Instant::now(),
+            idle_ttl: Duration::from_secs(900),
+            ephemeral: false,
+            parent_id: None,
+            kill: KillSwitch::default(),
+            uid,
+            reports: Vec::new(),
+            fallback_noticed: HashSet::new(),
+            aliases: BTreeMap::new(),
+            dir_stack: Vec::new(),
+            errexit: false,
+            pipefail: false,
+            noglob: false,
+            nullglob: false,
+            nounset: false,
+            unbound_status: 1,
+        }
+    }
+
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
         let cwd = std::env::current_dir()
             .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None))?;
@@ -247,47 +334,104 @@ impl Session {
             saved_termios = tcgetattr(&stdin).ok();
         }
 
-        let uid = next_session_uid();
-        let undo_store = undo_store_for(cwd.clone(), uid);
         Ok(Self {
-            cwd,
-            vars: Vars::from_process_env(),
-            fds: Fds::default(),
-            functions: Arc::default(),
-            traps: BTreeMap::new(),
-            last_status: 0,
             interactive: interactive_tty,
             shell_pgid,
             saved_termios: Mutex::new(saved_termios),
             tty,
-            jobs: Vec::new(),
-            finished_jobs: Vec::new(),
-            next_job_id: 1,
-            should_exit: None,
-            mutated_files: Vec::new(),
-            tx_log: Vec::new(),
-            redo_log: Vec::new(),
-            opaque_floor: None,
-            undo_store,
-            next_tx_id: 1,
-            taint: TaintLevel::TrustedLocal,
-            cow: None,
-            last_active_at: Instant::now(),
-            idle_ttl: Duration::from_secs(900),
-            ephemeral: false,
-            parent_id: None,
-            kill: KillSwitch::default(),
-            uid,
-            reports: Vec::new(),
-            fallback_noticed: HashSet::new(),
-            aliases: BTreeMap::new(),
-            dir_stack: Vec::new(),
-            errexit: false,
-            pipefail: false,
-            noglob: false,
-            nounset: false,
-            unbound_status: 1,
+            ..Self::blank(cwd, Vars::from_process_env())
         })
+    }
+
+    pub fn options(&self) -> Options {
+        Options {
+            errexit: self.errexit,
+            pipefail: self.pipefail,
+            noglob: self.noglob,
+            nullglob: self.nullglob,
+            nounset: self.nounset,
+            unbound_status: self.unbound_status,
+        }
+    }
+
+    pub fn set_options(&mut self, options: Options) {
+        self.errexit = options.errexit;
+        self.pipefail = options.pipefail;
+        self.noglob = options.noglob;
+        self.nullglob = options.nullglob;
+        self.nounset = options.nounset;
+        self.unbound_status = options.unbound_status;
+    }
+
+    pub fn request_exit(&mut self, status: i32) {
+        self.exit_request = Some(status);
+    }
+
+    pub fn exit_requested(&self) -> Option<i32> {
+        self.exit_request
+    }
+
+    pub fn clear_exit(&mut self) {
+        self.exit_request = None;
+    }
+
+    pub fn request_flow(&mut self, flow: Flow) {
+        self.flow = flow;
+    }
+
+    pub fn take_flow(&mut self) -> Flow {
+        std::mem::take(&mut self.flow)
+    }
+
+    pub fn in_condition(&self) -> bool {
+        self.condition_depth > 0
+    }
+
+    pub fn errexit_active(&self) -> bool {
+        self.errexit && !self.in_condition()
+    }
+
+    pub fn begin_condition(&mut self) {
+        self.condition_depth += 1;
+    }
+
+    pub fn end_condition(&mut self) {
+        self.condition_depth = self.condition_depth.saturating_sub(1);
+    }
+
+    pub fn call_depth(&self) -> u32 {
+        self.calls
+    }
+
+    pub fn begin_call(&mut self) {
+        self.calls += 1;
+    }
+
+    pub fn end_call(&mut self) {
+        self.calls = self.calls.saturating_sub(1);
+    }
+
+    pub fn loop_depth(&self) -> u32 {
+        self.loops
+    }
+
+    pub fn begin_loop(&mut self) {
+        self.loops += 1;
+    }
+
+    pub fn end_loop(&mut self) {
+        self.loops = self.loops.saturating_sub(1);
+    }
+
+    pub fn define_function(&mut self, name: Name, function: Function) {
+        Arc::make_mut(&mut self.functions).insert(name, function);
+    }
+
+    pub fn function(&self, name: &str) -> Option<&Function> {
+        if self.functions.is_empty() {
+            return None;
+        }
+        self.functions.get(&Name::parse(name)?)
     }
 
     pub fn report(&mut self, diag: StructuredDiagnostic) {
@@ -317,45 +461,24 @@ impl Session {
     }
 
     pub fn fork_detached(&self) -> Self {
-        let uid = next_session_uid();
         Self {
-            cwd: self.cwd.clone(),
-            vars: self.vars.clone(),
-            fds: Fds::default(),
             functions: Arc::clone(&self.functions),
             traps: self.traps.clone(),
             last_status: self.last_status,
-            interactive: false,
             shell_pgid: self.shell_pgid,
-            saved_termios: Mutex::new(None),
-            tty: None,
-            jobs: Vec::new(),
-            finished_jobs: Vec::new(),
-            next_job_id: 1,
-            should_exit: None,
-            mutated_files: Vec::new(),
-            tx_log: Vec::new(),
-            redo_log: Vec::new(),
-            opaque_floor: None,
-            undo_store: undo_store_for(self.cwd.clone(), uid),
             next_tx_id: self.next_tx_id,
             taint: self.taint,
-            cow: None,
-            last_active_at: Instant::now(),
             idle_ttl: Duration::from_secs(300),
             ephemeral: true,
-            parent_id: None,
-            kill: KillSwitch::default(),
-            uid,
-            reports: Vec::new(),
-            fallback_noticed: HashSet::new(),
             aliases: self.aliases.clone(),
             dir_stack: self.dir_stack.clone(),
             errexit: self.errexit,
             pipefail: self.pipefail,
             noglob: self.noglob,
+            nullglob: self.nullglob,
             nounset: self.nounset,
             unbound_status: self.unbound_status,
+            ..Self::blank(self.cwd.clone(), self.vars.clone())
         }
     }
 
@@ -392,46 +515,10 @@ impl Session {
     pub fn restore(json: &str) -> Result<Self, StructuredDiagnostic> {
         let snap: SessionSnapshot = serde_json::from_str(json)
             .map_err(|e| StructuredDiagnostic::new("E_RESTORE", e.to_string(), None, None))?;
-        let uid = next_session_uid();
-        let undo_store = undo_store_for(snap.cwd.clone(), uid);
         Ok(Self {
-            cwd: snap.cwd,
-            vars: Vars::from_snapshot(snap.vars),
-            fds: Fds::default(),
-            functions: Arc::default(),
-            traps: BTreeMap::new(),
             last_status: snap.last_status,
-            interactive: false,
-            shell_pgid: getpgrp(),
-            saved_termios: Mutex::new(None),
-            tty: None,
-            jobs: Vec::new(),
-            finished_jobs: Vec::new(),
-            next_job_id: 1,
-            should_exit: None,
             mutated_files: snap.mutated_files,
-            tx_log: Vec::new(),
-            redo_log: Vec::new(),
-            opaque_floor: None,
-            undo_store,
-            next_tx_id: 1,
-            taint: TaintLevel::TrustedLocal,
-            cow: None,
-            last_active_at: Instant::now(),
-            idle_ttl: Duration::from_secs(900),
-            ephemeral: false,
-            parent_id: None,
-            kill: KillSwitch::default(),
-            uid,
-            reports: Vec::new(),
-            fallback_noticed: HashSet::new(),
-            aliases: BTreeMap::new(),
-            dir_stack: Vec::new(),
-            errexit: false,
-            pipefail: false,
-            noglob: false,
-            nounset: false,
-            unbound_status: 1,
+            ..Self::blank(snap.cwd, Vars::from_snapshot(snap.vars))
         })
     }
 

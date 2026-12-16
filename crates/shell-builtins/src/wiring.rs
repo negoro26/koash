@@ -9,14 +9,16 @@ use std::time::Duration;
 use nix::unistd::Pid;
 use shell_kernel::{
     ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Session, SpawnError, Stream, group_stopped,
-    resume_group, spawn_external, wait_foreground,
+    replace_process, resume_group, spawn_external, wait_foreground,
 };
 use shell_value::{StructuredDiagnostic, Value};
 
+use crate::detach::STATE_FD;
 use crate::pipeline::{Ctx, Stage, StageKind};
 use crate::sink::{Sink, write_endpoint};
 
 const STOP_POLL: Duration = Duration::from_millis(50);
+const FITS_PIPE_BUFFER: usize = 32 * 1024;
 
 pub(crate) enum Link {
     None,
@@ -88,6 +90,10 @@ fn feed<'scope, 'env>(
         return Ok(None);
     }
     let (reader, writer) = pipe()?;
+    if bytes.len() <= FITS_PIPE_BUFFER {
+        let _ = File::from(writer).write_all(&bytes);
+        return Ok(Some(reader));
+    }
     spawn_thread(scope, move || {
         let mut writer = File::from(writer);
         // A child that exits early closes the pipe; EPIPE just ends the feed.
@@ -221,6 +227,12 @@ pub(crate) fn launch_external(
             ChildFd::Inherit | ChildFd::Null => {}
         }
     }
+    if let Some(state) = &stage.state {
+        let copy = state
+            .try_clone()
+            .map_err(|e| io_error("E_PIPE", "dup", &e))?;
+        extra_fds.push((STATE_FD, copy));
+    }
     let [stdin, stdout, stderr]: [ChildFd; 3] = std_fds
         .try_into()
         .map_err(|_| io_error("E_PIPE", "descriptors", &io::Error::other("three expected")))?;
@@ -233,21 +245,22 @@ pub(crate) fn launch_external(
         (true, Some(pgid)) => ChildGroup::Join(pgid),
     };
 
-    let child = spawn_external(
-        session,
-        ExternalSpec {
-            argv: &stage.argv,
-            env: &stage.env,
-            stdin: stdin.into_stdio(),
-            stdout: stdout.into_stdio(),
-            stderr: stderr.into_stdio(),
-            extra_fds,
-            group,
-            claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
-        },
-    )?;
+    let spec = ExternalSpec {
+        argv: &stage.argv,
+        env: &stage.env,
+        stdin: stdin.into_stdio(),
+        stdout: stdout.into_stdio(),
+        stderr: stderr.into_stdio(),
+        extra_fds,
+        group,
+        claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
+    };
+    if stage.then_exit && session.owns_process && !plan.background {
+        return Err(replace_process(session, spec).into());
+    }
+    let child = spawn_external(session, spec)?;
     drop(shared);
-    if matches!(stage.kind, StageKind::External) {
+    if matches!(stage.kind, StageKind::External | StageKind::Detached) {
         session.mark_opaque(stage.label.clone());
     }
 

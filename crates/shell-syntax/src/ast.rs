@@ -73,7 +73,6 @@ pub enum Command {
     Simple(SimpleCommand),
     Compound(Compound),
     Function(FunctionDef),
-    PosixFallback { raw: String, span: Span },
 }
 
 impl Command {
@@ -82,7 +81,6 @@ impl Command {
             Command::Simple(c) => c.span,
             Command::Compound(c) => c.span,
             Command::Function(f) => f.span,
-            Command::PosixFallback { span, .. } => *span,
         }
     }
 }

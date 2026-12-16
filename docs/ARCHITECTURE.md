@@ -42,12 +42,10 @@ Otherwise `run_pipeline` opens a tx ledger entry, builds one `Stage` per command
 
 - An assignment-only command sets session variables.
 - A name found in the registry with `Placement::Any` is a builtin stage.
-- Everything else, including a `SoleStage` name that is not alone, is an external process.
+- A function name is a function call; a compound command runs in the shell; a `SoleStage` name that is not alone runs in a detached child.
+- Everything else is an external process.
 
-A line the parser cannot read, or one that starts with a POSIX keyword, `source`, `.` or `eval`, is one `PosixFallback` stage: `bash -c`, or `sh -c` without bash.
-When it is the whole foreground pipeline, `env_capture` prepends an `EXIT` trap to the same line, so the user's text keeps its line numbers. The trap appends the shell's `pwd`, `command -p env -0` and an end marker to a 0600 file koa created with `O_EXCL`, under `umask 077`, and only while that file still exists. `run_pipeline` applies the difference to `session.env` and `session.cwd` after the stage ends, and deletes the file.
-A file without the end marker changes nothing: a killed or `exec`ed shell, or an `env` that failed. `command -p` finds `env` on the default path, so a line that changes `PATH` still reports its environment, and `pwd` ignores a `PWD` that does not name the current directory.
-A fallback stage's `display` is `bash -c <line>`, which `jobs` shows instead of the wrapper.
+Compound commands, function definitions and function calls run in the shell itself (`compound.rs`): `if`, loops, `case`, `[[ ]]`, `(( ))`, brace groups and subshells (a scoped copy of the shell state), with `Flow` (`Break`, `Continue`, `Return`, `Exit`) unwinding through them. The `errexit` exemptions (conditions, non-final `&&`/`||` members, `!`) are a condition depth on the session that `run_list` consults. A compound command or function that is one stage of a multi-stage pipeline, and any background compound or function, runs in a child `koa -c '<source>'` instead: `detach::stage` serializes variables (unexported ones too), functions as source text, options, positional parameters, cwd and aliases into an anonymous memfd that the child reads from `--state-fd 63`, so the stage streams and a kill reaches its process group. `source` and `eval` parse at run time; `trap` supports `EXIT` and `ERR`; `exec cmd` replaces the process under `koa -c`, `koa FILE` and `koa -s`, and still runs the command and exits under RPC.
 
 `run_stages` runs the stages in order.
 A builtin stage receives the previous value as `Value`, or reads its input first: a stdin redirect, the shell's own stdin when `reads_input` says so, or the bytes of a pipe from an external process.
@@ -55,8 +53,8 @@ A builtin produces a `Value` for the next stage.
 The last stage hands its value to the `Sink`.
 External stages are launched in one process group and joined to their neighbours with pipes.
 Output goes to the `Sink`, either the terminal or an RPC channel.
-A background pipeline with a builtin stage does not run in the shell. `run_pipeline` replaces its stages with one external stage, `koa -c '<pipeline source>'`, built by `detached_stage` from `Program::source`. That stage runs through `launch_external` like any other background process: its own process group (every background job has one, also under `koa -c`, so jobs never collect each other's exit status), a job in `session.jobs`, and an opaque tx. `detached_stage` passes `--last-status` and `--last-bg` so `$?` and `$!` in the line keep the parent's values.
-The child sees the session's cwd and environment. Its variable and cwd changes do not come back.
+A background pipeline with a builtin stage does not run in the shell. `run_pipeline` replaces its stages with one detached stage, `koa --state-fd 63 -c '<pipeline source>'`. That stage runs through `launch_external` like any other background process: its own process group (every background job has one, also under `koa -c`, so jobs never collect each other's exit status), a job in `session.jobs`, and an opaque tx.
+The child starts from a copy of the shell state; its variable and cwd changes do not come back.
 `wait`, `fg`, `bg`, `jobs` and `kill %N` work on `session.jobs`. `reap_background_jobs` keeps the id, pid and status of finished jobs in `session.finished_jobs`, so `wait` still finds a job the prompt already reported. `$!` is the last background pid, kept in `SessionEnv`. A job remembers its last stage's pid and exit status, wherever that stage ended: in `reap_background_jobs`, in `wait`, or in the foreground before a Ctrl-Z. `wait` polls with `WNOHANG` so an RPC timeout, which trips the kill switch, ends only the wait and not the job.
 Errors are `StructuredDiagnostic`s. The sink prints them, and `diag_status` maps them to an exit code.
 On a terminal the table renderer gets that width (`shell-value`'s `fit.rs`) and measures cells in display width, not bytes.
@@ -112,10 +110,10 @@ Only the first kind opens a brace group, and quoted bytes never act as a pattern
 A word with no `{`, `*`, `?` or `[` outside quotes skips all of this and costs one string.
 
 `brace` expands `{a,b}`, nested groups, and `{1..5}`, `{05..8}`, `{a..e}`, `{1..10..3}` sequences. A group that is not valid, such as `{a}` or `{`, stays literal.
-`pathname` matches one path segment at a time against a `glob::Pattern` and reads each directory once.
+`pathname` matches one path segment at a time against a `pattern::Pattern`, the same matcher `case`, `[[ ]]` and `${x#pat}` use, and reads each directory once.
 Names are sorted bytewise within each directory, which is C-locale order, and a name that starts with `.` matches only a segment that starts with a literal `.`.
 `.` and `..` never match. A pattern that matches nothing, or fails to compile, stays as the literal word. A trailing `/` keeps only directories.
-`[` reads `[!x]` and `[^x]` as negation. `?` and a bracket match one Unicode scalar. POSIX classes such as `[[:alpha:]]` are not supported.
+`[` reads `[!x]` and `[^x]` as negation. `?` and a bracket match one Unicode scalar. POSIX classes such as `[[:alpha:]]` work.
 A non-UTF-8 file name is never matched.
 
 The expansion applies to command words only. Assignment values and redirection targets go through `expand_word`, which does neither.

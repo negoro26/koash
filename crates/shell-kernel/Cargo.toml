@@ -15,4 +15,3 @@ nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
-glob.workspace = true

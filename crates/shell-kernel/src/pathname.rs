@@ -1,17 +1,24 @@
 use std::fs;
 use std::path::Path;
 
-use glob::{MatchOptions, Pattern};
+use crate::pattern::Pattern;
 
-use crate::sym::{Kind, Sym};
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Raw,
+    Value,
+    Quoted,
+    Break,
+    Anchor,
+}
 
-const OPTIONS: MatchOptions = MatchOptions {
-    case_sensitive: true,
-    require_literal_separator: false,
-    require_literal_leading_dot: true,
-};
+#[derive(Clone, Copy, Debug)]
+pub struct Sym {
+    pub ch: char,
+    pub kind: Kind,
+}
 
-pub(crate) fn has_meta(syms: &[Sym]) -> bool {
+pub fn has_meta(syms: &[Sym]) -> bool {
     syms.iter().any(|s| is_meta(*s))
 }
 
@@ -19,7 +26,7 @@ fn is_meta(sym: Sym) -> bool {
     sym.kind != Kind::Quoted && matches!(sym.ch, '*' | '?' | '[')
 }
 
-pub(crate) fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
+pub fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
     let absolute = syms.first().is_some_and(|s| s.ch == '/');
     let mut segments: Vec<&[Sym]> = syms.split(|s| s.ch == '/').collect();
     if absolute {
@@ -107,53 +114,30 @@ fn join(base: &str, name: &str) -> String {
 
 struct Compiled {
     pattern: Pattern,
-    prefix: String,
-    suffix: String,
+    dot_first: bool,
 }
 
 impl Compiled {
     fn matches(&self, name: &str) -> bool {
-        name.len() >= self.prefix.len() + self.suffix.len()
-            && name.starts_with(&self.prefix)
-            && name.ends_with(&self.suffix)
-            && self.pattern.matches_with(name, OPTIONS)
+        (self.dot_first || !name.starts_with('.')) && self.pattern.matches(name)
     }
 }
 
 fn compile(segment: &[Sym]) -> Option<Compiled> {
-    let first = segment.iter().position(|s| is_meta(*s))?;
-    let mut pattern = String::with_capacity(segment.len() + 2);
-    let mut after_open = false;
-    for &sym in segment {
-        let active = sym.kind != Kind::Quoted;
-        match sym.ch {
-            '*' if active => {
-                if !pattern.ends_with('*') {
-                    pattern.push('*');
-                }
-            }
-            '^' if active && after_open => pattern.push('!'),
-            '*' | '?' | '[' if !active => {
-                pattern.push('[');
-                pattern.push(sym.ch);
-                pattern.push(']');
-            }
-            ch => pattern.push(ch),
-        }
-        after_open = active && sym.ch == '[';
+    if !has_meta(segment) {
+        return None;
     }
-    let has_class = segment
-        .iter()
-        .any(|s| s.kind != Kind::Quoted && s.ch == '[');
-    let last = segment.iter().rposition(|s| is_meta(*s))?;
-    let suffix = if has_class {
-        &[][..]
-    } else {
-        &segment[last + 1..]
-    };
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    for sym in segment {
+        let quoted = sym.kind == Kind::Quoted;
+        match runs.last_mut() {
+            Some((text, q)) if *q == quoted => text.push(sym.ch),
+            _ => runs.push((sym.ch.to_string(), quoted)),
+        }
+    }
+    let runs: Vec<(&str, bool)> = runs.iter().map(|(t, q)| (t.as_str(), *q)).collect();
     Some(Compiled {
-        pattern: Pattern::new(&pattern).ok()?,
-        prefix: segment[..first].iter().map(|s| s.ch).collect(),
-        suffix: suffix.iter().map(|s| s.ch).collect(),
+        pattern: Pattern::compile(&runs),
+        dot_first: segment.first().is_some_and(|s| s.ch == '.'),
     })
 }

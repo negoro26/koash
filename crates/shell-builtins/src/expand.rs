@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 
-use shell_kernel::{
-    Key, Kind, Session, Sym, VarError, VarValue, brace_expand, has_glob_meta, pathname_expand,
-};
+use shell_kernel::pathname::{expand as pathname_expand, has_meta};
+use shell_kernel::pattern::Pattern;
+use shell_kernel::{Key, Kind, Session, Sym, VarError, VarValue, brace};
 use shell_syntax::ast::{
-    ArrayElement, AssignValue, Assignment, DefaultKind, ListItem, Name, Param, ParamExpansion,
-    ParamOp, ReplaceMode, Special, Subscript, Word, WordPart,
+    AssignValue, Assignment, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp,
+    ReplaceMode, Special, Subscript, Word, WordPart,
 };
 use shell_value::StructuredDiagnostic;
 
@@ -70,11 +70,63 @@ pub enum PatternOp<'a> {
 }
 
 pub fn pattern_op(
-    _op: PatternOp<'_>,
-    _value: &str,
-    _pattern: &str,
+    op: PatternOp<'_>,
+    value: &str,
+    pattern: &str,
 ) -> Result<String, StructuredDiagnostic> {
-    Err(unsupported("pattern matching in parameter expansion").diag)
+    let pat = Pattern::compile(&[(pattern, false)]);
+    Ok(match op {
+        PatternOp::TrimPrefix { longest } => match pat.match_prefix(value, longest) {
+            Some(end) => value[end..].to_string(),
+            None => value.to_string(),
+        },
+        PatternOp::TrimSuffix { longest } => match pat.match_suffix(value, longest) {
+            Some(start) => value[..start].to_string(),
+            None => value.to_string(),
+        },
+        PatternOp::Replace { .. } if pattern.is_empty() => value.to_string(),
+        PatternOp::Replace { mode, replacement } => replace(&pat, value, mode, replacement),
+    })
+}
+
+fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, replacement: &str) -> String {
+    match mode {
+        ReplaceMode::Prefix => match pat.match_prefix(value, true) {
+            Some(end) => format!("{replacement}{}", &value[end..]),
+            None => value.to_string(),
+        },
+        ReplaceMode::Suffix => match pat.match_suffix(value, true) {
+            Some(start) => format!("{}{replacement}", &value[..start]),
+            None => value.to_string(),
+        },
+        ReplaceMode::First => match pat.find(value, 0) {
+            Some((start, end)) => format!("{}{replacement}{}", &value[..start], &value[end..]),
+            None => value.to_string(),
+        },
+        ReplaceMode::All => {
+            let mut out = String::with_capacity(value.len());
+            let mut at = 0;
+            while at <= value.len() {
+                match pat.find(value, at) {
+                    Some((start, end)) if end > start => {
+                        out.push_str(&value[at..start]);
+                        out.push_str(replacement);
+                        at = end;
+                    }
+                    Some((start, _)) => {
+                        let Some(c) = value[start..].chars().next() else {
+                            break;
+                        };
+                        out.push_str(&value[at..start + c.len_utf8()]);
+                        at = start + c.len_utf8();
+                    }
+                    None => break,
+                }
+            }
+            out.push_str(&value[at.min(value.len())..]);
+            out
+        }
+    }
 }
 
 enum Val {
@@ -88,7 +140,7 @@ pub(crate) struct Expander<'a> {
     pub ctx: &'a Ctx<'a>,
     run: bool,
     pub(crate) depth: u32,
-    pub subst_status: Option<i32>,
+    subst_status: Option<i32>,
 }
 
 fn push_text(out: &mut Vec<Sym>, text: &str, kind: Kind) {
@@ -155,6 +207,12 @@ impl<'a> Expander<'a> {
         self.run
     }
 
+    pub fn command_words(&mut self, words: &[Word]) -> Expanded<(Vec<String>, Option<i32>)> {
+        self.subst_status = None;
+        let expanded = self.words(words)?;
+        Ok((expanded, self.subst_status))
+    }
+
     pub fn words(&mut self, words: &[Word]) -> Expanded<Vec<String>> {
         let mut out = Vec::with_capacity(words.len());
         for word in words {
@@ -191,19 +249,33 @@ impl<'a> Expander<'a> {
         Ok(text)
     }
 
+    pub fn regex(&mut self, word: &Word) -> Expanded<String> {
+        let mut syms = Vec::new();
+        self.parts(&word.parts, false, &mut syms)?;
+        let mut text = String::with_capacity(syms.len());
+        for sym in &syms {
+            match sym.kind {
+                Kind::Break => text.push(' '),
+                Kind::Anchor => {}
+                Kind::Quoted if "\\.+*?()|[]{}^$".contains(sym.ch) => {
+                    text.push('\\');
+                    text.push(sym.ch);
+                }
+                _ => text.push(sym.ch),
+            }
+        }
+        Ok(text)
+    }
+
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
         let mut text = String::new();
         if plain_text(&word.parts, &mut text, true) {
             out.push(text);
             return Ok(());
         }
-        if let Some((head, elements)) = array_decl_head(&word.parts) {
-            out.push(self.array_word(head, elements)?);
-            return Ok(());
-        }
         let mut syms = Vec::new();
         self.parts(&word.parts, false, &mut syms)?;
-        for braced in brace_expand(&syms) {
+        for braced in brace::expand(&syms) {
             for field in split_fields(&braced, self.session.vars.ifs()) {
                 self.push_pathname(field, out);
             }
@@ -212,10 +284,13 @@ impl<'a> Expander<'a> {
     }
 
     fn push_pathname(&mut self, field: Field, out: &mut Vec<String>) {
-        if !self.session.noglob && has_glob_meta(&field.syms) {
+        if !self.session.noglob && has_meta(&field.syms) {
             let matches = pathname_expand(&field.syms, &self.session.cwd);
             if !matches.is_empty() {
                 out.extend(matches);
+                return;
+            }
+            if self.session.nullglob {
                 return;
             }
         }
@@ -223,40 +298,6 @@ impl<'a> Expander<'a> {
         if !text.is_empty() || field.keep {
             out.push(text);
         }
-    }
-
-    fn array_word(&mut self, head: &str, elements: &[ArrayElement]) -> Expanded<String> {
-        let mut fields = Vec::new();
-        for element in elements {
-            match &element.key {
-                Some(key) => {
-                    let key = self.string(key)?;
-                    let value = self.string(&element.value)?;
-                    fields.push(format!("[{}]={}", dq_quote(&key), dq_quote(&value)));
-                }
-                None => {
-                    for field in self.array_fields(&element.value)? {
-                        fields.push(dq_quote(&field));
-                    }
-                }
-            }
-        }
-        Ok(format!("{head}({})", fields.join(" ")))
-    }
-
-    fn array_fields(&mut self, word: &Word) -> Expanded<Vec<String>> {
-        let mut syms = Vec::new();
-        self.parts(&word.parts, false, &mut syms)?;
-        let mut out = Vec::new();
-        for braced in brace_expand(&syms) {
-            for field in split_fields(&braced, self.session.vars.ifs()) {
-                let text: String = field.syms.iter().map(|sym| sym.ch).collect();
-                if !text.is_empty() || field.keep {
-                    out.push(text);
-                }
-            }
-        }
-        Ok(out)
     }
 
     fn parts(&mut self, parts: &[WordPart], quoted: bool, out: &mut Vec<Sym>) -> Expanded<()> {
@@ -330,6 +371,7 @@ impl<'a> Expander<'a> {
         let ctx = self.ctx;
         let before = self.session.last_status;
         let status = self.session.scoped(|s| {
+            s.errexit = false;
             s.fds.set(1, endpoint);
             run_substitution(s, body, ctx)
         });
@@ -541,12 +583,12 @@ impl<'a> Expander<'a> {
                 }
             }
             ParamOp::TrimPrefix { longest, pattern } => {
-                self.map_items(val, quoted, out, pattern, |v, pat, _| {
+                self.map_items(val, quoted, out, pattern, |v, pat| {
                     pattern_op(PatternOp::TrimPrefix { longest: *longest }, v, pat).map_err(plain)
                 })
             }
             ParamOp::TrimSuffix { longest, pattern } => {
-                self.map_items(val, quoted, out, pattern, |v, pat, _| {
+                self.map_items(val, quoted, out, pattern, |v, pat| {
                     pattern_op(PatternOp::TrimSuffix { longest: *longest }, v, pat).map_err(plain)
                 })
             }
@@ -556,7 +598,7 @@ impl<'a> Expander<'a> {
                 replacement,
             } => {
                 let replacement = self.string(replacement)?;
-                self.map_items(val, quoted, out, pattern, |v, pat, _| {
+                self.map_items(val, quoted, out, pattern, |v, pat| {
                     pattern_op(
                         PatternOp::Replace {
                             mode: *mode,
@@ -591,16 +633,16 @@ impl<'a> Expander<'a> {
         quoted: bool,
         out: &mut Vec<Sym>,
         pattern: &Word,
-        apply: impl Fn(&str, &str, ()) -> Expanded<String>,
+        apply: impl Fn(&str, &str) -> Expanded<String>,
     ) -> Expanded<()> {
         let pattern = self.pattern(pattern)?;
         let mapped = match val {
             Val::Unset => Val::Unset,
-            Val::One(s) => Val::One(apply(&s, &pattern, ())?),
+            Val::One(s) => Val::One(apply(&s, &pattern)?),
             Val::Many(items, joined) => Val::Many(
                 items
                     .iter()
-                    .map(|s| apply(s, &pattern, ()))
+                    .map(|s| apply(s, &pattern))
                     .collect::<Expanded<Vec<_>>>()?,
                 joined,
             ),
@@ -786,6 +828,14 @@ impl<'a> Expander<'a> {
         Ok(())
     }
 
+    pub fn assign_all(&mut self, assignments: &[Assignment]) -> Expanded<Option<i32>> {
+        self.subst_status = None;
+        for assignment in assignments {
+            self.assign(assignment)?;
+        }
+        Ok(self.subst_status)
+    }
+
     pub fn assign(&mut self, a: &Assignment) -> Expanded<()> {
         match (&a.index, &a.value) {
             (Some(index), AssignValue::Scalar(word)) => {
@@ -884,7 +934,7 @@ fn change_case(s: String, upper: bool, all: bool) -> String {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if !s.chars().any(|c| c.is_control()) {
         return format!("'{}'", s.replace('\'', "'\\''"));
     }
@@ -902,35 +952,6 @@ fn shell_quote(s: &str) -> String {
         }
     }
     out.push('\'');
-    out
-}
-
-fn array_decl_head(parts: &[WordPart]) -> Option<(&str, &[ArrayElement])> {
-    let [
-        WordPart::Literal { text, .. },
-        WordPart::Array { elements, .. },
-    ] = parts
-    else {
-        return None;
-    };
-    let (name, _) = match text.split_once("+=").or_else(|| text.split_once('=')) {
-        Some(pair) => pair,
-        None => return None,
-    };
-    Name::parse(name)?;
-    Some((text, elements))
-}
-
-fn dq_quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        if matches!(ch, '\\' | '"' | '$' | '`') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
     out
 }
 
@@ -998,11 +1019,10 @@ pub(crate) fn split_fields(syms: &[Sym], ifs: &str) -> Vec<Field> {
 }
 
 pub fn expand_words_without_effects(session: &mut Session, words: &[Word]) -> Vec<String> {
-    let ctx = Ctx {
-        mode: shell_surface::SurfaceMode::Plain,
-        source: "",
-    };
-    Expander::without_effects(session, &ctx)
+    let ctx = Ctx::new(shell_surface::SurfaceMode::Plain, "");
+    let expanded = Expander::without_effects(session, &ctx)
         .words(words)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    session.take_reports();
+    expanded
 }

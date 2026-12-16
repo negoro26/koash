@@ -64,10 +64,32 @@ fn open(
     Ok(file)
 }
 
-fn expand_failure(redir: &Redirection, err: ExpandError) -> StructuredDiagnostic {
-    let mut diag = err.diag;
-    diag.span = diag.span.or(Some(redir.span));
-    diag
+pub(crate) enum RedirectError {
+    Open(StructuredDiagnostic),
+    Expand(ExpandError),
+}
+
+impl From<StructuredDiagnostic> for RedirectError {
+    fn from(diag: StructuredDiagnostic) -> Self {
+        Self::Open(diag)
+    }
+}
+
+fn expand_failure(redir: &Redirection, mut err: ExpandError) -> RedirectError {
+    err.diag.span = err.diag.span.or(Some(redir.span));
+    RedirectError::Expand(err)
+}
+
+pub fn writes_file(redir: &Redirection) -> bool {
+    matches!(
+        redir.kind,
+        RedirectKind::Write
+            | RedirectKind::Append
+            | RedirectKind::Clobber
+            | RedirectKind::ReadWrite
+            | RedirectKind::WriteBoth
+            | RedirectKind::AppendBoth
+    )
 }
 
 pub(crate) fn apply(
@@ -75,7 +97,7 @@ pub(crate) fn apply(
     ctx: &Ctx<'_>,
     fds: &mut Fds,
     redirs: &[Redirection],
-) -> Result<(), StructuredDiagnostic> {
+) -> Result<(), RedirectError> {
     for redir in redirs {
         let fd = redir.fd.unwrap_or_else(|| redir.kind.default_fd());
         let target = {

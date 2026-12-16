@@ -1,4 +1,4 @@
-use crate::sym::{Kind, Sym};
+use crate::pathname::{Kind, Sym};
 
 const MAX_SEQUENCE: i128 = 1_000_000;
 
@@ -7,7 +7,7 @@ struct Group {
     close: usize,
 }
 
-pub(crate) fn expand(syms: &[Sym]) -> Vec<Vec<Sym>> {
+pub fn expand(syms: &[Sym]) -> Vec<Vec<Sym>> {
     let Some((group, alternatives)) = find_group(syms) else {
         return vec![syms.to_vec()];
     };

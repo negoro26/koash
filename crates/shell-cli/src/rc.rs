@@ -45,7 +45,7 @@ pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<i32> {
                 err.message
             ),
         }
-        if let Some(code) = session.should_exit {
+        if let Some(code) = session.exit_requested() {
             return Some(code);
         }
     }

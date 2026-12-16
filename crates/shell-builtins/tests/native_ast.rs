@@ -326,7 +326,7 @@ fn command_substitution_strips_trailing_newlines_and_sets_the_status() -> Test {
     );
     assert_eq!(ran.stdout, "[a\n b]\n3\none two\n");
     assert!(
-        s.should_exit.is_none(),
+        s.exit_requested().is_none(),
         "exit inside $( ) must not end the shell"
     );
     Ok(())
@@ -520,7 +520,7 @@ fn parameter_operators_follow_the_contract() -> Test {
 }
 
 #[test]
-fn pattern_operators_report_unsupported_until_the_matcher_lands() -> Test {
+fn pattern_operators_trim_with_the_shared_matcher() -> Test {
     let mut s = session()?;
     let ran = run(
         &mut s,
@@ -535,8 +535,8 @@ fn pattern_operators_report_unsupported_until_the_matcher_lands() -> Test {
             )]),
         ],
     );
-    assert_eq!(ran.status, 1);
-    assert!(ran.stderr.contains("E_UNSUPPORTED"), "{}", ran.stderr);
+    assert_eq!(ran.status, 0);
+    assert_eq!(ran.stdout, "bc\n");
     Ok(())
 }
 
@@ -700,7 +700,7 @@ fn exit_inside_a_scope_stops_at_its_boundary() -> Test {
     let mut s = session()?;
     let status = s.scoped(|inner| run(inner, vec![run_words(&["exit", "3"])]).status);
     assert_eq!(status, 3);
-    assert_eq!(s.should_exit, None);
+    assert_eq!(s.exit_requested(), None);
     let after = run(
         &mut s,
         vec![echo_of(vec![param_part(

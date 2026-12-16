@@ -9,7 +9,7 @@ pub(super) struct Which;
 static SIGNATURE: Signature = Signature {
     name: "which",
     aliases: &[],
-    description: "Locate executable in PATH",
+    description: "Locate a shell function or an executable in PATH",
     flags: &[],
     columns: crate::builtin::columns!["name", "path"],
     input: InputMode::None,
@@ -37,6 +37,13 @@ impl Builtin for Which {
 
         let mut records = Vec::new();
         for cmd in args {
+            if session.function(cmd).is_some() {
+                let mut rec = StructuredRecord::new();
+                rec.insert("name".to_string(), JsonVal::String(cmd.clone()));
+                rec.insert("path".to_string(), JsonVal::String("function".to_string()));
+                records.push(rec);
+                continue;
+            }
             let mut found = None;
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join(cmd);

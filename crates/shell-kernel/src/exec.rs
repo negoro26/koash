@@ -151,7 +151,14 @@ fn lift_above(fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Vec<(i32, OwnedFd)>> 
         .collect()
 }
 
-pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child, SpawnError> {
+struct Prepared {
+    command: Command,
+    program: String,
+    lifted: Vec<(i32, OwnedFd)>,
+    claim_terminal: bool,
+}
+
+fn prepare(session: &mut Session, spec: ExternalSpec) -> Result<Prepared, SpawnError> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(SpawnError {
             status: 127,
@@ -223,18 +230,48 @@ pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child
         );
     }
 
+    Ok(Prepared {
+        command,
+        program: program.clone(),
+        lifted,
+        claim_terminal: spec.claim_terminal,
+    })
+}
+
+pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child, SpawnError> {
+    let Prepared {
+        mut command,
+        program,
+        lifted,
+        claim_terminal,
+    } = prepare(session, spec)?;
     let child = command.spawn().map_err(|e| {
-        if spec.claim_terminal {
+        if claim_terminal {
             session.restore_terminal();
         }
-        spawn_error(program, &e)
+        spawn_error(&program, &e)
     })?;
     drop(lifted);
-    if spec.claim_terminal {
+    if claim_terminal {
         // The child does the same before exec; whichever runs first wins, so neither can lose the race.
         session.give_terminal(Pid::from_raw(child.id() as i32));
     }
     Ok(child)
+}
+
+pub fn replace_process(session: &mut Session, spec: ExternalSpec) -> SpawnError {
+    match prepare(session, spec) {
+        Ok(Prepared {
+            mut command,
+            program,
+            ..
+        }) => spawn_error(&program, &command.exec()),
+        Err(err) => err,
+    }
+}
+
+pub fn close_inherited(fd: i32) {
+    let _ = nix::unistd::close(fd);
 }
 
 fn is_executable(candidate: &Path) -> bool {

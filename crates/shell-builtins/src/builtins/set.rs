@@ -59,7 +59,7 @@ impl Builtin for Set {
 
         let (changes, positional, deferred) = parse(args).inspect_err(|diag| {
             if diag.code == "E_NOCLOBBER" && !session.interactive {
-                session.should_exit = Some(2);
+                session.request_exit(2);
             }
         })?;
         let mut ignored = Vec::new();

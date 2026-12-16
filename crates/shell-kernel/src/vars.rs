@@ -410,6 +410,18 @@ impl Vars {
         Ok(())
     }
 
+    pub fn restore(&mut self, name: &Name, previous: Option<Variable>) {
+        match previous {
+            Some(var) => {
+                self.table.insert(name.as_str().into(), var);
+            }
+            None => {
+                self.table.remove(name.as_str());
+            }
+        }
+        self.touch_env(true);
+    }
+
     pub fn set_exported(&mut self, name: &Name, on: bool) {
         self.slot(name.as_str()).exported = on;
         self.touch_env(true);

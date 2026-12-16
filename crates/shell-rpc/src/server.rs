@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
     Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
-    flag_spellings, run_program,
+    flag_spellings, run_program, writes_file,
 };
 use shell_kernel::{CowWorkspace, KillSwitch, Session};
-use shell_syntax::ast::RedirectKind;
-use shell_syntax::{Command, Program};
+use shell_syntax::Program;
+use shell_syntax::ast::{Redirection, SimpleCommand};
 use shell_value::{
     RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
 };
@@ -590,7 +592,7 @@ fn admit(sessions: &Sessions, slots: &mut HashMap<String, Slot>, params: &ExecPa
         session.touch();
         session.mutated_files.clear();
         session.taint = TaintLevel::TrustedLocal;
-        session.should_exit = None;
+        session.clear_exit();
         let program = match session.parse(&params.command) {
             Ok(p) => p,
             Err(err) => return Admission::Reject(err.into()),
@@ -635,83 +637,89 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
     Some(format!("spill://{}", path.display()))
 }
 
+const MUTATING_COMMANDS: [&str; 8] = [
+    "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
+];
+const DYNAMIC_COMMANDS: [&str; 3] = ["eval", "source", "."];
+
 fn check_policy(session: &mut Session, program: &Program, policy: &PolicyConfig) -> Option<String> {
-    let mutating_cmds = [
-        "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
-    ];
     let restricted = policy.dry_run || !policy.allow_network || !policy.writable_paths.is_empty();
+    let verdict = walk_items(&program.items, &mut |node| match node {
+        Node::Command(simple) => check_command(session, simple, policy, restricted),
+        Node::Redirections(redirs) => check_redirections(session, redirs, policy),
+    });
+    match verdict {
+        ControlFlow::Break(reason) => Some(reason),
+        ControlFlow::Continue(()) => None,
+    }
+}
 
-    for item in &program.items {
-        for cmd in &item.pipeline.commands {
-            let simple = match cmd {
-                Command::Simple(simple) => simple,
-                Command::PosixFallback { .. } | Command::Compound(_) | Command::Function(_)
-                    if restricted =>
-                {
-                    return Some(
-                        "opaque shell construct blocked by policy (dry_run/allow_network/writable_paths cannot be checked inside it)"
-                            .to_string(),
-                    );
-                }
-                Command::PosixFallback { .. } | Command::Compound(_) | Command::Function(_) => {
-                    continue;
-                }
-            };
-            let args = expand_words_without_effects(session, &simple.words);
-            let prog = args.first().map(|s| s.as_str()).unwrap_or("");
-
-            if !policy.allow_network && NETWORK_COMMANDS.contains(&prog) {
-                return Some(format!("network command `{prog}` blocked by policy"));
-            }
-
-            let has_write_redir = simple.redirections.iter().any(writes_file);
-
-            if policy.dry_run && (mutating_cmds.contains(&prog) || has_write_redir) {
-                return Some(format!(
-                    "mutating operation `{prog}` blocked in dry_run mode"
+fn check_redirections(
+    session: &mut Session,
+    redirs: &[Redirection],
+    policy: &PolicyConfig,
+) -> ControlFlow<String> {
+    for redir in redirs.iter().filter(|r| writes_file(r)) {
+        if policy.dry_run {
+            return ControlFlow::Break("file redirection blocked in dry_run mode".to_string());
+        }
+        if !policy.writable_paths.is_empty() {
+            let target =
+                expand_words_without_effects(session, std::slice::from_ref(&redir.target)).concat();
+            let p = resolve_abs(session, &target);
+            if !is_path_allowed(&p, &policy.writable_paths) {
+                return ControlFlow::Break(format!(
+                    "write to `{}` outside writable_paths",
+                    p.display()
                 ));
-            }
-
-            if !policy.writable_paths.is_empty() {
-                for redir in simple.redirections.iter().filter(|r| writes_file(r)) {
-                    let target =
-                        expand_words_without_effects(session, std::slice::from_ref(&redir.target))
-                            .concat();
-                    let p = resolve_abs(session, &target);
-                    if !is_path_allowed(&p, &policy.writable_paths) {
-                        return Some(format!("write to `{}` outside writable_paths", p.display()));
-                    }
-                }
-                if mutating_cmds.contains(&prog) {
-                    for arg in args.iter().skip(1) {
-                        if arg.starts_with('-') {
-                            continue;
-                        }
-                        let p = resolve_abs(session, arg);
-                        if !is_path_allowed(&p, &policy.writable_paths) {
-                            return Some(format!(
-                                "mutation of `{}` outside writable_paths",
-                                p.display()
-                            ));
-                        }
-                    }
-                }
             }
         }
     }
-    None
+    ControlFlow::Continue(())
 }
 
-fn writes_file(redir: &shell_syntax::ast::Redirection) -> bool {
-    matches!(
-        redir.kind,
-        RedirectKind::Write
-            | RedirectKind::Append
-            | RedirectKind::Clobber
-            | RedirectKind::ReadWrite
-            | RedirectKind::WriteBoth
-            | RedirectKind::AppendBoth
-    )
+fn check_command(
+    session: &mut Session,
+    simple: &SimpleCommand,
+    policy: &PolicyConfig,
+    restricted: bool,
+) -> ControlFlow<String> {
+    let args = expand_words_without_effects(session, &simple.words);
+    let mut rest = args.as_slice();
+    while let Some((first, tail)) = rest.split_first()
+        && (first == "command" || first == "builtin" || first == "exec")
+    {
+        rest = tail.strip_prefix(&["-p".to_string()]).unwrap_or(tail);
+    }
+    let prog = rest.first().map(String::as_str).unwrap_or("");
+
+    if restricted && DYNAMIC_COMMANDS.contains(&prog) {
+        return ControlFlow::Break(format!(
+            "`{prog}` runs code that policy cannot check; blocked by dry_run/allow_network/writable_paths"
+        ));
+    }
+    if !policy.allow_network && NETWORK_COMMANDS.contains(&prog) {
+        return ControlFlow::Break(format!("network command `{prog}` blocked by policy"));
+    }
+    let mutating = MUTATING_COMMANDS.contains(&prog);
+    if policy.dry_run && mutating {
+        return ControlFlow::Break(format!(
+            "mutating operation `{prog}` blocked in dry_run mode"
+        ));
+    }
+    check_redirections(session, &simple.redirections, policy)?;
+    if mutating && !policy.writable_paths.is_empty() {
+        for arg in rest.iter().skip(1).filter(|a| !a.starts_with('-')) {
+            let p = resolve_abs(session, arg);
+            if !is_path_allowed(&p, &policy.writable_paths) {
+                return ControlFlow::Break(format!(
+                    "mutation of `{}` outside writable_paths",
+                    p.display()
+                ));
+            }
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 fn resolve_abs(session: &Session, raw: &str) -> PathBuf {

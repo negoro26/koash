@@ -24,3 +24,4 @@ nix = { workspace = true, features = ["user"] }
 rustc-hash.workspace = true
 memchr.workspace = true
 rusqlite.workspace = true
+regex-automata = "0.4"

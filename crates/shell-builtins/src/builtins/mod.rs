@@ -1,11 +1,13 @@
 pub(crate) mod common;
 mod fs_ops;
 mod slice;
+mod source;
 
 mod alias;
 mod bg;
 mod cat;
 mod cd;
+mod command;
 mod count;
 mod cp;
 mod declare;
@@ -13,11 +15,13 @@ mod dirstack;
 mod discover;
 mod echo;
 mod env;
+mod eval;
 mod exit;
 mod export;
 mod fg;
 mod find;
 mod first;
+mod flow;
 mod from;
 mod getopts;
 mod grep;
@@ -53,6 +57,7 @@ mod schema;
 mod select;
 mod set;
 mod shift;
+mod shopt;
 mod skip;
 mod sort_by;
 mod sql;
@@ -62,6 +67,7 @@ mod tail;
 mod tee;
 mod test;
 mod to;
+mod trap;
 mod truth;
 mod tx_log;
 mod type_;
@@ -133,6 +139,14 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &help::Help,
     &unset::Unset,
     &exit::Exit,
+    &shopt::Shopt,
+    &flow::Return,
+    &flow::Break,
+    &flow::Continue,
+    &eval::Eval,
+    &source::Source,
+    &trap::Trap,
+    &command::Command,
     &jobs::Jobs,
     &fg::Fg,
     &bg::Bg,

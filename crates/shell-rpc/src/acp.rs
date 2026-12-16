@@ -205,7 +205,7 @@ impl AcpServer {
                     let mut session = session;
                     session.touch();
                     session.kill.reset();
-                    session.should_exit = None;
+                    session.clear_exit();
                     let sink = Sink::capture(tx);
                     run_program(&mut session, &program, &sink);
                     session

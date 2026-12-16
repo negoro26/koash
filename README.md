@@ -14,7 +14,7 @@ cargo install --git https://github.com/negoro26/koash
 
 ## Use
 
-Run `koa` for an interactive shell, or `koa -c '...'` to run one line. In the interactive shell, Up and Down step through history, Ctrl-R searches it, and Tab completes commands and paths. The usual readline keys work: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B and Alt-F.
+Run `koa` for an interactive shell, `koa -c '...' [name args...]` to run a command string, or `koa script.sh [args...]` (also `#!/usr/bin/env koa` and `koa -s` for stdin) to run a bash script natively: functions, loops, `case`, `[[ ]]`, traps, `source` and `eval` all run inside koa, and a syntax error prints `file:line:col: message (CODE)` and exits 2 before anything runs. In the interactive shell, Up and Down step through history, Ctrl-R searches it, and Tab completes commands and paths. The usual readline keys work: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B and Alt-F.
 
 ```bash
 koa -c 'ls -t | first 5'

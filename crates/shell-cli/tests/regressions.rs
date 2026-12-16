@@ -318,7 +318,7 @@ fn undo_refuses_after_external_mutation() {
 }
 
 #[test]
-fn rpc_policy_blocks_posix_fallback_under_dry_run() {
+fn rpc_policy_blocks_mutation_under_dry_run() {
     let dir = scratch_dir("rpc-policy");
     std::fs::write(dir.join("victim.txt"), "keep me\n").expect("write victim");
     let mut rpc = RpcClient::start(&dir);
@@ -344,7 +344,45 @@ fn rpc_policy_blocks_posix_fallback_under_dry_run() {
 }
 
 #[test]
-fn rpc_exec_without_policy_runs_posix_fallback() {
+fn rpc_policy_walks_every_construct_for_a_blocked_command() {
+    let constructs = [
+        "f() { rm victim.txt; }",
+        "for i in 1; do rm victim.txt; done",
+        "if true; then rm victim.txt; fi",
+        "echo $(rm victim.txt)",
+        "{ rm victim.txt; } 2>/dev/null",
+        "while rm victim.txt; do break; done",
+        "case x in x) rm victim.txt;; esac",
+        "(rm victim.txt)",
+        "x=$(rm victim.txt)",
+        "eval 'rm victim.txt'",
+        "command rm victim.txt",
+    ];
+    let dir = scratch_dir("rpc-policy-walk");
+    let mut rpc = RpcClient::start(&dir);
+    let sid = rpc.create_session();
+    for (n, command) in constructs.iter().enumerate() {
+        std::fs::write(dir.join("victim.txt"), "keep me\n").expect("write victim");
+        let id = 10 + n as u64;
+        rpc.send(serde_json::json!({
+            "id": id,
+            "method": "exec",
+            "params": {"session_id": sid, "command": command, "policy": {"dry_run": true}}
+        }));
+        let lines = rpc.lines_until_completed(id, Duration::from_secs(10));
+        assert!(
+            lines.iter().any(|l| l.contains("policy_blocked")),
+            "dry_run must block `{command}`: {lines:?}"
+        );
+        assert!(
+            dir.join("victim.txt").exists(),
+            "`{command}` removed the victim"
+        );
+    }
+}
+
+#[test]
+fn rpc_exec_without_policy_runs_command_substitution() {
     let dir = scratch_dir("rpc-default-policy");
     let mut rpc = RpcClient::start(&dir);
     let sid = rpc.create_session();

@@ -154,3 +154,7 @@ pub fn diag_status(diag: &StructuredDiagnostic) -> i32 {
         _ => 1,
     }
 }
+
+pub fn is_status_only(diag: &StructuredDiagnostic) -> bool {
+    diag.code == "E_READ_EOF"
+}

@@ -33,12 +33,18 @@ impl Builtin for Exit {
         Err(sole_stage_only(&SIGNATURE))
     }
 
-    fn run_alone(&self, session: &mut Session, args: &[String], _sink: &Sink) -> i32 {
-        let code = args
-            .first()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(session.last_status);
-        session.should_exit = Some(code);
+    fn run_alone(&self, session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+        let code = match args.first() {
+            None => session.last_status,
+            Some(arg) => match arg.parse::<i64>() {
+                Ok(n) => (n & 0xff) as i32,
+                Err(_) => {
+                    sink.stderr_line(&format!("koa: exit: {arg}: numeric argument required"));
+                    2
+                }
+            },
+        };
+        session.request_exit(code);
         code
     }
 }

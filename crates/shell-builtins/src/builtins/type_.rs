@@ -21,10 +21,10 @@ record! {
 static SIGNATURE: Signature = Signature {
     name: "type",
     aliases: &[],
-    description: "Describe how each command name would be interpreted (alias, builtin, external)",
+    description: "Describe how each command name would be interpreted (alias, function, builtin, external)",
     flags: &[Flag::short_switch(
         't',
-        "print only the kind: alias, builtin or file",
+        "print only the kind: alias, function, builtin or file",
     )],
     columns: <TypeRow<'static> as Record>::COLUMNS,
     input: InputMode::None,
@@ -54,8 +54,12 @@ impl Builtin for TypeCmd {
         for &name in &parsed.operands {
             let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
                 Some(("alias", Cow::Borrowed(val.as_str())))
+            } else if let Some(function) = session.function(name) {
+                Some(("function", Cow::Owned(function.text().to_string())))
             } else if let Some(b) = lookup(name) {
                 Some(("builtin", Cow::Borrowed(b.signature().description)))
+            } else if crate::INTERPRETER_BUILTINS.contains(&name) {
+                Some(("builtin", Cow::Borrowed("Replace the shell with a command")))
             } else {
                 find_executable(session, name)
                     .map(|path| ("external", Cow::Owned(path.to_string_lossy().into_owned())))
