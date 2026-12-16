@@ -180,7 +180,7 @@ fn run_oneshot(
     session.last_status = last_status.unwrap_or(0);
     session.unbound_status = 127;
     if let Some(pid) = last_bg {
-        session.env.set_last_background(pid);
+        session.vars.set_last_background(pid);
     }
 
     let program = match session.parse(script) {
@@ -191,9 +191,7 @@ fn run_oneshot(
         }
     };
 
-    let sink = Sink::Tty {
-        mode: SurfaceMode::detect(force_tsp, false),
-    };
+    let sink = Sink::tty(SurfaceMode::detect(force_tsp, false));
     let code = run_program(&mut session, &program, &sink);
     ExitCode::from((code & 0xff) as u8)
 }
@@ -216,9 +214,7 @@ fn run_interactive_repl(force_tsp: bool, read_rc: bool) -> ExitCode {
 
     if session.interactive {
         let mut editor = LineEditor::new();
-        let sink = Sink::Tty {
-            mode: SurfaceMode::detect(force_tsp, true),
-        };
+        let sink = Sink::tty(SurfaceMode::detect(force_tsp, true));
         if read_rc && let Some(code) = rc::run_startup_file(&mut session, &sink) {
             return ExitCode::from((code & 0xff) as u8);
         }
@@ -264,9 +260,7 @@ fn run_interactive_repl(force_tsp: bool, read_rc: bool) -> ExitCode {
     }
 
     let stdin = io::stdin();
-    let sink = Sink::Tty {
-        mode: SurfaceMode::detect(force_tsp, false),
-    };
+    let sink = Sink::tty(SurfaceMode::detect(force_tsp, false));
     let mut line = String::new();
 
     loop {

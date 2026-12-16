@@ -1,9 +1,11 @@
 use shell_kernel::Session;
+use shell_syntax::ast::Name;
 use shell_value::{StructuredDiagnostic, Value};
 
+use super::declare::{apply_operand, list_declarations, DeclFlags};
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct Export;
 
@@ -11,7 +13,10 @@ static SIGNATURE: Signature = Signature {
     name: "export",
     aliases: &[],
     description: "Export environment variables",
-    flags: &[],
+    flags: &[
+        Flag::short_switch('n', "remove the export attribute"),
+        Flag::short_switch('p', "display declarations"),
+    ],
     columns: &[],
     input: InputMode::None,
     placement: Placement::Any,
@@ -31,31 +36,35 @@ impl Builtin for Export {
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         let args = Args::parse(&SIGNATURE, args)?;
+        if args.has("p") || (args.operands.is_empty() && !args.has("n")) {
+            if args.operands.is_empty() {
+                return Ok(list_declarations(session, "export", &[], |var| var.exported));
+            }
+            return Ok(Value::Empty);
+        }
+        if args.has("n") {
+            for operand in &args.operands {
+                let Some(name) = Name::parse(operand) else {
+                    fail(
+                        session,
+                        "E_EXPORT",
+                        format!("export: '{operand}': not a valid identifier"),
+                    );
+                    continue;
+                };
+                session.vars.set_exported(&name, false);
+            }
+            return Ok(Value::Empty);
+        }
+        let flags = DeclFlags {
+            array: None,
+            integer: false,
+            export: true,
+            readonly: false,
+        };
         for operand in &args.operands {
-            let (name, value) = match operand.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (*operand, None),
-            };
-            if !is_identifier(name) {
-                fail(
-                    session,
-                    "E_EXPORT",
-                    format!("export: '{operand}': not a valid identifier"),
-                );
-                continue;
-            }
-            if let Some(value) = value {
-                session.env.insert(name.to_string(), value.to_string());
-            }
+            apply_operand(session, "export", "E_EXPORT", operand, &flags, false);
         }
         Ok(Value::Empty)
     }
-}
-
-fn is_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }

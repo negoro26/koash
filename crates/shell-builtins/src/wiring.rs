@@ -1,8 +1,6 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::Scope;
@@ -10,18 +8,17 @@ use std::time::Duration;
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    ChildGroup, ExternalSpec, JobState, Session, SpawnError, expand_word, group_stopped,
+    ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Session, SpawnError, Stream, group_stopped,
     resume_group, spawn_external, wait_foreground,
 };
-use shell_syntax::{RedirectKind, Redirection};
 use shell_value::{StructuredDiagnostic, Value};
 
-use crate::pipeline::{Stage, StageKind};
-use crate::sink::{Chunk, Sink};
+use crate::pipeline::{Ctx, Stage, StageKind};
+use crate::sink::{Sink, write_endpoint};
 
 const STOP_POLL: Duration = Duration::from_millis(50);
 
-pub(crate) enum Flow {
+pub(crate) enum Link {
     None,
     Value(Value),
     Pipe(OwnedFd),
@@ -49,166 +46,22 @@ impl From<SpawnError> for LaunchError {
     }
 }
 
-impl From<StructuredDiagnostic> for LaunchError {
-    fn from(diag: StructuredDiagnostic) -> Self {
-        Self { status: 1, diag }
-    }
-}
-
 fn io_error(code: &str, what: &str, e: &io::Error) -> LaunchError {
-    StructuredDiagnostic::new(code, format!("{what}: {e}"), None, None).into()
+    LaunchError {
+        status: 1,
+        diag: StructuredDiagnostic::new(code, format!("{what}: {e}"), None, None),
+    }
 }
 
 pub(crate) struct Plan<'scope, 'env> {
     pub sink: &'env Sink,
+    pub ctx: &'env Ctx<'env>,
     pub scope: &'scope Scope<'scope, 'env>,
     pub background: bool,
+    pub captured: bool,
 }
 
-enum Stream {
-    Out,
-    Err,
-}
-
-enum Fd {
-    Inherit(Stream),
-    Null,
-    Owned(OwnedFd),
-}
-
-impl Fd {
-    fn try_clone(&self) -> io::Result<Fd> {
-        Ok(match self {
-            Fd::Inherit(Stream::Out) => Fd::Owned(io::stdout().as_fd().try_clone_to_owned()?),
-            Fd::Inherit(Stream::Err) => Fd::Owned(io::stderr().as_fd().try_clone_to_owned()?),
-            Fd::Null => Fd::Null,
-            Fd::Owned(fd) => Fd::Owned(fd.try_clone()?),
-        })
-    }
-
-    fn into_stdio(self) -> Stdio {
-        match self {
-            Fd::Inherit(_) => Stdio::inherit(),
-            Fd::Null => Stdio::null(),
-            Fd::Owned(fd) => Stdio::from(fd),
-        }
-    }
-}
-
-enum OutTarget {
-    Default,
-    File(File),
-}
-
-enum ErrTarget {
-    Default,
-    ToOut,
-    File(File),
-}
-
-pub(crate) struct Redirs {
-    pub stdin: Option<File>,
-    out: OutTarget,
-    err: ErrTarget,
-}
-
-fn target_path(session: &Session, redir: &Redirection) -> Result<PathBuf, StructuredDiagnostic> {
-    let Some(word) = &redir.target else {
-        return Err(StructuredDiagnostic::new(
-            "E_REDIR",
-            "missing redirection target",
-            Some(redir.span),
-            None,
-        ));
-    };
-    let raw = expand_word(word, &session.env, session.last_status);
-    Ok(session.cwd.join(raw))
-}
-
-fn redir_error(path: &std::path::Path, redir: &Redirection, e: &io::Error) -> StructuredDiagnostic {
-    StructuredDiagnostic::new(
-        "E_REDIR",
-        format!("{}: {e}", path.display()),
-        Some(redir.span),
-        None,
-    )
-}
-
-fn open_for_write(
-    session: &mut Session,
-    redir: &Redirection,
-    append: bool,
-) -> Result<File, StructuredDiagnostic> {
-    let path = target_path(session, redir)?;
-    session.record_output_target(&path);
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(append)
-        .truncate(!append)
-        .mode(0o644)
-        .open(&path)
-        .map_err(|e| redir_error(&path, redir, &e))?;
-    session.record_mutation(path.to_string_lossy().to_string());
-    Ok(file)
-}
-
-pub(crate) fn read_redirect_file(
-    session: &Session,
-    redir: &Redirection,
-) -> Result<File, StructuredDiagnostic> {
-    let path = target_path(session, redir)?;
-    File::open(&path).map_err(|e| redir_error(&path, redir, &e))
-}
-
-pub(crate) fn resolve_redirs(
-    session: &mut Session,
-    redirs: &[Redirection],
-) -> Result<Redirs, StructuredDiagnostic> {
-    let mut resolved = Redirs {
-        stdin: None,
-        out: OutTarget::Default,
-        err: ErrTarget::Default,
-    };
-    for redir in redirs {
-        match redir.kind {
-            RedirectKind::Stdin => {
-                resolved.stdin = Some(read_redirect_file(session, redir)?);
-            }
-            RedirectKind::StdoutTrunc => {
-                resolved.out = OutTarget::File(open_for_write(session, redir, false)?);
-            }
-            RedirectKind::StdoutAppend => {
-                resolved.out = OutTarget::File(open_for_write(session, redir, true)?);
-            }
-            RedirectKind::StderrTrunc => {
-                resolved.err = ErrTarget::File(open_for_write(session, redir, false)?);
-            }
-            RedirectKind::StderrAppend => {
-                resolved.err = ErrTarget::File(open_for_write(session, redir, true)?);
-            }
-            RedirectKind::StdoutAndStderrTrunc => {
-                let file = open_for_write(session, redir, false)?;
-                let twin = file
-                    .try_clone()
-                    .map_err(|e| StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span)))?;
-                resolved.err = ErrTarget::File(twin);
-                resolved.out = OutTarget::File(file);
-            }
-            RedirectKind::StderrToStdout => {
-                resolved.err = match &resolved.out {
-                    OutTarget::Default => ErrTarget::ToOut,
-                    OutTarget::File(file) => ErrTarget::File(file.try_clone().map_err(|e| {
-                        StructuredDiagnostic::from_io("E_REDIR", &e, Some(redir.span))
-                    })?),
-                };
-            }
-        }
-    }
-    Ok(resolved)
-}
-
-fn pipe() -> Result<(OwnedFd, OwnedFd), LaunchError> {
+pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), LaunchError> {
     io::pipe()
         .map(|(r, w)| (OwnedFd::from(r), OwnedFd::from(w)))
         .map_err(|e| io_error("E_PIPE", "pipe", &e))
@@ -230,9 +83,9 @@ where
 fn feed<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     bytes: Vec<u8>,
-) -> Result<Stdio, LaunchError> {
+) -> Result<Option<OwnedFd>, LaunchError> {
     if bytes.is_empty() {
-        return Ok(Stdio::null());
+        return Ok(None);
     }
     let (reader, writer) = pipe()?;
     spawn_thread(scope, move || {
@@ -240,7 +93,7 @@ fn feed<'scope, 'env>(
         // A child that exits early closes the pipe; EPIPE just ends the feed.
         let _ = writer.write_all(&bytes);
     })?;
-    Ok(Stdio::from(reader))
+    Ok(Some(reader))
 }
 
 /// Reads on a helper thread: a producer stopped by Ctrl-Z would leave an inline read blocked.
@@ -268,9 +121,8 @@ pub(crate) fn read_all_watching(plan: &Plan, fd: OwnedFd, producers: Pid) -> io:
 
 fn drain<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
-    sink: &'env Sink,
+    endpoint: Endpoint,
     fd: OwnedFd,
-    make: fn(Vec<u8>) -> Chunk,
 ) -> Result<(), LaunchError> {
     spawn_thread(scope, move || {
         let mut reader = File::from(fd);
@@ -278,7 +130,9 @@ fn drain<'scope, 'env>(
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => sink.chunk(make(buf[..n].to_vec())),
+                Ok(n) => {
+                    let _ = write_endpoint(&endpoint, buf[..n].to_vec());
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
@@ -292,96 +146,87 @@ pub(crate) fn read_all(fd: OwnedFd) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn default_stdout(plan: &Plan, last: bool) -> Result<(Fd, Option<OwnedFd>), LaunchError> {
-    let capture = plan.sink.is_capture();
-    if last && (plan.background || !capture) {
-        let fd = if capture {
-            Fd::Null
-        } else {
-            Fd::Inherit(Stream::Out)
-        };
-        return Ok((fd, None));
-    }
-    let (reader, writer) = pipe()?;
-    Ok((Fd::Owned(writer), Some(reader)))
+enum ChildFd {
+    Inherit,
+    Null,
+    Owned(OwnedFd),
 }
 
-fn default_stderr(plan: &Plan) -> Result<(Fd, Option<OwnedFd>), LaunchError> {
-    let capture = plan.sink.is_capture();
-    if plan.background || !capture {
-        let fd = if capture {
-            Fd::Null
-        } else {
-            Fd::Inherit(Stream::Err)
-        };
-        return Ok((fd, None));
+impl ChildFd {
+    fn into_stdio(self) -> Stdio {
+        match self {
+            ChildFd::Inherit => Stdio::inherit(),
+            ChildFd::Null => Stdio::null(),
+            ChildFd::Owned(fd) => Stdio::from(fd),
+        }
     }
-    let (reader, writer) = pipe()?;
-    Ok((Fd::Owned(writer), Some(reader)))
+}
+
+fn child_fd(
+    number: u32,
+    endpoint: &Endpoint,
+    plan: &Plan,
+    shared: &mut Vec<(Endpoint, OwnedFd)>,
+) -> Result<ChildFd, LaunchError> {
+    let dup_err = |e| io_error("E_PIPE", "dup", &e);
+    Ok(match endpoint {
+        Endpoint::Closed | Endpoint::Null => ChildFd::Null,
+        Endpoint::Tty(Stream::In) if plan.background => ChildFd::Null,
+        Endpoint::Tty(stream) if stream.fd() == number => ChildFd::Inherit,
+        Endpoint::Tty(Stream::In) => {
+            ChildFd::Owned(io::stdin().as_fd().try_clone_to_owned().map_err(dup_err)?)
+        }
+        Endpoint::Tty(Stream::Out) => {
+            ChildFd::Owned(io::stdout().as_fd().try_clone_to_owned().map_err(dup_err)?)
+        }
+        Endpoint::Tty(Stream::Err) => {
+            ChildFd::Owned(io::stderr().as_fd().try_clone_to_owned().map_err(dup_err)?)
+        }
+        Endpoint::File(fd) => ChildFd::Owned(fd.try_clone().map_err(dup_err)?),
+        Endpoint::Bytes(source) => match feed(plan.scope, source.take_rest())? {
+            Some(reader) => ChildFd::Owned(reader),
+            None => ChildFd::Null,
+        },
+        Endpoint::Rpc(_) | Endpoint::Buffer(_) if plan.background => ChildFd::Null,
+        Endpoint::Rpc(_) | Endpoint::Buffer(_) => {
+            if let Some((_, fd)) = shared.iter().find(|(e, _)| e.same(endpoint)) {
+                return Ok(ChildFd::Owned(fd.try_clone().map_err(dup_err)?));
+            }
+            let (reader, writer) = pipe()?;
+            drain(plan.scope, endpoint.clone(), reader)?;
+            let copy = writer.try_clone().map_err(dup_err)?;
+            shared.push((endpoint.clone(), copy));
+            ChildFd::Owned(writer)
+        }
+    })
 }
 
 pub(crate) fn launch_external(
     session: &mut Session,
     stage: &Stage,
-    flow: &mut Flow,
+    fds: &Fds,
     plan: &Plan,
-    last: bool,
     launched: &mut Launched,
 ) -> Result<(), LaunchError> {
-    let redirs = resolve_redirs(session, stage.redirs)?;
-
-    let stdin = match redirs.stdin {
-        Some(file) => {
-            *flow = Flow::None;
-            Stdio::from(file)
-        }
-        None => match std::mem::replace(flow, Flow::None) {
-            Flow::Pipe(fd) => Stdio::from(fd),
-            Flow::Value(value) => feed(plan.scope, value.into_text_bytes())?,
-            Flow::None if plan.background || plan.sink.is_capture() => Stdio::null(),
-            Flow::None => Stdio::inherit(),
-        },
-    };
-
-    let needs_default_out =
-        matches!(redirs.out, OutTarget::Default) || matches!(redirs.err, ErrTarget::ToOut);
-    let (default_out, out_read) = if needs_default_out {
-        default_stdout(plan, last)?
-    } else {
-        (Fd::Null, None)
-    };
-    let stdout_fd = match redirs.out {
-        OutTarget::File(file) => Fd::Owned(file.into()),
-        OutTarget::Default => default_out
-            .try_clone()
-            .map_err(|e| io_error("E_PIPE", "dup stdout", &e))?,
-    };
-    let (stderr_fd, err_read) = match redirs.err {
-        ErrTarget::File(file) => (Fd::Owned(file.into()), None),
-        ErrTarget::ToOut => (
-            default_out
-                .try_clone()
-                .map_err(|e| io_error("E_PIPE", "dup stderr", &e))?,
-            None,
-        ),
-        ErrTarget::Default => default_stderr(plan)?,
-    };
-
-    // Readers start before the child so a failed spawn still ends them: dropping the write ends is EOF.
-    let mut next_pipe = None;
-    if let Some(reader) = out_read {
-        if last {
-            drain(plan.scope, plan.sink, reader, Chunk::Stdout)?;
-        } else {
-            next_pipe = Some(reader);
+    let mut shared = Vec::new();
+    let mut std_fds = Vec::with_capacity(3);
+    for number in 0..3 {
+        let endpoint = fds.get(number).unwrap_or(&Endpoint::Closed);
+        std_fds.push(child_fd(number, endpoint, plan, &mut shared)?);
+    }
+    let mut extra_fds = Vec::new();
+    for (number, endpoint) in fds.iter().filter(|(n, _)| *n >= 3) {
+        match child_fd(number, endpoint, plan, &mut shared)? {
+            ChildFd::Owned(fd) => extra_fds.push((number as i32, fd)),
+            ChildFd::Inherit | ChildFd::Null => {}
         }
     }
-    if let Some(reader) = err_read {
-        drain(plan.scope, plan.sink, reader, Chunk::Stderr)?;
-    }
+    let [stdin, stdout, stderr]: [ChildFd; 3] = std_fds
+        .try_into()
+        .map_err(|_| io_error("E_PIPE", "descriptors", &io::Error::other("three expected")))?;
 
     // Groups serve the terminal, the kill switch and background jobs; a foreground `koa -c` stays in the shell's group.
-    let grouped = session.interactive || plan.sink.is_capture() || plan.background;
+    let grouped = session.interactive || plan.captured || plan.background;
     let group = match (grouped, launched.pgid) {
         (false, _) => ChildGroup::Shared,
         (true, None) => ChildGroup::Leader,
@@ -393,13 +238,15 @@ pub(crate) fn launch_external(
         ExternalSpec {
             argv: &stage.argv,
             env: &stage.env,
-            stdin,
-            stdout: stdout_fd.into_stdio(),
-            stderr: stderr_fd.into_stdio(),
+            stdin: stdin.into_stdio(),
+            stdout: stdout.into_stdio(),
+            stderr: stderr.into_stdio(),
+            extra_fds,
             group,
             claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
         },
     )?;
+    drop(shared);
     if matches!(stage.kind, StageKind::External) {
         session.mark_opaque(stage.label.clone());
     }
@@ -414,12 +261,6 @@ pub(crate) fn launch_external(
         session.kill.track(pgid);
         launched.tracked = Some(pgid);
     }
-
-    *flow = match next_pipe {
-        Some(reader) => Flow::Pipe(reader),
-        None if last => Flow::None,
-        None => Flow::Value(Value::Empty),
-    };
     Ok(())
 }
 

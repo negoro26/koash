@@ -98,7 +98,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
     let mut session = Session::new(false).expect("session");
     session.cwd = dir.to_path_buf();
     let (tx, rx) = sync_channel::<Chunk>(4096);
-    let sink = Sink::Capture(tx);
+    let sink = Sink::capture(tx);
 
     let mut author: BTreeMap<&'static str, Author> =
         FILES.iter().map(|f| (*f, Author::Initial)).collect();

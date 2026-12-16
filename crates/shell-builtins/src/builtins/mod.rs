@@ -8,6 +8,7 @@ mod cat;
 mod cd;
 mod count;
 mod cp;
+mod declare;
 mod dirstack;
 mod discover;
 mod echo;
@@ -27,13 +28,17 @@ mod jobs;
 mod js;
 mod kill;
 mod last;
+mod let_;
+mod local;
 mod ls;
 mod mkdir;
 mod mv;
 mod patch;
 mod ps;
+mod printf;
 mod pwd;
 mod py;
+mod readonly;
 mod redo;
 mod refs;
 mod reject;
@@ -51,7 +56,9 @@ mod stat;
 mod stats;
 mod tail;
 mod tee;
+mod test;
 mod to;
+mod truth;
 mod tx_log;
 mod type_;
 mod unalias;
@@ -71,6 +78,9 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &dirstack::Dirs,
     &pwd::Pwd,
     &export::Export,
+    &declare::Declare,
+    &local::Local,
+    &readonly::Readonly,
     &env::Env,
     &ls::Ls,
     &stat::Stat,
@@ -126,6 +136,13 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &alias::Alias,
     &unalias::Unalias,
     &history::HistoryList,
+    &truth::TRUE,
+    &truth::FALSE,
+    &truth::COLON,
+    &test::TEST,
+    &test::BRACKET,
+    &printf::Printf,
+    &let_::Let,
 ];
 
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {

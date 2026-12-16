@@ -3,7 +3,7 @@ use std::path::Path;
 
 use glob::{MatchOptions, Pattern};
 
-use crate::word_expand::{Kind, Sym};
+use crate::sym::{Kind, Sym};
 
 const OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: true,

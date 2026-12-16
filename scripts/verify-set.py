@@ -229,12 +229,8 @@ def compare(script, bash_script=None):
         )
 
 
-for script in ERREXIT + PIPEFAIL + NEGATION + NOGLOB:
+for script in ERREXIT + PIPEFAIL + NEGATION + NOGLOB + SETFLAGS + NOUNSET + PIPESTATUS:
     compare(script)
-for script in SETFLAGS + NOUNSET:
-    compare(script)
-for script in PIPESTATUS:
-    compare(script, script.replace("$PIPESTATUS", '"${PIPESTATUS[*]}"').replace("echo ", "echo ", 1))
 
 STDIN_SCRIPTS = [
     "set -e\nif true; then false; echo in; fi\necho after\n",

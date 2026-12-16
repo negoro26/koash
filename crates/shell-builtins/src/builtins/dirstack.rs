@@ -88,7 +88,12 @@ impl Builtin for Pushd {
             }
             [""] => return Err(dir_error("pushd: null directory")),
             ["-"] => {
-                let Some(previous) = session.env.get("OLDPWD").filter(|d| !d.is_empty()) else {
+                let Some(previous) = session
+                    .vars
+                    .get_scalar("OLDPWD")
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_string)
+                else {
                     return Err(dir_error("pushd: OLDPWD not set"));
                 };
                 let old = session.cwd.clone();

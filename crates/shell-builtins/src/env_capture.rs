@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shell_kernel::Session;
+use shell_syntax::ast::Name;
 
 const VAR: &str = "KOA_ENV_CAPTURE";
 const END: &[u8] = b"koa-end\0";
@@ -31,7 +32,7 @@ impl EnvCapture {
             .ok()?;
         Some(Self {
             path,
-            sent: session.env.materialize(),
+            sent: session.vars.environment(),
         })
     }
 
@@ -67,13 +68,19 @@ impl EnvCapture {
             .filter(|(key, _)| !SHELL_OWNED.contains(&key.as_str()))
             .collect();
         for (key, value) in &after {
-            if self.sent.get(key) != Some(value) {
-                session.env.insert(key.clone(), value.clone());
+            if self.sent.get(key) != Some(value)
+                && let Some(name) = Name::parse(key)
+            {
+                let _ = session.vars.set_scalar(&name, value.clone());
+                session.vars.set_exported(&name, true);
             }
         }
         for key in self.sent.keys() {
-            if !after.contains_key(key) && !SHELL_OWNED.contains(&key.as_str()) {
-                session.env.remove(key);
+            if !after.contains_key(key)
+                && !SHELL_OWNED.contains(&key.as_str())
+                && let Some(name) = Name::parse(key)
+            {
+                let _ = session.vars.unset(&name);
             }
         }
         if let Ok(cwd) = std::str::from_utf8(cwd) {

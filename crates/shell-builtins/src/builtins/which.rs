@@ -29,7 +29,11 @@ impl Builtin for Which {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        let path_var = session.env.get("PATH").unwrap_or_default();
+        let path_var = session
+            .vars
+            .get_scalar("PATH")
+            .unwrap_or_default()
+            .to_string();
 
         let mut records = Vec::new();
         for cmd in args {

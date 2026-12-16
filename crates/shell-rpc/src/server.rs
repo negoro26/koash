@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use shell_builtins::{Chunk, InputMode, Signature, Sink, catalog, flag_spellings, run_program};
-use shell_kernel::{CowWorkspace, KillSwitch, Session, expand_word, expand_words};
-use shell_syntax::{Command, Program, RedirectKind};
+use shell_builtins::{
+    Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
+    flag_spellings, run_program,
+};
+use shell_kernel::{CowWorkspace, KillSwitch, Session};
+use shell_syntax::ast::RedirectKind;
+use shell_syntax::{Command, Program};
 use shell_value::{
     RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
 };
@@ -386,12 +390,12 @@ impl RpcServer {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(256);
         let mut executor = tokio::task::spawn_blocking(move || {
             lease.run_blocking(|session| {
-                let sink = Sink::Capture(tx);
+                let sink = Sink::capture(tx);
                 let code = run_program(session, &program, &sink);
                 RunSummary {
                     code,
                     redact_env: (session.taint == TaintLevel::UntrustedExternal)
-                        .then(|| session.env.materialize()),
+                        .then(|| session.vars.environment()),
                     mutated_files: session.mutated_files.clone(),
                 }
             })
@@ -631,8 +635,7 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
     Some(format!("spill://{}", path.display()))
 }
 
-fn check_policy(session: &Session, program: &Program, policy: &PolicyConfig) -> Option<String> {
-    let network_cmds = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
+fn check_policy(session: &mut Session, program: &Program, policy: &PolicyConfig) -> Option<String> {
     let mutating_cmds = [
         "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
     ];
@@ -642,31 +645,26 @@ fn check_policy(session: &Session, program: &Program, policy: &PolicyConfig) -> 
         for cmd in &item.pipeline.commands {
             let simple = match cmd {
                 Command::Simple(simple) => simple,
-                Command::PosixFallback { .. } if restricted => {
+                Command::PosixFallback { .. } | Command::Compound(_) | Command::Function(_)
+                    if restricted =>
+                {
                     return Some(
                         "opaque shell construct blocked by policy (dry_run/allow_network/writable_paths cannot be checked inside it)"
                             .to_string(),
                     );
                 }
-                Command::PosixFallback { .. } => continue,
+                Command::PosixFallback { .. } | Command::Compound(_) | Command::Function(_) => {
+                    continue;
+                }
             };
-            let args = expand_words(&simple.words, session);
+            let args = expand_words_without_effects(session, &simple.words);
             let prog = args.first().map(|s| s.as_str()).unwrap_or("");
 
-            if !policy.allow_network && network_cmds.contains(&prog) {
+            if !policy.allow_network && NETWORK_COMMANDS.contains(&prog) {
                 return Some(format!("network command `{prog}` blocked by policy"));
             }
 
-            let has_write_redir = simple.redirections.iter().any(|r| {
-                matches!(
-                    r.kind,
-                    RedirectKind::StdoutTrunc
-                        | RedirectKind::StdoutAppend
-                        | RedirectKind::StderrTrunc
-                        | RedirectKind::StderrAppend
-                        | RedirectKind::StdoutAndStderrTrunc
-                )
-            });
+            let has_write_redir = simple.redirections.iter().any(writes_file);
 
             if policy.dry_run && (mutating_cmds.contains(&prog) || has_write_redir) {
                 return Some(format!(
@@ -675,27 +673,13 @@ fn check_policy(session: &Session, program: &Program, policy: &PolicyConfig) -> 
             }
 
             if !policy.writable_paths.is_empty() {
-                for redir in &simple.redirections {
-                    if let Some(ref target) = redir.target
-                        && matches!(
-                            redir.kind,
-                            RedirectKind::StdoutTrunc
-                                | RedirectKind::StdoutAppend
-                                | RedirectKind::StderrTrunc
-                                | RedirectKind::StderrAppend
-                                | RedirectKind::StdoutAndStderrTrunc
-                        )
-                    {
-                        let p = resolve_abs(
-                            session,
-                            &expand_word(target, &session.env, session.last_status),
-                        );
-                        if !is_path_allowed(&p, &policy.writable_paths) {
-                            return Some(format!(
-                                "write to `{}` outside writable_paths",
-                                p.display()
-                            ));
-                        }
+                for redir in simple.redirections.iter().filter(|r| writes_file(r)) {
+                    let target =
+                        expand_words_without_effects(session, std::slice::from_ref(&redir.target))
+                            .concat();
+                    let p = resolve_abs(session, &target);
+                    if !is_path_allowed(&p, &policy.writable_paths) {
+                        return Some(format!("write to `{}` outside writable_paths", p.display()));
                     }
                 }
                 if mutating_cmds.contains(&prog) {
@@ -716,6 +700,18 @@ fn check_policy(session: &Session, program: &Program, policy: &PolicyConfig) -> 
         }
     }
     None
+}
+
+fn writes_file(redir: &shell_syntax::ast::Redirection) -> bool {
+    matches!(
+        redir.kind,
+        RedirectKind::Write
+            | RedirectKind::Append
+            | RedirectKind::Clobber
+            | RedirectKind::ReadWrite
+            | RedirectKind::WriteBoth
+            | RedirectKind::AppendBoth
+    )
 }
 
 fn resolve_abs(session: &Session, raw: &str) -> PathBuf {

@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use nix::unistd::{AccessFlags, access};
 use shell_kernel::Session;
+use shell_syntax::ast::Name;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
@@ -58,11 +59,21 @@ impl Builtin for Cd {
         let operand = args.operands.first().copied();
 
         let (dir, search_cdpath, announce) = match operand {
-            None => match session.env.get("HOME").filter(|h| !h.is_empty()) {
+            None => match session
+                .vars
+                .get_scalar("HOME")
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+            {
                 Some(home) => (home, false, false),
                 None => return Err(cd_error("cd: HOME not set")),
             },
-            Some("-") => match session.env.get("OLDPWD").filter(|d| !d.is_empty()) {
+            Some("-") => match session
+                .vars
+                .get_scalar("OLDPWD")
+                .filter(|d| !d.is_empty())
+                .map(str::to_string)
+            {
                 Some(old) => (old, false, true),
                 None => return Err(cd_error("cd: OLDPWD not set")),
             },
@@ -126,10 +137,15 @@ pub(super) fn resolve(
 
 pub(super) fn enter(session: &mut Session, new_dir: PathBuf) {
     let old = session.cwd.to_string_lossy().to_string();
-    session.env.insert("OLDPWD".to_string(), old);
-    session
-        .env
-        .insert("PWD".to_string(), new_dir.to_string_lossy().to_string());
+    for (name, value) in [
+        ("OLDPWD", old),
+        ("PWD", new_dir.to_string_lossy().to_string()),
+    ] {
+        if let Some(name) = Name::parse(name) {
+            let _ = session.vars.set_scalar(&name, value);
+            session.vars.set_exported(&name, true);
+        }
+    }
     session.cwd = new_dir;
 }
 
@@ -160,7 +176,11 @@ fn candidates(session: &Session, dir: &str, search_cdpath: bool) -> Vec<Candidat
             from_cdpath: false,
         }];
     }
-    let cdpath = session.env.get("CDPATH").unwrap_or_default();
+    let cdpath = session
+        .vars
+        .get_scalar("CDPATH")
+        .unwrap_or_default()
+        .to_string();
     cdpath
         .split(':')
         .chain(std::iter::once("."))

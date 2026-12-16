@@ -76,7 +76,7 @@ fn set_errexit_pipefail_and_pipestatus() {
 
     let out = koa(&dir, "cat nope | first 1; echo $PIPESTATUS");
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("1 0"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
 
     let out = koa(&dir, "set -o pipefail; cat nope | first 1");
     assert!(!out.status.success());
@@ -85,7 +85,7 @@ fn set_errexit_pipefail_and_pipestatus() {
         &dir,
         "sh -c 'exit 3' | sh -c 'exit 2' | true; echo $PIPESTATUS",
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 2 0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3");
 
     let out = koa(&dir, "set -o pipefail; sh -c 'exit 3' | true");
     assert_eq!(out.status.code(), Some(3));

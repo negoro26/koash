@@ -1,4 +1,4 @@
-use crate::word_expand::{Kind, Sym};
+use crate::sym::{Kind, Sym};
 
 const MAX_SEQUENCE: i128 = 1_000_000;
 

@@ -57,7 +57,7 @@ impl Builtin for Set {
             return Ok(Value::from_batch(rows.finish()?));
         }
 
-        let (changes, deferred) = parse(args).inspect_err(|diag| {
+        let (changes, positional, deferred) = parse(args).inspect_err(|diag| {
             if diag.code == "E_NOCLOBBER" && !session.interactive {
                 session.should_exit = Some(2);
             }
@@ -72,6 +72,9 @@ impl Builtin for Set {
                 Support::Ignored => ignored.push(option.name),
                 Support::Refused | Support::RefusedOn => {}
             }
+        }
+        if let Some(params) = positional {
+            session.vars.set_positional(params);
         }
         if !ignored.is_empty() {
             session.report(StructuredDiagnostic::new(
@@ -146,35 +149,37 @@ static OPTIONS: [ShellOption; 27] = [
 const USAGE: &str = "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]";
 
 type Changes = Vec<(&'static ShellOption, bool)>;
+type Parsed = (Changes, Option<Vec<String>>, Option<StructuredDiagnostic>);
 
-fn parse(args: &[String]) -> Result<(Changes, Option<StructuredDiagnostic>), StructuredDiagnostic> {
+fn parse(args: &[String]) -> Result<Parsed, StructuredDiagnostic> {
     let mut changes = Vec::new();
     let mut rest = args.iter().map(String::as_str);
     while let Some(arg) = rest.next() {
         let enable = match arg.chars().next() {
             Some('-') => true,
             Some('+') => false,
-            _ => return Err(positional_error()),
+            _ => {
+                let params = std::iter::once(arg).chain(rest).map(String::from).collect();
+                return Ok((changes, Some(params), None));
+            }
         };
         match &arg[1..] {
             "" => break,
             "-" if enable => {
-                if rest.next().is_some() {
-                    return Err(positional_error());
-                }
-                break;
+                let params = rest.map(String::from).collect();
+                return Ok((changes, Some(params), None));
             }
             letters => {
                 for letter in letters.chars() {
                     let option = if letter == 'o' {
                         let Some(name) = rest.next() else {
                             let diag = usage_error("set: -o/+o requires an option name", USAGE);
-                            return Ok((changes, Some(diag)));
+                            return Ok((changes, None, Some(diag)));
                         };
                         let Some(option) = OPTIONS.iter().find(|o| o.name == name) else {
                             let diag =
                                 usage_error(format!("set: {name}: invalid option name"), USAGE);
-                            return Ok((changes, Some(diag)));
+                            return Ok((changes, None, Some(diag)));
                         };
                         option
                     } else {
@@ -205,9 +210,5 @@ fn parse(args: &[String]) -> Result<(Changes, Option<StructuredDiagnostic>), Str
             }
         }
     }
-    Ok((changes, None))
-}
-
-fn positional_error() -> StructuredDiagnostic {
-    usage_error("set: positional parameters are not supported", USAGE)
+    Ok((changes, None, None))
 }

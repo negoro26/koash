@@ -2,21 +2,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::termios::{Termios, tcgetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use serde::{Deserialize, Serialize};
+use shell_syntax::ast::{FunctionDef, Name};
 use shell_value::{StructuredDiagnostic, TaintLevel};
 
 use crate::cow::CowWorkspace;
-use crate::env::SessionEnv;
 use crate::fs_util::reflink_or_copy;
+use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
+use crate::vars::{Vars, VarsSnapshot};
 
 fn restore_mode(path: &Path, mode: u32) -> Result<(), StructuredDiagnostic> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
@@ -117,7 +119,7 @@ pub struct Job {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub cwd: PathBuf,
-    pub env: std::collections::BTreeMap<String, String>,
+    pub vars: VarsSnapshot,
     pub last_status: i32,
     pub mutated_files: Vec<String>,
 }
@@ -160,7 +162,10 @@ struct RedoRecord {
 
 pub struct Session {
     pub cwd: PathBuf,
-    pub env: SessionEnv,
+    pub vars: Vars,
+    pub fds: Fds,
+    pub functions: Arc<BTreeMap<Name, Arc<FunctionDef>>>,
+    pub traps: BTreeMap<String, String>,
     pub last_status: i32,
     pub interactive: bool,
     pub shell_pgid: Pid,
@@ -199,7 +204,6 @@ impl Session {
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
         let cwd = std::env::current_dir()
             .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None))?;
-        let env = SessionEnv::new();
 
         let stdin = std::io::stdin();
         let is_tty = isatty(0).unwrap_or(false);
@@ -247,7 +251,10 @@ impl Session {
         let undo_store = undo_store_for(cwd.clone(), uid);
         Ok(Self {
             cwd,
-            env,
+            vars: Vars::from_process_env(),
+            fds: Fds::default(),
+            functions: Arc::default(),
+            traps: BTreeMap::new(),
             last_status: 0,
             interactive: interactive_tty,
             shell_pgid,
@@ -313,7 +320,10 @@ impl Session {
         let uid = next_session_uid();
         Self {
             cwd: self.cwd.clone(),
-            env: self.env.clone(),
+            vars: self.vars.clone(),
+            fds: Fds::default(),
+            functions: Arc::clone(&self.functions),
+            traps: self.traps.clone(),
             last_status: self.last_status,
             interactive: false,
             shell_pgid: self.shell_pgid,
@@ -371,7 +381,7 @@ impl Session {
     pub fn snapshot(&self) -> Result<String, StructuredDiagnostic> {
         let snap = SessionSnapshot {
             cwd: self.cwd.clone(),
-            env: self.env.materialize(),
+            vars: self.vars.snapshot(),
             last_status: self.last_status,
             mutated_files: self.mutated_files.clone(),
         };
@@ -386,7 +396,10 @@ impl Session {
         let undo_store = undo_store_for(snap.cwd.clone(), uid);
         Ok(Self {
             cwd: snap.cwd,
-            env: SessionEnv::from_map(snap.env),
+            vars: Vars::from_snapshot(snap.vars),
+            fds: Fds::default(),
+            functions: Arc::default(),
+            traps: BTreeMap::new(),
             last_status: snap.last_status,
             interactive: false,
             shell_pgid: getpgrp(),

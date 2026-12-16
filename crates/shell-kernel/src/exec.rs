@@ -1,5 +1,5 @@
 use std::io::ErrorKind;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,6 +12,7 @@ use shell_value::StructuredDiagnostic;
 
 use crate::kill::wait_group;
 use crate::session::{JobState, Session};
+use crate::vars::Exported;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ChildGroup {
@@ -21,13 +22,15 @@ pub enum ChildGroup {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ChildSetup {
+pub struct ChildSetup<'a> {
     pub group: ChildGroup,
-    pub tty: Option<RawFd>,
+    pub tty: Option<BorrowedFd<'a>>,
     pub die_with_parent: bool,
+    pub reset_signals: bool,
 }
 
-pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
+/// A `pre_exec` hook forces std to fork instead of using posix_spawn, so one is installed only when it has work to do.
+pub fn prepare_child(command: &mut Command, setup: ChildSetup<'_>) {
     match setup.group {
         ChildGroup::Shared => {}
         ChildGroup::Leader => {
@@ -41,9 +44,14 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
     let ChildSetup {
         tty,
         die_with_parent,
+        reset_signals,
         ..
     } = setup;
+    if tty.is_none() && !die_with_parent && !reset_signals {
+        return;
+    }
     let parent = std::process::id() as libc::pid_t;
+    let tty = tty.map(|fd| fd.as_raw_fd());
     // SAFETY: between fork and exec only async-signal-safe libc calls run, without allocating.
     unsafe {
         command.pre_exec(move || {
@@ -58,14 +66,16 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup) {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
             }
-            for sig in [
-                libc::SIGINT,
-                libc::SIGQUIT,
-                libc::SIGTSTP,
-                libc::SIGTTIN,
-                libc::SIGTTOU,
-            ] {
-                libc::signal(sig, libc::SIG_DFL);
+            if reset_signals {
+                for sig in [
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTSTP,
+                    libc::SIGTTIN,
+                    libc::SIGTTOU,
+                ] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
             }
             Ok(())
         });
@@ -78,6 +88,7 @@ pub struct ExternalSpec<'a> {
     pub stdin: Stdio,
     pub stdout: Stdio,
     pub stderr: Stdio,
+    pub extra_fds: Vec<(i32, OwnedFd)>,
     pub group: ChildGroup,
     pub claim_terminal: bool,
 }
@@ -88,7 +99,59 @@ pub struct SpawnError {
     pub diag: StructuredDiagnostic,
 }
 
-pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, SpawnError> {
+fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
+    let (status, code, what) = match e.kind() {
+        ErrorKind::NotFound if program.contains('/') => {
+            (127, "E_NOT_FOUND", "No such file or directory".to_string())
+        }
+        ErrorKind::NotFound => (127, "E_NOT_FOUND", "command not found".to_string()),
+        ErrorKind::PermissionDenied => (126, "E_NOT_EXECUTABLE", "Permission denied".to_string()),
+        _ if e.raw_os_error() == Some(libc::ENOEXEC) => {
+            (126, "E_NOT_EXECUTABLE", "Exec format error".to_string())
+        }
+        _ => (127, "E_SPAWN", e.to_string()),
+    };
+    SpawnError {
+        status,
+        diag: StructuredDiagnostic::new(code, format!("{program}: {what}"), None, None),
+    }
+}
+
+fn install_fd_mappings(command: &mut Command, mappings: Vec<(i32, i32)>) {
+    unsafe {
+        command.pre_exec(move || {
+            for &(target, source) in &mappings {
+                if source == target {
+                    // dup2 onto itself would leave close-on-exec set.
+                    if libc::fcntl(target, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::dup2(source, target) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+fn lift_above(fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Vec<(i32, OwnedFd)>> {
+    let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
+    fds.into_iter()
+        .map(|(target, fd)| {
+            let mut parked = Vec::new();
+            loop {
+                let copy = fd.try_clone()?;
+                if copy.as_raw_fd() > floor {
+                    return Ok((target, copy));
+                }
+                parked.push(copy);
+            }
+        })
+        .collect()
+}
+
+pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child, SpawnError> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(SpawnError {
             status: 127,
@@ -112,19 +175,33 @@ pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, Sp
         });
     }
 
-    let mut command = Command::new(program);
+    let resolved = (!program.contains('/'))
+        .then(|| {
+            let temp_path = spec.env.iter().rev().find(|(k, _)| k == "PATH");
+            let path = match temp_path {
+                Some((_, v)) => v.as_str(),
+                None => session.vars.get_scalar("PATH")?,
+            };
+            find_in_path(path, &session.cwd, program)
+        })
+        .flatten();
+    let mut command = Command::new(resolved.as_deref().unwrap_or(Path::new(program)));
+    if resolved.is_some() {
+        command.arg0(program);
+    }
     command
         .args(args)
         .current_dir(&session.cwd)
-        .env_clear()
-        .envs(session.env.materialize())
-        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .stdin(spec.stdin)
         .stdout(spec.stdout)
         .stderr(spec.stderr);
+    if let Exported::Pairs(pairs) = session.vars.exported_env() {
+        command.env_clear().envs(pairs.iter().map(|(k, v)| (k, v)));
+    }
+    command.envs(spec.env.iter().map(|(k, v)| (k, v)));
     let tty = spec
         .claim_terminal
-        .then(|| session.tty.as_ref().map(AsRawFd::as_raw_fd))
+        .then(|| session.tty.as_ref().map(AsFd::as_fd))
         .flatten();
     prepare_child(
         &mut command,
@@ -132,28 +209,27 @@ pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, Sp
             group: spec.group,
             tty,
             die_with_parent: false,
+            reset_signals: session.interactive,
         },
     );
+    let lifted = lift_above(spec.extra_fds).map_err(|e| spawn_error(program, &e))?;
+    if !lifted.is_empty() {
+        install_fd_mappings(
+            &mut command,
+            lifted
+                .iter()
+                .map(|(target, fd)| (*target, fd.as_raw_fd()))
+                .collect(),
+        );
+    }
 
     let child = command.spawn().map_err(|e| {
         if spec.claim_terminal {
             session.restore_terminal();
         }
-        let (status, code, what) = match e.kind() {
-            ErrorKind::NotFound if program.contains('/') => {
-                (127, "E_NOT_FOUND", "No such file or directory".to_string())
-            }
-            ErrorKind::NotFound => (127, "E_NOT_FOUND", "command not found".to_string()),
-            ErrorKind::PermissionDenied => {
-                (126, "E_NOT_EXECUTABLE", "Permission denied".to_string())
-            }
-            _ => (127, "E_SPAWN", e.to_string()),
-        };
-        SpawnError {
-            status,
-            diag: StructuredDiagnostic::new(code, format!("{program}: {what}"), None, None),
-        }
+        spawn_error(program, &e)
     })?;
+    drop(lifted);
     if spec.claim_terminal {
         // The child does the same before exec; whichever runs first wins, so neither can lose the race.
         session.give_terminal(Pid::from_raw(child.id() as i32));
@@ -161,21 +237,24 @@ pub fn spawn_external(session: &Session, spec: ExternalSpec) -> Result<Child, Sp
     Ok(child)
 }
 
-pub fn find_executable(session: &Session, name: &str) -> Option<PathBuf> {
+fn is_executable(candidate: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
-    let is_executable = |candidate: &Path| {
-        std::fs::metadata(candidate)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    std::fs::metadata(candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub fn find_in_path(path: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(&cwd.join(candidate)))
+}
+
+pub fn find_executable(session: &Session, name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         return is_executable(&session.cwd.join(name)).then(|| PathBuf::from(name));
     }
-    let path = session.env.get("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
+    find_in_path(session.vars.get_scalar("PATH")?, &session.cwd, name)
 }
 
 #[derive(Debug)]

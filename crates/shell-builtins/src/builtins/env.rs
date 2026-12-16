@@ -30,8 +30,8 @@ impl Builtin for Env {
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         let records = session
-            .env
-            .materialize()
+            .vars
+            .environment()
             .into_iter()
             .map(|(k, v)| {
                 let mut rec = StructuredRecord::new();
