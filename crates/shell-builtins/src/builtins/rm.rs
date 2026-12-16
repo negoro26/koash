@@ -4,7 +4,7 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::{resolve_path, usage_error};
-use super::fs_ops::{Leaf, describe, fail, protected_root, remove_entry, remove_tree};
+use super::fs_ops::{describe, fail, protected_root, remove};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -84,15 +84,7 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     };
     if !meta.is_dir() {
         session.record_tree(&path);
-        remove_entry(
-            session,
-            "E_RM",
-            &path,
-            operand,
-            opts.verbose,
-            out,
-            Leaf::File,
-        );
+        remove(session, "E_RM", &path, operand, opts.verbose, out, false);
         return;
     }
     if names_dot_or_dotdot(operand) {
@@ -117,18 +109,10 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     }
     if opts.recursive {
         session.record_tree(&path);
-        remove_tree(session, "E_RM", &path, operand, opts.verbose, out);
+        remove(session, "E_RM", &path, operand, opts.verbose, out, true);
     } else if opts.dir {
         session.record_preimage(&path);
-        remove_entry(
-            session,
-            "E_RM",
-            &path,
-            operand,
-            opts.verbose,
-            out,
-            Leaf::Dir,
-        );
+        remove(session, "E_RM", &path, operand, opts.verbose, out, false);
     } else {
         fail(
             session,
@@ -139,9 +123,10 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
 }
 
 fn names_dot_or_dotdot(operand: &str) -> bool {
-    let trimmed = operand.trim_end_matches('/');
-    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    last == "." || last == ".."
+    matches!(
+        operand.trim_end_matches('/').rsplit('/').next(),
+        Some("." | "..")
+    )
 }
 
 #[cfg(test)]
