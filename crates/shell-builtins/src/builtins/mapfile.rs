@@ -5,7 +5,7 @@ use shell_syntax::ast::Name;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::fs_ops::fail;
-use super::read::{ScanEnd, Source, open_source, scan_record};
+use super::read::{ScanEnd, Source, open_source, owned_input, scan_record};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -107,10 +107,7 @@ impl Builtin for Mapfile {
 
         let stdin = std::io::stdin();
         let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
-        let owned = match input {
-            Value::Empty => None,
-            other => Some(other.into_text_bytes()),
-        };
+        let owned = owned_input(input);
         let mut source = match &owned {
             Some(bytes) => Source::Slice(bytes, 0),
             None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),

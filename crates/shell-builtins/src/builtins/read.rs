@@ -148,6 +148,13 @@ pub(super) fn open_source<'a>(
     })
 }
 
+pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
+    match input {
+        Value::Empty => None,
+        other => Some(other.into_text_bytes()),
+    }
+}
+
 pub(super) fn scan_record(
     source: &mut Source<'_>,
     delim: Option<u8>,
@@ -238,11 +245,10 @@ impl<'a> Splitter<'a> {
         let mut ws = [false; 256];
         let mut sep = [false; 256];
         for b in ifs.bytes() {
-            ws[b as usize] = true;
             sep[b as usize] = true;
-        }
-        for &b in b" \t\n" {
-            ws[b as usize] = true;
+            if matches!(b, b' ' | b'\t' | b'\n') {
+                ws[b as usize] = true;
+            }
         }
         Self {
             bytes,
@@ -372,10 +378,7 @@ impl Builtin for Read {
         }
 
         let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
-        let owned = match input {
-            Value::Empty => None,
-            other => Some(other.into_text_bytes()),
-        };
+        let owned = owned_input(input);
         let mut source = match &owned {
             Some(bytes) => Source::Slice(bytes, 0),
             None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
