@@ -1,3 +1,4 @@
+use std::io;
 use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -14,7 +15,6 @@ use shell_value::{
 
 use super::common::{
     HASHLINE_COLUMNS, HashlineRows, check_killed, push_hashline_row, resolve_path,
-    search_file_with_hashline,
 };
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
@@ -46,6 +46,67 @@ impl Found {
             Found::Files(rows) => rows.finish(),
             Found::Counts(rows) => rows.finish(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Path(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+impl Source<'_> {
+    fn search(
+        self,
+        searcher: &mut Searcher,
+        matcher: &RegexMatcher,
+        sink: impl FnMut(u64, &str) -> io::Result<bool>,
+    ) {
+        match self {
+            Source::Path(path) => {
+                let _ = searcher.search_path(matcher, path, UTF8(sink));
+            }
+            Source::Bytes(bytes) => {
+                let _ = searcher.search_slice(matcher, bytes, UTF8(sink));
+            }
+        }
+    }
+}
+
+fn search_target_file(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    source: Source<'_>,
+    label: &str,
+    found: &mut Found,
+) {
+    match found {
+        Found::Counts(rows) => {
+            let mut count: u64 = 0;
+            source.search(searcher, matcher, |_, _| {
+                count += 1;
+                Ok(true)
+            });
+            if count > 0 || matches!(source, Source::Bytes(_)) {
+                rows.push(&CountRow { file: label, count });
+            }
+        }
+        Found::Files(rows) => {
+            let mut hit = false;
+            source.search(searcher, matcher, |_, _| {
+                hit = true;
+                Ok(false)
+            });
+            if hit {
+                rows.push(&FileRow { file: label });
+            }
+        }
+        Found::Lines(rows) => source.search(searcher, matcher, |line_number, line| {
+            let trimmed = line.strip_suffix('\n').unwrap_or(line);
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            push_hashline_row(rows, label, line_number, trimmed);
+            Ok(true)
+        }),
     }
 }
 
@@ -137,57 +198,19 @@ impl Builtin for Grep {
 
         let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
         if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
-            match input {
-                Value::Batch(batch) => return grep_table(&opts, &matcher, batch),
-                _ => {
-                    let bytes = input.into_raw_bytes();
-                    if opts.count_only {
-                        let mut count: u64 = 0;
-                        let _ = searcher.search_slice(
-                            &matcher,
-                            &bytes,
-                            UTF8(|_, _| {
-                                count += 1;
-                                Ok(true)
-                            }),
-                        );
-                        let mut counts = Rows::<CountRow<'static>>::new();
-                        counts.push(&CountRow {
-                            file: "<stdin>",
-                            count,
-                        });
-                        return Ok(Value::from_batch(counts.finish()?));
-                    }
-                    if opts.files_only {
-                        let mut files = Rows::<FileRow<'static>>::new();
-                        let mut hit = false;
-                        let _ = searcher.search_slice(
-                            &matcher,
-                            &bytes,
-                            UTF8(|_, _| {
-                                hit = true;
-                                Ok(false)
-                            }),
-                        );
-                        if hit {
-                            files.push(&FileRow { file: "<stdin>" });
-                        }
-                        return Ok(Value::from_batch(files.finish()?));
-                    }
-                    let mut rows = HashlineRows::with_capacity(64);
-                    let _ = searcher.search_slice(
-                        &matcher,
-                        &bytes,
-                        UTF8(|line_number, line| {
-                            let trimmed = line.strip_suffix('\n').unwrap_or(line);
-                            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-                            push_hashline_row(&mut rows, "<stdin>", line_number, trimmed);
-                            Ok(true)
-                        }),
-                    );
-                    return Ok(Value::from_batch(rows.finish()?));
-                }
+            if let Value::Batch(batch) = input {
+                return grep_table(&opts, &matcher, batch);
             }
+            let bytes = input.into_raw_bytes();
+            let mut found = Found::new(&opts);
+            search_target_file(
+                &mut searcher,
+                &matcher,
+                Source::Bytes(&bytes),
+                "<stdin>",
+                &mut found,
+            );
+            return Ok(Value::from_batch(found.finish()?));
         }
 
         let search_paths: Vec<&str> = if opts.positional.len() > 1 {
@@ -222,8 +245,15 @@ impl Builtin for Grep {
                 if !path_matches_filters(&opts, entry.path()) {
                     continue;
                 }
-                let p_str = entry.path().to_string_lossy();
-                search_target_file(&mut searcher, &matcher, entry.path(), &p_str, &mut found);
+                let path = entry.path();
+                let label = path.to_string_lossy();
+                search_target_file(
+                    &mut searcher,
+                    &matcher,
+                    Source::Path(path),
+                    &label,
+                    &mut found,
+                );
             }
         }
 
@@ -283,58 +313,18 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
 
 fn path_matches_filters(opts: &GrepOpts, path: &Path) -> bool {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if let Some(ref inc) = opts.includes
+    if let Some(inc) = &opts.includes
         && !inc.is_match(path)
         && !inc.is_match(fname)
     {
         return false;
     }
-    if let Some(ref exc) = opts.excludes
+    if let Some(exc) = &opts.excludes
         && (exc.is_match(path) || exc.is_match(fname))
     {
         return false;
     }
     true
-}
-
-fn search_target_file(
-    searcher: &mut Searcher,
-    matcher: &grep_regex::RegexMatcher,
-    path: &Path,
-    label: &str,
-    found: &mut Found,
-) {
-    match found {
-        Found::Counts(rows) => {
-            let mut count: u64 = 0;
-            let _ = searcher.search_path(
-                matcher,
-                path,
-                UTF8(|_, _| {
-                    count += 1;
-                    Ok(true)
-                }),
-            );
-            if count > 0 {
-                rows.push(&CountRow { file: label, count });
-            }
-        }
-        Found::Files(rows) => {
-            let mut hit = false;
-            let _ = searcher.search_path(
-                matcher,
-                path,
-                UTF8(|_, _| {
-                    hit = true;
-                    Ok(false)
-                }),
-            );
-            if hit {
-                rows.push(&FileRow { file: label });
-            }
-        }
-        Found::Lines(rows) => search_file_with_hashline(searcher, matcher, path, label, rows),
-    }
 }
 
 fn grep_table(

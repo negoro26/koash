@@ -31,20 +31,35 @@ impl Builtin for Undo {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        if let Some(extra) = Args::parse(&SIGNATURE, args)?.operands.first() {
-            return Err(usage_error(
-                format!("undo takes no arguments, got '{extra}'"),
-                "undo",
-            ));
+        ledger_step(session, &SIGNATURE, args, Session::undo_last)
+    }
+}
+
+type LedgerStep = fn(&mut Session) -> Result<Option<(String, usize)>, StructuredDiagnostic>;
+
+pub(super) fn ledger_step(
+    session: &mut Session,
+    sig: &'static Signature,
+    args: &[String],
+    step: LedgerStep,
+) -> Result<Value, StructuredDiagnostic> {
+    if let Some(extra) = Args::parse(sig, args)?.operands.first() {
+        return Err(usage_error(
+            format!("{} takes no arguments, got '{extra}'", sig.name),
+            sig.name,
+        ));
+    }
+    tx_result(step(session)?)
+}
+
+pub(super) fn tx_result(restored: Option<(String, usize)>) -> Result<Value, StructuredDiagnostic> {
+    match restored {
+        Some((tx_id, count)) => {
+            let mut rec = StructuredRecord::new();
+            rec.insert("tx_id".to_string(), JsonVal::String(tx_id));
+            rec.insert("restored_files".to_string(), json!(count));
+            Value::from_records(vec![rec])
         }
-        match session.undo_last()? {
-            Some((tx_id, count)) => {
-                let mut rec = StructuredRecord::new();
-                rec.insert("tx_id".to_string(), JsonVal::String(tx_id));
-                rec.insert("restored_files".to_string(), json!(count));
-                Value::from_records(vec![rec])
-            }
-            None => Value::from_records(Vec::new()),
-        }
+        None => Value::from_records(Vec::new()),
     }
 }

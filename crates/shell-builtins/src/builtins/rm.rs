@@ -3,8 +3,8 @@ use std::fs;
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::common::resolve_path;
-use super::fs_ops::{describe, fail, protected_root, remove_empty_dir, remove_leaf, remove_tree};
+use super::common::{resolve_path, usage_error};
+use super::fs_ops::{Leaf, describe, fail, protected_root, remove_entry, remove_tree};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -40,16 +40,11 @@ impl Builtin for Rm {
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         let args = Args::parse(&SIGNATURE, args)?;
-        if args.operands.is_empty() && args.has("f") {
-            return Ok(Value::Empty);
-        }
         if args.operands.is_empty() {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "rm: missing operand",
-                None,
-                Some("usage: rm [-rfdv] FILE...".to_string()),
-            ));
+            if args.has("f") {
+                return Ok(Value::Empty);
+            }
+            return Err(usage_error("rm: missing operand", "rm [-rfdv] FILE..."));
         }
         let opts = Opts {
             recursive: args.has("r") || args.has("R"),
@@ -89,7 +84,15 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     };
     if !meta.is_dir() {
         session.record_tree(&path);
-        remove_leaf(session, "E_RM", &path, operand, opts.verbose, out);
+        remove_entry(
+            session,
+            "E_RM",
+            &path,
+            operand,
+            opts.verbose,
+            out,
+            Leaf::File,
+        );
         return;
     }
     if names_dot_or_dotdot(operand) {
@@ -117,7 +120,15 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
         remove_tree(session, "E_RM", &path, operand, opts.verbose, out);
     } else if opts.dir {
         session.record_preimage(&path);
-        remove_empty_dir(session, "E_RM", &path, operand, opts.verbose, out);
+        remove_entry(
+            session,
+            "E_RM",
+            &path,
+            operand,
+            opts.verbose,
+            out,
+            Leaf::Dir,
+        );
     } else {
         fail(
             session,

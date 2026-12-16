@@ -21,11 +21,11 @@ pub(super) fn fail(session: &mut Session, code: &'static str, message: String) -
     false
 }
 
-pub(super) fn is_dir(path: &Path) -> bool {
+fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-pub(super) fn same_file(a: &Path, b: &Path, follow: bool) -> bool {
+fn same_file(a: &Path, b: &Path, follow: bool) -> bool {
     let stat = |p: &Path| {
         if follow {
             fs::metadata(p)
@@ -57,7 +57,7 @@ fn resolve_future(path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn is_inside(src: &Path, dest: &Path) -> bool {
+fn is_inside(src: &Path, dest: &Path) -> bool {
     match src.canonicalize() {
         Ok(real_src) => resolve_future(dest).starts_with(real_src),
         Err(_) => false,
@@ -75,43 +75,33 @@ pub(super) fn protected_root(session: &Session, path: &Path) -> Option<&'static 
     }
 }
 
-pub(super) fn remove_leaf(
-    session: &mut Session,
-    code: &'static str,
-    path: &Path,
-    label: &str,
-    verbose: bool,
-    out: &mut Vec<u8>,
-) -> bool {
-    match fs::remove_file(path) {
-        Ok(()) => {
-            session.record_mutation(path.to_string_lossy().to_string());
-            if verbose {
-                out.extend_from_slice(format!("removed '{label}'\n").as_bytes());
-            }
-            true
-        }
-        Err(e) => fail(
-            session,
-            code,
-            format!("cannot remove '{label}': {}", describe(&e)),
-        ),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Leaf {
+    File,
+    Dir,
 }
 
-pub(super) fn remove_empty_dir(
+pub(super) fn remove_entry(
     session: &mut Session,
     code: &'static str,
     path: &Path,
     label: &str,
     verbose: bool,
     out: &mut Vec<u8>,
+    leaf: Leaf,
 ) -> bool {
-    match fs::remove_dir(path) {
+    let removed = match leaf {
+        Leaf::File => fs::remove_file(path),
+        Leaf::Dir => fs::remove_dir(path),
+    };
+    match removed {
         Ok(()) => {
             session.record_mutation(path.to_string_lossy().to_string());
             if verbose {
-                out.extend_from_slice(format!("removed directory '{label}'\n").as_bytes());
+                let noun = matches!(leaf, Leaf::Dir)
+                    .then_some(" directory")
+                    .unwrap_or("");
+                out.extend_from_slice(format!("removed{noun} '{label}'\n").as_bytes());
             }
             true
         }
@@ -160,14 +150,22 @@ pub(super) fn remove_tree(
             label.trim_end_matches('/'),
             entry.file_name().to_string_lossy()
         );
-        let is_real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        ok &= if is_real_dir {
+        let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        ok &= if dir {
             remove_tree(session, code, &child, &child_label, verbose, out)
         } else {
-            remove_leaf(session, code, &child, &child_label, verbose, out)
+            remove_entry(
+                session,
+                code,
+                &child,
+                &child_label,
+                verbose,
+                out,
+                Leaf::File,
+            )
         };
     }
-    ok && remove_empty_dir(session, code, path, label, verbose, out)
+    ok && remove_entry(session, code, path, label, verbose, out, Leaf::Dir)
 }
 
 #[derive(Clone, Copy)]
@@ -215,12 +213,12 @@ fn copy_entry(
     operand: bool,
 ) -> bool {
     let follow = ctx.opts.dereference || (operand && ctx.opts.follow_operands);
-    let meta = if follow {
+    let stat = if follow {
         fs::metadata(src)
     } else {
         fs::symlink_metadata(src)
     };
-    let meta = match meta {
+    let meta = match stat {
         Ok(meta) => meta,
         Err(e) => {
             return fail(
@@ -369,7 +367,8 @@ fn copy_leaf(
     }
     session.record_preimage(dest);
 
-    let copied = if meta.file_type().is_symlink() {
+    let symlinked = meta.file_type().is_symlink();
+    let copied = if symlinked {
         copy_symlink(src, dest, dest_meta.is_some())
     } else {
         copy_regular(src, dest, ctx.opts.force && dest_meta.is_some())
@@ -389,7 +388,7 @@ fn copy_leaf(
         ctx.out
             .extend_from_slice(format!("'{src_label}' -> '{dest_label}'\n").as_bytes());
     }
-    if ctx.opts.preserve && !meta.file_type().is_symlink() {
+    if ctx.opts.preserve && !symlinked {
         return preserve_attributes(session, ctx, dest, dest_label, meta);
     }
     true
@@ -469,18 +468,13 @@ pub(super) fn plan_transfers(
     code: &'static str,
     operands: &[&str],
 ) -> Result<Vec<Transfer>, StructuredDiagnostic> {
-    let usage = |message: String| {
-        StructuredDiagnostic::new(
-            "E_ARGS",
-            message,
-            None,
-            Some(format!("usage: {cmd} [OPTION]... SOURCE... DEST")),
-        )
-    };
+    let usage = format!("usage: {cmd} [OPTION]... SOURCE... DEST");
+    let missing =
+        |message: String| StructuredDiagnostic::new("E_ARGS", message, None, Some(usage.clone()));
     let (target_label, sources) = match operands {
-        [] => return Err(usage(format!("{cmd}: missing file operand"))),
+        [] => return Err(missing(format!("{cmd}: missing file operand"))),
         [only] => {
-            return Err(usage(format!(
+            return Err(missing(format!(
                 "{cmd}: missing destination file operand after '{only}'"
             )));
         }
@@ -649,9 +643,6 @@ fn move_across_devices(
         return false;
     }
     let mut sink = Vec::new();
-    if src_is_dir {
-        remove_tree(session, code, src, src_label, false, &mut sink)
-    } else {
-        remove_leaf(session, code, src, src_label, false, &mut sink)
-    }
+    let leaf = if src_is_dir { Leaf::Dir } else { Leaf::File };
+    remove_entry(session, code, src, src_label, false, &mut sink, leaf)
 }

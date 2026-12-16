@@ -1,8 +1,8 @@
-use serde_json::{Value as JsonVal, json};
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
+use super::undo::tx_result;
 use crate::args::Args;
 use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
 
@@ -39,9 +39,6 @@ impl Builtin for Rollback {
             ));
         };
         let count = session.rollback_tx(tx_id)?;
-        let mut rec = StructuredRecord::new();
-        rec.insert("tx_id".to_string(), JsonVal::String((*tx_id).to_string()));
-        rec.insert("restored_files".to_string(), json!(count));
-        Value::from_records(vec![rec])
+        tx_result(Some(((*tx_id).to_string(), count)))
     }
 }
