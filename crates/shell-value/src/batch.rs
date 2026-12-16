@@ -98,28 +98,23 @@ impl RecordBatch {
     }
 
     pub fn truncate_rows(&mut self, n: usize) {
-        let keep = n.min(self.nrows()) * self.schema.len();
-        self.cells.truncate(keep);
+        self.cells.truncate(n.min(self.nrows()) * self.schema.len());
     }
 
     pub fn tail_rows(&mut self, n: usize) {
-        let drop_rows = self.nrows().saturating_sub(n);
-        if drop_rows > 0 {
-            let tail = self.cells.split_off(drop_rows * self.schema.len());
-            self.cells = tail;
+        let drop = self.nrows().saturating_sub(n) * self.schema.len();
+        if drop > 0 {
+            self.cells = self.cells.split_off(drop);
         }
     }
 
     pub fn skip_rows(&mut self, n: usize) {
-        let drop_rows = n.min(self.nrows());
-        if drop_rows > 0 {
-            self.cells.drain(..drop_rows * self.schema.len());
-        }
+        let drop = n.min(self.nrows()) * self.schema.len();
+        self.cells.drain(..drop);
     }
 
     pub fn reverse_rows(&mut self) {
-        let ncols = self.schema.len();
-        let nrows = self.nrows();
+        let (ncols, nrows) = (self.schema.len(), self.nrows());
         if ncols == 0 || nrows < 2 {
             return;
         }
@@ -131,8 +126,7 @@ impl RecordBatch {
     }
 
     pub fn rows(&self) -> impl ExactSizeIterator<Item = Row<'_>> {
-        let text = self.text.as_str();
-        let columns = self.schema.columns();
+        let (text, columns) = (self.text.as_str(), self.schema.columns());
         self.cells
             .chunks_exact(self.schema.len().max(1))
             .map(move |cells| Row {
@@ -147,12 +141,12 @@ impl RecordBatch {
         let mut write = 0;
         for read in 0..self.nrows() {
             let from = read * ncols;
-            let cells = &self.cells[from..from + ncols];
-            if !keep(Row {
-                cells,
+            let row = Row {
+                cells: &self.cells[from..from + ncols],
                 text: &self.text,
                 columns: self.schema.columns(),
-            }) {
+            };
+            if !keep(row) {
                 continue;
             }
             if write != read {
@@ -193,8 +187,7 @@ impl RecordBatch {
     }
 
     pub fn select_columns(&mut self, cols: &[usize]) {
-        let ncols = self.schema.len();
-        let nrows = self.nrows();
+        let (ncols, nrows) = (self.schema.len(), self.nrows());
         let mut cells = Vec::with_capacity(nrows * cols.len());
         for row in self.cells.chunks_exact(ncols.max(1)).take(nrows) {
             cells.extend(cols.iter().map(|&col| row[col]));
@@ -246,12 +239,11 @@ impl RecordBatch {
         let mut names: Vec<Column> = Vec::new();
         let mut left = rows;
         for batch in batches {
-            let order = json::name_order(batch);
+            let (order, columns) = (json::name_order(batch), batch.schema.columns());
             for row in batch.rows().take(left) {
-                for col in json::visible_columns(batch.schema.columns(), &order, row) {
-                    let name = &batch.schema.columns()[col];
-                    if !names.contains(name) {
-                        names.push(name.clone());
+                for col in json::visible_columns(columns, &order, row) {
+                    if !names.contains(&columns[col]) {
+                        names.push(columns[col].clone());
                     }
                 }
             }
@@ -259,22 +251,20 @@ impl RecordBatch {
         }
 
         let schema = Schema::from(names);
-        let ncols = schema.len();
-        let mut out = DynRows::new(schema.clone());
+        let (ncols, merged_names) = (schema.len(), schema.columns().to_vec());
+        let mut out = DynRows::new(schema);
         let mut cells: Vec<Datum<'_>> = Vec::new();
         let mut left = rows;
         for batch in batches {
-            let order = json::name_order(batch);
-            let slot: Vec<Option<usize>> = batch
-                .schema
-                .columns()
+            let (order, columns) = (json::name_order(batch), batch.schema.columns());
+            let slot: Vec<Option<usize>> = columns
                 .iter()
-                .map(|name| schema.columns().iter().position(|n| n == name))
+                .map(|name| merged_names.iter().position(|n| n == name))
                 .collect();
             for row in batch.rows().take(left) {
                 cells.clear();
                 cells.resize(ncols, Datum::Null);
-                for col in json::visible_columns(batch.schema.columns(), &order, row) {
+                for col in json::visible_columns(columns, &order, row) {
                     if let Some(at) = slot[col] {
                         cells[at] = match row.get(col) {
                             Datum::Float(f) if !f.is_finite() => Datum::Null,
