@@ -3,13 +3,11 @@ mod fs_ops;
 mod slice;
 
 mod alias;
-mod ast;
 mod bg;
 mod cat;
 mod cd;
 mod count;
 mod cp;
-mod diag;
 mod dirstack;
 mod discover;
 mod echo;
@@ -33,7 +31,6 @@ mod ls;
 mod mkdir;
 mod mv;
 mod patch;
-mod prewalk;
 mod ps;
 mod pwd;
 mod py;
@@ -84,8 +81,6 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &find::Find,
     &grep::Grep,
     &patch::Patch,
-    &prewalk::Prewalk,
-    &ast::Ast,
     &ps::Ps,
     &kill::Kill,
     &which::Which,
@@ -116,7 +111,6 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &redo::Redo,
     &rollback::Rollback,
     &tx_log::TxLog,
-    &diag::Diag,
     &refs::Refs,
     &rename::Rename,
     &py::Py,

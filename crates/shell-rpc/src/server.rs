@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use shell_builtins::{
-    Chunk, InputMode, Signature, Sink, catalog, flag_spellings, post_edit_diagnostics, run_program,
-};
+use shell_builtins::{Chunk, InputMode, Signature, Sink, catalog, flag_spellings, run_program};
 use shell_kernel::{CowWorkspace, KillSwitch, Session, expand_word, expand_words};
 use shell_syntax::{Command, Program, RedirectKind};
 use shell_value::{
@@ -370,7 +368,6 @@ impl RpcServer {
                     mutated_files_manifest: Vec::new(),
                     truncated: false,
                     spill_uri: None,
-                    lsp_diagnostics: Vec::new(),
                 };
                 return send_json(writer, &completed).await;
             }
@@ -395,7 +392,6 @@ impl RpcServer {
                     code,
                     redact_env: (session.taint == TaintLevel::UntrustedExternal)
                         .then(|| session.env.materialize()),
-                    cwd: session.cwd.clone(),
                     mutated_files: session.mutated_files.clone(),
                 }
             })
@@ -446,7 +442,6 @@ impl RpcServer {
                     mutated_files_manifest: Vec::new(),
                     truncated: false,
                     spill_uri: None,
-                    lsp_diagnostics: Vec::new(),
                 };
                 return send_json(writer, &completed).await;
             }
@@ -456,19 +451,12 @@ impl RpcServer {
         let RunSummary {
             code,
             redact_env,
-            cwd,
             mutated_files,
         } = run;
 
         let exit_code = if timed_out { TIMEOUT_EXIT_CODE } else { code };
         let summary =
             send_output(writer, &id, &params, out, redact_env.as_ref(), exit_code).await?;
-
-        let lsp_diagnostics = if mutated_files.is_empty() {
-            Vec::new()
-        } else {
-            post_edit_diagnostics(&cwd, &mutated_files).await
-        };
 
         let completed = RpcEvent::Completed {
             id,
@@ -477,7 +465,6 @@ impl RpcServer {
             mutated_files_manifest: mutated_files,
             truncated: summary.truncated,
             spill_uri: summary.spill_uri,
-            lsp_diagnostics,
         };
         send_json(writer, &completed).await
     }
@@ -539,7 +526,6 @@ enum Admission {
 struct RunSummary {
     code: i32,
     redact_env: Option<BTreeMap<String, String>>,
-    cwd: PathBuf,
     mutated_files: Vec<String>,
 }
 

@@ -213,13 +213,6 @@ cells_cases() {
     r "$(rpc_script_opts '"format":"compact"' 'ls modes | select name name')"
 
     # zero-row batches
-    c 'ast nomatch | grep -c x'
-    c 'ast nomatch | grep x'
-    c 'ast nomatch | grep -l x'
-    c 'ast nomatch | to json'
-    c 'ast nomatch | to compact'
-    c 'ast nomatch | select name'
-    c 'ast nomatch | first'
     c 'refs nomatch | grep -c x'
     c 'find -name nomatch | grep -c x'
     c 'find -name nomatch | to json'
@@ -244,8 +237,8 @@ cells_cases() {
     c 'ps | where pid == 0 | grep -c x'
     t 'ls empty_dir'
     t 'ls | where size > 99999'
-    r "$(rpc_script 'ls empty_dir' 'ast nomatch' 'ls | where size > 99999')"
-    r "$(rpc_script_opts '"format":"compact"' 'ls empty_dir' 'ast nomatch' 'ls | where size > 99999')"
+    r "$(rpc_script 'ls empty_dir' 'ls | where size > 99999')"
+    r "$(rpc_script_opts '"format":"compact"' 'ls empty_dir' 'ls | where size > 99999')"
 
     # every map-building builtin on every surface
     forms '' 'ls'
@@ -265,10 +258,6 @@ cells_cases() {
     forms '' 'patch a.txt 2:BETAHASH "BETA"'
     forms '' 'discover process'
     forms '' 'discover list files'
-    forms '' 'prewalk proj'
-    forms '' 'prewalk --budget 40'
-    forms '' 'ast compute'
-    forms '' 'ast helper proj'
     forms '' 'refs compute'
     forms '' 'help ls'
     forms '' 'cat a.txt b.txt'
@@ -677,22 +666,12 @@ source_cases() {
     c 'kill -s CONT 999999999'
     c 'kill -s KILL 999999999'
 
-    # diagnostics and code intelligence
-    c 'diag'
+    # code intelligence
     c 'refs'
     c 'refs compute'
     c 'refs helper'
     c 'refs "("'
     c 'refs compute | select file line'
-    c 'prewalk'
-    c 'prewalk --budget 40'
-    c 'prewalk --budget x'
-    c 'prewalk proj'
-    c 'ast'
-    c 'ast compute'
-    c 'ast main'
-    c 'ast helper proj'
-    c 'ast nothing_here_xyz'
 
     # sub-kernels
     c '@sql "select 1 as one, 2 as two"'
