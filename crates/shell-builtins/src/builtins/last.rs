@@ -1,21 +1,12 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use super::first::{run_take, slice_sig};
+use crate::builtin::{Builtin, Signature};
 
 pub(super) struct Last;
 
-static SIGNATURE: Signature = Signature {
-    name: "last",
-    aliases: &[],
-    description: "Take last N records",
-    flags: &[],
-    columns: &[],
-    input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
-};
+static SIGNATURE: Signature = slice_sig("last", "Take last N records", false);
 
 impl Builtin for Last {
     fn signature(&self) -> &'static Signature {
@@ -28,12 +19,6 @@ impl Builtin for Last {
         args: &[String],
         input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        let n = args
-            .first()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let mut batch = input.into_batch()?;
-        batch.tail_rows(n);
-        Ok(Value::from_batch(batch))
+        run_take(args, input, RecordBatch::tail_rows)
     }
 }

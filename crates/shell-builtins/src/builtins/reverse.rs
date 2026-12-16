@@ -2,22 +2,14 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
+use super::first::slice_sig;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Signature};
 
 pub(super) struct Reverse;
 
-static SIGNATURE: Signature = Signature {
-    name: "reverse",
-    aliases: &[],
-    description: "Reverse the order of structured records",
-    flags: &[],
-    columns: &[],
-    input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: true,
-};
+static SIGNATURE: Signature =
+    slice_sig("reverse", "Reverse the order of structured records", true);
 
 impl Builtin for Reverse {
     fn signature(&self) -> &'static Signature {

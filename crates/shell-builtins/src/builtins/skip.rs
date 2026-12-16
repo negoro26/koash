@@ -2,22 +2,13 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
+use super::first::slice_sig;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Signature};
 
 pub(super) struct Skip;
 
-static SIGNATURE: Signature = Signature {
-    name: "skip",
-    aliases: &[],
-    description: "Skip the first N records",
-    flags: &[],
-    columns: &[],
-    input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: true,
-};
+static SIGNATURE: Signature = slice_sig("skip", "Skip the first N records", true);
 
 impl Builtin for Skip {
     fn signature(&self) -> &'static Signature {
