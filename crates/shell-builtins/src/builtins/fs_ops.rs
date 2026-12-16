@@ -499,21 +499,15 @@ pub(super) fn move_operand(
         if opts.no_clobber {
             return true;
         }
-        if existing.is_dir() && !src_is_dir {
-            return fail(
-                session,
-                code,
-                format!("cannot overwrite directory '{dest_label}' with non-directory"),
-            );
-        }
-        if !existing.is_dir() && src_is_dir {
-            return fail(
-                session,
-                code,
+        if existing.is_dir() != src_is_dir {
+            let message = if existing.is_dir() {
+                format!("cannot overwrite directory '{dest_label}' with non-directory")
+            } else {
                 format!(
                     "cannot overwrite non-directory '{dest_label}' with directory '{src_label}'"
-                ),
-            );
+                )
+            };
+            return fail(session, code, message);
         }
     }
     if src_is_dir && is_inside(src, dest) {
