@@ -86,10 +86,7 @@ fn render_tsp(val: Value, writer: &mut dyn Write, width: Option<usize>) {
             };
             if let Ok(json) = serde_json::to_string(&frame) {
                 let _ = write!(writer, "\x1b]9001;{json}\x07");
-                let preview = match width {
-                    Some(width) => fitted_preview(&batch, width),
-                    None => render_unicode_preview(&columns, &batch),
-                };
+                let preview = fitted_preview(&batch, width.unwrap_or(usize::MAX));
                 let _ = writeln!(writer, "{preview}");
                 let _ = writer.flush();
             }
@@ -140,52 +137,4 @@ fn preview_text(cell: Datum<'_>) -> String {
             None => serde_json::to_string(&other).unwrap_or_default(),
         },
     }
-}
-
-fn render_unicode_preview(columns: &[String], batch: &RecordBatch) -> String {
-    let mut widths: Vec<usize> = columns.iter().map(|c| c.len()).collect();
-    let rows: Vec<Vec<String>> = batch
-        .rows()
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .map(|(i, cell)| {
-                    let s = preview_text(cell);
-                    widths[i] = widths[i].max(s.len());
-                    s
-                })
-                .collect()
-        })
-        .collect();
-
-    let mut out = String::new();
-    for (i, col) in columns.iter().enumerate() {
-        if i > 0 {
-            out.push_str(" │ ");
-        }
-        out.push_str(col);
-        for _ in 0..widths[i].saturating_sub(col.len()) {
-            out.push(' ');
-        }
-    }
-    out.push('\n');
-    for (i, w) in widths.iter().enumerate() {
-        if i > 0 {
-            out.push_str("─┼─");
-        }
-        out.push_str(&"─".repeat(*w));
-    }
-    for row in rows {
-        out.push('\n');
-        for (i, cell) in row.iter().enumerate() {
-            if i > 0 {
-                out.push_str(" │ ");
-            }
-            out.push_str(cell);
-            for _ in 0..widths[i].saturating_sub(cell.len()) {
-                out.push(' ');
-            }
-        }
-    }
-    out
 }
