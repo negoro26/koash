@@ -164,13 +164,10 @@ pub fn redact_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
     let mut out = text.to_string();
     for (k, v) in env {
         let upper = k.to_ascii_uppercase();
-        if (upper.ends_with("_KEY")
-            || upper.ends_with("_TOKEN")
-            || upper.ends_with("_SECRET")
-            || upper.ends_with("_PASSWORD"))
-            && v.len() >= 8
-            && out.contains(v.as_str())
-        {
+        let secret = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
+            .iter()
+            .any(|suffix| upper.ends_with(suffix));
+        if secret && v.len() >= 8 && out.contains(v.as_str()) {
             out = out.replace(v.as_str(), "[REDACTED]");
         }
     }
