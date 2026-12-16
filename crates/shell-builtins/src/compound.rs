@@ -2,13 +2,12 @@ use shell_kernel::pattern::Pattern;
 use shell_kernel::{FrameKind, Function, Session};
 use shell_surface::SurfaceMode;
 use shell_syntax::ast::{
-    Arith, CaseArm, CaseEnd, Compound, CompoundKind, CondBranch, ListItem, Name, Word,
+    Arith, CaseEnd, Compound, CompoundKind, ListItem, Name, Redirection, Word,
 };
 use shell_value::StructuredDiagnostic;
 
 use crate::cond;
-use crate::expand::Expander;
-use crate::pipeline::{Ctx, Flow, Outcome, failure, killed, report, run_list, stop};
+use crate::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
 use crate::redirect;
 use crate::sink::Sink;
 use crate::traps;
@@ -24,7 +23,7 @@ pub(crate) fn run(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> 
 pub(crate) fn with_redirections(
     session: &mut Session,
     ctx: &Ctx<'_>,
-    redirs: &[shell_syntax::ast::Redirection],
+    redirs: &[Redirection],
     body: impl FnOnce(&mut Session) -> Outcome,
 ) -> Outcome {
     if redirs.is_empty() {
@@ -45,71 +44,128 @@ pub(crate) fn with_redirections(
     out
 }
 
-fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcome {
-    match kind {
-        CompoundKind::Brace(items) => list(session, items, ctx),
-        CompoundKind::Subshell(items) => subshell(session, items, ctx),
-        CompoundKind::If {
-            branches,
-            otherwise,
-        } => conditional(session, branches, otherwise.as_deref(), ctx),
-        CompoundKind::Loop { until, cond, body } => {
-            session.begin_loop();
-            let out = repeat(session, *until, cond, body, ctx);
-            session.end_loop();
-            out
-        }
-        CompoundKind::For { var, words, body } => {
-            session.begin_loop();
-            let out = for_in(session, var, words.as_deref(), body, ctx);
-            session.end_loop();
-            out
-        }
-        CompoundKind::ArithFor {
-            init,
-            cond,
-            step,
-            body,
-        } => {
-            session.begin_loop();
-            let out = for_arith(
-                session,
-                init.as_ref(),
-                cond.as_ref(),
-                step.as_ref(),
-                body,
-                ctx,
-            );
-            session.end_loop();
-            out
-        }
-        CompoundKind::Case { word, arms } => case(session, word, arms, ctx),
-        CompoundKind::Arith(expr) => match eval(session, ctx, expr) {
-            Ok(value) => Outcome::of(i32::from(value == 0)),
-            Err(out) => out,
-        },
-        CompoundKind::Test(expr) => match cond::eval(session, ctx, expr) {
-            Ok(true) => Outcome::of(0),
-            Ok(false) => Outcome::of(1),
-            Err(out) => out,
-        },
-    }
-}
-
-fn list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Outcome {
-    let flow = run_list(session, items, ctx);
+fn status_of(session: &Session, flow: Flow) -> Outcome {
     Outcome {
         status: session.last_status,
         flow,
     }
 }
 
-fn subshell(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Outcome {
-    let status = session.scoped(|s| {
-        run_list(s, items, ctx);
-        traps::run_exit_trap(s, ctx.mode)
-    });
+fn list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Outcome {
+    let flow = run_list(session, items, ctx);
+    status_of(session, flow)
+}
+
+fn finished(session: &mut Session, status: i32) -> Outcome {
+    session.last_status = status;
     Outcome::of(status)
+}
+
+fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &Arith) -> Run<i64> {
+    expand(session, ctx, false, |e| e.arith(expr))
+}
+
+fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcome {
+    match kind {
+        CompoundKind::Brace(items) => list(session, items, ctx),
+        CompoundKind::Subshell(items) => Outcome::of(session.scoped(|s| {
+            run_list(s, items, ctx);
+            traps::run_exit_trap(s, ctx.mode)
+        })),
+        CompoundKind::If {
+            branches,
+            otherwise,
+        } => {
+            for branch in branches {
+                let flow = condition(session, &branch.cond, ctx);
+                if flow != Flow::Next {
+                    return status_of(session, flow);
+                }
+                if session.last_status == 0 {
+                    return list(session, &branch.body, ctx);
+                }
+            }
+            match otherwise {
+                Some(body) => list(session, body, ctx),
+                None => finished(session, 0),
+            }
+        }
+        CompoundKind::Loop { until, cond, body } => iterate(
+            session,
+            ctx,
+            body,
+            |s| {
+                let flow = condition(s, cond, ctx);
+                if flow != Flow::Next {
+                    return Err(status_of(s, flow));
+                }
+                Ok((s.last_status == 0) != *until)
+            },
+            |_| Ok(()),
+        ),
+        CompoundKind::For { var, words, body } => for_in(session, var, words.as_deref(), body, ctx),
+        CompoundKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            if let Some(init) = init
+                && let Err(out) = eval(session, ctx, init)
+            {
+                return out;
+            }
+            iterate(
+                session,
+                ctx,
+                body,
+                |s| match cond {
+                    Some(cond) => Ok(eval(s, ctx, cond)? != 0),
+                    None => Ok(true),
+                },
+                |s| {
+                    step.as_ref()
+                        .map_or(Ok(()), |step| eval(s, ctx, step).map(drop))
+                },
+            )
+        }
+        CompoundKind::Case { word, arms } => {
+            let subject = match expand(session, ctx, true, |e| e.string(word)) {
+                Ok(subject) => subject,
+                Err(out) => return out,
+            };
+            let mut status = 0;
+            let mut forced = false;
+            for arm in arms {
+                if !forced {
+                    match arm_matches(session, ctx, &arm.patterns, &subject) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(out) => return out,
+                    }
+                }
+                let flow = run_list(session, &arm.body, ctx);
+                status = session.last_status;
+                if flow != Flow::Next {
+                    return Outcome { status, flow };
+                }
+                match arm.end {
+                    CaseEnd::Break => break,
+                    CaseEnd::FallThrough => forced = true,
+                    CaseEnd::TestNext => forced = false,
+                }
+            }
+            finished(session, status)
+        }
+        CompoundKind::Arith(expr) => match eval(session, ctx, expr) {
+            Ok(value) => Outcome::of(i32::from(value == 0)),
+            Err(out) => out,
+        },
+        CompoundKind::Test(expr) => match cond::eval(session, ctx, expr) {
+            Ok(truth) => Outcome::of(i32::from(!truth)),
+            Err(out) => out,
+        },
+    }
 }
 
 fn condition(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Flow {
@@ -119,91 +175,49 @@ fn condition(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Flow {
     flow
 }
 
-fn conditional(
+fn iterate(
     session: &mut Session,
-    branches: &[CondBranch],
-    otherwise: Option<&[ListItem]>,
     ctx: &Ctx<'_>,
-) -> Outcome {
-    for branch in branches {
-        let flow = condition(session, &branch.cond, ctx);
-        if flow != Flow::Next {
-            return Outcome {
-                status: session.last_status,
-                flow,
-            };
-        }
-        if session.last_status == 0 {
-            return list(session, &branch.body, ctx);
-        }
-    }
-    match otherwise {
-        Some(body) => list(session, body, ctx),
-        None => {
-            session.last_status = 0;
-            Outcome::of(0)
-        }
-    }
-}
-
-enum Step {
-    Again,
-    Stop,
-    Unwind(Flow),
-}
-
-fn step(flow: Flow) -> Step {
-    match flow {
-        Flow::Next | Flow::Continue(0 | 1) => Step::Again,
-        Flow::Break(0 | 1) => Step::Stop,
-        Flow::Break(n) => Step::Unwind(Flow::Break(n - 1)),
-        Flow::Continue(n) => Step::Unwind(Flow::Continue(n - 1)),
-        Flow::Return | Flow::Exit => Step::Unwind(flow),
-    }
-}
-
-fn finished(session: &mut Session, status: i32) -> Outcome {
-    session.last_status = status;
-    Outcome::of(status)
-}
-
-fn interrupted(session: &mut Session) -> Outcome {
-    Outcome {
-        status: session.last_status,
-        flow: Flow::Exit,
-    }
-}
-
-fn repeat(
-    session: &mut Session,
-    until: bool,
-    cond: &[ListItem],
     body: &[ListItem],
-    ctx: &Ctx<'_>,
+    mut head: impl FnMut(&mut Session) -> Run<bool>,
+    mut tail: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
+    session.begin_loop();
     let mut status = 0;
-    loop {
+    let out = loop {
         if killed(session) {
-            return interrupted(session);
+            break status_of(session, Flow::Exit);
         }
-        let flow = condition(session, cond, ctx);
-        if flow != Flow::Next {
-            return Outcome {
-                status: session.last_status,
-                flow,
-            };
-        }
-        if (session.last_status == 0) == until {
-            return finished(session, status);
+        match head(session) {
+            Ok(true) => {}
+            Ok(false) => break finished(session, status),
+            Err(out) => break out,
         }
         let flow = run_list(session, body, ctx);
         status = session.last_status;
-        match step(flow) {
-            Step::Again => {}
-            Step::Stop => return finished(session, status),
-            Step::Unwind(flow) => return Outcome { status, flow },
+        match flow {
+            Flow::Next | Flow::Continue(0 | 1) => {}
+            Flow::Break(0 | 1) => break finished(session, status),
+            Flow::Break(n) => {
+                break Outcome {
+                    status,
+                    flow: Flow::Break(n - 1),
+                };
+            }
+            Flow::Continue(n) => {
+                break Outcome {
+                    status,
+                    flow: Flow::Continue(n - 1),
+                };
+            }
+            Flow::Return | Flow::Exit => break Outcome { status, flow },
         }
-    }
+        if let Err(out) = tail(session) {
+            break out;
+        }
+    };
+    session.end_loop();
+    out
 }
 
 fn for_in(
@@ -215,76 +229,29 @@ fn for_in(
 ) -> Outcome {
     let items = match words {
         None => session.vars.positional().to_vec(),
-        Some(words) => match Expander::new(session, ctx).words(words) {
+        Some(words) => match expand(session, ctx, true, |e| e.words(words)) {
             Ok(items) => items,
-            Err(err) => return failure(session, ctx, &err, true),
+            Err(out) => return out,
         },
     };
-    let mut status = 0;
-    for item in items {
-        if killed(session) {
-            return interrupted(session);
-        }
-        if let Err(err) = session.vars.set_scalar(var, item) {
-            let diag = StructuredDiagnostic::new("E_ASSIGN", err.to_string(), None, None);
-            report(session, ctx, &diag);
-            return finished(session, 1);
-        }
-        let flow = run_list(session, body, ctx);
-        status = session.last_status;
-        match step(flow) {
-            Step::Again => {}
-            Step::Stop => break,
-            Step::Unwind(flow) => return Outcome { status, flow },
-        }
-    }
-    finished(session, status)
-}
-
-fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &Arith) -> Result<i64, Outcome> {
-    Expander::new(session, ctx)
-        .arith(expr)
-        .map_err(|err| failure(session, ctx, &err, false))
-}
-
-fn for_arith(
-    session: &mut Session,
-    init: Option<&Arith>,
-    cond: Option<&Arith>,
-    advance: Option<&Arith>,
-    body: &[ListItem],
-    ctx: &Ctx<'_>,
-) -> Outcome {
-    if let Some(init) = init
-        && let Err(out) = eval(session, ctx, init)
-    {
-        return out;
-    }
-    let mut status = 0;
-    loop {
-        if killed(session) {
-            return interrupted(session);
-        }
-        if let Some(cond) = cond {
-            match eval(session, ctx, cond) {
-                Ok(0) => return finished(session, status),
-                Ok(_) => {}
-                Err(out) => return out,
-            }
-        }
-        let flow = run_list(session, body, ctx);
-        status = session.last_status;
-        match step(flow) {
-            Step::Again => {}
-            Step::Stop => return finished(session, status),
-            Step::Unwind(flow) => return Outcome { status, flow },
-        }
-        if let Some(advance) = advance
-            && let Err(out) = eval(session, ctx, advance)
-        {
-            return out;
-        }
-    }
+    let mut items = items.into_iter();
+    iterate(
+        session,
+        ctx,
+        body,
+        |s| {
+            let Some(item) = items.next() else {
+                return Ok(false);
+            };
+            s.vars.set_scalar(var, item).map_err(|err| {
+                let diag = StructuredDiagnostic::new("E_ASSIGN", err.to_string(), None, None);
+                report(s, ctx, &diag);
+                finished(s, 1)
+            })?;
+            Ok(true)
+        },
+        |_| Ok(()),
+    )
 }
 
 fn arm_matches(
@@ -292,45 +259,14 @@ fn arm_matches(
     ctx: &Ctx<'_>,
     patterns: &[Word],
     subject: &str,
-) -> Result<bool, Outcome> {
+) -> Run<bool> {
     for word in patterns {
-        let text = Expander::new(session, ctx)
-            .pattern(word)
-            .map_err(|err| failure(session, ctx, &err, true))?;
+        let text = expand(session, ctx, true, |e| e.pattern(word))?;
         if Pattern::compile(&[(&text, false)]).matches(subject) {
             return Ok(true);
         }
     }
     Ok(false)
-}
-
-fn case(session: &mut Session, word: &Word, arms: &[CaseArm], ctx: &Ctx<'_>) -> Outcome {
-    let subject = match Expander::new(session, ctx).string(word) {
-        Ok(subject) => subject,
-        Err(err) => return failure(session, ctx, &err, true),
-    };
-    let mut status = 0;
-    let mut forced = false;
-    for arm in arms {
-        if !forced {
-            match arm_matches(session, ctx, &arm.patterns, &subject) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(out) => return out,
-            }
-        }
-        let flow = run_list(session, &arm.body, ctx);
-        status = session.last_status;
-        if flow != Flow::Next {
-            return Outcome { status, flow };
-        }
-        match arm.end {
-            CaseEnd::Break => break,
-            CaseEnd::FallThrough => forced = true,
-            CaseEnd::TestNext => forced = false,
-        }
-    }
-    finished(session, status)
 }
 
 pub(crate) fn call(
@@ -340,12 +276,13 @@ pub(crate) fn call(
     mode: SurfaceMode,
 ) -> Outcome {
     if session.call_depth() >= MAX_CALL_DEPTH {
+        let message = format!(
+            "{}: maximum function nesting level exceeded ({MAX_CALL_DEPTH})",
+            function.def.name
+        );
         Sink::from_fds(&session.fds, mode).diag(&StructuredDiagnostic::new(
             "E_NESTING",
-            format!(
-                "{}: maximum function nesting level exceeded ({MAX_CALL_DEPTH})",
-                function.def.name
-            ),
+            message,
             None,
             None,
         ));

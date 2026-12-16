@@ -1,4 +1,4 @@
-use shell_kernel::{Key, VarValue};
+use shell_kernel::Key;
 use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
 use shell_syntax::parse_arith;
 use shell_value::StructuredDiagnostic;
@@ -75,18 +75,7 @@ impl Expander<'_> {
             }
             Arith::Element { name, index } => {
                 let key = self.arith_key(name, index)?;
-                let text = match self.session.vars.get(name.as_str()).map(|v| &v.value) {
-                    Some(VarValue::Indexed(m)) => match &key {
-                        Key::Index(i) => m.get(i).cloned(),
-                        Key::Text(_) => None,
-                    },
-                    Some(VarValue::Assoc(m)) => match &key {
-                        Key::Text(k) => m.get(k).cloned(),
-                        Key::Index(_) => None,
-                    },
-                    Some(VarValue::Scalar(s)) => (key == Key::Index(0)).then(|| s.clone()),
-                    _ => None,
-                };
+                let text = self.element(name.as_str(), &key);
                 self.value_text(text)
             }
             Arith::Param(p) => {
@@ -165,10 +154,7 @@ impl Expander<'_> {
     }
 
     fn arith_key(&mut self, name: &Name, index: &Arith) -> Expanded<Key> {
-        if matches!(
-            self.session.vars.get(name.as_str()).map(|v| &v.value),
-            Some(VarValue::Assoc(_))
-        ) {
+        if self.is_assoc(name) {
             let text = match index {
                 Arith::Var(n) => n.to_string(),
                 other => self.arith(other)?.to_string(),
@@ -176,11 +162,7 @@ impl Expander<'_> {
             return Ok(Key::Text(text));
         }
         let n = self.arith(index)?;
-        self.session
-            .vars
-            .resolve_index(name.as_str(), n)
-            .map(Key::Index)
-            .ok_or_else(|| error("E_SUBSCRIPT", format!("{name}: bad array subscript")))
+        self.index_key(name, n)
     }
 
     fn store(&mut self, target: &Arith, value: i64) -> Expanded<()> {

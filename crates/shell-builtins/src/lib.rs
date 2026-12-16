@@ -17,7 +17,7 @@ pub mod wiring;
 pub use builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy, flag_spellings};
 pub use builtins::{REGISTRY, catalog, lookup};
 pub use detach::STATE_FD;
-pub use expand::{PatternOp, expand_words_without_effects, pattern_op};
+pub use expand::expand_words_without_effects;
 pub use pipeline::{Ctx, Flow, KILLED_STATUS, NETWORK_COMMANDS, run_program};
 pub use redirect::writes_file;
 pub use shell_kernel::Chunk;

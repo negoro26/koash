@@ -21,7 +21,7 @@ use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
-use crate::expand::{ExpandError, Expander, Failure, shell_quote};
+use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
 use crate::redirect;
 use crate::sink::{Sink, diag_status, is_status_only};
 use crate::traps;
@@ -100,6 +100,17 @@ impl<'a> Stage<'a> {
             _ => self.argv.join(" "),
         }
     }
+}
+
+pub(crate) type Run<T> = Result<T, Outcome>;
+
+pub(crate) fn expand<T>(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    single: bool,
+    f: impl FnOnce(&mut Expander) -> Expanded<T>,
+) -> Run<T> {
+    f(&mut Expander::new(session, ctx)).map_err(|err| failure(session, ctx, &err, single))
 }
 
 #[derive(Debug, Clone, Copy)]

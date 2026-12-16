@@ -94,31 +94,20 @@ impl Sink {
     }
 
     pub fn emit(&self, value: Value, columns: Option<&str>) {
-        let out = &self.fds[1];
-        match out {
-            Endpoint::Tty(Stream::Out)
+        match (&self.fds[1], value) {
+            (Endpoint::Rpc(rpc), Value::Batch(batch)) => {
+                let _ = rpc.tx.send(Chunk::Batch(batch));
+            }
+            (Endpoint::Tty(Stream::Out), value)
                 if self.mode == SurfaceMode::TernSurfaceProtocol || io::stdout().is_terminal() =>
             {
                 let mut stdout = io::stdout().lock();
                 render_surface(value, &mut stdout, self.mode, terminal_width(columns));
             }
-            Endpoint::Rpc(rpc) => match value {
-                Value::Empty => {}
-                Value::Bytes(bytes) => {
-                    let chunk = match rpc.stream {
-                        Stream::Err => Chunk::Stderr(bytes),
-                        _ => Chunk::Stdout(bytes),
-                    };
-                    let _ = rpc.tx.send(chunk);
-                }
-                Value::Batch(batch) => {
-                    let _ = rpc.tx.send(Chunk::Batch(batch));
-                }
-            },
-            other => {
+            (out, value) => {
                 let bytes = value.into_text_bytes();
                 if !bytes.is_empty() {
-                    let _ = write_endpoint(other, bytes);
+                    let _ = write_endpoint(out, bytes);
                 }
             }
         }
