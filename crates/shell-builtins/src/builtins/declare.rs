@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use shell_kernel::{Key, Session, VarValue, Variable};
 use shell_surface::SurfaceMode;
 use shell_syntax::ast::Name;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, simple};
 use crate::expand::{ExpandError, Expander};
 use crate::pipeline::Ctx;
 
@@ -41,21 +41,10 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-pub(super) struct Declare;
+simple!(Declare, &SIGNATURE, run_declare);
 
-impl Builtin for Declare {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
-
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        decl_run(DeclKind::Declare, &SIGNATURE, session, args)
-    }
+fn run_declare(session: &mut Session, args: &[String]) -> Run {
+    decl_run(DeclKind::Declare, &SIGNATURE, session, args)
 }
 
 pub(super) fn decl_run(
@@ -63,7 +52,7 @@ pub(super) fn decl_run(
     sig: &'static Signature,
     session: &mut Session,
     args: &[String],
-) -> Result<Value, StructuredDiagnostic> {
+) -> Run {
     let args = Args::parse(sig, args)?;
     match kind {
         DeclKind::Declare => {

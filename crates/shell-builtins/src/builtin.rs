@@ -3,6 +3,8 @@ use shell_value::{Column, StructuredDiagnostic, Value};
 
 use crate::sink::Sink;
 
+pub type Run = Result<Value, StructuredDiagnostic>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     None,
@@ -113,6 +115,55 @@ macro_rules! columns {
 }
 pub(crate) use columns;
 
+macro_rules! simple {
+    ($struct:ident, $sig:expr, $run:path) => {
+        pub(super) struct $struct;
+
+        impl $crate::builtin::Builtin for $struct {
+            fn signature(&self) -> &'static $crate::builtin::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                session: &mut shell_kernel::Session,
+                args: &[String],
+                _input: shell_value::Value,
+            ) -> $crate::builtin::Run {
+                $run(session, args)
+            }
+        }
+    };
+    ($struct:ident, $sig:expr, $run:path, $alone:path) => {
+        pub(super) struct $struct;
+
+        impl $crate::builtin::Builtin for $struct {
+            fn signature(&self) -> &'static $crate::builtin::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                _session: &mut shell_kernel::Session,
+                _args: &[String],
+                _input: shell_value::Value,
+            ) -> $crate::builtin::Run {
+                Err($crate::builtins::common::sole_stage_only($sig))
+            }
+
+            fn run_alone(
+                &self,
+                session: &mut shell_kernel::Session,
+                args: &[String],
+                sink: &$crate::sink::Sink,
+            ) -> i32 {
+                $alone(session, args, sink)
+            }
+        }
+    };
+}
+pub(crate) use simple;
+
 #[derive(Debug)]
 pub struct Signature {
     pub name: &'static str,
@@ -127,6 +178,28 @@ pub struct Signature {
 }
 
 impl Signature {
+    pub const fn new(
+        name: &'static str,
+        description: &'static str,
+        flags: &'static [Flag],
+        columns: &'static [Column],
+        placement: Placement,
+        tx: TxPolicy,
+        strict_options: bool,
+    ) -> Self {
+        Self {
+            name,
+            aliases: &[],
+            description,
+            flags,
+            columns,
+            input: InputMode::None,
+            placement,
+            tx,
+            strict_options,
+        }
+    }
+
     pub fn column_names(&self) -> impl Iterator<Item = &'static str> {
         self.columns.iter().map(Column::name)
     }
