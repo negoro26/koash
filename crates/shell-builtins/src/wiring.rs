@@ -68,16 +68,13 @@ pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), LaunchError> {
         .map_err(|e| io_error("E_PIPE", "pipe", &e))
 }
 
-fn spawn_thread<'scope, 'env, F>(
+fn spawn<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
-    work: F,
-) -> Result<(), LaunchError>
-where
-    F: FnOnce() + Send + 'scope,
-{
-    std::thread::Builder::new()
-        .spawn_scoped(scope, work)
-        .map(|_| ())
+    work: impl FnOnce() + Send + 'scope,
+) -> Result<(), LaunchError> {
+    let started = std::thread::Builder::new().spawn_scoped(scope, work);
+    started
+        .map(drop)
         .map_err(|e| io_error("E_THREAD", "thread", &e))
 }
 
@@ -93,7 +90,7 @@ fn feed<'scope, 'env>(
         let _ = File::from(writer).write_all(&bytes);
         return Ok(Some(reader));
     }
-    spawn_thread(scope, move || {
+    spawn(scope, move || {
         let mut writer = File::from(writer);
         // A child that exits early closes the pipe; EPIPE just ends the feed.
         let _ = writer.write_all(&bytes);
@@ -129,7 +126,7 @@ fn drain<'scope, 'env>(
     endpoint: Endpoint,
     fd: OwnedFd,
 ) -> Result<(), LaunchError> {
-    spawn_thread(scope, move || {
+    spawn(scope, move || {
         let mut reader = File::from(fd);
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -151,57 +148,35 @@ pub(crate) fn read_all(fd: OwnedFd) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-enum ChildFd {
-    Inherit,
-    Null,
-    Owned(OwnedFd),
-}
-
-impl ChildFd {
-    fn into_stdio(self) -> Stdio {
-        match self {
-            ChildFd::Inherit => Stdio::inherit(),
-            ChildFd::Null => Stdio::null(),
-            ChildFd::Owned(fd) => Stdio::from(fd),
-        }
-    }
-}
-
 fn child_fd(
-    number: u32,
     endpoint: &Endpoint,
     plan: &Plan,
     shared: &mut Vec<(Endpoint, OwnedFd)>,
-) -> Result<ChildFd, LaunchError> {
+) -> Result<Option<OwnedFd>, LaunchError> {
     let dup_err = |e| io_error("E_PIPE", "dup", &e);
     Ok(match endpoint {
-        Endpoint::Closed | Endpoint::Null => ChildFd::Null,
-        Endpoint::Tty(Stream::In) if plan.background => ChildFd::Null,
-        Endpoint::Tty(stream) if stream.fd() == number => ChildFd::Inherit,
+        Endpoint::Closed | Endpoint::Null => None,
+        Endpoint::Tty(Stream::In) if plan.background => None,
         Endpoint::Tty(Stream::In) => {
-            ChildFd::Owned(io::stdin().as_fd().try_clone_to_owned().map_err(dup_err)?)
+            Some(io::stdin().as_fd().try_clone_to_owned().map_err(dup_err)?)
         }
         Endpoint::Tty(Stream::Out) => {
-            ChildFd::Owned(io::stdout().as_fd().try_clone_to_owned().map_err(dup_err)?)
+            Some(io::stdout().as_fd().try_clone_to_owned().map_err(dup_err)?)
         }
         Endpoint::Tty(Stream::Err) => {
-            ChildFd::Owned(io::stderr().as_fd().try_clone_to_owned().map_err(dup_err)?)
+            Some(io::stderr().as_fd().try_clone_to_owned().map_err(dup_err)?)
         }
-        Endpoint::File(fd) => ChildFd::Owned(fd.try_clone().map_err(dup_err)?),
-        Endpoint::Bytes(source) => match feed(plan.scope, source.take_rest())? {
-            Some(reader) => ChildFd::Owned(reader),
-            None => ChildFd::Null,
-        },
-        Endpoint::Rpc(_) | Endpoint::Buffer(_) if plan.background => ChildFd::Null,
+        Endpoint::File(fd) => Some(fd.try_clone().map_err(dup_err)?),
+        Endpoint::Bytes(source) => feed(plan.scope, source.take_rest())?,
+        Endpoint::Rpc(_) | Endpoint::Buffer(_) if plan.background => None,
         Endpoint::Rpc(_) | Endpoint::Buffer(_) => {
             if let Some((_, fd)) = shared.iter().find(|(e, _)| e.same(endpoint)) {
-                return Ok(ChildFd::Owned(fd.try_clone().map_err(dup_err)?));
+                return Ok(Some(fd.try_clone().map_err(dup_err)?));
             }
             let (reader, writer) = pipe()?;
             drain(plan.scope, endpoint.clone(), reader)?;
-            let copy = writer.try_clone().map_err(dup_err)?;
-            shared.push((endpoint.clone(), copy));
-            ChildFd::Owned(writer)
+            shared.push((endpoint.clone(), writer.try_clone().map_err(dup_err)?));
+            Some(writer)
         }
     })
 }
@@ -214,16 +189,20 @@ pub(crate) fn launch_external(
     launched: &mut Launched,
 ) -> Result<(), LaunchError> {
     let mut shared = Vec::new();
-    let mut std_fds = Vec::with_capacity(3);
-    for number in 0..3 {
+    let mut std_fd = |number: u32| -> Result<Stdio, LaunchError> {
         let endpoint = fds.get(number).unwrap_or(&Endpoint::Closed);
-        std_fds.push(child_fd(number, endpoint, plan, &mut shared)?);
-    }
+        Ok(match endpoint {
+            Endpoint::Tty(stream) if stream.fd() == number && !(number == 0 && plan.background) => {
+                Stdio::inherit()
+            }
+            _ => child_fd(endpoint, plan, &mut shared)?.map_or_else(Stdio::null, Stdio::from),
+        })
+    };
+    let (stdin, stdout, stderr) = (std_fd(0)?, std_fd(1)?, std_fd(2)?);
     let mut extra_fds = Vec::new();
     for (number, endpoint) in fds.iter().filter(|(n, _)| *n >= 3) {
-        match child_fd(number, endpoint, plan, &mut shared)? {
-            ChildFd::Owned(fd) => extra_fds.push((number as i32, fd)),
-            ChildFd::Inherit | ChildFd::Null => {}
+        if let Some(fd) = child_fd(endpoint, plan, &mut shared)? {
+            extra_fds.push((number as i32, fd));
         }
     }
     if let Kind::Detached(state) = &stage.kind {
@@ -232,9 +211,6 @@ pub(crate) fn launch_external(
             .map_err(|e| io_error("E_PIPE", "dup", &e))?;
         extra_fds.push((STATE_FD, copy));
     }
-    let [stdin, stdout, stderr]: [ChildFd; 3] = std_fds
-        .try_into()
-        .map_err(|_| io_error("E_PIPE", "descriptors", &io::Error::other("three expected")))?;
 
     // Groups serve the terminal, the kill switch and background jobs; a foreground `koa -c` stays in the shell's group.
     let captured = [1, 2].iter().any(|&fd| {
@@ -249,13 +225,12 @@ pub(crate) fn launch_external(
         (true, None) => ChildGroup::Leader,
         (true, Some(pgid)) => ChildGroup::Join(pgid),
     };
-
     let spec = ExternalSpec {
         argv: &stage.argv,
         env: &stage.env,
-        stdin: stdin.into_stdio(),
-        stdout: stdout.into_stdio(),
-        stderr: stderr.into_stdio(),
+        stdin,
+        stdout,
+        stderr,
         extra_fds,
         group,
         claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
