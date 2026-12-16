@@ -1,22 +1,59 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
 use crate::span::Span;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Name(Box<str>);
+
+impl Name {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut chars = text.chars();
+        let first = chars.next()?;
+        let valid = (first == '_' || first.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+        valid.then(|| Self(text.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for Name {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text).ok_or(text)
+    }
+}
+
+impl From<Name> for String {
+    fn from(name: Name) -> Self {
+        name.0.into()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub items: Vec<ListItem>,
     pub source: String,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListItem {
     pub pipeline: Pipeline,
     pub op: Option<ListOp>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListOp {
     Seq,
     And,
@@ -24,16 +61,18 @@ pub enum ListOp {
     Background,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipeline {
     pub commands: Vec<Command>,
     pub negated: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Simple(SimpleCommand),
+    Compound(Compound),
+    Function(FunctionDef),
     PosixFallback { raw: String, span: Span },
 }
 
@@ -41,12 +80,14 @@ impl Command {
     pub fn span(&self) -> Span {
         match self {
             Command::Simple(c) => c.span,
+            Command::Compound(c) => c.span,
+            Command::Function(f) => f.span,
             Command::PosixFallback { span, .. } => *span,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleCommand {
     pub assignments: Vec<Assignment>,
     pub words: Vec<Word>,
@@ -54,43 +95,405 @@ pub struct SimpleCommand {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
-    pub name: String,
-    pub value: Word,
+    pub name: Name,
+    pub index: Option<Word>,
+    pub value: AssignValue,
+    pub append: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignValue {
+    Scalar(Word),
+    Array(Vec<ArrayElement>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrayElement {
+    pub key: Option<Word>,
+    pub value: Word,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compound {
+    pub kind: CompoundKind,
+    pub redirections: Vec<Redirection>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompoundKind {
+    Brace(Vec<ListItem>),
+    Subshell(Vec<ListItem>),
+    If {
+        branches: Vec<CondBranch>,
+        otherwise: Option<Vec<ListItem>>,
+    },
+    Loop {
+        until: bool,
+        cond: Vec<ListItem>,
+        body: Vec<ListItem>,
+    },
+    For {
+        var: Name,
+        words: Option<Vec<Word>>,
+        body: Vec<ListItem>,
+    },
+    ArithFor {
+        init: Option<Arith>,
+        cond: Option<Arith>,
+        step: Option<Arith>,
+        body: Vec<ListItem>,
+    },
+    Case {
+        word: Word,
+        arms: Vec<CaseArm>,
+    },
+    Arith(Arith),
+    Test(TestExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CondBranch {
+    pub cond: Vec<ListItem>,
+    pub body: Vec<ListItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseArm {
+    pub patterns: Vec<Word>,
+    pub body: Vec<ListItem>,
+    pub end: CaseEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseEnd {
+    Break,
+    FallThrough,
+    TestNext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDef {
+    pub name: Name,
+    pub body: Box<Compound>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
     pub parts: Vec<WordPart>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WordPart {
-    Literal { text: String, span: Span },
-    Escaped { ch: char, span: Span },
-    SingleQuoted { text: String, span: Span },
-    DoubleQuoted { parts: Vec<WordPart>, span: Span },
-    Var { name: String, span: Span },
-    Tilde { span: Span },
+    Literal {
+        text: String,
+        span: Span,
+    },
+    Escaped {
+        ch: char,
+        span: Span,
+    },
+    SingleQuoted {
+        text: String,
+        span: Span,
+    },
+    DoubleQuoted {
+        parts: Vec<WordPart>,
+        span: Span,
+    },
+    Param(Box<ParamExpansion>),
+    Tilde {
+        user: Option<String>,
+        span: Span,
+    },
+    CommandSubst {
+        body: Vec<ListItem>,
+        span: Span,
+    },
+    Arith {
+        expr: Arith,
+        span: Span,
+    },
+    ProcessSubst {
+        output: bool,
+        body: Vec<ListItem>,
+        span: Span,
+    },
+    Array {
+        elements: Vec<ArrayElement>,
+        span: Span,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Redirection {
-    pub kind: RedirectKind,
-    pub target: Option<Word>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamExpansion {
+    pub param: Param,
+    pub op: ParamOp,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    Named(Name),
+    Element { name: Name, index: Subscript },
+    Positional(u32),
+    Special(Special),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subscript {
+    All,
+    Joined,
+    Key(Word),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Special {
+    All,
+    Joined,
+    Count,
+    Status,
+    Flags,
+    ShellPid,
+    LastBackground,
+    ShellName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamOp {
+    Get,
+    Length,
+    Indirect,
+    Keys,
+    Default {
+        kind: DefaultKind,
+        null_too: bool,
+        word: Word,
+    },
+    TrimPrefix {
+        longest: bool,
+        pattern: Word,
+    },
+    TrimSuffix {
+        longest: bool,
+        pattern: Word,
+    },
+    Replace {
+        mode: ReplaceMode,
+        pattern: Word,
+        replacement: Word,
+    },
+    Slice {
+        offset: Arith,
+        length: Option<Arith>,
+    },
+    Case {
+        upper: bool,
+        all: bool,
+    },
+    Quote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultKind {
+    Use,
+    Assign,
+    Error,
+    Alternative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceMode {
+    First,
+    All,
+    Prefix,
+    Suffix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arith {
+    Number(i64),
+    Var(Name),
+    Element {
+        name: Name,
+        index: Box<Arith>,
+    },
+    Param(Box<ParamExpansion>),
+    CommandSubst(Vec<ListItem>),
+    Expand(Word),
+    Unary(UnaryOp, Box<Arith>),
+    Binary(BinaryOp, Box<Arith>, Box<Arith>),
+    Assign {
+        op: Option<BinaryOp>,
+        target: Box<Arith>,
+        value: Box<Arith>,
+    },
+    Step {
+        increment: bool,
+        prefix: bool,
+        target: Box<Arith>,
+    },
+    Ternary(Box<Arith>, Box<Arith>, Box<Arith>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Plus,
+    Minus,
+    Not,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Comma,
+    Or,
+    And,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestExpr {
+    Unary(UnaryTest, Word),
+    Binary(BinaryTest, Word, Word),
+    Match {
+        negated: bool,
+        subject: Word,
+        pattern: Word,
+    },
+    Regex {
+        subject: Word,
+        pattern: Word,
+    },
+    NonEmpty(Word),
+    Not(Box<TestExpr>),
+    And(Box<TestExpr>, Box<TestExpr>),
+    Or(Box<TestExpr>, Box<TestExpr>),
+}
+
+macro_rules! test_ops {
+    ($name:ident { $($variant:ident = $spelling:literal),* $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($variant),*
+        }
+
+        impl $name {
+            pub fn parse(text: &str) -> Option<Self> {
+                match text {
+                    $($spelling => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling),*
+                }
+            }
+        }
+    };
+}
+
+test_ops!(UnaryTest {
+    Exists = "-e",
+    ExistsLegacy = "-a",
+    Block = "-b",
+    Char = "-c",
+    Dir = "-d",
+    File = "-f",
+    SetGid = "-g",
+    Symlink = "-h",
+    SymlinkL = "-L",
+    Sticky = "-k",
+    Fifo = "-p",
+    Readable = "-r",
+    NonEmptyFile = "-s",
+    Terminal = "-t",
+    SetUid = "-u",
+    Writable = "-w",
+    Executable = "-x",
+    OwnedByGroup = "-G",
+    OwnedByUser = "-O",
+    Socket = "-S",
+    ModifiedSinceRead = "-N",
+    Empty = "-z",
+    NotEmpty = "-n",
+    OptionSet = "-o",
+    VarSet = "-v",
+});
+
+test_ops!(BinaryTest {
+    StrEq = "=",
+    StrEqDouble = "==",
+    StrNe = "!=",
+    StrLt = "<",
+    StrGt = ">",
+    IntEq = "-eq",
+    IntNe = "-ne",
+    IntLt = "-lt",
+    IntLe = "-le",
+    IntGt = "-gt",
+    IntGe = "-ge",
+    NewerThan = "-nt",
+    OlderThan = "-ot",
+    SameFile = "-ef",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirection {
+    pub fd: Option<u32>,
+    pub kind: RedirectKind,
+    pub target: Word,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectKind {
-    Stdin,
-    StdoutTrunc,
-    StdoutAppend,
-    StderrTrunc,
-    StderrAppend,
-    StderrToStdout,
-    StdoutAndStderrTrunc,
+    Read,
+    Write,
+    Append,
+    Clobber,
+    ReadWrite,
+    DupRead,
+    DupWrite,
+    WriteBoth,
+    AppendBoth,
+    HereDoc,
+    HereString,
+}
+
+impl RedirectKind {
+    pub fn default_fd(self) -> u32 {
+        match self {
+            Self::Read | Self::ReadWrite | Self::DupRead | Self::HereDoc | Self::HereString => 0,
+            Self::Write
+            | Self::Append
+            | Self::Clobber
+            | Self::DupWrite
+            | Self::WriteBoth
+            | Self::AppendBoth => 1,
+        }
+    }
 }

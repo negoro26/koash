@@ -1,8 +1,13 @@
 pub mod alias;
+mod arith;
 pub mod ast;
+mod cond;
+mod heredoc;
 pub mod lexer;
 pub mod parser;
+pub mod reserved;
 pub mod span;
+mod word;
 
 pub use alias::expand_aliases;
 pub use ast::{

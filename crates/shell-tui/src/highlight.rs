@@ -24,22 +24,18 @@ pub fn highlight_line(input: &str) -> String {
         let slice = tok.span.slice(input);
         match &tok.kind {
             TokenKind::Pipe
+            | TokenKind::PipeAmp
             | TokenKind::AndIf
             | TokenKind::OrIf
             | TokenKind::Semi
-            | TokenKind::Amp => {
+            | TokenKind::Amp
+            | TokenKind::LParen => {
                 out.push_str("\x1b[35m");
                 out.push_str(slice);
                 out.push_str("\x1b[0m");
                 expect_cmd = true;
             }
-            TokenKind::RedirectIn
-            | TokenKind::RedirectOut
-            | TokenKind::RedirectAppend
-            | TokenKind::RedirectErrOut
-            | TokenKind::RedirectErrAppend
-            | TokenKind::RedirectErrToOut
-            | TokenKind::RedirectBothOut => {
+            TokenKind::Redirect { .. } => {
                 out.push_str("\x1b[35m");
                 out.push_str(slice);
                 out.push_str("\x1b[0m");

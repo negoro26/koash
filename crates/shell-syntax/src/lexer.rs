@@ -1,11 +1,12 @@
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use std::fmt;
 
-use crate::ast::{Word, WordPart};
+use serde::{Deserialize, Serialize};
+
+use crate::ast::{CaseEnd, Name, RedirectKind, Word};
+use crate::parser::Parser;
 use crate::span::Span;
 
-#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
-#[error("{message}")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxError {
     pub code: String,
     pub message: String,
@@ -29,23 +30,34 @@ impl SyntaxError {
     }
 }
 
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SyntaxError {}
+
+pub(crate) type PResult<T> = Result<T, Box<SyntaxError>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Word(Word),
     Pipe,
+    PipeAmp,
     AndIf,
     OrIf,
     Semi,
     Amp,
     Newline,
-    RedirectIn,
-    RedirectOut,
-    RedirectAppend,
-    RedirectErrOut,
-    RedirectErrAppend,
-    RedirectErrToOut,
-    RedirectBothOut,
-    PosixConstruct,
+    LParen,
+    RParen,
+    CaseEnd(CaseEnd),
+    Redirect {
+        fd: Option<u32>,
+        kind: RedirectKind,
+        strip_tabs: bool,
+    },
     Eof,
 }
 
@@ -55,54 +67,44 @@ pub struct Token {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssignHead {
+    pub name: Name,
+    pub index: Option<Word>,
+    pub append: bool,
+    pub head_parts: usize,
+    pub value_start: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tok {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+    pub head: Option<AssignHead>,
+}
+
+impl Tok {
+    pub(crate) fn plain(kind: TokenKind, start: usize, end: usize) -> Self {
+        Self {
+            kind,
+            start,
+            end,
+            head: None,
+        }
+    }
+}
+
 pub struct Lexer<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+    parser: Parser<'a>,
+    heredoc_pending: Option<bool>,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
         Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
-    }
-
-    fn starts_with(&self, s: &str) -> bool {
-        self.src
-            .get(self.pos..)
-            .is_some_and(|rest| rest.starts_with(s))
-    }
-
-    fn skip_horizontal_ws_and_comments(&mut self) {
-        loop {
-            while let Some(b) = self.peek() {
-                if b == b' ' || b == b'\t' || b == b'\r' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if self.peek() == Some(b'#') {
-                while let Some(b) = self.peek() {
-                    if b == b'\n' {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-            } else {
-                break;
-            }
+            parser: Parser::new(src),
+            heredoc_pending: None,
         }
     }
 
@@ -120,434 +122,289 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
-        self.skip_horizontal_ws_and_comments();
+        self.next_boxed().map_err(|e| *e)
+    }
 
+    fn next_boxed(&mut self) -> PResult<Token> {
+        let tok = self.parser.lex()?;
+        match &tok.kind {
+            TokenKind::Redirect {
+                kind: RedirectKind::HereDoc,
+                strip_tabs,
+                ..
+            } => self.heredoc_pending = Some(*strip_tabs),
+            TokenKind::Word(_) => {
+                if let Some(strip) = self.heredoc_pending.take() {
+                    let (delim, _) = self.parser.heredoc_delimiter(tok.start, tok.end);
+                    self.parser
+                        .locate_heredoc(&delim, strip, tok.start, tok.end)?;
+                }
+            }
+            _ => self.heredoc_pending = None,
+        }
+        Ok(Token {
+            span: self.parser.sp(tok.start, tok.end),
+            kind: tok.kind,
+        })
+    }
+}
+
+impl<'a> Parser<'a> {
+    pub(crate) fn skip_blanks(&mut self) {
+        while let Some(b) = self.byte() {
+            match b {
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'\\' if self.byte_at(self.pos + 1) == Some(b'\n') => self.pos += 2,
+                b'#' => {
+                    while self.byte().is_some_and(|c| c != b'\n') {
+                        self.pos += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    pub(crate) fn eat(&mut self, text: &[u8]) -> bool {
+        let matched = self
+            .bytes
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(text));
+        if matched {
+            self.pos += text.len();
+        }
+        matched
+    }
+
+    pub(crate) fn lex(&mut self) -> PResult<Tok> {
+        if self.in_test {
+            return self.lex_test();
+        }
+        self.skip_blanks();
         let start = self.pos;
-        let Some(b) = self.peek() else {
-            return Ok(Token {
-                kind: TokenKind::Eof,
-                span: Span::empty(start),
-            });
+        let Some(b) = self.byte() else {
+            return Ok(Tok::plain(TokenKind::Eof, start, start));
         };
-
-        if b == b'\n' {
-            self.pos += 1;
-            return Ok(Token {
-                kind: TokenKind::Newline,
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        if self.starts_with("2>&1") {
-            self.pos += 4;
-            return Ok(Token {
-                kind: TokenKind::RedirectErrToOut,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("2>>") {
-            self.pos += 3;
-            return Ok(Token {
-                kind: TokenKind::RedirectErrAppend,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("2>") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::RedirectErrOut,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("&>") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::RedirectBothOut,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("&&") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::AndIf,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("||") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::OrIf,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with(">>") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::RedirectAppend,
-                span: Span::new(start, self.pos),
-            });
-        }
-        if self.starts_with("<<") {
-            self.pos += 2;
-            return Ok(Token {
-                kind: TokenKind::PosixConstruct,
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        match b {
-            b'|' => {
+        let kind = match b {
+            b'\n' => {
                 self.pos += 1;
-                return Ok(Token {
-                    kind: TokenKind::Pipe,
-                    span: Span::new(start, self.pos),
-                });
+                let end = self.pos;
+                if let Some(resume) = self.resume.take() {
+                    self.pos = resume;
+                }
+                return Ok(Tok::plain(TokenKind::Newline, start, end));
+            }
+            b'|' => {
+                if self.eat(b"||") {
+                    TokenKind::OrIf
+                } else if self.eat(b"|&") {
+                    TokenKind::PipeAmp
+                } else {
+                    self.pos += 1;
+                    TokenKind::Pipe
+                }
             }
             b'&' => {
-                self.pos += 1;
-                return Ok(Token {
-                    kind: TokenKind::Amp,
-                    span: Span::new(start, self.pos),
-                });
+                if self.eat(b"&&") {
+                    TokenKind::AndIf
+                } else if self.eat(b"&>>") {
+                    redirect(None, RedirectKind::AppendBoth, false)
+                } else if self.eat(b"&>") {
+                    redirect(None, RedirectKind::WriteBoth, false)
+                } else {
+                    self.pos += 1;
+                    TokenKind::Amp
+                }
             }
             b';' => {
-                self.pos += 1;
-                return Ok(Token {
-                    kind: TokenKind::Semi,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            b'<' => {
-                self.pos += 1;
-                return Ok(Token {
-                    kind: TokenKind::RedirectIn,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            b'>' => {
-                self.pos += 1;
-                return Ok(Token {
-                    kind: TokenKind::RedirectOut,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            b'(' | b')' | b'`' => {
-                self.pos += 1;
-                return Ok(Token {
-                    kind: TokenKind::PosixConstruct,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            _ => {}
-        }
-
-        let word = self.lex_word()?;
-        Ok(Token {
-            span: word.span,
-            kind: TokenKind::Word(word),
-        })
-    }
-
-    fn is_word_delimiter(b: u8) -> bool {
-        matches!(
-            b,
-            b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'`'
-        )
-    }
-
-    fn lex_word(&mut self) -> Result<Word, SyntaxError> {
-        let start = self.pos;
-        let mut parts = Vec::new();
-
-        if self.peek() == Some(b'~')
-            && matches!(
-                self.peek_at(1),
-                None | Some(b'/')
-                    | Some(b' ')
-                    | Some(b'\t')
-                    | Some(b'\n')
-                    | Some(b';')
-                    | Some(b'|')
-                    | Some(b'&')
-                    | Some(b'>')
-                    | Some(b'<')
-            )
-        {
-            self.pos += 1;
-            parts.push(WordPart::Tilde {
-                span: Span::new(start, self.pos),
-            });
-        }
-
-        while let Some(b) = self.peek() {
-            if Self::is_word_delimiter(b) {
-                break;
-            }
-            match b {
-                b'\'' => parts.push(self.lex_single_quoted()?),
-                b'"' => parts.push(self.lex_double_quoted()?),
-                b'$' => parts.push(self.lex_dollar()?),
-                b'\\' => parts.extend(self.lex_escape()),
-                _ => parts.push(self.lex_unquoted_literal()?),
-            }
-        }
-
-        Ok(Word {
-            parts,
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    fn lex_single_quoted(&mut self) -> Result<WordPart, SyntaxError> {
-        let start = self.pos;
-        self.pos += 1;
-        let content_start = self.pos;
-        while let Some(b) = self.peek() {
-            if b == b'\'' {
-                let text = self
-                    .src
-                    .get(content_start..self.pos)
-                    .unwrap_or("")
-                    .to_string();
-                self.pos += 1;
-                return Ok(WordPart::SingleQuoted {
-                    text,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            self.pos += 1;
-        }
-        Err(SyntaxError::new(
-            "E_UNCLOSED_SINGLE_QUOTE",
-            "unterminated single-quoted string",
-            Span::new(start, self.pos),
-            Some("add a closing `'`".to_string()),
-        ))
-    }
-
-    fn lex_double_quoted(&mut self) -> Result<WordPart, SyntaxError> {
-        let start = self.pos;
-        self.pos += 1;
-        let mut parts = Vec::new();
-        let mut lit_buf = String::new();
-        let mut lit_start = self.pos;
-
-        while let Some(b) = self.peek() {
-            if b == b'"' {
-                if !lit_buf.is_empty() {
-                    parts.push(WordPart::Literal {
-                        text: std::mem::take(&mut lit_buf),
-                        span: Span::new(lit_start, self.pos),
-                    });
-                }
-                self.pos += 1;
-                return Ok(WordPart::DoubleQuoted {
-                    parts,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                if let Some(esc) = self.peek() {
-                    match esc {
-                        b'"' | b'\\' | b'$' | b'`' => {
-                            lit_buf.push(esc as char);
-                            self.pos += 1;
-                        }
-                        b'\n' => {
-                            self.pos += 1;
-                        }
-                        _ => {
-                            lit_buf.push('\\');
-                            let ch = self.next_char();
-                            lit_buf.push(ch);
-                        }
-                    }
+                if self.eat(b";;&") {
+                    TokenKind::CaseEnd(CaseEnd::TestNext)
+                } else if self.eat(b";;") {
+                    TokenKind::CaseEnd(CaseEnd::Break)
+                } else if self.eat(b";&") {
+                    TokenKind::CaseEnd(CaseEnd::FallThrough)
                 } else {
-                    return Err(SyntaxError::new(
-                        "E_UNCLOSED_DOUBLE_QUOTE",
-                        "unterminated double-quoted string after escape",
-                        Span::new(start, self.pos),
-                        Some("add a closing `\"`".to_string()),
-                    ));
+                    self.pos += 1;
+                    TokenKind::Semi
                 }
-                continue;
             }
-            if b == b'$' {
-                if !lit_buf.is_empty() {
-                    parts.push(WordPart::Literal {
-                        text: std::mem::take(&mut lit_buf),
-                        span: Span::new(lit_start, self.pos),
-                    });
+            b'(' => {
+                self.pos += 1;
+                TokenKind::LParen
+            }
+            b')' => {
+                self.pos += 1;
+                TokenKind::RParen
+            }
+            b'<' | b'>' if self.byte_at(self.pos + 1) != Some(b'(') => self.lex_redirect(None),
+            b'0'..=b'9' => match self.fd_prefix() {
+                Some((fd, op_pos)) => {
+                    self.pos = op_pos;
+                    let fd = fd.ok_or_else(|| {
+                        self.err(
+                            "E_BAD_FD",
+                            "file descriptor number is too large",
+                            start,
+                            op_pos,
+                            None,
+                        )
+                    })?;
+                    self.lex_redirect(Some(fd))
                 }
-                parts.push(self.lex_dollar()?);
-                lit_start = self.pos;
-                continue;
+                None => return self.lex_word_token(start),
+            },
+            _ => return self.lex_word_token(start),
+        };
+        Ok(Tok::plain(kind, start, self.pos))
+    }
+
+    fn fd_prefix(&self) -> Option<(Option<u32>, usize)> {
+        let mut end = self.pos;
+        while self.byte_at(end).is_some_and(|b| b.is_ascii_digit()) {
+            end += 1;
+        }
+        let op = self.byte_at(end)?;
+        if !matches!(op, b'<' | b'>') || self.byte_at(end + 1) == Some(b'(') {
+            return None;
+        }
+        let fd = self.slice(self.pos, end).parse::<u32>().ok();
+        Some((fd, end))
+    }
+
+    fn lex_redirect(&mut self, fd: Option<u32>) -> TokenKind {
+        if self.byte() == Some(b'<') {
+            if self.eat(b"<<<") {
+                redirect(fd, RedirectKind::HereString, false)
+            } else if self.eat(b"<<-") {
+                redirect(fd, RedirectKind::HereDoc, true)
+            } else if self.eat(b"<<") {
+                redirect(fd, RedirectKind::HereDoc, false)
+            } else if self.eat(b"<&") {
+                redirect(fd, RedirectKind::DupRead, false)
+            } else if self.eat(b"<>") {
+                redirect(fd, RedirectKind::ReadWrite, false)
+            } else {
+                self.pos += 1;
+                redirect(fd, RedirectKind::Read, false)
             }
-            if b == b'`' {
-                return Err(SyntaxError::new(
-                    "E_POSIX_BACKTICK",
-                    "backtick command substitution requires POSIX fallback",
-                    Span::new(self.pos, self.pos + 1),
-                    None,
+        } else if self.eat(b">>") {
+            redirect(fd, RedirectKind::Append, false)
+        } else if self.eat(b">&") {
+            redirect(fd, RedirectKind::DupWrite, false)
+        } else if self.eat(b">|") {
+            redirect(fd, RedirectKind::Clobber, false)
+        } else {
+            self.pos += 1;
+            redirect(fd, RedirectKind::Write, false)
+        }
+    }
+
+    fn lex_word_token(&mut self, start: usize) -> PResult<Tok> {
+        self.reject_named_fd(start)?;
+        let (word, head) = self.lex_command_word()?;
+        Ok(Tok {
+            kind: TokenKind::Word(word),
+            start,
+            end: self.pos,
+            head,
+        })
+    }
+
+    fn reject_named_fd(&self, start: usize) -> PResult<()> {
+        if self.lenient || self.byte_at(start) != Some(b'{') {
+            return Ok(());
+        }
+        let mut end = start + 1;
+        while self
+            .byte_at(end)
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric())
+        {
+            end += 1;
+        }
+        let named = end > start + 1
+            && self.byte_at(end) == Some(b'}')
+            && matches!(self.byte_at(end + 1), Some(b'<' | b'>'))
+            && self.byte_at(end + 2) != Some(b'(')
+            && Name::parse(self.slice(start + 1, end)).is_some();
+        if named {
+            return Err(self.err(
+                "E_UNSUPPORTED",
+                "named file descriptor redirection `{name}>` is not supported",
+                start,
+                end + 1,
+                Some("use an explicit descriptor number such as `3>file`, or run it with `bash -c '...'`"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn lex_test(&mut self) -> PResult<Tok> {
+        while let Some(b) = self.byte() {
+            match b {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                b'\\' if self.byte_at(self.pos + 1) == Some(b'\n') => self.pos += 2,
+                _ => break,
+            }
+        }
+        let start = self.pos;
+        let Some(b) = self.byte() else {
+            return Ok(Tok::plain(TokenKind::Eof, start, start));
+        };
+        let kind = match b {
+            b'&' if self.eat(b"&&") => TokenKind::AndIf,
+            b'|' if self.eat(b"||") => TokenKind::OrIf,
+            b'(' => {
+                self.pos += 1;
+                TokenKind::LParen
+            }
+            b')' => {
+                self.pos += 1;
+                TokenKind::RParen
+            }
+            b'<' | b'>' if self.byte_at(self.pos + 1) != Some(b'(') => {
+                self.pos += 1;
+                let kind = if b == b'<' {
+                    RedirectKind::Read
+                } else {
+                    RedirectKind::Write
+                };
+                redirect(None, kind, false)
+            }
+            b'&' | b'|' | b';' => {
+                return Err(self.err(
+                    "E_UNEXPECTED_TOKEN",
+                    format!("unexpected `{}` inside `[[ ]]`", b as char),
+                    start,
+                    start + 1,
+                    Some("use `&&` or `||` to combine tests"),
                 ));
             }
-            let ch = self.next_char();
-            lit_buf.push(ch);
-        }
-
-        Err(SyntaxError::new(
-            "E_UNCLOSED_DOUBLE_QUOTE",
-            "unterminated double-quoted string",
-            Span::new(start, self.pos),
-            Some("add a closing `\"`".to_string()),
-        ))
+            _ => {
+                let word = self.lex_test_word()?;
+                return Ok(Tok {
+                    kind: TokenKind::Word(word),
+                    start,
+                    end: self.pos,
+                    head: None,
+                });
+            }
+        };
+        Ok(Tok::plain(kind, start, self.pos))
     }
+}
 
-    fn lex_dollar(&mut self) -> Result<WordPart, SyntaxError> {
-        let start = self.pos;
-        self.pos += 1;
-
-        match self.peek() {
-            Some(b'(') => Err(SyntaxError::new(
-                "E_POSIX_SUBST",
-                "command substitution `$(...)` requires POSIX fallback",
-                Span::new(start, self.pos + 1),
-                None,
-            )),
-            Some(b'{') => {
-                self.pos += 1;
-                let name_start = self.pos;
-                while let Some(b) = self.peek() {
-                    if b == b'}' {
-                        let name = self.src.get(name_start..self.pos).unwrap_or("").to_string();
-                        self.pos += 1;
-                        if name.is_empty()
-                            || !name.bytes().all(|c| {
-                                c.is_ascii_alphanumeric() || c == b'_' || c == b'?' || c == b'$'
-                            })
-                        {
-                            return Err(SyntaxError::new(
-                                "E_POSIX_PARAM_EXP",
-                                "complex parameter expansion requires POSIX fallback",
-                                Span::new(start, self.pos),
-                                None,
-                            ));
-                        }
-                        return Ok(WordPart::Var {
-                            name,
-                            span: Span::new(start, self.pos),
-                        });
-                    }
-                    self.pos += 1;
-                }
-                Err(SyntaxError::new(
-                    "E_UNCLOSED_BRACE",
-                    "unterminated `${...}` variable expansion",
-                    Span::new(start, self.pos),
-                    Some("add a closing `}`".to_string()),
-                ))
-            }
-            Some(b'?') | Some(b'$') | Some(b'#') | Some(b'!') | Some(b'@') | Some(b'*') => {
-                let ch = self.next_char();
-                Ok(WordPart::Var {
-                    name: ch.to_string(),
-                    span: Span::new(start, self.pos),
-                })
-            }
-            Some(b) if b.is_ascii_digit() => {
-                let ch = self.next_char();
-                Ok(WordPart::Var {
-                    name: ch.to_string(),
-                    span: Span::new(start, self.pos),
-                })
-            }
-            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-                let name_start = self.pos;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_alphanumeric() || c == b'_' {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let name = self.src.get(name_start..self.pos).unwrap_or("").to_string();
-                Ok(WordPart::Var {
-                    name,
-                    span: Span::new(start, self.pos),
-                })
-            }
-            _ => Ok(WordPart::Literal {
-                text: "$".to_string(),
-                span: Span::new(start, self.pos),
-            }),
-        }
-    }
-
-    fn lex_escape(&mut self) -> Option<WordPart> {
-        let start = self.pos;
-        self.pos += 1;
-        if self.peek().is_none() {
-            return Some(WordPart::Literal {
-                text: "\\".to_string(),
-                span: Span::new(start, self.pos),
-            });
-        }
-        let ch = self.next_char();
-        (ch != '\n').then_some(WordPart::Escaped {
-            ch,
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    fn lex_unquoted_literal(&mut self) -> Result<WordPart, SyntaxError> {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if Self::is_word_delimiter(b) || matches!(b, b'\'' | b'"' | b'$' | b'\\') {
-                break;
-            }
-            self.next_char();
-        }
-        Ok(WordPart::Literal {
-            text: self.src.get(start..self.pos).unwrap_or("").to_string(),
-            span: Span::new(start, self.pos),
-        })
-    }
-
-    fn next_char(&mut self) -> char {
-        let rest = self.src.get(self.pos..).unwrap_or("");
-        if let Some(ch) = rest.chars().next() {
-            self.pos += ch.len_utf8();
-            ch
-        } else {
-            self.pos = self.bytes.len();
-            '\0'
-        }
+fn redirect(fd: Option<u32>, kind: RedirectKind, strip_tabs: bool) -> TokenKind {
+    TokenKind::Redirect {
+        fd,
+        kind,
+        strip_tabs,
     }
 }
 
 pub fn line_continues(line: &str) -> bool {
-    let (mut single, mut double) = (false, false);
-    let mut prev: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '\\' if !single => {
-                if chars.next().is_none() {
-                    return true;
-                }
-            }
-            '#' if !single
-                && !double
-                && prev.is_none_or(|p| p.is_whitespace() || ";&|()".contains(p)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-        prev = Some(c);
+    let mut parser = Parser::new(line);
+    match parser.parse_program() {
+        Ok(_) => parser.dangling,
+        Err(_) => parser.incomplete,
     }
-    false
 }
