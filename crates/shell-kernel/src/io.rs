@@ -72,6 +72,14 @@ impl ByteSource {
         *cursor += end;
         Some(line)
     }
+
+    pub fn read_byte(&self) -> Option<u8> {
+        let mut guard = self.lock();
+        let (data, cursor) = &mut *guard;
+        let b = data.get(*cursor).copied()?;
+        *cursor += 1;
+        Some(b)
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -144,7 +144,8 @@ fn export_rejects_invalid_identifiers() {
 fn declare_p_output_re_reads() {
     let k = koa("declare -A m=([k]=v [j]=w); declare -A r=([j]=\"w\" [k]=\"v\" ); declare -p r");
     assert_eq!(k.stdout, "declare -A r=([j]=\"w\" [k]=\"v\" )\n");
-    let k = koa("declare -a arr=(a b c); declare -a r=([0]=\"a\" [1]=\"b\" [2]=\"c\"); declare -p r");
+    let k =
+        koa("declare -a arr=(a b c); declare -a r=([0]=\"a\" [1]=\"b\" [2]=\"c\"); declare -p r");
     assert_eq!(k.stdout, "declare -a r=([0]=\"a\" [1]=\"b\" [2]=\"c\")\n");
     let k = koa("declare -x -r -i X=1+1; declare -p X");
     assert_eq!(k.stdout, "declare -irx X=\"2\"\n");

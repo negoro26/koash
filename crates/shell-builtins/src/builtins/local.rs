@@ -1,7 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::declare::{apply_operand, DeclFlags};
+use super::declare::{DeclFlags, apply_operand};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 

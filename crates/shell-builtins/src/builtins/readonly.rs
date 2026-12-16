@@ -1,7 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::declare::{apply_operand, list_declarations, ArrayKind, DeclFlags};
+use super::declare::{ArrayKind, DeclFlags, apply_operand, list_declarations};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -38,7 +38,9 @@ impl Builtin for Readonly {
         let args = Args::parse(&SIGNATURE, args)?;
         if args.has("p") {
             if args.operands.is_empty() {
-                return Ok(list_declarations(session, "readonly", &[], |var| var.readonly));
+                return Ok(list_declarations(session, "readonly", &[], |var| {
+                    var.readonly
+                }));
             }
             return Ok(Value::Empty);
         }

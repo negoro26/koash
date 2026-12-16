@@ -14,7 +14,11 @@ static SIGNATURE: Signature = Signature {
     name: "printf",
     aliases: &[],
     description: "Format and print data",
-    flags: &[Flag::valued('v', "", "assign the formatted output to a variable")],
+    flags: &[Flag::valued(
+        'v',
+        "",
+        "assign the formatted output to a variable",
+    )],
     columns: &[],
     input: InputMode::None,
     placement: Placement::Any,
@@ -36,11 +40,9 @@ impl Builtin for Printf {
         let parsed = Args::parse_leading(&SIGNATURE, args)?;
         let target = parsed.value("v");
         let var = match target {
-            Some(name) => Some(
-                Name::parse(name).ok_or_else(|| {
-                    usage_error(format!("printf: `{name}': not a valid identifier"), USAGE)
-                })?,
-            ),
+            Some(name) => Some(Name::parse(name).ok_or_else(|| {
+                usage_error(format!("printf: `{name}': not a valid identifier"), USAGE)
+            })?),
             None => None,
         };
         let operands: &[&str] = if parsed.operands.first().is_some_and(|op| *op == "--") {
@@ -60,7 +62,12 @@ impl Builtin for Printf {
         if let Some(var) = var {
             let text = String::from_utf8_lossy(&printed.bytes);
             if let Err(err) = session.vars.set_scalar(&var, text.into_owned()) {
-                session.report(StructuredDiagnostic::new("printf", err.to_string(), None, None));
+                session.report(StructuredDiagnostic::new(
+                    "printf",
+                    err.to_string(),
+                    None,
+                    None,
+                ));
             }
             return Ok(Value::Empty);
         }

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use shell_kernel::{Key, Session, VarValue, Variable};
-use shell_syntax::ast::Name;
 use shell_surface::SurfaceMode;
+use shell_syntax::ast::Name;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::fs_ops::fail;
@@ -51,7 +51,12 @@ impl Builtin for Declare {
             return Ok(list_functions(session, &args));
         }
         if args.has("p") {
-            return Ok(list_declarations(session, "declare", &args.operands, |_| true));
+            return Ok(list_declarations(
+                session,
+                "declare",
+                &args.operands,
+                |_| true,
+            ));
         }
         let flags = DeclFlags::from_args(&args);
         for operand in &args.operands {
@@ -98,10 +103,7 @@ enum ValueSpec<'a> {
 
 pub(crate) enum Action<'a> {
     Attrs,
-    Element {
-        subscript: &'a str,
-        value: &'a str,
-    },
+    Element { subscript: &'a str, value: &'a str },
     Scalar(&'a str),
     Array(Vec<(Option<String>, String)>),
 }
@@ -279,8 +281,11 @@ fn scan_bracket(text: &str) -> Option<(&str, usize)> {
                 rest = &rest[used..];
             }
             '\\' => {
-                let skip =
-                    ch_len + rest[ch_len..].chars().next().map_or(0, |next| next.len_utf8());
+                let skip = ch_len
+                    + rest[ch_len..]
+                        .chars()
+                        .next()
+                        .map_or(0, |next| next.len_utf8());
                 len += skip;
                 rest = &rest[skip..];
             }
@@ -312,7 +317,10 @@ pub fn apply_operand(
         fail(session, code, format!("{cmd}: {err}"));
         return false;
     }
-    let existing = session.vars.get(op.name.as_str()).map(|var| var.value.clone());
+    let existing = session
+        .vars
+        .get(op.name.as_str())
+        .map(|var| var.value.clone());
     let existing_kind = match existing.as_ref() {
         Some(VarValue::Assoc(_)) => Some(ArrayKind::Assoc),
         Some(VarValue::Indexed(_)) => Some(ArrayKind::Indexed),
@@ -376,17 +384,13 @@ fn apply_kind(
         _ => None,
     };
     if let Some(message) = refusal {
-        fail(
-            session,
-            code,
-            format!("{cmd}: {}: {message}", op.name),
-        );
+        fail(session, code, format!("{cmd}: {}: {message}", op.name));
         return false;
     }
     let replacement = match (existing, want) {
-        (Some(VarValue::Scalar(text)), ArrayKind::Indexed) => {
-            Some(VarValue::Indexed([(0u64, text.clone())].into_iter().collect()))
-        }
+        (Some(VarValue::Scalar(text)), ArrayKind::Indexed) => Some(VarValue::Indexed(
+            [(0u64, text.clone())].into_iter().collect(),
+        )),
         (Some(VarValue::Indexed(_)), ArrayKind::Assoc) => Some(VarValue::Assoc(BTreeMap::new())),
         (Some(VarValue::Assoc(_)), ArrayKind::Indexed) => Some(VarValue::Indexed(BTreeMap::new())),
         (None, _) => Some(match want {
@@ -438,7 +442,11 @@ fn apply_element(
         match arith(session, subscript) {
             Ok(index) if index >= 0 => Key::Index(index as u64),
             _ => {
-                fail(session, code, format!("{cmd}: {subscript}: bad array subscript"));
+                fail(
+                    session,
+                    code,
+                    format!("{cmd}: {subscript}: bad array subscript"),
+                );
                 return false;
             }
         }
@@ -471,7 +479,10 @@ fn apply_array(
         .vars
         .get(op.name.as_str())
         .is_some_and(|var| var.integer);
-    let existing = session.vars.get(op.name.as_str()).map(|var| var.value.clone());
+    let existing = session
+        .vars
+        .get(op.name.as_str())
+        .map(|var| var.value.clone());
     match target {
         ArrayKind::Assoc => {
             let mut map = match (op.append, existing) {
@@ -497,9 +508,7 @@ fn apply_array(
         ArrayKind::Indexed => {
             let mut map = match (op.append, existing) {
                 (true, Some(VarValue::Indexed(map))) => map,
-                (true, Some(VarValue::Scalar(text))) => {
-                    [(0u64, text)].into_iter().collect()
-                }
+                (true, Some(VarValue::Scalar(text))) => [(0u64, text)].into_iter().collect(),
                 _ => BTreeMap::new(),
             };
             let mut next = map.keys().next_back().map_or(0, |key| key + 1);
@@ -513,11 +522,7 @@ fn apply_array(
                     Some(key) => match arith(session, key) {
                         Ok(index) if index >= 0 => index as u64,
                         _ => {
-                            fail(
-                                session,
-                                code,
-                                format!("{cmd}: {key}: bad array subscript"),
-                            );
+                            fail(session, code, format!("{cmd}: {key}: bad array subscript"));
                             return false;
                         }
                     },
@@ -546,7 +551,13 @@ fn eval_element(session: &mut Session, integer: bool, raw: &str) -> Option<Strin
     }
 }
 
-fn finish(session: &mut Session, cmd: &str, code: &'static str, name: &Name, value: VarValue) -> bool {
+fn finish(
+    session: &mut Session,
+    cmd: &str,
+    code: &'static str,
+    name: &Name,
+    value: VarValue,
+) -> bool {
     match session.vars.assign(name, value) {
         Ok(()) => true,
         Err(err) => {
@@ -681,10 +692,7 @@ pub(crate) fn render_declaration(name: &str, var: &Variable) -> String {
 }
 
 fn render_value(text: &str) -> String {
-    if text
-        .chars()
-        .any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}')
-    {
+    if text.chars().any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}') {
         let mut out = String::from("$'");
         for ch in text.chars() {
             match ch {

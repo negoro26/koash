@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_syntax::ast::Name;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::declare::{apply_operand, list_declarations, DeclFlags};
+use super::declare::{DeclFlags, apply_operand, list_declarations};
 use super::fs_ops::fail;
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
@@ -38,7 +38,9 @@ impl Builtin for Export {
         let args = Args::parse(&SIGNATURE, args)?;
         if args.has("p") || (args.operands.is_empty() && !args.has("n")) {
             if args.operands.is_empty() {
-                return Ok(list_declarations(session, "export", &[], |var| var.exported));
+                return Ok(list_declarations(session, "export", &[], |var| {
+                    var.exported
+                }));
             }
             return Ok(Value::Empty);
         }

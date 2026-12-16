@@ -19,6 +19,7 @@ mod fg;
 mod find;
 mod first;
 mod from;
+mod getopts;
 mod grep;
 mod group_by;
 mod head;
@@ -31,13 +32,15 @@ mod last;
 mod let_;
 mod local;
 mod ls;
+mod mapfile;
 mod mkdir;
 mod mv;
 mod patch;
-mod ps;
 mod printf;
+mod ps;
 mod pwd;
 mod py;
+mod read;
 mod readonly;
 mod redo;
 mod refs;
@@ -49,6 +52,7 @@ mod rollback;
 mod schema;
 mod select;
 mod set;
+mod shift;
 mod skip;
 mod sort_by;
 mod sql;
@@ -143,6 +147,10 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &test::BRACKET,
     &printf::Printf,
     &let_::Let,
+    &getopts::Getopts,
+    &mapfile::Mapfile,
+    &read::Read,
+    &shift::Shift,
 ];
 
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {

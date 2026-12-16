@@ -906,7 +906,11 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn array_decl_head(parts: &[WordPart]) -> Option<(&str, &[ArrayElement])> {
-    let [WordPart::Literal { text, .. }, WordPart::Array { elements, .. }] = parts else {
+    let [
+        WordPart::Literal { text, .. },
+        WordPart::Array { elements, .. },
+    ] = parts
+    else {
         return None;
     };
     let (name, _) = match text.split_once("+=").or_else(|| text.split_once('=')) {

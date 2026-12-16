@@ -1,4 +1,8 @@
-pub struct Printed { pub bytes: Vec<u8>, pub errors: Vec<String>, pub stop: bool }
+pub struct Printed {
+    pub bytes: Vec<u8>,
+    pub errors: Vec<String>,
+    pub stop: bool,
+}
 
 const INV: &str = "invalid number";
 const INV_OCT: &str = "invalid octal number";
@@ -9,23 +13,41 @@ const WIDTH_CAP: usize = 1 << 30;
 
 #[derive(Default, Clone, Copy)]
 struct Spec {
-    left: bool, plus: bool, space: bool, alt: bool, zero: bool,
-    width: Option<usize>, prec: Option<usize>,
+    left: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+    width: Option<usize>,
+    prec: Option<usize>,
 }
 
 #[derive(Default)]
 struct Scanner<'a> {
-    out: Vec<u8>, errors: Vec<String>, args: &'a [String], cursor: usize, stop: bool,
+    out: Vec<u8>,
+    errors: Vec<String>,
+    args: &'a [String],
+    cursor: usize,
+    stop: bool,
 }
 
 pub fn format(fmt: &str, args: &[String]) -> Printed {
-    let mut sc = Scanner { args, ..Default::default() };
+    let mut sc = Scanner {
+        args,
+        ..Default::default()
+    };
     loop {
         let before = sc.cursor;
         sc.pass(fmt);
-        if sc.stop || sc.cursor == before || sc.cursor >= args.len() { break; }
+        if sc.stop || sc.cursor == before || sc.cursor >= args.len() {
+            break;
+        }
     }
-    Printed { bytes: sc.out, errors: sc.errors, stop: sc.stop }
+    Printed {
+        bytes: sc.out,
+        errors: sc.errors,
+        stop: sc.stop,
+    }
 }
 
 pub fn decode_escapes(s: &str, for_b: bool) -> (Vec<u8>, bool) {
@@ -33,22 +55,40 @@ pub fn decode_escapes(s: &str, for_b: bool) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'\\' { out.push(b[i]); i += 1; }
-        else if for_b && b.get(i + 1) == Some(&b'c') { return (out, true); }
-        else { i = decode_at(b, i, for_b, &mut out); }
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+        } else if for_b && b.get(i + 1) == Some(&b'c') {
+            return (out, true);
+        } else {
+            i = decode_at(b, i, for_b, &mut out);
+        }
     }
     (out, false)
 }
 
 fn decode_at(b: &[u8], i: usize, for_b: bool, out: &mut Vec<u8>) -> usize {
-    let Some(&c) = b.get(i + 1) else { out.push(b'\\'); return i + 1; };
+    let Some(&c) = b.get(i + 1) else {
+        out.push(b'\\');
+        return i + 1;
+    };
     match c {
         b'0'..=b'7' => return decode_octal(b, i, for_b, out),
         b'x' | b'u' | b'U' => return decode_hex_esc(b, i, out),
-        b'a' => out.push(7), b'b' => out.push(8), b'e' => out.push(27), b'f' => out.push(12),
-        b'n' => out.push(10), b'r' => out.push(13), b't' => out.push(9), b'v' => out.push(11),
-        b'\\' => out.push(b'\\'), b'"' | b'\'' if !for_b => out.push(c),
-        _ => { out.push(b'\\'); return i + 1; }
+        b'a' => out.push(7),
+        b'b' => out.push(8),
+        b'e' => out.push(27),
+        b'f' => out.push(12),
+        b'n' => out.push(10),
+        b'r' => out.push(13),
+        b't' => out.push(9),
+        b'v' => out.push(11),
+        b'\\' => out.push(b'\\'),
+        b'"' | b'\'' if !for_b => out.push(c),
+        _ => {
+            out.push(b'\\');
+            return i + 1;
+        }
     }
     i + 2
 }
@@ -71,7 +111,13 @@ fn decode_octal(b: &[u8], i: usize, for_b: bool, out: &mut Vec<u8>) -> usize {
 
 fn decode_hex_esc(b: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
     let kind = b[i + 1];
-    let max = if kind == b'x' { 2 } else if kind == b'u' { 4 } else { 8 };
+    let max = if kind == b'x' {
+        2
+    } else if kind == b'u' {
+        4
+    } else {
+        8
+    };
     let start = i + 2;
     let mut j = start;
     let mut val = 0;
@@ -79,10 +125,15 @@ fn decode_hex_esc(b: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
         val = val * 16 + (b[j] as char).to_digit(16).unwrap_or(0);
         j += 1;
     }
-    if j == start { out.extend_from_slice(&[b'\\', kind]); return start; }
-    if kind == b'x' { out.push((val & 0xFF) as u8); }
-    else if val < 0x80 { out.push(val as u8); }
-    else {
+    if j == start {
+        out.extend_from_slice(&[b'\\', kind]);
+        return start;
+    }
+    if kind == b'x' {
+        out.push((val & 0xFF) as u8);
+    } else if val < 0x80 {
+        out.push(val as u8);
+    } else {
         let n = 2 + usize::from(val >= 0x800) + usize::from(val >= 0x10000);
         out.push([0xC0u8, 0xE0, 0xF0][n - 2] | (val >> (6 * (n - 1))) as u8);
         for k in (0..n - 1).rev() {
@@ -105,13 +156,20 @@ fn leading(s: &str) -> (bool, &str) {
 fn parse_int(raw: &str) -> (i128, Option<&'static str>) {
     let b = raw.as_bytes();
     if b.first().is_some_and(|&c| c == b'\'' || c == b'"') {
-        return (raw[1..].chars().next().map_or(0, |c| c as u32) as i128, None);
+        return (
+            raw[1..].chars().next().map_or(0, |c| c as u32) as i128,
+            None,
+        );
     }
     let (neg, rest) = leading(raw);
     let rest = rest.as_bytes();
     let (radix, start) = if rest.len() >= 2 && rest[0] == b'0' && (rest[1] | 0x20) == b'x' {
         (16, 2)
-    } else if rest.first() == Some(&b'0') { (8, 1) } else { (10, 0) };
+    } else if rest.first() == Some(&b'0') {
+        (8, 1)
+    } else {
+        (10, 0)
+    };
     let mut j = start;
     let mut val: u128 = 0;
     let mut any = false;
@@ -147,7 +205,10 @@ fn parse_int(raw: &str) -> (i128, Option<&'static str>) {
 fn parse_float(raw: &str) -> (f64, Option<&'static str>) {
     let b = raw.as_bytes();
     if b.first().is_some_and(|&c| c == b'\'' || c == b'"') {
-        return (raw[1..].chars().next().map_or(0.0, |c| c as u32 as f64), None);
+        return (
+            raw[1..].chars().next().map_or(0.0, |c| c as u32 as f64),
+            None,
+        );
     }
     let (neg, rest) = leading(raw);
     let rb = rest.as_bytes();
@@ -155,12 +216,19 @@ fn parse_float(raw: &str) -> (f64, Option<&'static str>) {
     if lower.starts_with(b"inf") {
         let wlen = 3 + 5 * usize::from(lower.get(3..).is_some_and(|t| t.starts_with(b"inity")));
         return (
-            if neg { f64::NEG_INFINITY } else { f64::INFINITY },
+            if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            },
             (!rb[wlen..].is_empty()).then_some(INV),
         );
     }
     if lower.starts_with(b"nan") {
-        return (if neg { -f64::NAN } else { f64::NAN }, (!rb[3..].is_empty()).then_some(INV));
+        return (
+            if neg { -f64::NAN } else { f64::NAN },
+            (!rb[3..].is_empty()).then_some(INV),
+        );
     }
     let hex = rb.len() >= 2 && rb[0] == b'0' && (rb[1] | 0x20) == b'x';
     let dradix = if hex { 16 } else { 10 };
@@ -172,17 +240,29 @@ fn parse_float(raw: &str) -> (f64, Option<&'static str>) {
     let mut frac_pow = -1;
     while j < rb.len() {
         let c = rb[j];
-        if c == b'.' && !after_dot { after_dot = true; j += 1; continue; }
-        let Some(d) = (c as char).to_digit(dradix) else { break };
+        if c == b'.' && !after_dot {
+            after_dot = true;
+            j += 1;
+            continue;
+        }
+        let Some(d) = (c as char).to_digit(dradix) else {
+            break;
+        };
         digits += 1;
         nonzero |= d != 0;
         if hex {
-            if after_dot { mant += d as f64 * 16f64.powi(frac_pow); frac_pow -= 1; }
-            else { mant = mant * 16.0 + d as f64; }
+            if after_dot {
+                mant += d as f64 * 16f64.powi(frac_pow);
+                frac_pow -= 1;
+            } else {
+                mant = mant * 16.0 + d as f64;
+            }
         }
         j += 1;
     }
-    if digits == 0 { return (0.0, Some(if hex { INV_HEX } else { INV })); }
+    if digits == 0 {
+        return (0.0, Some(if hex { INV_HEX } else { INV }));
+    }
     let letter = if hex { b'p' } else { b'e' };
     let mut exp = 0;
     if matches!(rb.get(j), Some(c) if *c == letter || *c == letter.to_ascii_uppercase()) {
@@ -192,9 +272,13 @@ fn parse_float(raw: &str) -> (f64, Option<&'static str>) {
         let mut ev: i64 = 0;
         let mut eany = false;
         while k < rb.len() && rb[k].is_ascii_digit() {
-            ev = ev.saturating_mul(10).saturating_add((rb[k] - b'0') as i64); eany = true; k += 1;
+            ev = ev.saturating_mul(10).saturating_add((rb[k] - b'0') as i64);
+            eany = true;
+            k += 1;
         }
-        if hex || eany { j = k; }
+        if hex || eany {
+            j = k;
+        }
         if hex && eany {
             let clamped = ev.min(i32::MAX as i64) as i32;
             exp = if eneg { -clamped } else { clamped };
@@ -203,13 +287,19 @@ fn parse_float(raw: &str) -> (f64, Option<&'static str>) {
     let base = if hex {
         mant * 2.0f64.powi(exp)
     } else {
-        let Ok(v) = rest[..j].parse::<f64>() else { return (0.0, Some(INV)); };
+        let Ok(v) = rest[..j].parse::<f64>() else {
+            return (0.0, Some(INV));
+        };
         v
     };
     let val = if neg { -base } else { base };
     let nz = nonzero || (!hex && rb[..j].iter().any(|&c| c.is_ascii_digit() && c != b'0'));
-    if nz && (val.is_infinite() || val == 0.0) { return (val, Some(TOO_LARGE)); }
-    if j != rb.len() { return (val, Some(INV)); }
+    if nz && (val.is_infinite() || val == 0.0) {
+        return (val, Some(TOO_LARGE));
+    }
+    if j != rb.len() {
+        return (val, Some(INV));
+    }
     (val, None)
 }
 
@@ -219,15 +309,23 @@ fn q_printable(c: char) -> bool {
 }
 
 fn quote(s: &str) -> String {
-    if s.is_empty() { return "''".to_string(); }
+    if s.is_empty() {
+        return "''".to_string();
+    }
     if s.chars().any(|c| !q_printable(c)) {
         let mut out = String::with_capacity(s.len() + 2);
         out.push_str("$'");
         for c in s.chars() {
             match c {
-                '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
-                '\u{7}' => out.push_str("\\a"), '\u{8}' => out.push_str("\\b"), '\u{b}' => out.push_str("\\v"),
-                '\u{c}' => out.push_str("\\f"), '\u{1b}' => out.push_str("\\E"), '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{b}' => out.push_str("\\v"),
+                '\u{c}' => out.push_str("\\f"),
+                '\u{1b}' => out.push_str("\\E"),
+                '\'' => out.push_str("\\'"),
                 '\\' => out.push_str("\\\\"),
                 c if q_printable(c) => out.push(c),
                 c => {
@@ -243,9 +341,15 @@ fn quote(s: &str) -> String {
     } else {
         let mut out = String::with_capacity(s.len());
         for c in s.chars() {
-            let safe = c.is_ascii_alphanumeric() || !c.is_ascii()
-                || matches!(c, '#' | '%' | '+' | '-' | '.' | '/' | ':' | '=' | '@' | '_' | '~');
-            if !safe { out.push('\\'); }
+            let safe = c.is_ascii_alphanumeric()
+                || !c.is_ascii()
+                || matches!(
+                    c,
+                    '#' | '%' | '+' | '-' | '.' | '/' | ':' | '=' | '@' | '_' | '~'
+                );
+            if !safe {
+                out.push('\\');
+            }
             out.push(c);
         }
         out
@@ -290,7 +394,9 @@ fn g_form(value: f64, prec: usize, alt: bool, upper: bool) -> String {
 fn trim_zeros(mut s: String) -> String {
     if s.contains('.') {
         s.truncate(s.trim_end_matches('0').len());
-        if s.ends_with('.') { s.pop(); }
+        if s.ends_with('.') {
+            s.pop();
+        }
     }
     s
 }
@@ -315,10 +421,17 @@ impl<'a> Scanner<'a> {
     fn num_error(&mut self, raw: &str, kind: &str) {
         self.errors.push(format!("printf: {raw}: {kind}"));
     }
-    fn num_arg<T: Default>(&mut self, parse: fn(&str) -> (T, Option<&'static str>)) -> (T, &'a str) {
-        let Some(raw) = self.next_arg() else { return (T::default(), ""); };
+    fn num_arg<T: Default>(
+        &mut self,
+        parse: fn(&str) -> (T, Option<&'static str>),
+    ) -> (T, &'a str) {
+        let Some(raw) = self.next_arg() else {
+            return (T::default(), "");
+        };
         let (v, err) = parse(raw);
-        if let Some(kind) = err { self.num_error(raw, kind); }
+        if let Some(kind) = err {
+            self.num_error(raw, kind);
+        }
         (v, raw)
     }
     fn int_of(&mut self, raw: &str, v: i128) -> i64 {
@@ -340,7 +453,10 @@ impl<'a> Scanner<'a> {
             match b[i] {
                 b'\\' => i = decode_at(b, i, false, &mut self.out),
                 b'%' => i = self.conversion(fmt, b, i),
-                _ => { self.out.push(b[i]); i += 1; }
+                _ => {
+                    self.out.push(b[i]);
+                    i += 1;
+                }
             }
         }
     }
@@ -349,8 +465,11 @@ impl<'a> Scanner<'a> {
         let mut spec = Spec::default();
         while i < b.len() && matches!(b[i], b'-' | b'+' | b' ' | b'#' | b'0') {
             match b[i] {
-                b'-' => spec.left = true, b'+' => spec.plus = true, b' ' => spec.space = true,
-                b'#' => spec.alt = true, _ => spec.zero = true,
+                b'-' => spec.left = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.space = true,
+                b'#' => spec.alt = true,
+                _ => spec.zero = true,
             }
             i += 1;
         }
@@ -367,7 +486,9 @@ impl<'a> Scanner<'a> {
             i += 1;
             if b.get(i) == Some(&b'*') {
                 i += 1;
-                if let Some(v) = self.star_arg().filter(|v| *v > 0) { spec.prec = Some(cap(v as usize)); }
+                if let Some(v) = self.star_arg().filter(|v| *v > 0) {
+                    spec.prec = Some(cap(v as usize));
+                }
             } else {
                 let pneg = b.get(i) == Some(&b'-');
                 i += usize::from(pneg || b.get(i) == Some(&b'+'));
@@ -379,7 +500,10 @@ impl<'a> Scanner<'a> {
             i += 1;
         }
         if i >= b.len() {
-            self.errors.push(format!("printf: `{}': missing format character", &fmt[start..i]));
+            self.errors.push(format!(
+                "printf: `{}': missing format character",
+                &fmt[start..i]
+            ));
             self.stop = true;
             return i;
         }
@@ -391,7 +515,8 @@ impl<'a> Scanner<'a> {
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => self.conv_int(&spec, c),
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
             _ => {
-                self.errors.push(format!("printf: `{}': invalid format character", c as char));
+                self.errors
+                    .push(format!("printf: `{}': invalid format character", c as char));
                 self.stop = true;
             }
         }
@@ -402,16 +527,25 @@ impl<'a> Scanner<'a> {
         match conv {
             b's' => {
                 let bytes = arg.as_bytes();
-                pad(&mut self.out, &bytes[..spec.prec.unwrap_or(bytes.len()).min(bytes.len())], spec);
+                pad(
+                    &mut self.out,
+                    &bytes[..spec.prec.unwrap_or(bytes.len()).min(bytes.len())],
+                    spec,
+                );
             }
             b'c' => {
                 let byte = arg.as_bytes().first().copied().unwrap_or(0);
                 pad(&mut self.out, &[byte], spec);
             }
             _ => {
-                let (mut bytes, saw_c) =
-                    if conv == b'q' { (quote(arg).into_bytes(), false) } else { decode_escapes(arg, true) };
-                if let Some(p) = spec.prec { bytes.truncate(p); }
+                let (mut bytes, saw_c) = if conv == b'q' {
+                    (quote(arg).into_bytes(), false)
+                } else {
+                    decode_escapes(arg, true)
+                };
+                if let Some(p) = spec.prec {
+                    bytes.truncate(p);
+                }
                 pad(&mut self.out, &bytes, spec);
                 self.stop |= saw_c;
             }
@@ -424,7 +558,13 @@ impl<'a> Scanner<'a> {
         let mut digits = if signed {
             let v = self.int_of(raw, value);
             if v < 0 || spec.plus || spec.space {
-                head.push(if v < 0 { '-' } else if spec.plus { '+' } else { ' ' });
+                head.push(if v < 0 {
+                    '-'
+                } else if spec.plus {
+                    '+'
+                } else {
+                    ' '
+                });
             }
             v.unsigned_abs().to_string()
         } else {
@@ -435,22 +575,32 @@ impl<'a> Scanner<'a> {
                 value as u64
             };
             match conv {
-                b'o' => format!("{v:o}"), b'x' => format!("{v:x}"),
-                b'X' => format!("{v:X}"), _ => v.to_string(),
+                b'o' => format!("{v:o}"),
+                b'x' => format!("{v:x}"),
+                b'X' => format!("{v:X}"),
+                _ => v.to_string(),
             }
         };
         if let Some(p) = spec.prec {
-            if value == 0 && p == 0 { digits.clear(); }
-            else if digits.len() < p { digits.insert_str(0, &"0".repeat(p - digits.len())); }
+            if value == 0 && p == 0 {
+                digits.clear();
+            } else if digits.len() < p {
+                digits.insert_str(0, &"0".repeat(p - digits.len()));
+            }
         }
         if spec.alt && !signed && !digits.is_empty() {
             match conv {
-                b'x' if value != 0 => head.push_str("0x"), b'X' if value != 0 => head.push_str("0X"),
-                b'o' if !digits.starts_with('0') => head.push('0'), _ => {}
+                b'x' if value != 0 => head.push_str("0x"),
+                b'X' if value != 0 => head.push_str("0X"),
+                b'o' if !digits.starts_with('0') => head.push('0'),
+                _ => {}
             }
         }
         let zero = spec.zero && !spec.left && spec.prec.is_none();
-        if zero && let Some(w) = spec.width && w > head.len() + digits.len() {
+        if zero
+            && let Some(w) = spec.width
+            && w > head.len() + digits.len()
+        {
             digits.insert_str(0, &"0".repeat(w - head.len() - digits.len()));
         }
         head.push_str(&digits);
@@ -461,10 +611,20 @@ impl<'a> Scanner<'a> {
         let upper = matches!(conv, b'E' | b'F' | b'G');
         let mut text = String::new();
         if value.is_sign_negative() || spec.plus || spec.space {
-            text.push(if value.is_sign_negative() { '-' } else if spec.plus { '+' } else { ' ' });
+            text.push(if value.is_sign_negative() {
+                '-'
+            } else if spec.plus {
+                '+'
+            } else {
+                ' '
+            });
         }
         if !value.is_finite() {
-            let (lo, up) = if value.is_nan() { ("nan", "NAN") } else { ("inf", "INF") };
+            let (lo, up) = if value.is_nan() {
+                ("nan", "NAN")
+            } else {
+                ("inf", "INF")
+            };
             text.push_str(if upper { up } else { lo });
         } else {
             match conv {
@@ -472,17 +632,29 @@ impl<'a> Scanner<'a> {
                     let (mant, exp) = sci(value.abs(), spec.prec.unwrap_or(6));
                     text.push_str(&format!("{mant}{}", exp_text(exp, upper)));
                 }
-                b'f' | b'F' => text.push_str(&format!("{:.*}", spec.prec.unwrap_or(6), value.abs())),
-                _ => text.push_str(&g_form(value.abs(), spec.prec.unwrap_or(6), spec.alt, upper)),
+                b'f' | b'F' => {
+                    text.push_str(&format!("{:.*}", spec.prec.unwrap_or(6), value.abs()))
+                }
+                _ => text.push_str(&g_form(
+                    value.abs(),
+                    spec.prec.unwrap_or(6),
+                    spec.alt,
+                    upper,
+                )),
             }
         }
-        if let Some(w) = spec.width && w > text.len() {
+        if let Some(w) = spec.width
+            && w > text.len()
+        {
             let fill = w - text.len();
             if spec.zero && !spec.left && value.is_finite() {
                 let head = usize::from(text.starts_with(['-', '+', ' ']));
                 text.insert_str(head, &"0".repeat(fill));
-            } else if spec.left { text.push_str(&" ".repeat(fill)); }
-            else { text.insert_str(0, &" ".repeat(fill)); }
+            } else if spec.left {
+                text.push_str(&" ".repeat(fill));
+            } else {
+                text.insert_str(0, &" ".repeat(fill));
+            }
         }
         self.out.extend_from_slice(text.as_bytes());
     }
