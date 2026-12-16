@@ -66,7 +66,7 @@ pub(crate) struct Tok {
     pub kind: TokenKind,
     pub start: usize,
     pub end: usize,
-    pub head: Option<AssignHead>,
+    pub head: Option<Box<AssignHead>>,
 }
 
 impl Tok {
@@ -219,9 +219,12 @@ impl<'a> Parser<'a> {
         } else {
             start
         };
-        let op = self
-            .operator(at)
-            .filter(|_| at == start || matches!(self.byte_at(at), Some(b'<' | b'>')));
+        let op = match b {
+            b'<' | b'>' | b'&' | b'|' | b';' | b'(' | b')' | b'0'..=b'9' => self
+                .operator(at)
+                .filter(|_| at == start || matches!(self.byte_at(at), Some(b'<' | b'>'))),
+            _ => None,
+        };
         let Some((mut len, mut kind)) = op else {
             if !test {
                 self.reject_named_fd(start)?;
@@ -233,7 +236,7 @@ impl<'a> Parser<'a> {
                 kind,
                 start,
                 end: self.pos,
-                head,
+                head: head.map(Box::new),
             });
         };
         if test {

@@ -3,7 +3,7 @@ use crate::ast::{
     Special, Subscript, Word, WordPart,
 };
 use crate::lexer::{AssignHead, PResult, SyntaxError};
-use crate::parser::{Coords, Op, Parser, Stop};
+use crate::parser::{Coords, NO_STOP, Op, Parser};
 use crate::scan;
 use crate::span::Span;
 
@@ -15,16 +15,19 @@ pub(crate) fn plain_text(word: &Word) -> Option<&str> {
 }
 
 pub(crate) fn merge_literals(parts: &mut Vec<WordPart>) {
+    if parts.len() < 2 {
+        return;
+    }
     parts.dedup_by(|cur, prev| match (cur, prev) {
         (
             WordPart::Literal { text, span },
             WordPart::Literal {
-                text: prev_text,
-                span: prev_span,
+                text: held,
+                span: at,
             },
         ) => {
-            prev_text.push_str(text);
-            *prev_span = prev_span.merge(*span);
+            held.push_str(text);
+            *at = at.merge(*span);
             true
         }
         _ => false,
@@ -87,7 +90,6 @@ pub(crate) enum Mode {
     Command,
     Regex,
     Elem,
-    Index,
     Subscript,
     AssignSubscript,
     Arith,
@@ -120,7 +122,6 @@ impl Mode {
     fn masks(self, colon: bool) -> (u128, u128) {
         let stops = match self {
             Mode::Command => const { mask(b" \t\r\n|&;()<>") },
-            Mode::Index => const { mask(b" \t\r\n|&;()<>]") },
             Mode::Regex => const { mask(b" \t\r\n") },
             Mode::Elem => const { mask(b" \t\r\n)") },
             Mode::Subscript => const { mask(b"]") },
@@ -225,11 +226,14 @@ fn ansi_decode(s: &[u8]) -> String {
 }
 
 impl<'a> Parser<'a> {
+    fn take_len(&self, f: impl Fn(u8) -> bool) -> usize {
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        rest.iter().take_while(|&&b| f(b)).count()
+    }
+
     pub(crate) fn take(&mut self, f: impl Fn(u8) -> bool) -> &'a str {
         let start = self.pos;
-        while self.byte().is_some_and(&f) {
-            self.pos += 1;
-        }
+        self.pos += self.take_len(f);
         self.slice(start, self.pos)
     }
 
@@ -249,12 +253,22 @@ impl<'a> Parser<'a> {
     }
 
     fn lit(&self, parts: &mut Vec<WordPart>, floor: usize, from: usize) {
-        let span = self.sp(from, self.pos);
-        push_literal(parts, floor, self.slice(from, self.pos), span);
+        if from < self.pos {
+            push_literal(
+                parts,
+                floor,
+                self.slice(from, self.pos),
+                self.sp(from, self.pos),
+            );
+        }
     }
 
     fn assign_head(&mut self, parts: &mut Vec<WordPart>) -> PResult<Option<AssignHead>> {
         let start = self.pos;
+        let len = self.take_len(is_name_byte);
+        if !matches!(self.byte_at(start + len), Some(b'=' | b'+' | b'[')) {
+            return Ok(None);
+        }
         let Some(name) = self.name() else {
             return Ok(None);
         };
@@ -277,43 +291,25 @@ impl<'a> Parser<'a> {
                 }))
             }
             Some(b'[') => {
-                self.pos += 1;
-                self.lit(parts, NEW, start);
-                let index_start = self.pos;
+                let from = self.pos + 1;
                 let tail = |close: usize| {
                     let plus = self.bytes.get(close + 1..close + 3) == Some(b"+=");
                     (plus, close + 1 + usize::from(plus))
                 };
-                let known = scan::skip(self.bytes, index_start, b']', 1, 0)
-                    .map(|end| end - 1)
-                    .filter(|&close| {
-                        close > index_start && self.byte_at(tail(close).1) == Some(b'=')
-                    });
-                let mode = if known.is_some() {
-                    Mode::AssignSubscript
-                } else {
-                    Mode::Index
-                };
-                let (index_parts, _) = self.word_parts(mode, false)?;
-                let index_end = self.pos;
-                let (append, eq) = tail(known.unwrap_or(self.pos));
-                let assignment = known.is_some()
-                    || (self.byte() == Some(b']')
-                        && !index_parts.is_empty()
-                        && self.byte_at(eq) == Some(b'='));
-                if !assignment {
-                    for part in index_parts {
-                        push_part(parts, 0, part);
-                    }
-                    if self.byte() == Some(b']') {
-                        self.pos += 1;
-                        self.lit(parts, 0, self.pos - 1);
-                    }
+                let close = scan::skip(self.bytes, from, b']', 1, 0).map(|end| end - 1);
+                let Some((append, eq)) = close
+                    .filter(|&c| c > from && self.byte_at(tail(c).1) == Some(b'='))
+                    .map(tail)
+                else {
+                    self.pos = start;
                     return Ok(None);
-                }
+                };
+                self.pos = from;
+                self.lit(parts, NEW, start);
+                let (index_parts, _) = self.word_parts(Mode::AssignSubscript, false)?;
                 let index = Word {
                     parts: index_parts.clone(),
-                    span: self.sp(index_start, index_end),
+                    span: self.sp(from, self.pos),
                 };
                 parts.extend(index_parts);
                 let tail_start = self.pos;
@@ -384,7 +380,7 @@ impl<'a> Parser<'a> {
         mode: Mode,
         assign: bool,
     ) -> PResult<(Vec<WordPart>, Option<AssignHead>)> {
-        let mut parts: Vec<WordPart> = Vec::new();
+        let mut parts: Vec<WordPart> = Vec::with_capacity(1);
         let mut head = None;
         let mut floor = 0;
         let mut nest = 0usize;
@@ -408,9 +404,8 @@ impl<'a> Parser<'a> {
         let (stops, special) = mode.masks(colon);
         loop {
             let run = self.pos;
-            while self.byte().is_some_and(|b| !has(special, b)) {
-                self.pos += 1;
-            }
+            let rest = self.bytes.get(run..).unwrap_or_default();
+            self.pos += rest.iter().take_while(|&&b| !has(special, b)).count();
             self.lit(&mut parts, floor, run);
             let Some(b) = self.byte() else { break };
             let at = self.pos;
@@ -584,8 +579,8 @@ impl<'a> Parser<'a> {
 
     fn comsub_body(&mut self, start: usize) -> PResult<Vec<ListItem>> {
         self.nested(|p| {
-            let items = p.parse_items(Stop::RPAREN)?;
-            if p.look()?.op == Op::RParen {
+            let items = p.parse_items(&[")"])?;
+            if p.look()? == Op::RParen {
                 p.bump();
                 return Ok(items);
             }
@@ -647,7 +642,7 @@ impl<'a> Parser<'a> {
         map.push(self.coords.at(self.pos));
         self.pos += 1;
         let mut child = self.child(&text, Coords::Map(map));
-        let result = child.parse_items(Stop::NONE);
+        let result = child.parse_items(NO_STOP);
         self.incomplete |= child.incomplete;
         Ok(WordPart::CommandSubst {
             body: result?,

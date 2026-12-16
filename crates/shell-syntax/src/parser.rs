@@ -8,6 +8,8 @@ use crate::reserved::{self, Role};
 use crate::span::Span;
 use crate::word::{merge_literals, plain_text};
 
+pub(crate) const NO_STOP: &[&str] = &[];
+
 const MAX_DEPTH: usize = 64;
 
 const DECLARATION_UTILITIES: &[&str] = &["declare", "typeset", "local", "export", "readonly"];
@@ -51,36 +53,6 @@ pub(crate) enum Op {
     RParen,
     CaseEnd,
     Redirect,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Peek {
-    pub op: Op,
-    pub start: usize,
-    pub end: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Stop {
-    words: &'static [&'static str],
-    rparen: bool,
-    case_end: bool,
-}
-
-impl Stop {
-    pub(crate) const NONE: Stop = Stop::words(&[]);
-    pub(crate) const RPAREN: Stop = Stop {
-        rparen: true,
-        ..Stop::NONE
-    };
-
-    const fn words(words: &'static [&'static str]) -> Stop {
-        Stop {
-            words,
-            rparen: false,
-            case_end: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,26 +166,20 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn peek(&self) -> Peek {
-        match &self.ahead {
-            Some(tok) => Peek {
-                op: op_of(&tok.kind),
-                start: tok.start,
-                end: tok.end,
-            },
-            None => Peek {
-                op: Op::Eof,
-                start: self.pos,
-                end: self.pos,
-            },
-        }
+    pub(crate) fn front(&self) -> (usize, usize) {
+        let tok = self.ahead.as_ref();
+        tok.map_or((self.pos, self.pos), |t| (t.start, t.end))
     }
 
-    pub(crate) fn look(&mut self) -> PResult<Peek> {
+    pub(crate) fn front_op(&self) -> Op {
+        self.ahead.as_ref().map_or(Op::Eof, |t| op_of(&t.kind))
+    }
+
+    pub(crate) fn look(&mut self) -> PResult<Op> {
         if self.ahead.is_none() {
             self.ahead = Some(self.lex()?);
         }
-        Ok(self.peek())
+        Ok(self.front_op())
     }
 
     pub(crate) fn bump(&mut self) -> Tok {
@@ -239,8 +205,16 @@ impl<'a> Parser<'a> {
         self.front_text() == Some(text)
     }
 
+    pub(crate) fn eat_word(&mut self, text: &str) -> bool {
+        let hit = self.front_is_word(text);
+        if hit {
+            self.bump();
+        }
+        hit
+    }
+
     pub(crate) fn take_word(&mut self, what: &str) -> PResult<Word> {
-        let look = self.look()?;
+        self.look()?;
         match self.ahead.take() {
             Some(Tok {
                 kind: TokenKind::Word(mut word),
@@ -253,30 +227,24 @@ impl<'a> Parser<'a> {
             }
             tok => {
                 self.ahead = tok;
-                Err(self.unexpected(look, what))
+                Err(self.unexpected(what))
             }
         }
     }
 
-    pub(crate) fn unexpected(&mut self, look: Peek, expected: &str) -> Box<SyntaxError> {
-        let eof = look.op == Op::Eof;
-        let at = (look.start, look.end);
-        if eof {
+    pub(crate) fn unexpected(&mut self, expected: &str) -> Box<SyntaxError> {
+        let (op, at) = (self.front_op(), self.front());
+        if op == Op::Eof {
             let message = format!("unexpected end of input, expected {expected}");
             return self.err(true, "E_UNEXPECTED_EOF", message, at, "");
         }
-        let text = match look.op {
+        let text = match op {
             Op::Newline => "newline",
-            _ => self.slice(look.start, look.end),
+            _ => self.slice(at.0, at.1),
         };
+        let message = format!("unexpected `{text}`");
         let hint = format!("expected {expected}");
-        self.err(
-            false,
-            "E_UNEXPECTED_TOKEN",
-            format!("unexpected `{text}`"),
-            at,
-            &hint,
-        )
+        self.err(false, "E_UNEXPECTED_TOKEN", message, at, &hint)
     }
 
     fn unterminated(&mut self, opener: Opener, closer: &str) -> Box<SyntaxError> {
@@ -290,17 +258,16 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn skip_newlines(&mut self) -> PResult<()> {
-        while self.look()?.op == Op::Newline {
+        while self.look()? == Op::Newline {
             self.bump();
         }
         Ok(())
     }
 
     pub(crate) fn parse_program(&mut self) -> PResult<Program> {
-        let items = self.parse_items(Stop::NONE)?;
-        let look = self.look()?;
-        if look.op != Op::Eof {
-            return Err(self.unexpected(look, "a command"));
+        let items = self.parse_items(NO_STOP)?;
+        if self.look()? != Op::Eof {
+            return Err(self.unexpected("a command"));
         }
         let span = match (items.first(), items.last()) {
             (Some(first), Some(last)) => first.span.merge(last.span),
@@ -313,17 +280,17 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn at_stop(&mut self, stop: Stop) -> PResult<bool> {
-        Ok(match self.look()?.op {
+    fn at_stop(&mut self, stop: &[&str]) -> PResult<bool> {
+        Ok(match self.look()? {
             Op::Eof => true,
-            Op::RParen => stop.rparen,
-            Op::CaseEnd => stop.case_end,
-            Op::Word => stop.words.iter().any(|w| self.front_is_word(w)),
+            Op::RParen => stop.contains(&")"),
+            Op::CaseEnd => stop.contains(&";;"),
+            Op::Word => stop.iter().any(|w| self.front_is_word(w)),
             _ => false,
         })
     }
 
-    pub(crate) fn parse_items(&mut self, stop: Stop) -> PResult<Vec<ListItem>> {
+    pub(crate) fn parse_items(&mut self, stop: &[&str]) -> PResult<Vec<ListItem>> {
         self.guarded(|p| {
             let mut items = Vec::new();
             loop {
@@ -336,31 +303,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_item(&mut self, stop: Stop) -> PResult<ListItem> {
+    fn parse_item(&mut self, stop: &[&str]) -> PResult<ListItem> {
         let pipeline = self.parse_pipeline()?;
-        let look = self.look()?;
-        let op = match look.op {
+        let op = match self.look()? {
             Op::Semi | Op::Newline => Some(ListOp::Seq),
             Op::AndIf => Some(ListOp::And),
             Op::OrIf => Some(ListOp::Or),
             Op::Amp => Some(ListOp::Background),
             _ if self.at_stop(stop)? => None,
-            _ => return Err(self.unexpected(look, "`;`, `&`, `&&`, `||` or a newline")),
+            _ => return Err(self.unexpected("`;`, `&`, `&&`, `||` or a newline")),
         };
         let mut span = pipeline.span;
         if let Some(op) = op {
-            self.bump();
-            span = span.merge(self.sp(look.start, look.end));
-            if matches!(op, ListOp::And | ListOp::Or) {
+            let tok = self.bump();
+            span = span.merge(self.sp(tok.start, tok.end));
+            if op != ListOp::Seq && op != ListOp::Background {
                 self.skip_newlines()?;
                 if self.at_stop(stop)? {
-                    let next = self.peek();
                     let sym = if op == ListOp::And { "&&" } else { "||" };
                     return Err(self.err(
-                        next.op == Op::Eof,
+                        self.front_op() == Op::Eof,
                         "E_EXPECTED_COMMAND",
                         format!("expected a command after `{sym}`"),
-                        (next.start, next.end),
+                        self.front(),
                         &format!("provide a command on the right-hand side of `{sym}`"),
                     ));
                 }
@@ -372,22 +337,19 @@ impl<'a> Parser<'a> {
     fn parse_pipeline(&mut self) -> PResult<Pipeline> {
         let mut negated = false;
         let mut bang: Option<(usize, usize)> = None;
-        while self.look()?.op == Op::Word && self.front_is_word("!") {
+        while self.look()? == Op::Word && self.front_is_word("!") {
             let tok = self.bump();
             negated = !negated;
-            bang = Some(bang.map_or((tok.start, tok.end), |(s, _)| (s, tok.end)));
+            bang = Some((bang.map_or(tok.start, |b| b.0), tok.end));
         }
-        if let Some((start, end)) = bang
-            && matches!(
-                self.look()?.op,
-                Op::Eof | Op::Semi | Op::Newline | Op::RParen
-            )
+        if let Some(at) = bang
+            && matches!(self.look()?, Op::Eof | Op::Semi | Op::Newline | Op::RParen)
         {
             return Err(self.err(
                 false,
                 "E_EXPECTED_COMMAND",
                 "expected a command after `!`",
-                (start, end),
+                at,
                 "provide a command to negate",
             ));
         }
@@ -397,21 +359,16 @@ impl<'a> Parser<'a> {
             span = span.merge(self.sp(start, start));
         }
         let mut commands = vec![first];
-        loop {
-            let pipe = self.look()?;
-            if !matches!(pipe.op, Op::Pipe | Op::PipeAmp) {
-                break;
-            }
-            self.bump();
-            if pipe.op == Op::PipeAmp
+        while matches!(self.look()?, Op::Pipe | Op::PipeAmp) {
+            let pipe = self.bump();
+            if pipe.kind == TokenKind::PipeAmp
                 && let Some(left) = commands.last_mut()
             {
-                self.add_stderr_dup(left, pipe.start, pipe.end);
+                self.add_stderr_dup(left, (pipe.start, pipe.end));
             }
             self.skip_newlines()?;
-            let next = self.look()?;
             if matches!(
-                next.op,
+                self.look()?,
                 Op::Eof
                     | Op::Semi
                     | Op::AndIf
@@ -422,7 +379,7 @@ impl<'a> Parser<'a> {
                     | Op::RParen
             ) {
                 return Err(self.err(
-                    next.op == Op::Eof,
+                    self.front_op() == Op::Eof,
                     "E_EXPECTED_PIPE_CMD",
                     "expected a command after `|`",
                     (pipe.start, pipe.end),
@@ -440,19 +397,25 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn add_stderr_dup(&self, command: &mut Command, start: usize, end: usize) {
+    fn literal_word(&self, text: &str, (start, end): (usize, usize)) -> Word {
         let span = self.sp(start, end);
+        let part = WordPart::Literal {
+            text: text.to_string(),
+            span,
+        };
+        Word {
+            parts: vec![part],
+            span,
+        }
+    }
+
+    fn add_stderr_dup(&self, command: &mut Command, at: (usize, usize)) {
+        let target = self.literal_word("1", at);
         let redirect = Redirection {
             fd: Some(2),
             kind: RedirectKind::DupWrite,
-            target: Word {
-                parts: vec![WordPart::Literal {
-                    text: "1".to_string(),
-                    span,
-                }],
-                span,
-            },
-            span,
+            span: target.span,
+            target,
         };
         match command {
             Command::Simple(c) => c.redirections.push(redirect),
@@ -462,44 +425,39 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_command(&mut self) -> PResult<Command> {
-        let look = self.look()?;
-        match look.op {
+        match self.look()? {
             Op::Word => {
-                if let Some(reserved) = self.front_text().and_then(reserved::lookup) {
-                    if reserved.role == Role::Opens && reserved.word != "!" {
-                        return self.parse_keyword_command(reserved.word);
+                match self.front_text().and_then(reserved::lookup) {
+                    Some(r) if (r.role, r.word) == (Role::Opens, "function") => {
+                        return self.parse_function_keyword();
                     }
-                    if reserved.role != Role::Context {
-                        return Err(self.reserved_error(reserved, look));
+                    Some(r) if r.role == Role::Opens && r.word != "!" => {
+                        return self.parse_keyword(r.word).map(Command::Compound);
                     }
+                    Some(r) if r.role != Role::Context => return Err(self.reserved_error(r)),
+                    _ => {}
                 }
                 self.parse_simple()
             }
             Op::Redirect => self.parse_simple(),
-            Op::LParen => self.parse_paren_command(),
+            Op::LParen => self.parse_paren_command().map(Command::Compound),
             Op::Eof => Err(self.err(
                 false,
                 "E_EXPECTED_COMMAND",
                 "expected a command",
-                (look.start, look.end),
+                self.front(),
                 "",
             )),
-            _ => Err(self.unexpected(look, "a command")),
+            _ => Err(self.unexpected("a command")),
         }
     }
 
-    fn reserved_error(&mut self, reserved: &reserved::Reserved, look: Peek) -> Box<SyntaxError> {
-        let word = reserved.word;
-        let at = (look.start, look.end);
+    fn reserved_error(&mut self, reserved: &reserved::Reserved) -> Box<SyntaxError> {
+        let (word, at) = (reserved.word, self.front());
         if reserved.role == Role::Unsupported {
             let hint = format!("run it explicitly with `bash -c '{word} ...'`");
-            return self.err(
-                false,
-                "E_UNSUPPORTED",
-                format!("`{word}` is not supported"),
-                at,
-                &hint,
-            );
+            let message = format!("`{word}` is not supported");
+            return self.err(false, "E_UNSUPPORTED", message, at, &hint);
         }
         let hint = match word {
             "then" => "`then` belongs after an `if` or `elif` condition",
@@ -518,7 +476,7 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn parse_keyword_command(&mut self, word: &'static str) -> PResult<Command> {
+    fn parse_keyword(&mut self, word: &'static str) -> PResult<Compound> {
         let tok = self.bump();
         let opener = Opener {
             word,
@@ -527,87 +485,95 @@ impl<'a> Parser<'a> {
         };
         let kind = match word {
             "if" => self.parse_if(opener)?,
-            "while" => self.parse_loop(opener, false)?,
-            "until" => self.parse_loop(opener, true)?,
+            "while" | "until" => {
+                let cond = self.nonempty(&["do"], opener, "done")?;
+                let body = self.do_body(opener)?;
+                CompoundKind::Loop {
+                    until: word == "until",
+                    cond,
+                    body,
+                }
+            }
             "for" => self.parse_for(opener)?,
             "case" => self.parse_case(opener)?,
             "{" => {
-                let items = self.nonempty(Stop::words(&["}"]), opener, "}")?;
+                let items = self.nonempty(&["}"], opener, "}")?;
                 self.expect_kw("}", opener)?;
                 CompoundKind::Brace(items)
             }
-            "function" => return self.parse_function_keyword(opener),
             _ => self.parse_test(opener.start)?,
         };
         self.finish_compound(opener.start, kind)
     }
 
-    fn finish_compound(&mut self, start: usize, kind: CompoundKind) -> PResult<Command> {
+    fn finish_compound(&mut self, start: usize, kind: CompoundKind) -> PResult<Compound> {
         let mut redirections = Vec::new();
-        while self.look()?.op == Op::Redirect {
+        while self.look()? == Op::Redirect {
             redirections.push(self.parse_redirection()?);
         }
-        Ok(Command::Compound(Compound {
+        Ok(Compound {
             kind,
             redirections,
             span: self.sp(start, self.last_end),
-        }))
+        })
     }
 
     fn expect_kw(&mut self, kw: &str, opener: Opener) -> PResult<()> {
-        let look = self.look()?;
-        if self.front_is_word(kw) {
-            self.bump();
+        let op = self.look()?;
+        if self.eat_word(kw) {
             Ok(())
-        } else if look.op == Op::Eof {
+        } else if op == Op::Eof {
             Err(self.unterminated(opener, kw))
         } else {
-            Err(self.unexpected(look, &format!("`{kw}`")))
+            Err(self.unexpected(&format!("`{kw}`")))
         }
     }
 
-    fn expect_close(&mut self, what: &str) -> PResult<()> {
-        let close = self.look()?;
-        if close.op != Op::RParen {
-            return Err(self.unexpected(close, what));
+    pub(crate) fn expect_close(&mut self, what: &str) -> PResult<()> {
+        if self.look()? != Op::RParen {
+            return Err(self.unexpected(what));
         }
         self.bump();
         Ok(())
     }
 
-    fn nonempty(&mut self, stop: Stop, opener: Opener, closer: &str) -> PResult<Vec<ListItem>> {
+    fn nonempty(&mut self, stop: &[&str], opener: Opener, closer: &str) -> PResult<Vec<ListItem>> {
         let items = self.parse_items(stop)?;
         if !items.is_empty() {
             return Ok(items);
         }
-        let look = self.look()?;
-        if look.op == Op::Eof {
+        if self.look()? == Op::Eof {
             return Err(self.unterminated(opener, closer));
         }
         Err(self.err(
             false,
             "E_EXPECTED_COMMAND",
             format!("expected a command inside `{}`", opener.word),
-            (look.start, look.end),
+            self.front(),
             "a block needs at least one command; use `:` for an empty one",
         ))
+    }
+
+    fn do_body(&mut self, opener: Opener) -> PResult<Vec<ListItem>> {
+        self.expect_kw("do", opener)?;
+        let body = self.nonempty(&["done"], opener, "done")?;
+        self.expect_kw("done", opener)?;
+        Ok(body)
     }
 
     fn parse_if(&mut self, opener: Opener) -> PResult<CompoundKind> {
         let mut branches = Vec::new();
         let mut otherwise = None;
         loop {
-            let cond = self.nonempty(Stop::words(&["then"]), opener, "fi")?;
+            let cond = self.nonempty(&["then"], opener, "fi")?;
             self.expect_kw("then", opener)?;
-            let body = self.nonempty(Stop::words(&["elif", "else", "fi"]), opener, "fi")?;
+            let body = self.nonempty(&["elif", "else", "fi"], opener, "fi")?;
             branches.push(CondBranch { cond, body });
-            if self.front_is_word("elif") {
-                self.bump();
+            if self.eat_word("elif") {
                 continue;
             }
-            if self.front_is_word("else") {
-                self.bump();
-                otherwise = Some(self.nonempty(Stop::words(&["fi"]), opener, "fi")?);
+            if self.eat_word("else") {
+                otherwise = Some(self.nonempty(&["fi"], opener, "fi")?);
             }
             self.expect_kw("fi", opener)?;
             return Ok(CompoundKind::If {
@@ -617,18 +583,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_loop(&mut self, opener: Opener, until: bool) -> PResult<CompoundKind> {
-        let cond = self.nonempty(Stop::words(&["do"]), opener, "done")?;
-        self.expect_kw("do", opener)?;
-        let body = self.nonempty(Stop::words(&["done"]), opener, "done")?;
-        self.expect_kw("done", opener)?;
-        Ok(CompoundKind::Loop { until, cond, body })
-    }
-
     fn parse_for(&mut self, opener: Opener) -> PResult<CompoundKind> {
-        let look = self.look()?;
-        if look.op == Op::LParen && self.byte_at(look.start + 1) == Some(b'(') {
-            return self.parse_arith_for(opener, look.start);
+        let op = self.look()?;
+        let at = self.front();
+        if op == Op::LParen && self.byte_at(at.0 + 1) == Some(b'(') {
+            return self.parse_arith_for(opener, at.0);
         }
         let word = self.take_word("a loop variable name")?;
         let Some(var) = plain_text(&word).and_then(Name::parse) else {
@@ -636,34 +595,29 @@ impl<'a> Parser<'a> {
                 false,
                 "E_BAD_FOR_VAR",
                 "`for` needs a variable name",
-                (look.start, look.end),
+                at,
                 "use letters, digits and underscores, not starting with a digit",
             ));
         };
         self.skip_newlines()?;
-        let words = if self.front_is_word("in") {
-            self.bump();
-            let mut words = Vec::new();
-            while self.look()?.op == Op::Word {
-                words.push(self.take_word("a word")?);
+        let mut words = None;
+        if self.eat_word("in") {
+            let mut list = Vec::new();
+            while self.look()? == Op::Word {
+                list.push(self.take_word("a word")?);
             }
-            Some(words)
-        } else {
-            None
-        };
+            words = Some(list);
+        }
         let body = self.for_body(opener)?;
         Ok(CompoundKind::For { var, words, body })
     }
 
     fn for_body(&mut self, opener: Opener) -> PResult<Vec<ListItem>> {
-        if self.look()?.op == Op::Semi {
+        if self.look()? == Op::Semi {
             self.bump();
         }
         self.skip_newlines()?;
-        self.expect_kw("do", opener)?;
-        let body = self.nonempty(Stop::words(&["done"]), opener, "done")?;
-        self.expect_kw("done", opener)?;
-        Ok(body)
+        self.do_body(opener)
     }
 
     fn parse_arith_for(&mut self, opener: Opener, paren: usize) -> PResult<CompoundKind> {
@@ -697,28 +651,23 @@ impl<'a> Parser<'a> {
         let mut arms = Vec::new();
         loop {
             self.skip_newlines()?;
-            if self.front_is_word("esac") {
-                self.bump();
+            if self.eat_word("esac") {
                 return Ok(CompoundKind::Case { word, arms });
             }
-            if self.look()?.op == Op::Eof {
+            if self.look()? == Op::Eof {
                 return Err(self.unterminated(opener, "esac"));
             }
-            if self.look()?.op == Op::LParen {
+            if self.look()? == Op::LParen {
                 self.bump();
             }
             let mut patterns = vec![self.take_word("a case pattern")?];
-            while self.look()?.op == Op::Pipe {
+            while self.look()? == Op::Pipe {
                 self.bump();
                 patterns.push(self.take_word("a case pattern")?);
             }
             self.expect_close("`)` after the case pattern")?;
-            let body = self.parse_items(Stop {
-                words: &["esac"],
-                rparen: false,
-                case_end: true,
-            })?;
-            let end = match self.look()?.op {
+            let body = self.parse_items(&["esac", ";;"])?;
+            let end = match self.look()? {
                 Op::CaseEnd => match self.bump().kind {
                     TokenKind::CaseEnd(end) => end,
                     _ => CaseEnd::Break,
@@ -734,9 +683,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_paren_command(&mut self) -> PResult<Command> {
-        let look = self.look()?;
-        let start = look.start;
+    fn parse_paren_command(&mut self) -> PResult<Compound> {
+        self.look()?;
+        let (start, end) = self.front();
         if self.byte_at(start + 1) == Some(b'(') && self.arith_closes(start + 2) {
             self.jump(start + 2);
             let expr = self.arith_or_zero()?;
@@ -747,35 +696,34 @@ impl<'a> Parser<'a> {
         let opener = Opener {
             word: "(",
             start,
-            end: look.end,
+            end,
         };
         self.bump();
-        let items = self.nonempty(Stop::RPAREN, opener, ")")?;
+        let items = self.nonempty(&[")"], opener, ")")?;
         self.expect_close("`)`")?;
         self.finish_compound(start, CompoundKind::Subshell(items))
     }
 
-    fn parse_function_keyword(&mut self, opener: Opener) -> PResult<Command> {
-        let look = self.look()?;
-        let name_word = self.take_word("a function name")?;
-        let name = self.function_name(&name_word, look)?;
-        if self.look()?.op == Op::LParen {
+    fn parse_function_keyword(&mut self) -> PResult<Command> {
+        let keyword = self.bump();
+        self.look()?;
+        let at = self.front();
+        let word = self.take_word("a function name")?;
+        let name = self.function_name(&word, at)?;
+        if self.look()? == Op::LParen {
             self.bump();
             self.expect_close("`)`")?;
         }
-        self.finish_function(opener.start, name)
+        self.finish_function(keyword.start, name)
     }
 
-    fn function_name(&mut self, word: &Word, look: Peek) -> PResult<Name> {
+    fn function_name(&mut self, word: &Word, at: (usize, usize)) -> PResult<Name> {
         let Some(name) = plain_text(word).and_then(Name::parse) else {
             return Err(self.err(
                 false,
                 "E_FUNC_NAME",
-                format!(
-                    "`{}` is not a valid function name",
-                    self.slice(look.start, look.end)
-                ),
-                (look.start, look.end),
+                format!("`{}` is not a valid function name", self.slice(at.0, at.1)),
+                at,
                 "function names use letters, digits and underscores and do not start with a digit",
             ));
         };
@@ -784,32 +732,21 @@ impl<'a> Parser<'a> {
 
     fn finish_function(&mut self, start: usize, name: Name) -> PResult<Command> {
         self.skip_newlines()?;
-        let look = self.look()?;
-        let starts_compound = match look.op {
-            Op::LParen => true,
-            Op::Word => self
-                .front_text()
-                .and_then(reserved::lookup)
-                .is_some_and(|r| COMPOUND_OPENERS.contains(&r.word)),
-            _ => false,
-        };
-        if !starts_compound {
-            return Err(self.err(
-                look.op == Op::Eof,
-                "E_FUNC_BODY",
-                "a function body must be a compound command",
-                (look.start, look.end),
-                "wrap the body in `{ ...; }`",
-            ));
-        }
-        let Command::Compound(body) = self.parse_command()? else {
-            return Err(self.err(
-                false,
-                "E_FUNC_BODY",
-                "a function body must be a compound command",
-                (start, self.last_end),
-                "",
-            ));
+        let op = self.look()?;
+        let body = match (op, self.front_text().and_then(reserved::lookup)) {
+            (Op::LParen, _) => self.parse_paren_command()?,
+            (Op::Word, Some(r)) if COMPOUND_OPENERS.contains(&r.word) => {
+                self.parse_keyword(r.word)?
+            }
+            _ => {
+                return Err(self.err(
+                    op == Op::Eof,
+                    "E_FUNC_BODY",
+                    "a function body must be a compound command",
+                    self.front(),
+                    "wrap the body in `{ ...; }`",
+                ));
+            }
         };
         Ok(Command::Function(FunctionDef {
             name,
@@ -819,19 +756,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_simple(&mut self) -> PResult<Command> {
-        let start = self.look()?.start;
+        self.look()?;
+        let start = self.front().0;
         let mut assignments = Vec::new();
         let mut words: Vec<Word> = Vec::new();
         let mut redirections = Vec::new();
         let mut declaration = false;
         loop {
-            let look = self.look()?;
-            match look.op {
+            match self.look()? {
                 Op::Word => {
                     let Tok {
                         kind: TokenKind::Word(mut word),
                         head,
-                        ..
+                        start: tok_start,
+                        end: tok_end,
                     } = self.bump()
                     else {
                         break;
@@ -839,24 +777,26 @@ impl<'a> Parser<'a> {
                     if words.is_empty()
                         && let Some(head) = head
                     {
-                        assignments.push(self.build_assignment(word, head, look)?);
+                        assignments.push(self.build_assignment(
+                            word,
+                            *head,
+                            (tok_start, tok_end),
+                        )?);
                         continue;
                     }
                     self.finish_word(&mut word, declaration)?;
                     words.push(word);
                     if words.len() == 1 {
-                        declaration = words
-                            .first()
-                            .and_then(plain_text)
-                            .is_some_and(|t| DECLARATION_UTILITIES.contains(&t));
+                        let first = words.first().and_then(plain_text);
+                        declaration = first.is_some_and(|t| DECLARATION_UTILITIES.contains(&t));
                         if assignments.is_empty()
                             && redirections.is_empty()
-                            && self.look()?.op == Op::LParen
+                            && self.look()? == Op::LParen
                         {
-                            let name = self.function_name(&words[0], look)?;
+                            let name = self.function_name(&words[0], (tok_start, tok_end))?;
                             self.bump();
                             self.expect_close("`)` after `(` in a function definition")?;
-                            return self.finish_function(look.start, name);
+                            return self.finish_function(tok_start, name);
                         }
                     }
                 }
@@ -874,8 +814,7 @@ impl<'a> Parser<'a> {
             }
         }
         if assignments.is_empty() && words.is_empty() && redirections.is_empty() {
-            let look = self.look()?;
-            return Err(self.unexpected(look, "a command"));
+            return Err(self.unexpected("a command"));
         }
         Ok(Command::Simple(SimpleCommand {
             assignments,
@@ -908,16 +847,14 @@ impl<'a> Parser<'a> {
         &mut self,
         mut word: Word,
         head: AssignHead,
-        tok: Peek,
+        (start, end): (usize, usize),
     ) -> PResult<Assignment> {
-        let mut value_parts = word.parts.split_off(head.head_parts.min(word.parts.len()));
-        let value = match value_parts.as_mut_slice() {
+        let mut parts = word.parts.split_off(head.head_parts.min(word.parts.len()));
+        let value = match parts.as_mut_slice() {
             [WordPart::Array { elements, .. }] => AssignValue::Array(std::mem::take(elements)),
             _ => {
-                let mut value = Word {
-                    parts: value_parts,
-                    span: self.sp(head.value_start, tok.end),
-                };
+                let span = self.sp(head.value_start, end);
+                let mut value = Word { parts, span };
                 self.finish_word(&mut value, false)?;
                 AssignValue::Scalar(value)
             }
@@ -927,7 +864,7 @@ impl<'a> Parser<'a> {
             index: head.index,
             value,
             append: head.append,
-            span: self.sp(tok.start, tok.end),
+            span: self.sp(start, end),
         })
     }
 
@@ -939,26 +876,24 @@ impl<'a> Parser<'a> {
             strip_tabs,
         } = op.kind
         else {
-            return Err(self.unexpected(self.peek(), "a redirection"));
+            return Err(self.unexpected("a redirection"));
         };
-        let look = self.look()?;
-        if look.op != Op::Word {
+        if self.look()? != Op::Word {
             return Err(self.err(
                 false,
                 "E_EXPECTED_REDIR_TARGET",
                 "expected a target after the redirection operator",
-                (op.start, op.end.max(look.end)),
+                (op.start, op.end.max(self.front().1)),
                 "provide a file path, a descriptor number or a word",
             ));
         }
+        let (tstart, tend) = self.front();
         let target = self.take_word("a redirection target")?;
         let span = self.sp(op.start, self.last_end);
         let (kind, target) = match kind {
             RedirectKind::HereDoc => {
-                let (body_start, body_end, quoted) =
-                    self.heredoc_range(look.start, look.end, strip_tabs)?;
-                let body = self.heredoc_body(body_start, body_end, quoted, strip_tabs)?;
-                (kind, body)
+                let (start, end, quoted) = self.heredoc_range(tstart, tend, strip_tabs)?;
+                (kind, self.heredoc_body(start, end, quoted, strip_tabs)?)
             }
             RedirectKind::DupWrite
                 if fd.is_none()
@@ -994,14 +929,7 @@ impl<'a> Parser<'a> {
             self.pos = end;
         }
         self.last_end = end;
-        let span = self.sp(start, end);
-        Some(Word {
-            parts: vec![WordPart::Literal {
-                text: self.slice(start, end).to_string(),
-                span,
-            }],
-            span,
-        })
+        Some(self.literal_word(self.slice(start, end), (start, end)))
     }
 }
 
