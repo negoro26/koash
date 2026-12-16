@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use nix::unistd::Pid;
 use shell_kernel::{
@@ -17,8 +18,8 @@ use shell_value::{StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
 use crate::builtin::{Builtin, Placement, TxPolicy};
+use crate::builtins::REGISTRY;
 use crate::builtins::common::{is_hashline, resolve_path};
-use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
 use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
@@ -33,6 +34,17 @@ use crate::wiring::{
 pub use shell_kernel::Flow;
 
 pub const KILLED_STATUS: i32 = 124;
+
+static BUILTINS: LazyLock<HashMap<&'static str, &'static dyn Builtin>> = LazyLock::new(|| {
+    let mut index = HashMap::new();
+    for builtin in REGISTRY.iter().copied().rev() {
+        let sig = builtin.signature();
+        for name in std::iter::once(sig.name).chain(sig.aliases.iter().copied()) {
+            index.insert(name, builtin);
+        }
+    }
+    index
+});
 
 pub const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
 
@@ -566,7 +578,7 @@ fn build_simple<'a>(
         let function = (!replaces && !bypass)
             .then(|| session.function(name).cloned())
             .flatten();
-        let builtin = lookup(name);
+        let builtin = BUILTINS.get(name).copied();
         let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
         if !alone && (function.is_some() || sole) {
             let mut stage = detach::stage(session, ctx, argv_text(&env, &argv))?;
@@ -871,13 +883,19 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         soft_failure
                     }
                     Ok(value) => {
-                        let columns = stage
-                            .env
-                            .iter()
-                            .rev()
-                            .find(|(name, _)| name == "COLUMNS")
-                            .map(|(_, value)| value.clone())
-                            .or_else(|| session.vars.get_scalar("COLUMNS").map(str::to_string));
+                        let columns = matches!(value, Value::Batch(_))
+                            .then(|| {
+                                stage
+                                    .env
+                                    .iter()
+                                    .rev()
+                                    .find(|(name, _)| name == "COLUMNS")
+                                    .map(|(_, value)| value.clone())
+                                    .or_else(|| {
+                                        session.vars.get_scalar("COLUMNS").map(str::to_string)
+                                    })
+                            })
+                            .flatten();
                         sink.emit(value, columns.as_deref());
                         soft_failure
                     }

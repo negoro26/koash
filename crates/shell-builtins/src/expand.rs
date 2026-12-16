@@ -155,11 +155,18 @@ fn sole_list(parts: &[WordPart]) -> bool {
     )
 }
 
+fn is_glob(text: &str) -> bool {
+    text.contains(['{', '*', '?'])
+        || text
+            .split_once('[')
+            .is_some_and(|(_, rest)| rest.contains(']'))
+}
+
 fn plain_text(parts: &[WordPart], text: &mut String, globbable: bool) -> bool {
     parts.iter().all(|part| match part {
         WordPart::Literal { text: t, .. } => {
             text.push_str(t);
-            !(globbable && t.contains(['{', '*', '?', '[']))
+            !(globbable && is_glob(t))
         }
         WordPart::SingleQuoted { text: t, .. } => {
             text.push_str(t);
