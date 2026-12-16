@@ -10,6 +10,7 @@ pub type CellText = for<'s> fn(Datum<'s>, &'s mut String) -> &'s str;
 const ELLIPSIS: &str = "…";
 const COLOR_HEADER: &[u8] = b"\x1b[1;36m";
 const COLOR_RESET: &[u8] = b"\x1b[0m";
+const SPACES: &[u8] = b"                                                                ";
 
 #[derive(Debug, Clone, Copy)]
 pub struct TableStyle {
@@ -54,18 +55,14 @@ fn prefix_end(text: &str, budget: usize) -> usize {
         used = next;
         end = at + ch.len_utf8();
     }
-    while end > 0 && text[..end].width() > budget {
-        end -= text[..end].chars().next_back().map_or(1, char::len_utf8);
-    }
     end
 }
 
 fn write_spaces<W: Write>(w: &mut W, count: usize) {
-    const SPACES: &str = "                                                                ";
     let mut left = count;
     while left > 0 {
         let n = left.min(SPACES.len());
-        let _ = w.write_all(&SPACES.as_bytes()[..n]);
+        let _ = w.write_all(&SPACES[..n]);
         left -= n;
     }
 }
@@ -89,18 +86,11 @@ fn write_clipped<W: Write>(w: &mut W, text: &str, width: usize) -> usize {
     text[..end].width() + 1
 }
 
-fn write_cell<W: Write>(w: &mut W, text: &str, width: usize, pad: bool) {
-    let written = write_clipped(w, text, width);
-    if pad {
-        write_spaces(w, width.saturating_sub(written));
-    }
-}
-
-fn write_header<W: Write>(w: &mut W, name: &str, width: usize, color: bool, pad: bool) {
+fn write_text<W: Write>(w: &mut W, text: &str, width: usize, color: bool, pad: bool) {
     if color {
         let _ = w.write_all(COLOR_HEADER);
     }
-    let written = write_clipped(w, name, width);
+    let written = write_clipped(w, text, width);
     if color {
         let _ = w.write_all(COLOR_RESET);
     }
@@ -110,15 +100,15 @@ fn write_header<W: Write>(w: &mut W, name: &str, width: usize, color: bool, pad:
 }
 
 fn shrink(natural: &[usize], avail: usize) -> Vec<usize> {
-    let sum: usize = natural.iter().sum();
-    if sum <= avail {
+    if natural.iter().sum::<usize>() <= avail {
         return natural.to_vec();
     }
-    let mut cap = natural.iter().copied().max().unwrap_or(1);
-    while cap > 1 && natural.iter().map(|&w| w.min(cap)).sum::<usize>() > avail {
+    let capped = |cap: usize| natural.iter().map(|&w| w.min(cap)).sum::<usize>();
+    let mut cap = *natural.iter().max().unwrap_or(&1);
+    while cap > 1 && capped(cap) > avail {
         cap -= 1;
     }
-    let mut slack = avail.saturating_sub(natural.iter().map(|&w| w.min(cap)).sum());
+    let mut slack = avail - capped(cap);
     natural
         .iter()
         .map(|&w| {
@@ -198,36 +188,22 @@ pub fn render_fitted(
 
     let mut bw = BufWriter::with_capacity(8192, writer);
     let total = natural.iter().sum::<usize>() + gap_width * (ncols - 1);
+    let all: Vec<usize> = (0..ncols).collect();
     if total <= width {
-        write_grid(
-            &mut bw,
-            batch,
-            &(0..ncols).collect::<Vec<_>>(),
-            &natural,
-            color,
-            style,
-            text,
-        );
+        write_grid(&mut bw, batch, &all, &natural, color, style, text);
     } else if batch.nrows() == 1 && ncols > 1 && width >= gap_width + 3 {
         write_record(&mut bw, batch, color, width, style, text);
     } else {
-        let mut shown: Vec<usize> = (0..ncols).collect();
-        if shown.iter().any(|&c| columns[c].is_detail())
-            && shown.iter().any(|&c| !columns[c].is_detail())
-        {
+        let mut shown = all.clone();
+        let has_detail = columns.iter().any(|c| c.is_detail());
+        if has_detail && shown.len() > columns.iter().filter(|c| c.is_detail()).count() {
             shown.retain(|&c| !columns[c].is_detail());
         }
         shown.truncate(((width + gap_width) / (1 + gap_width)).max(1));
         let avail = width.saturating_sub(gap_width * (shown.len() - 1));
-        let widths = shrink(
-            &shown.iter().map(|&c| natural[c]).collect::<Vec<_>>(),
-            avail,
-        );
-        let mut full = vec![0; ncols];
-        for (&c, &w) in shown.iter().zip(&widths) {
-            full[c] = w;
-        }
-        write_grid(&mut bw, batch, &shown, &full, color, style, text);
+        let nat: Vec<usize> = shown.iter().map(|&c| natural[c]).collect();
+        let widths = shrink(&nat, avail);
+        write_grid(&mut bw, batch, &shown, &widths, color, style, text);
     }
     let _ = bw.flush();
 }
@@ -242,33 +218,29 @@ fn write_grid<W: Write>(
     text: CellText,
 ) {
     let columns = batch.schema().columns();
-    let last = shown.last().copied();
-    for &c in shown {
-        if c != shown[0] {
+    let last = shown.len() - 1;
+    for (i, &c) in shown.iter().enumerate() {
+        if i > 0 {
             let _ = w.write_all(style.gap.as_bytes());
         }
-        write_header(w, columns[c].name(), widths[c], color, Some(c) != last);
+        write_text(w, columns[c].name(), widths[i], color, i != last);
     }
     let _ = w.write_all(b"\n");
-    for &c in shown {
-        if c != shown[0] {
+    for (i, &width) in widths.iter().enumerate() {
+        if i > 0 {
             let _ = w.write_all(style.rule_gap.as_bytes());
         }
-        write_rule(w, style.rule, widths[c]);
+        write_rule(w, style.rule, width);
     }
     let _ = w.write_all(b"\n");
     let mut scratch = String::new();
     for row in batch.rows() {
-        for &c in shown {
-            if c != shown[0] {
+        for (i, &c) in shown.iter().enumerate() {
+            if i > 0 {
                 let _ = w.write_all(style.gap.as_bytes());
             }
-            write_cell(
-                w,
-                text(row.get(c), &mut scratch),
-                widths[c],
-                Some(c) != last,
-            );
+            let cell = text(row.get(c), &mut scratch);
+            write_text(w, cell, widths[i], false, i != last);
         }
         let _ = w.write_all(b"\n");
     }
@@ -284,13 +256,13 @@ fn write_record<W: Write>(
 ) {
     let columns = batch.schema().columns();
     let gap_width = style.gap.width();
-    let key_width = columns
+    let longest = columns
         .iter()
         .map(|c| clean(c.name()).width())
         .max()
-        .unwrap_or(1)
-        .min((width / 3).max(1))
-        .min(width.saturating_sub(gap_width + 2));
+        .unwrap_or(1);
+    let key_cap = (width / 3).max(1).min(width.saturating_sub(gap_width + 2));
+    let key_width = longest.min(key_cap);
     let value_width = width.saturating_sub(key_width + gap_width);
     let mut scratch = String::new();
     for row in batch.rows() {
@@ -300,7 +272,7 @@ fn write_record<W: Write>(
                 .enumerate()
             {
                 if n == 0 {
-                    write_header(w, column.name(), key_width, color, true);
+                    write_text(w, column.name(), key_width, color, true);
                 } else {
                     write_spaces(w, key_width);
                 }
