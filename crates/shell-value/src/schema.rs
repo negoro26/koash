@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,12 +102,6 @@ impl PartialEq for Column {
 
 impl Eq for Column {}
 
-impl fmt::Display for Column {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Columns {
     Static(&'static [Column]),
@@ -147,12 +140,8 @@ impl Schema {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.columns().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.columns().is_empty()
     }
 
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
