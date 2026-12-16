@@ -81,17 +81,14 @@ pub const fn column_index(columns: &[Column], name: &str) -> usize {
 }
 
 const fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    let mut at = 0;
     if a.len() != b.len() {
         return false;
     }
-    let mut at = 0;
-    while at < a.len() {
-        if a[at] != b[at] {
-            return false;
-        }
+    while at < a.len() && a[at] == b[at] {
         at += 1;
     }
-    true
+    at == a.len()
 }
 
 impl PartialEq for Column {
