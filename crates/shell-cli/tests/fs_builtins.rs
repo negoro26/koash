@@ -829,7 +829,7 @@ fn cat_dash_operand_reads_stdin_once() {
 fn cat_dash_operand_is_stdin_in_hashline_mode() {
     let s = Scratch::new("cat-dash-hash");
     s.write("a", b"A\n");
-    let r = koa(&s.0, format!("cat {} -", s.q("a")))
+    let r = koa(&s.0, format!("cat {} - | to json", s.q("a")))
         .stdin(b"from-stdin\n")
         .run();
     assert_eq!(r.code, 0, "{}", r.stderr);
@@ -1064,11 +1064,7 @@ fn head_keeps_working_on_a_pipe_and_on_stdin() {
 }
 
 fn names(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .skip(2)
-        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-        .collect()
+    stdout.lines().map(str::to_string).collect()
 }
 
 #[test]
@@ -1138,7 +1134,7 @@ fn ls_lists_a_broken_symlink_entry_as_a_symlink() {
     let s = Scratch::new("ls-broken-link");
     s.mkdir("d");
     symlink(s.path("nowhere"), s.path("d/dangling")).unwrap();
-    let r = run(&s.0, &format!("ls {}", s.q("d")));
+    let r = run(&s.0, &format!("ls {} | to json", s.q("d")));
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(
         r.stdout.contains("dangling") && r.stdout.contains("symlink"),

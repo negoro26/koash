@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc::SyncSender;
 
@@ -96,7 +96,9 @@ impl Sink {
     pub fn emit(&self, value: Value, columns: Option<&str>) {
         let out = &self.fds[1];
         match out {
-            Endpoint::Tty(Stream::Out) => {
+            Endpoint::Tty(Stream::Out)
+                if self.mode == SurfaceMode::TernSurfaceProtocol || io::stdout().is_terminal() =>
+            {
                 let mut stdout = io::stdout().lock();
                 render_surface(value, &mut stdout, self.mode, terminal_width(columns));
             }
@@ -114,7 +116,7 @@ impl Sink {
                 }
             },
             other => {
-                let bytes = value.into_raw_bytes();
+                let bytes = value.into_text_bytes();
                 if !bytes.is_empty() {
                     let _ = write_endpoint(other, bytes);
                 }
