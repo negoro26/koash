@@ -1,9 +1,11 @@
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use nix::errno::Errno;
 use nix::libc;
 use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
@@ -12,7 +14,6 @@ use shell_value::StructuredDiagnostic;
 
 use crate::kill::wait_group;
 use crate::session::{JobState, Session};
-use crate::vars::Exported;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ChildGroup {
@@ -40,7 +41,6 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup<'_>) {
             command.process_group(pgid.as_raw());
         }
     }
-
     let ChildSetup {
         tty,
         die_with_parent,
@@ -99,6 +99,13 @@ pub struct SpawnError {
     pub diag: StructuredDiagnostic,
 }
 
+fn failure(status: i32, code: &str, message: String) -> SpawnError {
+    SpawnError {
+        status,
+        diag: StructuredDiagnostic::new(code, message, None, None),
+    }
+}
+
 fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
     let (status, code, what) = match e.kind() {
         ErrorKind::NotFound if program.contains('/') => {
@@ -111,87 +118,72 @@ fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
         }
         _ => (127, "E_SPAWN", e.to_string()),
     };
-    SpawnError {
-        status,
-        diag: StructuredDiagnostic::new(code, format!("{program}: {what}"), None, None),
-    }
+    failure(status, code, format!("{program}: {what}"))
 }
 
-fn install_fd_mappings(command: &mut Command, mappings: Vec<(i32, i32)>) {
-    unsafe {
-        command.pre_exec(move || {
-            for &(target, source) in &mappings {
-                if source == target {
+/// The copies sit above every target so a dup2 can never clobber a source still to be mapped.
+fn map_fds(command: &mut Command, fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Vec<OwnedFd>> {
+    let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
+    let mut mappings = Vec::with_capacity(fds.len());
+    let mut lifted = Vec::with_capacity(fds.len());
+    for (target, fd) in fds {
+        let mut parked = Vec::new();
+        let copy = loop {
+            let copy = fd.try_clone()?;
+            if copy.as_raw_fd() > floor {
+                break copy;
+            }
+            parked.push(copy);
+        };
+        mappings.push((target, copy.as_raw_fd()));
+        lifted.push(copy);
+    }
+    if !mappings.is_empty() {
+        // SAFETY: only dup2 and fcntl run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                for &(target, source) in &mappings {
                     // dup2 onto itself would leave close-on-exec set.
-                    if libc::fcntl(target, libc::F_SETFD, 0) < 0 {
+                    let rc = if source == target {
+                        libc::fcntl(target, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(source, target)
+                    };
+                    if rc < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                } else if libc::dup2(source, target) < 0 {
-                    return Err(std::io::Error::last_os_error());
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
     }
+    Ok(lifted)
 }
 
-fn lift_above(fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Vec<(i32, OwnedFd)>> {
-    let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
-    fds.into_iter()
-        .map(|(target, fd)| {
-            let mut parked = Vec::new();
-            loop {
-                let copy = fd.try_clone()?;
-                if copy.as_raw_fd() > floor {
-                    return Ok((target, copy));
-                }
-                parked.push(copy);
-            }
-        })
-        .collect()
-}
-
-struct Prepared {
-    command: Command,
-    program: String,
-    lifted: Vec<(i32, OwnedFd)>,
-    claim_terminal: bool,
-}
-
-fn prepare(session: &mut Session, spec: ExternalSpec) -> Result<Prepared, SpawnError> {
+fn prepare(
+    session: &mut Session,
+    spec: ExternalSpec,
+) -> Result<(Command, Vec<OwnedFd>), SpawnError> {
     let Some((program, args)) = spec.argv.split_first() else {
-        return Err(SpawnError {
-            status: 127,
-            diag: StructuredDiagnostic::new("E_SPAWN", "empty command", None, None),
-        });
+        return Err(failure(127, "E_SPAWN", "empty command".to_string()));
     };
-
     // A failed chdir in the child is indistinguishable from a missing program, so check up front.
     if matches!(std::fs::metadata(&session.cwd), Err(e) if e.kind() == ErrorKind::NotFound) {
-        return Err(SpawnError {
-            status: 1,
-            diag: StructuredDiagnostic::new(
-                "E_CWD",
-                format!(
-                    "current directory {} no longer exists",
-                    session.cwd.display()
-                ),
-                None,
-                None,
-            ),
-        });
+        let cwd = session.cwd.display();
+        return Err(failure(
+            1,
+            "E_CWD",
+            format!("current directory {cwd} no longer exists"),
+        ));
     }
-
-    let resolved = (!program.contains('/'))
-        .then(|| {
-            let temp_path = spec.env.iter().rev().find(|(k, _)| k == "PATH");
-            let path = match temp_path {
-                Some((_, v)) => v.as_str(),
-                None => session.vars.get_scalar("PATH")?,
-            };
-            find_in_path(path, &session.cwd, program)
-        })
-        .flatten();
+    let temp_path = spec.env.iter().rev().find(|(k, _)| k == "PATH");
+    let resolved = if program.contains('/') {
+        None
+    } else {
+        let path = temp_path.map(|(_, v)| v.as_str());
+        path.or_else(|| session.vars.get_scalar("PATH"))
+            .and_then(|path| find_in_path(path, &session.cwd, program))
+    };
     let mut command = Command::new(resolved.as_deref().unwrap_or(Path::new(program)));
     if resolved.is_some() {
         command.arg0(program);
@@ -202,7 +194,7 @@ fn prepare(session: &mut Session, spec: ExternalSpec) -> Result<Prepared, SpawnE
         .stdin(spec.stdin)
         .stdout(spec.stdout)
         .stderr(spec.stderr);
-    if let Exported::Pairs(pairs) = session.vars.exported_env() {
+    if let Some(pairs) = session.vars.exported_env() {
         command.env_clear().envs(pairs.iter().map(|(k, v)| (k, v)));
     }
     command.envs(spec.env.iter().map(|(k, v)| (k, v)));
@@ -210,48 +202,26 @@ fn prepare(session: &mut Session, spec: ExternalSpec) -> Result<Prepared, SpawnE
         .claim_terminal
         .then(|| session.tty.as_ref().map(AsFd::as_fd))
         .flatten();
-    prepare_child(
-        &mut command,
-        ChildSetup {
-            group: spec.group,
-            tty,
-            die_with_parent: false,
-            reset_signals: session.interactive,
-        },
-    );
-    let lifted = lift_above(spec.extra_fds).map_err(|e| spawn_error(program, &e))?;
-    if !lifted.is_empty() {
-        install_fd_mappings(
-            &mut command,
-            lifted
-                .iter()
-                .map(|(target, fd)| (*target, fd.as_raw_fd()))
-                .collect(),
-        );
-    }
-
-    Ok(Prepared {
-        command,
-        program: program.clone(),
-        lifted,
-        claim_terminal: spec.claim_terminal,
-    })
+    let setup = ChildSetup {
+        group: spec.group,
+        tty,
+        die_with_parent: false,
+        reset_signals: session.interactive,
+    };
+    prepare_child(&mut command, setup);
+    let lifted = map_fds(&mut command, spec.extra_fds).map_err(|e| spawn_error(program, &e))?;
+    Ok((command, lifted))
 }
 
 pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child, SpawnError> {
-    let Prepared {
-        mut command,
-        program,
-        lifted,
-        claim_terminal,
-    } = prepare(session, spec)?;
+    let (argv, claim_terminal) = (spec.argv, spec.claim_terminal);
+    let (mut command, _lifted) = prepare(session, spec)?;
     let child = command.spawn().map_err(|e| {
         if claim_terminal {
             session.restore_terminal();
         }
-        spawn_error(&program, &e)
+        spawn_error(&argv[0], &e)
     })?;
-    drop(lifted);
     if claim_terminal {
         // The child does the same before exec; whichever runs first wins, so neither can lose the race.
         session.give_terminal(Pid::from_raw(child.id() as i32));
@@ -260,12 +230,9 @@ pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child
 }
 
 pub fn replace_process(session: &mut Session, spec: ExternalSpec) -> SpawnError {
+    let argv = spec.argv;
     match prepare(session, spec) {
-        Ok(Prepared {
-            mut command,
-            program,
-            ..
-        }) => spawn_error(&program, &command.exec()),
+        Ok((mut command, _)) => spawn_error(&argv[0], &command.exec()),
         Err(err) => err,
     }
 }
@@ -275,12 +242,10 @@ pub fn close_inherited(fd: i32) {
 }
 
 fn is_executable(candidate: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
     std::fs::metadata(candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-pub fn find_in_path(path: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
+fn find_in_path(path: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(name))
@@ -307,56 +272,50 @@ pub struct ForegroundOutcome {
     pub stopped: Option<Stopped>,
 }
 
-/// Waits on `pgid` only, never a bare `waitpid(-1)`, so unrelated children are not reaped.
-pub fn wait_foreground(pgid: Pid, pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
-    let mut alive = pids.to_vec();
-    let mut watched = None;
-    let mut exits = Vec::with_capacity(pids.len());
-    while !alive.is_empty() {
-        match wait_group(pgid, true) {
-            Ok(Some(WaitStatus::Exited(pid, code))) => {
-                alive.retain(|&p| p != pid);
-                exits.push((pid, code));
-                if Some(pid) == watch {
-                    watched = Some(code);
-                }
-            }
-            Ok(Some(WaitStatus::Signaled(pid, sig, _))) => {
-                alive.retain(|&p| p != pid);
-                exits.push((pid, 128 + sig as i32));
-                if Some(pid) == watch {
-                    watched = Some(128 + sig as i32);
-                }
-            }
-            Ok(Some(WaitStatus::Stopped(_, sig))) => {
-                return ForegroundOutcome {
-                    watched,
-                    exits,
-                    stopped: Some(Stopped {
-                        signal: sig as i32,
-                        alive,
-                    }),
-                };
-            }
-            Ok(Some(_)) | Ok(None) | Err(nix::errno::Errno::EINTR) => {}
-            Err(_) => break,
-        }
-    }
-    ForegroundOutcome {
-        watched,
-        exits,
-        stopped: None,
+fn finished(status: WaitStatus) -> Option<(Pid, i32)> {
+    match status {
+        WaitStatus::Exited(pid, code) => Some((pid, code)),
+        WaitStatus::Signaled(pid, sig, _) => Some((pid, 128 + sig as i32)),
+        _ => None,
     }
 }
 
+/// Waits on `pgid` only, never a bare `waitpid(-1)`, so unrelated children are not reaped.
+pub fn wait_foreground(pgid: Pid, pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
+    let mut alive = pids.to_vec();
+    let mut outcome = ForegroundOutcome {
+        watched: None,
+        exits: Vec::with_capacity(pids.len()),
+        stopped: None,
+    };
+    while !alive.is_empty() {
+        match wait_group(pgid, true) {
+            Ok(Some(WaitStatus::Stopped(_, sig))) => {
+                outcome.stopped = Some(Stopped {
+                    signal: sig as i32,
+                    alive,
+                });
+                break;
+            }
+            Ok(Some(status)) => {
+                if let Some((pid, code)) = finished(status) {
+                    alive.retain(|&p| p != pid);
+                    outcome.exits.push((pid, code));
+                    if Some(pid) == watch {
+                        outcome.watched = Some(code);
+                    }
+                }
+            }
+            Ok(None) | Err(Errno::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+    outcome
+}
+
 pub fn group_stopped(pgid: Pid) -> bool {
-    matches!(
-        waitid(
-            Id::PGid(pgid),
-            WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-        ),
-        Ok(WaitStatus::Stopped(..))
-    )
+    let flags = WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    matches!(waitid(Id::PGid(pgid), flags), Ok(WaitStatus::Stopped(..)))
 }
 
 pub fn resume_group(pgid: Pid) {
@@ -368,42 +327,38 @@ const FINISHED_JOBS_KEPT: usize = 64;
 pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
     let mut notices = Vec::new();
     for job in &mut session.jobs {
-        if matches!(job.state, JobState::Done(_)) {
-            continue;
-        }
-        loop {
-            let finished = match wait_group(job.pgid, false) {
-                Ok(Some(WaitStatus::Exited(pid, code))) => Some((pid, code)),
-                Ok(Some(WaitStatus::Signaled(pid, sig, _))) => Some((pid, 128 + sig as i32)),
-                Ok(Some(WaitStatus::Stopped(..))) => {
-                    job.state = JobState::Stopped;
-                    None
-                }
-                Ok(Some(_)) => None,
+        while !matches!(job.state, JobState::Done(_)) {
+            let (pid, code) = match wait_group(job.pgid, false) {
+                Ok(Some(status)) => match finished(status) {
+                    Some(done) => done,
+                    None => {
+                        if matches!(status, WaitStatus::Stopped(..)) {
+                            job.state = JobState::Stopped;
+                        }
+                        continue;
+                    }
+                },
                 Ok(None) => break,
-                Err(nix::errno::Errno::EINTR) => None,
+                Err(Errno::EINTR) => continue,
                 Err(_) => {
                     job.pids.clear();
-                    Some((Pid::from_raw(0), 0))
+                    (Pid::from_raw(0), 0)
                 }
             };
-            if let Some((pid, code)) = finished {
-                if Some(pid) == job.last_pid {
-                    job.last_status = Some(code);
+            if Some(pid) == job.last_pid {
+                job.last_status = Some(code);
+            }
+            job.pids.retain(|&p| p != pid);
+            if job.pids.is_empty() {
+                let code = job.last_status.unwrap_or(code);
+                job.state = JobState::Done(code);
+                if let Some(last) = job.last_pid {
+                    session.finished_jobs.push((job.id, last, code));
                 }
-                job.pids.retain(|&p| p != pid);
-                if job.pids.is_empty() {
-                    let code = job.last_status.unwrap_or(code);
-                    job.state = JobState::Done(code);
-                    if let Some(last) = job.last_pid {
-                        session.finished_jobs.push((job.id, last, code));
-                    }
-                    notices.push(format!(
-                        "[{}]+ Done ({code})               {}",
-                        job.id, job.command
-                    ));
-                    break;
-                }
+                notices.push(format!(
+                    "[{}]+ Done ({code})               {}",
+                    job.id, job.command
+                ));
             }
         }
     }

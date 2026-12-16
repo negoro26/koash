@@ -7,9 +7,9 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::Name;
 
-pub const DEFAULT_IFS: &str = " \t\n";
-const SHELL_NAME: &str = "koa";
-const PIPESTATUS: &str = "PIPESTATUS";
+const DEFAULT_IFS: &str = " \t\n";
+
+type EnvPairs = Arc<[(OsString, OsString)]>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VarValue {
@@ -60,10 +60,6 @@ impl VarValue {
             Self::Assoc(m) => m.keys().cloned().collect(),
         }
     }
-
-    pub fn is_array(&self) -> bool {
-        matches!(self, Self::Indexed(_) | Self::Assoc(_))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -111,12 +107,6 @@ struct Frame {
     saved: FxHashMap<Box<str>, Option<Variable>>,
 }
 
-#[derive(Debug, Clone)]
-pub enum Exported {
-    Inherit,
-    Pairs(Arc<[(OsString, OsString)]>),
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VarsSnapshot {
     pub vars: BTreeMap<String, Variable>,
@@ -133,13 +123,19 @@ pub struct Vars {
     script_name: String,
     last_background: Option<i32>,
     pristine: bool,
-    cache: Option<Arc<[(OsString, OsString)]>>,
+    cache: Option<EnvPairs>,
 }
 
 impl Default for Vars {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn is_name(text: &str) -> bool {
+    !text.starts_with(|c: char| c.is_ascii_digit())
+        && !text.is_empty()
+        && text.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
 }
 
 impl Vars {
@@ -149,7 +145,7 @@ impl Vars {
             foreign: Vec::new(),
             frames: Vec::new(),
             positional: Vec::new(),
-            script_name: SHELL_NAME.to_string(),
+            script_name: "koa".to_string(),
             last_background: None,
             pristine: false,
             cache: None,
@@ -158,24 +154,26 @@ impl Vars {
 
     pub fn from_process_env() -> Self {
         let mut vars = Self::new();
-        for (key, value) in std::env::vars_os() {
-            let parsed = key
-                .to_str()
-                .and_then(Name::parse)
-                .zip(value.to_str().map(str::to_string));
-            match parsed {
-                Some((name, _)) if name.as_str() == "IFS" => {}
-                Some((name, value)) => {
-                    vars.table.insert(
-                        name.as_str().into(),
-                        Variable {
-                            value: VarValue::Scalar(value),
-                            exported: true,
-                            ..Variable::default()
-                        },
-                    );
+        let env = std::env::vars_os();
+        vars.table.reserve(env.size_hint().0);
+        for (key, value) in env {
+            match (key.into_string(), value.into_string()) {
+                (Ok(key), Ok(value)) if is_name(&key) => {
+                    if key != "IFS" {
+                        vars.table.insert(
+                            key.into_boxed_str(),
+                            Variable {
+                                value: VarValue::Scalar(value),
+                                exported: true,
+                                ..Variable::default()
+                            },
+                        );
+                    }
                 }
-                None => vars.foreign.push((key, value)),
+                (key, value) => vars.foreign.push((
+                    key.map_or_else(|raw| raw, OsString::from),
+                    value.map_or_else(|raw| raw, OsString::from),
+                )),
             }
         }
         vars.pristine = true;
@@ -187,11 +185,11 @@ impl Vars {
     }
 
     pub fn get_scalar(&self, name: &str) -> Option<&str> {
-        self.table.get(name)?.value.first()
+        self.get(name)?.value.first()
     }
 
     pub fn is_set(&self, name: &str) -> bool {
-        self.table.get(name).is_some_and(|v| v.value.is_set())
+        self.get(name).is_some_and(|v| v.value.is_set())
     }
 
     pub fn ifs(&self) -> &str {
@@ -219,11 +217,11 @@ impl Vars {
     }
 
     pub fn shift(&mut self, count: usize) -> bool {
-        if count > self.positional.len() {
-            return false;
+        let fits = count <= self.positional.len();
+        if fits {
+            self.positional.drain(..count);
         }
-        self.positional.drain(..count);
-        true
+        fits
     }
 
     pub fn last_background(&self) -> Option<i32> {
@@ -235,66 +233,31 @@ impl Vars {
     }
 
     pub fn set_pipestatus(&mut self, codes: &[i32]) {
-        let slot = self.table.entry(PIPESTATUS.into()).or_default();
-        let VarValue::Indexed(map) = &mut slot.value else {
-            slot.value = VarValue::Indexed(
-                codes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (i as u64, c.to_string()))
-                    .collect(),
-            );
-            return;
-        };
-        if map.len() == codes.len() {
-            for (text, code) in map.values_mut().zip(codes) {
-                text.clear();
-                let _ = write!(text, "{code}");
+        let slot = self.table.entry("PIPESTATUS".into()).or_default();
+        match &mut slot.value {
+            VarValue::Indexed(map) if map.len() == codes.len() => {
+                for (text, code) in map.values_mut().zip(codes) {
+                    text.clear();
+                    let _ = write!(text, "{code}");
+                }
             }
-            return;
+            value => {
+                *value =
+                    VarValue::Indexed((0..).zip(codes).map(|(i, c)| (i, c.to_string())).collect());
+            }
         }
-        map.clear();
-        map.extend(
-            codes
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i as u64, c.to_string())),
-        );
     }
 
     pub fn resolve_index(&self, name: &str, index: i64) -> Option<u64> {
         if index >= 0 {
             return Some(index as u64);
         }
-        let end = match self.table.get(name).map(|v| &v.value) {
+        let end = match self.get(name).map(|v| &v.value) {
             Some(VarValue::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
             Some(VarValue::Scalar(_)) => 1,
             _ => 0,
         };
         u64::try_from(i64::try_from(end).ok()?.checked_add(index)?).ok()
-    }
-
-    fn journal(&mut self, name: &str) {
-        let Some(frame) = self
-            .frames
-            .iter_mut()
-            .rev()
-            .find(|f| f.kind == FrameKind::Isolated)
-        else {
-            return;
-        };
-        if !frame.saved.contains_key(name) {
-            frame
-                .saved
-                .insert(name.into(), self.table.get(name).cloned());
-        }
-    }
-
-    fn slot(&mut self, name: &str) -> &mut Variable {
-        self.journal(name);
-        let exported = self.table.get(name).is_some_and(|v| v.exported);
-        self.touch_env(exported);
-        self.table.entry(name.into()).or_default()
     }
 
     fn touch_env(&mut self, exported: bool) {
@@ -304,6 +267,24 @@ impl Vars {
         }
     }
 
+    fn journal(&mut self, name: &str, kind: FrameKind) -> bool {
+        let Some(frame) = self.frames.iter_mut().rev().find(|f| f.kind == kind) else {
+            return false;
+        };
+        if !frame.saved.contains_key(name) {
+            frame
+                .saved
+                .insert(name.into(), self.table.get(name).cloned());
+        }
+        true
+    }
+
+    fn slot(&mut self, name: &str) -> &mut Variable {
+        self.journal(name, FrameKind::Isolated);
+        self.touch_env(self.table.get(name).is_some_and(|v| v.exported));
+        self.table.entry(name.into()).or_default()
+    }
+
     fn writable(&mut self, name: &Name) -> Result<&mut Variable, VarError> {
         if self.table.get(name.as_str()).is_some_and(|v| v.readonly) {
             return Err(VarError::Readonly(name.to_string()));
@@ -311,46 +292,44 @@ impl Vars {
         Ok(self.slot(name.as_str()))
     }
 
-    pub fn assign(&mut self, name: &Name, value: VarValue) -> Result<(), VarError> {
-        let exported_now = {
-            let var = self.writable(name)?;
-            var.value = value;
-            var.exported
+    fn put(&mut self, name: Box<str>, var: Option<Variable>) {
+        match var {
+            Some(var) => self.table.insert(name, var),
+            None => self.table.remove(&name),
         };
-        self.touch_env(exported_now);
+    }
+
+    fn drop_var(&mut self, name: &str) {
+        if let Some(old) = self.table.remove(name) {
+            self.touch_env(old.exported);
+        }
+    }
+
+    pub fn assign(&mut self, name: &Name, value: VarValue) -> Result<(), VarError> {
+        self.writable(name)?.value = value;
         Ok(())
     }
 
     pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {
-        let exported = {
-            let var = self.writable(name)?;
-            match &mut var.value {
-                VarValue::Indexed(map) => {
-                    map.insert(0, value);
-                }
-                VarValue::Assoc(map) => {
-                    map.insert("0".to_string(), value);
-                }
-                other => *other = VarValue::Scalar(value),
+        match &mut self.writable(name)?.value {
+            VarValue::Indexed(map) => {
+                map.insert(0, value);
             }
-            var.exported
-        };
-        self.touch_env(exported);
+            VarValue::Assoc(map) => {
+                map.insert("0".to_string(), value);
+            }
+            other => *other = VarValue::Scalar(value),
+        }
         Ok(())
     }
 
     pub fn append_scalar(&mut self, name: &Name, suffix: &str) -> Result<(), VarError> {
-        let exported = {
-            let var = self.writable(name)?;
-            match &mut var.value {
-                VarValue::Indexed(map) => map.entry(0).or_default().push_str(suffix),
-                VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(suffix),
-                VarValue::Scalar(s) => s.push_str(suffix),
-                other => *other = VarValue::Scalar(suffix.to_string()),
-            }
-            var.exported
-        };
-        self.touch_env(exported);
+        match &mut self.writable(name)?.value {
+            VarValue::Indexed(map) => map.entry(0).or_default().push_str(suffix),
+            VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(suffix),
+            VarValue::Scalar(s) => s.push_str(suffix),
+            other => *other = VarValue::Scalar(suffix.to_string()),
+        }
         Ok(())
     }
 
@@ -363,35 +342,37 @@ impl Vars {
     ) -> Result<(), VarError> {
         let var = self.writable(name)?;
         let wrong = || VarError::WrongArrayKind(name.to_string());
+        let put = |slot: &mut String| {
+            if append {
+                slot.push_str(&value);
+            } else {
+                *slot = value;
+            }
+        };
         match (&mut var.value, key) {
-            (VarValue::Assoc(map), Key::Text(k)) => put(map.entry(k).or_default(), value, append),
-            (VarValue::Assoc(_), Key::Index(_)) | (VarValue::Indexed(_), Key::Text(_)) => {
-                return Err(wrong());
-            }
-            (VarValue::Indexed(map), Key::Index(i)) => {
-                put(map.entry(i).or_default(), value, append);
-            }
+            (VarValue::Assoc(map), Key::Text(k)) => put(map.entry(k).or_default()),
+            (VarValue::Indexed(map), Key::Index(i)) => put(map.entry(i).or_default()),
+            (VarValue::Assoc(_), Key::Index(_))
+            | (VarValue::Indexed(_), Key::Text(_))
+            | (_, Key::Text(_)) => return Err(wrong()),
             (slot, Key::Index(i)) => {
                 let mut map = BTreeMap::new();
                 if let VarValue::Scalar(old) = std::mem::take(slot) {
                     map.insert(0, old);
                 }
-                put(map.entry(i).or_default(), value, append);
+                put(map.entry(i).or_default());
                 *slot = VarValue::Indexed(map);
             }
-            (_, Key::Text(_)) => return Err(wrong()),
         }
         Ok(())
     }
 
     pub fn unset(&mut self, name: &Name) -> Result<(), VarError> {
-        if self.table.get(name.as_str()).is_some_and(|v| v.readonly) {
+        if self.get(name.as_str()).is_some_and(|v| v.readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
-        self.journal(name.as_str());
-        if let Some(old) = self.table.remove(name.as_str()) {
-            self.touch_env(old.exported);
-        }
+        self.journal(name.as_str(), FrameKind::Isolated);
+        self.drop_var(name.as_str());
         Ok(())
     }
 
@@ -411,14 +392,7 @@ impl Vars {
     }
 
     pub fn restore(&mut self, name: &Name, previous: Option<Variable>) {
-        match previous {
-            Some(var) => {
-                self.table.insert(name.as_str().into(), var);
-            }
-            None => {
-                self.table.remove(name.as_str());
-            }
-        }
+        self.put(name.as_str().into(), previous);
         self.touch_env(true);
     }
 
@@ -436,23 +410,11 @@ impl Vars {
     }
 
     pub fn declare_local(&mut self, name: &Name) -> Result<(), VarError> {
-        self.journal(name.as_str());
-        let Some(frame) = self
-            .frames
-            .iter_mut()
-            .rev()
-            .find(|f| f.kind == FrameKind::Function)
-        else {
+        self.journal(name.as_str(), FrameKind::Isolated);
+        if !self.journal(name.as_str(), FrameKind::Function) {
             return Err(VarError::NotInFunction);
-        };
-        if !frame.saved.contains_key(name.as_str()) {
-            frame
-                .saved
-                .insert(name.as_str().into(), self.table.get(name.as_str()).cloned());
         }
-        if let Some(old) = self.table.remove(name.as_str()) {
-            self.touch_env(old.exported);
-        }
+        self.drop_var(name.as_str());
         Ok(())
     }
 
@@ -468,48 +430,40 @@ impl Vars {
             return;
         };
         for (name, old) in frame.saved {
-            let exported_now = self.table.get(&name).is_some_and(|v| v.exported);
-            let exported_then = old.as_ref().is_some_and(|v| v.exported);
-            match old {
-                Some(var) => {
-                    self.table.insert(name, var);
-                }
-                None => {
-                    self.table.remove(&name);
-                }
-            }
-            self.touch_env(exported_now || exported_then);
+            let exported = [self.table.get(&name), old.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|v| v.exported);
+            self.touch_env(exported);
+            self.put(name, old);
         }
     }
 
-    pub fn exported_env(&mut self) -> Exported {
+    fn exported_scalars(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.table.iter().filter_map(|(k, v)| match &v.value {
+            VarValue::Scalar(s) if v.exported => Some((&**k, s.as_str())),
+            _ => None,
+        })
+    }
+
+    pub fn exported_env(&mut self) -> Option<EnvPairs> {
         if self.pristine {
-            return Exported::Inherit;
+            return None;
         }
-        let cache = self.cache.get_or_insert_with(|| {
-            let mut pairs: Vec<(OsString, OsString)> = self
-                .table
-                .iter()
-                .filter(|(_, v)| v.exported)
-                .filter_map(|(k, v)| match &v.value {
-                    VarValue::Scalar(s) => Some((OsString::from(&**k), OsString::from(s))),
-                    _ => None,
-                })
+        if self.cache.is_none() {
+            let pairs: Vec<_> = self
+                .exported_scalars()
+                .map(|(k, v)| (k.into(), v.into()))
+                .chain(self.foreign.iter().cloned())
                 .collect();
-            pairs.extend(self.foreign.iter().cloned());
-            pairs.into()
-        });
-        Exported::Pairs(Arc::clone(cache))
+            self.cache = Some(pairs.into());
+        }
+        self.cache.clone()
     }
 
     pub fn environment(&self) -> BTreeMap<String, String> {
-        self.table
-            .iter()
-            .filter(|(_, v)| v.exported)
-            .filter_map(|(k, v)| match &v.value {
-                VarValue::Scalar(s) => Some((k.to_string(), s.clone())),
-                _ => None,
-            })
+        self.exported_scalars()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     }
 
@@ -531,20 +485,12 @@ impl Vars {
         vars.table = snapshot
             .vars
             .into_iter()
-            .filter(|(k, _)| Name::parse(k).is_some())
+            .filter(|(k, _)| is_name(k))
             .map(|(k, v)| (k.into_boxed_str(), v))
             .collect();
         vars.positional = snapshot.positional;
         vars.script_name = snapshot.script_name;
         vars
-    }
-}
-
-fn put(slot: &mut String, value: String, append: bool) {
-    if append {
-        slot.push_str(&value);
-    } else {
-        *slot = value;
     }
 }
 
@@ -599,9 +545,9 @@ mod tests {
         vars.set_scalar(&name("hidden"), "1".into()).expect("set");
         vars.set_scalar(&name("shown"), "2".into()).expect("set");
         vars.set_exported(&name("shown"), true);
-        let Exported::Pairs(pairs) = vars.exported_env() else {
-            panic!("a modified environment is rebuilt");
-        };
+        let pairs = vars
+            .exported_env()
+            .expect("a modified environment is rebuilt");
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0, "shown");
     }

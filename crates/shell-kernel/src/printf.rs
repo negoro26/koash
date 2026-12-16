@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 pub struct Printed {
     pub bytes: Vec<u8>,
     pub errors: Vec<String>,
@@ -8,8 +10,19 @@ const INV: &str = "invalid number";
 const INV_OCT: &str = "invalid octal number";
 const INV_HEX: &str = "invalid hex number";
 const TOO_LARGE: &str = "Result too large";
-
 const WIDTH_CAP: usize = 1 << 30;
+const QUOTE_ESCAPES: [(char, &str); 10] = [
+    ('\n', "\\n"),
+    ('\r', "\\r"),
+    ('\t', "\\t"),
+    ('\u{7}', "\\a"),
+    ('\u{8}', "\\b"),
+    ('\u{b}', "\\v"),
+    ('\u{c}', "\\f"),
+    ('\u{1b}', "\\E"),
+    ('\'', "\\'"),
+    ('\\', "\\\\"),
+];
 
 #[derive(Default, Clone, Copy)]
 struct Spec {
@@ -52,8 +65,7 @@ pub fn format(fmt: &str, args: &[String]) -> Printed {
 
 pub fn decode_escapes(s: &str, for_b: bool) -> (Vec<u8>, bool) {
     let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
+    let (mut out, mut i) = (Vec::new(), 0);
     while i < b.len() {
         if b[i] != b'\\' {
             out.push(b[i]);
@@ -67,349 +79,284 @@ pub fn decode_escapes(s: &str, for_b: bool) -> (Vec<u8>, bool) {
     (out, false)
 }
 
+fn digits(b: &[u8], from: usize, max: usize, radix: u32) -> (u32, usize) {
+    let mut val = 0;
+    let mut j = from;
+    while j < b.len()
+        && j - from < max
+        && let Some(d) = char::from(b[j]).to_digit(radix)
+    {
+        val = val * radix + d;
+        j += 1;
+    }
+    (val, j)
+}
+
+fn push_utf8(out: &mut Vec<u8>, c: u32) {
+    let n = 1 + usize::from(c >= 0x80) + usize::from(c >= 0x800) + usize::from(c >= 0x10000);
+    if n == 1 {
+        out.push(c as u8);
+        return;
+    }
+    out.push([0xC0u8, 0xE0, 0xF0][n - 2] | (c >> (6 * (n - 1))) as u8);
+    out.extend(
+        (0..n - 1)
+            .rev()
+            .map(|k| 0x80 | ((c >> (6 * k)) & 0x3F) as u8),
+    );
+}
+
 fn decode_at(b: &[u8], i: usize, for_b: bool, out: &mut Vec<u8>) -> usize {
     let Some(&c) = b.get(i + 1) else {
         out.push(b'\\');
         return i + 1;
     };
-    match c {
-        b'0'..=b'7' => return decode_octal(b, i, for_b, out),
-        b'x' | b'u' | b'U' => return decode_hex_esc(b, i, out),
-        b'a' => out.push(7),
-        b'b' => out.push(8),
-        b'e' => out.push(27),
-        b'f' => out.push(12),
-        b'n' => out.push(10),
-        b'r' => out.push(13),
-        b't' => out.push(9),
-        b'v' => out.push(11),
-        b'\\' => out.push(b'\\'),
-        b'"' | b'\'' if !for_b => out.push(c),
+    let byte = match c {
+        b'0'..=b'7' => {
+            let lead = usize::from(for_b && c == b'0');
+            let (val, j) = digits(b, i + 1 + lead, 3, 8);
+            out.push(val as u8);
+            return j;
+        }
+        b'x' | b'u' | b'U' => {
+            let max = match c {
+                b'x' => 2,
+                b'u' => 4,
+                _ => 8,
+            };
+            let (val, j) = digits(b, i + 2, max, 16);
+            match (j == i + 2, c) {
+                (true, _) => out.extend_from_slice(&[b'\\', c]),
+                (false, b'x') => out.push(val as u8),
+                _ => push_utf8(out, val),
+            }
+            return j;
+        }
+        b'a' => 7,
+        b'b' => 8,
+        b'e' => 27,
+        b'f' => 12,
+        b'n' => 10,
+        b'r' => 13,
+        b't' => 9,
+        b'v' => 11,
+        b'\\' => b'\\',
+        b'"' | b'\'' if !for_b => c,
         _ => {
             out.push(b'\\');
             return i + 1;
         }
-    }
+    };
+    out.push(byte);
     i + 2
 }
 
-fn decode_octal(b: &[u8], i: usize, for_b: bool, out: &mut Vec<u8>) -> usize {
-    let mut j = i + 1;
-    let lead = for_b && b[j] == b'0';
-    j += usize::from(lead);
-    let mut val: u32 = 0;
-    let mut count = usize::from(lead);
-    let max = 3 + usize::from(lead);
-    while j < b.len() && count < max && (b'0'..=b'7').contains(&b[j]) {
-        val = val * 8 + (b[j] - b'0') as u32;
-        j += 1;
-        count += 1;
-    }
-    out.push((val & 0xFF) as u8);
-    j
-}
-
-fn decode_hex_esc(b: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
-    let kind = b[i + 1];
-    let max = if kind == b'x' {
-        2
-    } else if kind == b'u' {
-        4
-    } else {
-        8
-    };
-    let start = i + 2;
-    let mut j = start;
-    let mut val = 0;
-    while j < b.len() && j - start < max && b[j].is_ascii_hexdigit() {
-        val = val * 16 + (b[j] as char).to_digit(16).unwrap_or(0);
-        j += 1;
-    }
-    if j == start {
-        out.extend_from_slice(&[b'\\', kind]);
-        return start;
-    }
-    if kind == b'x' {
-        out.push((val & 0xFF) as u8);
-    } else if val < 0x80 {
-        out.push(val as u8);
-    } else {
-        let n = 2 + usize::from(val >= 0x800) + usize::from(val >= 0x10000);
-        out.push([0xC0u8, 0xE0, 0xF0][n - 2] | (val >> (6 * (n - 1))) as u8);
-        for k in (0..n - 1).rev() {
-            out.push(0x80 | ((val >> (6 * k)) & 0x3F) as u8);
-        }
-    }
-    j
-}
-
 fn leading(s: &str) -> (bool, &str) {
-    let b = s.as_bytes();
-    let i = b
-        .iter()
-        .position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r'))
-        .unwrap_or(b.len());
-    let neg = b.get(i) == Some(&b'-');
-    (neg, &s[i + usize::from(neg || b.get(i) == Some(&b'+'))..])
+    let s = s.trim_start_matches([' ', '\t', '\n', '\x0B', '\x0C', '\r']);
+    match s.strip_prefix(['-', '+']) {
+        Some(rest) => (s.starts_with('-'), rest),
+        None => (false, s),
+    }
+}
+
+fn char_code(raw: &str) -> Option<u32> {
+    raw.strip_prefix(['\'', '"'])
+        .map(|rest| rest.chars().next().map_or(0, u32::from))
 }
 
 fn parse_int(raw: &str) -> (i128, Option<&'static str>) {
-    let b = raw.as_bytes();
-    if b.first().is_some_and(|&c| c == b'\'' || c == b'"') {
-        return (
-            raw[1..].chars().next().map_or(0, |c| c as u32) as i128,
-            None,
-        );
+    if let Some(code) = char_code(raw) {
+        return (code.into(), None);
     }
     let (neg, rest) = leading(raw);
-    let rest = rest.as_bytes();
-    let (radix, start) = if rest.len() >= 2 && rest[0] == b'0' && (rest[1] | 0x20) == b'x' {
-        (16, 2)
-    } else if rest.first() == Some(&b'0') {
-        (8, 1)
-    } else {
-        (10, 0)
+    let (radix, body) = match rest.as_bytes() {
+        [b'0', x, ..] if x | 0x20 == b'x' => (16, &rest[2..]),
+        [b'0', ..] => (8, &rest[1..]),
+        _ => (10, rest),
     };
-    let mut j = start;
-    let mut val: u128 = 0;
-    let mut any = false;
-    while j < rest.len() {
-        let d = match (radix, rest[j]) {
-            (16, c) if c.is_ascii_hexdigit() => (c as char).to_digit(16).unwrap_or(0) as u128,
-            (8, c @ b'0'..=b'7') => (c - b'0') as u128,
-            (10, c @ b'0'..=b'9') => (c - b'0') as u128,
-            _ => break,
-        };
-        val = val.saturating_mul(radix as u128).saturating_add(d);
-        any = true;
-        j += 1;
-    }
-    let signed = match (neg, val > i128::MAX as u128) {
-        (true, true) => i128::MIN,
-        (true, false) => -(val as i128),
-        (false, true) => i128::MAX,
-        (false, false) => val as i128,
-    };
-    let err = match radix {
-        16 => (!any || j != rest.len()).then_some(INV_HEX),
-        8 if j != rest.len() => {
-            let oct = !neg && raw.starts_with('0') && matches!(rest[j], b'8' | b'9');
-            Some(if oct { INV_OCT } else { INV })
+    let end = body
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(body.len());
+    let val = body[..end].chars().fold(0u128, |v, c| {
+        let d = c.to_digit(radix).unwrap_or(0);
+        v.saturating_mul(radix.into()).saturating_add(d.into())
+    });
+    let err = (end != body.len() || (end == 0 && radix != 8)).then(|| match radix {
+        16 => INV_HEX,
+        8 if !neg
+            && raw.starts_with('0')
+            && matches!(body.as_bytes().get(end), Some(b'8' | b'9')) =>
+        {
+            INV_OCT
         }
-        10 if j == 0 || j != rest.len() => Some(INV),
-        _ => None,
-    };
-    (signed, err)
+        _ => INV,
+    });
+    let mag = i128::try_from(val).unwrap_or(i128::MAX);
+    (if neg { -mag } else { mag }, err)
 }
 
 fn parse_float(raw: &str) -> (f64, Option<&'static str>) {
-    let b = raw.as_bytes();
-    if b.first().is_some_and(|&c| c == b'\'' || c == b'"') {
-        return (
-            raw[1..].chars().next().map_or(0.0, |c| c as u32 as f64),
-            None,
-        );
+    if let Some(code) = char_code(raw) {
+        return (code.into(), None);
     }
     let (neg, rest) = leading(raw);
-    let rb = rest.as_bytes();
-    let lower = rb.to_ascii_lowercase();
-    if lower.starts_with(b"inf") {
-        let wlen = 3 + 5 * usize::from(lower.get(3..).is_some_and(|t| t.starts_with(b"inity")));
-        return (
-            if neg {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            },
-            (!rb[wlen..].is_empty()).then_some(INV),
-        );
+    let lower = rest.to_ascii_lowercase();
+    let sign = |v: f64| if neg { -v } else { v };
+    let special = [
+        ("infinity", f64::INFINITY),
+        ("inf", f64::INFINITY),
+        ("nan", f64::NAN),
+    ];
+    if let Some((word, v)) = special.into_iter().find(|(w, _)| lower.starts_with(w)) {
+        return (sign(v), (lower.len() > word.len()).then_some(INV));
     }
-    if lower.starts_with(b"nan") {
-        return (
-            if neg { -f64::NAN } else { f64::NAN },
-            (!rb[3..].is_empty()).then_some(INV),
-        );
-    }
-    let hex = rb.len() >= 2 && rb[0] == b'0' && (rb[1] | 0x20) == b'x';
-    let dradix = if hex { 16 } else { 10 };
-    let mut j = usize::from(hex) * 2;
-    let mut after_dot = false;
-    let mut digits = 0;
-    let mut nonzero = false;
-    let mut mant = 0.0;
-    let mut frac_pow = -1;
-    while j < rb.len() {
-        let c = rb[j];
-        if c == b'.' && !after_dot {
-            after_dot = true;
-            j += 1;
-            continue;
-        }
-        let Some(d) = (c as char).to_digit(dradix) else {
-            break;
-        };
-        digits += 1;
-        nonzero |= d != 0;
-        if hex {
-            if after_dot {
-                mant += d as f64 * 16f64.powi(frac_pow);
-                frac_pow -= 1;
-            } else {
-                mant = mant * 16.0 + d as f64;
-            }
-        }
+    let b = lower.as_bytes();
+    let hex = lower.starts_with("0x");
+    let start = 2 * usize::from(hex);
+    let mut j = start;
+    let mut dot = false;
+    while j < b.len()
+        && (b[j].is_ascii_digit() || hex && b[j].is_ascii_hexdigit() || b[j] == b'.' && !dot)
+    {
+        dot |= b[j] == b'.';
         j += 1;
     }
-    if digits == 0 {
+    let mantissa = &lower[start..j];
+    if !mantissa.bytes().any(|c| c != b'.') {
         return (0.0, Some(if hex { INV_HEX } else { INV }));
     }
-    let letter = if hex { b'p' } else { b'e' };
+    let mant_end = j;
     let mut exp = 0;
-    if matches!(rb.get(j), Some(c) if *c == letter || *c == letter.to_ascii_uppercase()) {
+    if b.get(j) == Some(&if hex { b'p' } else { b'e' }) {
         let mut k = j + 1;
-        let eneg = rb.get(k) == Some(&b'-');
-        k += usize::from(eneg || rb.get(k) == Some(&b'+'));
-        let mut ev: i64 = 0;
-        let mut eany = false;
-        while k < rb.len() && rb[k].is_ascii_digit() {
-            ev = ev.saturating_mul(10).saturating_add((rb[k] - b'0') as i64);
-            eany = true;
-            k += 1;
+        let eneg = b.get(k) == Some(&b'-');
+        k += usize::from(eneg || b.get(k) == Some(&b'+'));
+        let len = b[k..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if hex || len > 0 {
+            j = k + len;
         }
-        if hex || eany {
-            j = k;
-        }
-        if hex && eany {
-            let clamped = ev.min(i32::MAX as i64) as i32;
-            exp = if eneg { -clamped } else { clamped };
+        if hex && len > 0 {
+            let ev = lower[k..k + len].parse::<i32>().unwrap_or(i32::MAX);
+            exp = if eneg { -ev } else { ev };
         }
     }
     let base = if hex {
-        mant * 2.0f64.powi(exp)
+        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digit = |c: char| f64::from(c.to_digit(16).unwrap_or(0));
+        let whole = int.chars().fold(0.0, |m, c| m * 16.0 + digit(c));
+        let fraction = frac
+            .chars()
+            .zip(1..)
+            .map(|(c, k)| digit(c) * 16f64.powi(-k));
+        (whole + fraction.sum::<f64>()) * 2f64.powi(exp)
     } else {
-        let Ok(v) = rest[..j].parse::<f64>() else {
-            return (0.0, Some(INV));
-        };
-        v
+        match lower[..j].parse::<f64>() {
+            Ok(v) => v,
+            Err(_) => return (0.0, Some(INV)),
+        }
     };
-    let val = if neg { -base } else { base };
-    let nz = nonzero || (!hex && rb[..j].iter().any(|&c| c.is_ascii_digit() && c != b'0'));
-    if nz && (val.is_infinite() || val == 0.0) {
-        return (val, Some(TOO_LARGE));
-    }
-    if j != rb.len() {
-        return (val, Some(INV));
-    }
-    (val, None)
-}
-
-fn q_printable(c: char) -> bool {
-    let u = c as u32;
-    !(u < 0x20 || u == 0x7F || (0x80..=0x9F).contains(&u))
+    let val = sign(base);
+    let nonzero = lower[start..mant_end]
+        .bytes()
+        .any(|c| c.is_ascii_hexdigit() && c != b'0');
+    let err = if nonzero && (val.is_infinite() || val == 0.0) {
+        Some(TOO_LARGE)
+    } else {
+        (j != b.len()).then_some(INV)
+    };
+    (val, err)
 }
 
 fn quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
     }
-    if s.chars().any(|c| !q_printable(c)) {
-        let mut out = String::with_capacity(s.len() + 2);
+    let mut out = String::new();
+    if s.chars().any(char::is_control) {
         out.push_str("$'");
         for c in s.chars() {
-            match c {
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{7}' => out.push_str("\\a"),
-                '\u{8}' => out.push_str("\\b"),
-                '\u{b}' => out.push_str("\\v"),
-                '\u{c}' => out.push_str("\\f"),
-                '\u{1b}' => out.push_str("\\E"),
-                '\'' => out.push_str("\\'"),
-                '\\' => out.push_str("\\\\"),
-                c if q_printable(c) => out.push(c),
-                c => {
-                    let mut buf = [0u8; 4];
-                    for &byte in c.encode_utf8(&mut buf).as_bytes() {
-                        out.push_str(&format!("\\{byte:03o}"));
-                    }
+            if let Some((_, escaped)) = QUOTE_ESCAPES.iter().find(|(k, _)| *k == c) {
+                out.push_str(escaped);
+            } else if c.is_control() {
+                for byte in c.to_string().bytes() {
+                    let _ = write!(out, "\\{byte:03o}");
                 }
+            } else {
+                out.push(c);
             }
         }
         out.push('\'');
-        out
     } else {
-        let mut out = String::with_capacity(s.len());
         for c in s.chars() {
-            let safe = c.is_ascii_alphanumeric()
-                || !c.is_ascii()
-                || matches!(
-                    c,
-                    '#' | '%' | '+' | '-' | '.' | '/' | ':' | '=' | '@' | '_' | '~'
-                );
-            if !safe {
+            if c.is_ascii() && !c.is_ascii_alphanumeric() && !"#%+-./:=@_~".contains(c) {
                 out.push('\\');
             }
             out.push(c);
         }
-        out
     }
+    out
 }
 
-fn pad(out: &mut Vec<u8>, text: &[u8], spec: &Spec) {
-    let fill = spec.width.unwrap_or(0).saturating_sub(text.len());
-    let (before, after) = if spec.left { (0, fill) } else { (fill, 0) };
-    out.resize(out.len() + before, b' ');
-    out.extend_from_slice(text);
-    out.resize(out.len() + after, b' ');
+fn emit(out: &mut Vec<u8>, spec: &Spec, head: &str, body: &[u8], zero: bool) {
+    let fill = spec
+        .width
+        .unwrap_or(0)
+        .saturating_sub(head.len() + body.len());
+    let (lead, mid, trail) = match (zero, spec.left) {
+        (true, _) => (0, fill, 0),
+        (false, true) => (0, 0, fill),
+        (false, false) => (fill, 0, 0),
+    };
+    out.resize(out.len() + lead, b' ');
+    out.extend_from_slice(head.as_bytes());
+    out.resize(out.len() + mid, b'0');
+    out.extend_from_slice(body);
+    out.resize(out.len() + trail, b' ');
 }
 
-fn cap(v: usize) -> usize {
-    v.min(WIDTH_CAP)
+fn sign(negative: bool, spec: &Spec) -> &'static str {
+    match (negative, spec.plus, spec.space) {
+        (true, ..) => "-",
+        (_, true, _) => "+",
+        (_, _, true) => " ",
+        _ => "",
+    }
 }
 
 fn sci(value: f64, frac: usize) -> (String, i32) {
-    let s = format!("{:.*e}", frac, value);
-    let (mant, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+    let s = format!("{value:.frac$e}");
+    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
     (mant.to_string(), exp.parse().unwrap_or(0))
 }
 
-fn exp_text(exp: i32, upper: bool) -> String {
-    let sep = if upper { 'E' } else { 'e' };
-    format!("{sep}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+fn exp_text(exp: i32) -> String {
+    format!("e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
 }
 
-fn g_form(value: f64, prec: usize, alt: bool, upper: bool) -> String {
+fn g_form(value: f64, prec: usize, alt: bool) -> String {
     let p = prec.max(1);
     let (mant, exp) = sci(value, p - 1);
-    let trim = |s: String| if alt { s } else { trim_zeros(s) };
-    if exp < -4 || exp >= p as i32 {
-        format!("{}{}", trim(mant), exp_text(exp, upper))
+    let (text, suffix) = if exp < -4 || exp >= p as i32 {
+        (mant, exp_text(exp))
     } else {
         let frac = (p as i32 - 1 - exp).max(0) as usize;
-        trim(format!("{:.*}", frac, value))
-    }
-}
-
-fn trim_zeros(mut s: String) -> String {
-    if s.contains('.') {
-        s.truncate(s.trim_end_matches('0').len());
-        if s.ends_with('.') {
-            s.pop();
-        }
-    }
-    s
+        (format!("{value:.frac$}"), String::new())
+    };
+    let trimmed = if alt || !text.contains('.') {
+        text.as_str()
+    } else {
+        text.trim_end_matches('0').trim_end_matches('.')
+    };
+    format!("{trimmed}{suffix}")
 }
 
 fn number(b: &[u8], i: &mut usize) -> Option<usize> {
-    let mut v: usize = 0;
-    let mut any = false;
-    while *i < b.len() && b[*i].is_ascii_digit() {
-        v = cap(v.saturating_mul(10) + (b[*i] - b'0') as usize);
-        any = true;
-        *i += 1;
-    }
-    any.then_some(v)
+    let len = b[*i..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let value = b[*i..*i + len].iter().fold(0usize, |v, c| {
+        (v.saturating_mul(10) + usize::from(c - b'0')).min(WIDTH_CAP)
+    });
+    *i += len;
+    (len > 0).then_some(value)
 }
 
 impl<'a> Scanner<'a> {
@@ -418,9 +365,11 @@ impl<'a> Scanner<'a> {
         self.cursor += 1;
         Some(arg.as_str())
     }
+
     fn num_error(&mut self, raw: &str, kind: &str) {
         self.errors.push(format!("printf: {raw}: {kind}"));
     }
+
     fn num_arg<T: Default>(
         &mut self,
         parse: fn(&str) -> (T, Option<&'static str>),
@@ -434,141 +383,122 @@ impl<'a> Scanner<'a> {
         }
         (v, raw)
     }
+
     fn int_of(&mut self, raw: &str, v: i128) -> i64 {
-        if v > i64::MAX as i128 || v < i64::MIN as i128 {
+        i64::try_from(v).unwrap_or_else(|_| {
             self.num_error(raw, TOO_LARGE);
             if v < 0 { i64::MIN } else { i64::MAX }
-        } else {
-            v as i64
-        }
+        })
     }
-    fn star_arg(&mut self) -> Option<i64> {
+
+    fn star_arg(&mut self) -> i64 {
         let (v, raw) = self.num_arg(parse_int);
-        Some(self.int_of(raw, v))
+        self.int_of(raw, v)
     }
+
     fn pass(&mut self, fmt: &str) {
         let b = fmt.as_bytes();
         let mut i = 0;
         while i < b.len() && !self.stop {
             match b[i] {
                 b'\\' => i = decode_at(b, i, false, &mut self.out),
-                b'%' => i = self.conversion(fmt, b, i),
-                _ => {
-                    self.out.push(b[i]);
+                b'%' => i = self.conversion(fmt, i),
+                c => {
+                    self.out.push(c);
                     i += 1;
                 }
             }
         }
     }
-    fn conversion(&mut self, fmt: &str, b: &[u8], start: usize) -> usize {
+
+    fn conversion(&mut self, fmt: &str, start: usize) -> usize {
+        let b = fmt.as_bytes();
         let mut i = start + 1;
         let mut spec = Spec::default();
-        while i < b.len() && matches!(b[i], b'-' | b'+' | b' ' | b'#' | b'0') {
-            match b[i] {
+        while let Some(&flag) = b.get(i) {
+            match flag {
                 b'-' => spec.left = true,
                 b'+' => spec.plus = true,
                 b' ' => spec.space = true,
                 b'#' => spec.alt = true,
-                _ => spec.zero = true,
+                b'0' => spec.zero = true,
+                _ => break,
             }
             i += 1;
         }
         if b.get(i) == Some(&b'*') {
             i += 1;
-            if let Some(v) = self.star_arg() {
-                spec.left |= v < 0;
-                spec.width = Some(cap(if v < 0 { v.unsigned_abs() } else { v as u64 } as usize));
-            }
-        } else if let Some(w) = number(b, &mut i) {
-            spec.width = Some(w);
+            let v = self.star_arg();
+            spec.left |= v < 0;
+            spec.width = Some(v.unsigned_abs().min(WIDTH_CAP as u64) as usize);
+        } else {
+            spec.width = number(b, &mut i);
         }
         if b.get(i) == Some(&b'.') {
             i += 1;
             if b.get(i) == Some(&b'*') {
                 i += 1;
-                if let Some(v) = self.star_arg().filter(|v| *v > 0) {
-                    spec.prec = Some(cap(v as usize));
-                }
+                spec.prec = Some(self.star_arg()).filter(|v| *v > 0).map(|v| v as usize);
             } else {
                 let pneg = b.get(i) == Some(&b'-');
                 i += usize::from(pneg || b.get(i) == Some(&b'+'));
                 let p = number(b, &mut i).unwrap_or(0);
-                spec.prec = if pneg { None } else { Some(p) };
+                spec.prec = (!pneg).then_some(p);
             }
         }
-        while i < b.len() && matches!(b[i], b'h' | b'l' | b'L' | b'z' | b'j' | b't') {
+        while i < b.len() && b"hlLzjt".contains(&b[i]) {
             i += 1;
         }
-        if i >= b.len() {
+        let Some(&c) = b.get(i) else {
             self.errors.push(format!(
                 "printf: `{}': missing format character",
                 &fmt[start..i]
             ));
             self.stop = true;
             return i;
-        }
-        let c = b[i];
-        i += 1;
+        };
         match c {
             b'%' => self.out.push(b'%'),
             b's' | b'b' | b'c' | b'q' => self.conv_text(&spec, c),
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => self.conv_int(&spec, c),
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
             _ => {
-                self.errors
-                    .push(format!("printf: `{}': invalid format character", c as char));
+                let err = format!("printf: `{}': invalid format character", c as char);
+                self.errors.push(err);
                 self.stop = true;
             }
         }
-        i
+        i + 1
     }
+
     fn conv_text(&mut self, spec: &Spec, conv: u8) {
         let arg = self.next_arg().unwrap_or("");
-        match conv {
-            b's' => {
-                let bytes = arg.as_bytes();
-                pad(
-                    &mut self.out,
-                    &bytes[..spec.prec.unwrap_or(bytes.len()).min(bytes.len())],
-                    spec,
-                );
-            }
-            b'c' => {
-                let byte = arg.as_bytes().first().copied().unwrap_or(0);
-                pad(&mut self.out, &[byte], spec);
-            }
+        let mut bytes = match conv {
+            b's' => arg.as_bytes().to_vec(),
+            b'c' => vec![arg.as_bytes().first().copied().unwrap_or(0)],
+            b'q' => quote(arg).into_bytes(),
             _ => {
-                let (mut bytes, saw_c) = if conv == b'q' {
-                    (quote(arg).into_bytes(), false)
-                } else {
-                    decode_escapes(arg, true)
-                };
-                if let Some(p) = spec.prec {
-                    bytes.truncate(p);
-                }
-                pad(&mut self.out, &bytes, spec);
+                let (decoded, saw_c) = decode_escapes(arg, true);
                 self.stop |= saw_c;
+                decoded
             }
+        };
+        if conv != b'c' {
+            bytes.truncate(spec.prec.unwrap_or(usize::MAX));
         }
+        emit(&mut self.out, spec, "", &bytes, false);
     }
+
     fn conv_int(&mut self, spec: &Spec, conv: u8) {
         let (value, raw) = self.num_arg(parse_int);
-        let signed = conv == b'd' || conv == b'i';
+        let signed = matches!(conv, b'd' | b'i');
         let mut head = String::new();
         let mut digits = if signed {
             let v = self.int_of(raw, value);
-            if v < 0 || spec.plus || spec.space {
-                head.push(if v < 0 {
-                    '-'
-                } else if spec.plus {
-                    '+'
-                } else {
-                    ' '
-                });
-            }
+            head.push_str(sign(v < 0, spec));
             v.unsigned_abs().to_string()
         } else {
-            let v = if value.unsigned_abs() > u64::MAX as u128 {
+            let v = if value.unsigned_abs() > u128::from(u64::MAX) {
                 self.num_error(raw, TOO_LARGE);
                 u64::MAX
             } else {
@@ -588,75 +518,39 @@ impl<'a> Scanner<'a> {
                 digits.insert_str(0, &"0".repeat(p - digits.len()));
             }
         }
-        if spec.alt && !signed && !digits.is_empty() {
-            match conv {
-                b'x' if value != 0 => head.push_str("0x"),
-                b'X' if value != 0 => head.push_str("0X"),
-                b'o' if !digits.starts_with('0') => head.push('0'),
-                _ => {}
-            }
-        }
-        let zero = spec.zero && !spec.left && spec.prec.is_none();
-        if zero
-            && let Some(w) = spec.width
-            && w > head.len() + digits.len()
-        {
-            digits.insert_str(0, &"0".repeat(w - head.len() - digits.len()));
-        }
-        head.push_str(&digits);
-        pad(&mut self.out, head.as_bytes(), spec);
-    }
-    fn conv_float(&mut self, spec: &Spec, conv: u8) {
-        let (value, _) = self.num_arg(parse_float);
-        let upper = matches!(conv, b'E' | b'F' | b'G');
-        let mut text = String::new();
-        if value.is_sign_negative() || spec.plus || spec.space {
-            text.push(if value.is_sign_negative() {
-                '-'
-            } else if spec.plus {
-                '+'
-            } else {
-                ' '
+        if spec.alt && !digits.is_empty() && value != 0 {
+            head.push_str(match conv {
+                b'x' => "0x",
+                b'X' => "0X",
+                _ => "",
             });
         }
-        if !value.is_finite() {
-            let (lo, up) = if value.is_nan() {
-                ("nan", "NAN")
-            } else {
-                ("inf", "INF")
-            };
-            text.push_str(if upper { up } else { lo });
-        } else {
-            match conv {
-                b'e' | b'E' => {
-                    let (mant, exp) = sci(value.abs(), spec.prec.unwrap_or(6));
-                    text.push_str(&format!("{mant}{}", exp_text(exp, upper)));
-                }
-                b'f' | b'F' => {
-                    text.push_str(&format!("{:.*}", spec.prec.unwrap_or(6), value.abs()))
-                }
-                _ => text.push_str(&g_form(
-                    value.abs(),
-                    spec.prec.unwrap_or(6),
-                    spec.alt,
-                    upper,
-                )),
-            }
+        if spec.alt && conv == b'o' && !digits.starts_with('0') {
+            head.push('0');
         }
-        if let Some(w) = spec.width
-            && w > text.len()
-        {
-            let fill = w - text.len();
-            if spec.zero && !spec.left && value.is_finite() {
-                let head = usize::from(text.starts_with(['-', '+', ' ']));
-                text.insert_str(head, &"0".repeat(fill));
-            } else if spec.left {
-                text.push_str(&" ".repeat(fill));
-            } else {
-                text.insert_str(0, &" ".repeat(fill));
+        let zero = spec.zero && !spec.left && spec.prec.is_none();
+        emit(&mut self.out, spec, &head, digits.as_bytes(), zero);
+    }
+
+    fn conv_float(&mut self, spec: &Spec, conv: u8) {
+        let (value, _) = self.num_arg(parse_float);
+        let (abs, prec) = (value.abs(), spec.prec.unwrap_or(6));
+        let mut body = match conv.to_ascii_lowercase() {
+            _ if value.is_nan() => "nan".to_string(),
+            _ if value.is_infinite() => "inf".to_string(),
+            b'e' => {
+                let (mant, exp) = sci(abs, prec);
+                mant + &exp_text(exp)
             }
+            b'f' => format!("{abs:.prec$}"),
+            _ => g_form(abs, prec, spec.alt),
+        };
+        if conv.is_ascii_uppercase() {
+            body.make_ascii_uppercase();
         }
-        self.out.extend_from_slice(text.as_bytes());
+        let head = sign(value.is_sign_negative(), spec);
+        let zero = spec.zero && !spec.left && value.is_finite();
+        emit(&mut self.out, spec, head, body.as_bytes(), zero);
     }
 }
 #[cfg(test)]

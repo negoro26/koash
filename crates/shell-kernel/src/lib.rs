@@ -18,8 +18,8 @@ pub mod vars;
 pub use cow::{CowWorkspace, MutationState};
 pub use exec::{
     ChildGroup, ChildSetup, ExternalSpec, ForegroundOutcome, SpawnError, Stopped, close_inherited,
-    find_executable, find_in_path, group_stopped, prepare_child, reap_background_jobs,
-    replace_process, resume_group, spawn_external, wait_foreground,
+    find_executable, group_stopped, prepare_child, reap_background_jobs, replace_process,
+    resume_group, spawn_external, wait_foreground,
 };
 pub use history::{History, HistoryEntry};
 pub use io::{ByteSource, Chunk, Endpoint, Fds, RpcOut, Stream};
@@ -29,6 +29,4 @@ pub use pathname::{Kind, Sym};
 pub use scope::ChildState;
 pub use session::{Flow, Function, Job, JobState, Options, Preimage, Session, TxRecord};
 pub use undo_store::Snapshot;
-pub use vars::{
-    DEFAULT_IFS, Exported, FrameKind, Key, VarError, VarValue, Variable, Vars, VarsSnapshot,
-};
+pub use vars::{FrameKind, Key, VarError, VarValue, Variable, Vars, VarsSnapshot};

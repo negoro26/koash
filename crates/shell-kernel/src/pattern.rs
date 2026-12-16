@@ -1,76 +1,33 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Item {
-    Char(char),
-    Range(char, char),
-    Posix(PosixClass),
-}
+type CharTest = fn(&char) -> bool;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PosixClass {
-    Alpha,
-    Digit,
-    Alnum,
-    Upper,
-    Lower,
-    Space,
-    Punct,
-    Xdigit,
-    Blank,
-    Cntrl,
-    Print,
-    Graph,
-}
-
-impl PosixClass {
-    fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "alpha" => Self::Alpha,
-            "digit" => Self::Digit,
-            "alnum" => Self::Alnum,
-            "upper" => Self::Upper,
-            "lower" => Self::Lower,
-            "space" => Self::Space,
-            "punct" => Self::Punct,
-            "xdigit" => Self::Xdigit,
-            "blank" => Self::Blank,
-            "cntrl" => Self::Cntrl,
-            "print" => Self::Print,
-            "graph" => Self::Graph,
-            _ => return None,
-        })
-    }
-
-    fn matches(self, c: char) -> bool {
-        match self {
-            Self::Alpha => c.is_ascii_alphabetic(),
-            Self::Digit => c.is_ascii_digit(),
-            Self::Alnum => c.is_ascii_alphanumeric(),
-            Self::Upper => c.is_ascii_uppercase(),
-            Self::Lower => c.is_ascii_lowercase(),
-            Self::Space => matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'),
-            Self::Punct => c.is_ascii_graphic() && !c.is_ascii_alphanumeric(),
-            Self::Xdigit => c.is_ascii_hexdigit(),
-            Self::Blank => c == ' ' || c == '\t',
-            Self::Cntrl => c < ' ' || c == '\u{7f}',
-            Self::Print => ('\u{20}'..='\u{7e}').contains(&c),
-            Self::Graph => ('\u{21}'..='\u{7e}').contains(&c),
-        }
-    }
-}
+const POSIX: [(&str, CharTest); 12] = [
+    ("alpha", char::is_ascii_alphabetic),
+    ("digit", char::is_ascii_digit),
+    ("alnum", char::is_ascii_alphanumeric),
+    ("upper", char::is_ascii_uppercase),
+    ("lower", char::is_ascii_lowercase),
+    ("space", |c| {
+        matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
+    }),
+    ("punct", char::is_ascii_punctuation),
+    ("xdigit", char::is_ascii_hexdigit),
+    ("blank", |c| matches!(c, ' ' | '\t')),
+    ("cntrl", char::is_ascii_control),
+    ("print", |c| (' '..='~').contains(c)),
+    ("graph", char::is_ascii_graphic),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Class {
     negated: bool,
-    items: Vec<Item>,
+    ranges: Vec<(char, char)>,
+    posix: Vec<usize>,
 }
 
 impl Class {
     fn contains(&self, c: char) -> bool {
-        let hit = self.items.iter().any(|item| match item {
-            Item::Char(member) => *member == c,
-            Item::Range(from, to) => *from <= c && c <= *to,
-            Item::Posix(class) => class.matches(c),
-        });
+        let hit = self.ranges.iter().any(|&(from, to)| from <= c && c <= to)
+            || self.posix.iter().any(|&class| POSIX[class].1(&c));
         hit != self.negated
     }
 }
@@ -83,85 +40,65 @@ enum Token {
     Class(Class),
 }
 
-fn token_matches(token: &Token, c: char) -> bool {
-    match token {
-        Token::Any => true,
-        Token::Lit(letter) => *letter == c,
-        Token::Class(class) => class.contains(c),
-        Token::Star => false,
+impl Token {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            Token::Star => false,
+            Token::Any => true,
+            Token::Lit(letter) => *letter == c,
+            Token::Class(class) => class.contains(c),
+        }
     }
-}
-
-fn posix_token(chars: &[char], start: usize) -> Option<(usize, Option<PosixClass>)> {
-    let mut end = start + 2;
-    while end < chars.len() && chars[end] != ':' {
-        end += 1;
-    }
-    if chars.get(end) != Some(&':') || chars.get(end + 1) != Some(&']') {
-        return None;
-    }
-    let name: String = chars[start + 2..end].iter().copied().collect();
-    Some((end + 2, PosixClass::from_name(&name)))
-}
-
-fn escaped(chars: &[char], at: usize) -> Option<(char, usize)> {
-    if chars.get(at) != Some(&'\\') {
-        return None;
-    }
-    let next = *chars.get(at + 1)?;
-    Some((next, 2))
 }
 
 fn parse_class(chars: &[char], start: usize) -> Option<(Class, usize)> {
     let mut i = start + 1;
-    let mut negated = false;
-    if matches!(chars.get(i), Some('!') | Some('^')) {
-        negated = true;
-        i += 1;
-    }
-    let mut items: Vec<Item> = Vec::new();
-    if chars.get(i) == Some(&']') {
-        items.push(Item::Char(']'));
-        i += 1;
-    }
+    let negated = matches!(chars.get(i), Some('!' | '^'));
+    i += usize::from(negated);
+    let mut class = Class {
+        negated,
+        ranges: Vec::new(),
+        posix: Vec::new(),
+    };
+    let mut first = true;
     loop {
-        match chars.get(i) {
-            None => return None,
-            Some(']') => {
-                i += 1;
-                break;
-            }
-            Some('[') if chars.get(i + 1) == Some(&':') => match posix_token(chars, i) {
-                Some((next, class)) => {
-                    if let Some(class) = class {
-                        items.push(Item::Posix(class));
-                    }
-                    i = next;
-                }
-                None => return None,
-            },
-            Some(&c) => {
-                let (member, taken) = escaped(chars, i).unwrap_or((c, 1));
-                let dash = i + taken;
-                let range_to = if chars.get(dash) == Some(&'-') {
-                    chars.get(dash + 1).copied().filter(|&to| to != ']')
-                } else {
-                    None
-                };
-                match range_to {
-                    Some(to) => {
-                        items.push(Item::Range(member, to));
-                        i = dash + 2;
-                    }
-                    None => {
-                        items.push(Item::Char(member));
-                        i += taken;
-                    }
-                }
-            }
+        let c = *chars.get(i)?;
+        if c == ']' && !first {
+            return Some((class, i + 1));
         }
+        first = false;
+        if c == '[' && chars.get(i + 1) == Some(&':') {
+            let end = i + 2 + chars[i + 2..].iter().position(|&c| c == ':')?;
+            if chars.get(end + 1) != Some(&']') {
+                return None;
+            }
+            let name: String = chars[i + 2..end].iter().collect();
+            class
+                .posix
+                .extend(POSIX.iter().position(|(known, _)| *known == name));
+            i = end + 2;
+            continue;
+        }
+        let (member, taken) = match chars.get(i + 1) {
+            Some(&escaped) if c == '\\' => (escaped, 2),
+            _ => (c, 1),
+        };
+        let to = match (chars.get(i + taken), chars.get(i + taken + 1)) {
+            (Some('-'), Some(&to)) if to != ']' => Some(to),
+            _ => None,
+        };
+        class.ranges.push((member, to.unwrap_or(member)));
+        i += taken + 2 * usize::from(to.is_some());
     }
-    Some((Class { negated, items }, i))
+}
+
+fn cut(s: &str, from_start: bool, hit: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut cuts = s.char_indices().map(|(i, _)| i).chain([s.len()]);
+    if from_start {
+        cuts.find(|&i| hit(i))
+    } else {
+        cuts.rfind(|&i| hit(i))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,141 +117,78 @@ impl Pattern {
             let chars: Vec<char> = text.chars().collect();
             let mut i = 0;
             while i < chars.len() {
-                match chars[i] {
-                    '*' => {
-                        if !matches!(tokens.last(), Some(Token::Star)) {
-                            tokens.push(Token::Star);
-                        }
+                let mut taken = 1;
+                let token = match chars[i] {
+                    '*' if matches!(tokens.last(), Some(Token::Star)) => {
                         i += 1;
+                        continue;
                     }
-                    '?' => {
-                        tokens.push(Token::Any);
-                        i += 1;
-                    }
+                    '*' => Token::Star,
+                    '?' => Token::Any,
                     '[' => match parse_class(&chars, i) {
                         Some((class, next)) => {
-                            tokens.push(Token::Class(class));
-                            i = next;
+                            taken = next - i;
+                            Token::Class(class)
                         }
-                        None => {
-                            tokens.push(Token::Lit('['));
-                            i += 1;
-                        }
+                        None => Token::Lit('['),
                     },
-                    '\\' => match chars.get(i + 1) {
-                        Some(&next) => {
-                            tokens.push(Token::Lit(next));
-                            i += 2;
-                        }
-                        None => {
-                            tokens.push(Token::Lit('\\'));
-                            i += 1;
-                        }
-                    },
-                    c => {
-                        tokens.push(Token::Lit(c));
-                        i += 1;
+                    '\\' if i + 1 < chars.len() => {
+                        taken = 2;
+                        Token::Lit(chars[i + 1])
                     }
-                }
+                    c => Token::Lit(c),
+                };
+                tokens.push(token);
+                i += taken;
             }
         }
         Pattern { tokens }
     }
 
-    pub fn is_literal(&self) -> bool {
-        self.tokens
-            .iter()
-            .all(|token| matches!(token, Token::Lit(_)))
-    }
-
     pub fn matches(&self, s: &str) -> bool {
         let tokens = &self.tokens;
-        let mut p = 0;
-        let mut si = 0;
+        let (mut p, mut si) = (0, 0);
         let mut star: Option<(usize, usize)> = None;
         loop {
-            if si >= s.len() {
+            let Some(c) = s[si..].chars().next() else {
                 return tokens[p..].iter().all(|token| matches!(token, Token::Star));
-            }
-            if p < tokens.len() {
-                if let Token::Star = tokens[p] {
+            };
+            match tokens.get(p) {
+                Some(Token::Star) => {
                     star = Some((p, si));
                     p += 1;
                     continue;
                 }
-                if let Some(c) = s[si..].chars().next()
-                    && token_matches(&tokens[p], c)
-                {
+                Some(token) if token.matches(c) => {
                     p += 1;
                     si += c.len_utf8();
                     continue;
                 }
+                _ => {}
             }
             let Some((star_p, star_s)) = star else {
                 return false;
             };
-            let Some(c) = s[star_s..].chars().next() else {
-                return false;
-            };
-            let next = star_s + c.len_utf8();
-            star = Some((star_p, next));
-            si = next;
+            si = star_s + s[star_s..].chars().next().map_or(0, char::len_utf8);
+            star = Some((star_p, si));
             p = star_p + 1;
         }
     }
 
     pub fn match_prefix(&self, s: &str, longest: bool) -> Option<usize> {
-        let mut found: Option<usize> = None;
-        let mut pos = 0;
-        loop {
-            if self.matches(&s[..pos]) {
-                if !longest {
-                    return Some(pos);
-                }
-                found = Some(pos);
-            }
-            let Some(c) = s[pos..].chars().next() else {
-                return found;
-            };
-            pos += c.len_utf8();
-        }
+        cut(s, !longest, |end| self.matches(&s[..end]))
     }
 
     pub fn match_suffix(&self, s: &str, longest: bool) -> Option<usize> {
-        let mut found: Option<usize> = None;
-        let mut pos = s.len();
-        loop {
-            if self.matches(&s[pos..]) {
-                if !longest {
-                    return Some(pos);
-                }
-                found = Some(pos);
-            }
-            if pos == 0 {
-                return found;
-            }
-            let Some(c) = s[..pos].chars().next_back() else {
-                return found;
-            };
-            pos -= c.len_utf8();
-        }
+        cut(s, longest, |begin| self.matches(&s[begin..]))
     }
 
     pub fn find(&self, s: &str, from: usize) -> Option<(usize, usize)> {
-        if from > s.len() {
-            return None;
-        }
-        let mut start = from;
-        while !s.is_char_boundary(start) {
-            start += 1;
-        }
-        loop {
-            if let Some(end) = self.match_prefix(&s[start..], true) {
-                return Some((start, start + end));
-            }
-            let c = s[start..].chars().next()?;
-            start += c.len_utf8();
-        }
+        let mut starts = (from..=s.len()).filter(|&i| s.is_char_boundary(i));
+        starts.find_map(|start| {
+            let end = self.match_prefix(&s[start..], true)?;
+            Some((start, start + end))
+        })
     }
 }
 
@@ -445,7 +319,6 @@ mod tests {
         let pattern = pat(r"a\*b");
         yes(&pattern, "a*b");
         no(&pattern, "axb");
-        assert!(pattern.is_literal());
         let pattern = pat("a\\");
         yes(&pattern, "a\\");
         no(&pattern, "a");
@@ -470,7 +343,6 @@ mod tests {
         let pattern = pat("[abc");
         yes(&pattern, "[abc");
         no(&pattern, "[ab");
-        assert!(pattern.is_literal());
         let pattern = pat("[!]");
         yes(&pattern, "[!]");
         no(&pattern, "x");
@@ -488,14 +360,12 @@ mod tests {
         no(&pattern, "anything");
         let pattern = Pattern::compile(&[("?", true), ("[a-z]", true)]);
         yes(&pattern, "?[a-z]");
-        assert!(pattern.is_literal());
         let pattern = Pattern::compile(&[("a\\", true)]);
         yes(&pattern, "a\\");
         let empty: &[(&str, bool)] = &[];
         let pattern = Pattern::compile(empty);
         yes(&pattern, "");
         no(&pattern, "a");
-        assert!(pattern.is_literal());
     }
 
     #[test]
