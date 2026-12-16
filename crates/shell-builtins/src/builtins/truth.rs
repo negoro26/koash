@@ -1,8 +1,8 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::sole_stage_only;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
 use crate::sink::Sink;
 
 pub(super) struct Truth {
@@ -15,12 +15,7 @@ impl Builtin for Truth {
         self.sig
     }
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
+    fn run(&self, _session: &mut Session, _args: &[String], _input: Value) -> Run {
         Err(sole_stage_only(self.sig))
     }
 
@@ -33,17 +28,15 @@ macro_rules! truth {
     ($ident:ident, $name:literal, $status:expr, $description:literal) => {
         pub(super) static $ident: Truth = Truth {
             status: $status,
-            sig: &Signature {
-                name: $name,
-                aliases: &[],
-                description: $description,
-                flags: &[],
-                columns: &[],
-                input: InputMode::None,
-                placement: Placement::SoleStage,
-                tx: TxPolicy::Skip,
-                strict_options: false,
-            },
+            sig: &Signature::new(
+                $name,
+                $description,
+                &[],
+                &[],
+                Placement::SoleStage,
+                TxPolicy::Skip,
+                false,
+            ),
         };
     };
 }

@@ -134,7 +134,11 @@ macro_rules! simple {
             }
         }
     };
-    ($struct:ident, $sig:expr, $run:path, $alone:path) => {
+}
+pub(crate) use simple;
+
+macro_rules! alone {
+    ($struct:ident, $sig:expr, $run_alone:path) => {
         pub(super) struct $struct;
 
         impl $crate::builtin::Builtin for $struct {
@@ -157,12 +161,12 @@ macro_rules! simple {
                 args: &[String],
                 sink: &$crate::sink::Sink,
             ) -> i32 {
-                $alone(session, args, sink)
+                $run_alone(session, args, sink)
             }
         }
     };
 }
-pub(crate) use simple;
+pub(crate) use alone;
 
 #[derive(Debug)]
 pub struct Signature {

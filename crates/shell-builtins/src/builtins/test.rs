@@ -1,9 +1,9 @@
 use shell_kernel::Session;
+use shell_value::Value;
 use shell_kernel::test_eval::{TestContext, TestError, run_test};
-use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::sole_stage_only;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
 use crate::sink::Sink;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,12 +31,7 @@ impl Builtin for TestCmd {
         self.sig
     }
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
+    fn run(&self, _session: &mut Session, _args: &[String], _input: Value) -> Run {
         Err(sole_stage_only(self.sig))
     }
 
@@ -88,29 +83,25 @@ fn error_message(err: &TestError) -> String {
     }
 }
 
-static TEST_SIG: Signature = Signature {
-    name: "test",
-    aliases: &[],
-    description: "Check file types, compare strings and numbers",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::SoleStage,
-    tx: TxPolicy::Skip,
-    strict_options: false,
-};
+static TEST_SIG: Signature = Signature::new(
+    "test",
+    "Check file types, compare strings and numbers",
+    &[],
+    &[],
+    Placement::SoleStage,
+    TxPolicy::Skip,
+    false,
+);
 
-static BRACKET_SIG: Signature = Signature {
-    name: "[",
-    aliases: &[],
-    description: "Check file types, compare strings and numbers",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::SoleStage,
-    tx: TxPolicy::Skip,
-    strict_options: false,
-};
+static BRACKET_SIG: Signature = Signature::new(
+    "[",
+    "Check file types, compare strings and numbers",
+    &[],
+    &[],
+    Placement::SoleStage,
+    TxPolicy::Skip,
+    false,
+);
 
 pub(super) static TEST: TestCmd = TestCmd {
     kind: Kind::Test,

@@ -1,27 +1,23 @@
 use std::fmt::Write as _;
 
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
 
-use super::common::sole_stage_only;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::expand::shell_quote;
 use crate::sink::Sink;
 use crate::traps::EXIT;
 
-pub(super) struct Trap;
+static SIGNATURE: Signature = Signature::new(
+    "trap",
+    "Run a command when the shell exits (EXIT) or a command fails (ERR)",
+    &[],
+    &[],
+    Placement::SoleStage,
+    TxPolicy::Skip,
+    false,
+);
 
-static SIGNATURE: Signature = Signature {
-    name: "trap",
-    aliases: &[],
-    description: "Run a command when the shell exits (EXIT) or a command fails (ERR)",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::SoleStage,
-    tx: TxPolicy::Skip,
-    strict_options: false,
-};
+alone!(Trap, &SIGNATURE, run_trap);
 
 const SIGNALS: [&str; 22] = [
     "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
@@ -49,61 +45,39 @@ fn listing(session: &Session) -> String {
     out
 }
 
-impl Builtin for Trap {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+fn run_trap(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+    let args = match args.first().map(String::as_str) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    if args.is_empty() || args == ["-p"] {
+        sink.stdout(listing(session).into_bytes());
+        return 0;
     }
-
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        Err(sole_stage_only(&SIGNATURE))
+    if args == ["-l"] {
+        sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
+        return 0;
     }
-
-    fn run_alone(&self, session: &mut Session, args: &[String], sink: &Sink) -> i32 {
-        let args = match args.first().map(String::as_str) {
-            Some("--") => &args[1..],
-            _ => args,
+    let (action, specs) = match args {
+        [only] if canonical(only).is_some() => (None, args),
+        [action, specs @ ..] => (Some(action.as_str()), specs),
+        _ => return 0,
+    };
+    let mut status = 0;
+    for spec in specs {
+        let Some(name) = canonical(spec) else {
+            sink.stderr_line(&format!("koa: trap: {spec}: invalid signal specification"));
+            status = 1;
+            continue;
         };
-        match args {
-            [] => {
-                sink.stdout(listing(session).into_bytes());
-                return 0;
+        match action {
+            None | Some("-") => {
+                session.traps.remove(&name);
             }
-            [flag] if flag == "-p" => {
-                sink.stdout(listing(session).into_bytes());
-                return 0;
-            }
-            [flag] if flag == "-l" => {
-                sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
-                return 0;
-            }
-            _ => {}
-        }
-        let (action, specs) = match args {
-            [only] if canonical(only).is_some() => (None, args),
-            [action, specs @ ..] => (Some(action.as_str()), specs),
-            [] => return 0,
-        };
-        let mut status = 0;
-        for spec in specs {
-            let Some(name) = canonical(spec) else {
-                sink.stderr_line(&format!("koa: trap: {spec}: invalid signal specification"));
-                status = 1;
-                continue;
-            };
-            match action {
-                None | Some("-") => {
-                    session.traps.remove(&name);
-                }
-                Some(command) => {
-                    session.traps.insert(name, command.to_string());
-                }
+            Some(command) => {
+                session.traps.insert(name, command.to_string());
             }
         }
-        status
     }
+    status
 }

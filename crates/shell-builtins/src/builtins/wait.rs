@@ -6,10 +6,8 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shell_kernel::{JobState, KillSwitch, Session};
-use shell_value::{StructuredDiagnostic, Value};
 
-use super::common::sole_stage_only;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::pipeline::KILLED_STATUS;
 use crate::sink::Sink;
 
@@ -59,75 +57,64 @@ enum Outcome {
     Killed,
 }
 
-pub(super) struct Wait;
+static SIGNATURE: Signature = Signature::new(
+    "wait",
+    "Wait for background jobs to finish",
+    &[],
+    &[],
+    Placement::SoleStage,
+    TxPolicy::Track,
+    false,
+);
 
-static SIGNATURE: Signature = Signature {
-    name: "wait",
-    aliases: &[],
-    description: "Wait for background jobs to finish",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::SoleStage,
-    tx: TxPolicy::Track,
-    strict_options: false,
-};
+alone!(Wait, &SIGNATURE, wait_alone);
 
-impl Builtin for Wait {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
-
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        Err(sole_stage_only(&SIGNATURE))
-    }
-
-    fn run_alone(&self, session: &mut Session, args: &[String], sink: &Sink) -> i32 {
-        let _guard = InterruptGuard::install(session.interactive);
-        if args.is_empty() {
-            let running: Vec<usize> = session
-                .jobs
-                .iter()
-                .filter(|j| j.state == JobState::Running)
-                .map(|j| j.id)
-                .collect();
-            for id in running {
-                match wait_for(session, id) {
-                    Outcome::Finished(_) => {}
-                    Outcome::Stopped(code) => return report_stopped(session, sink, id, code),
-                    Outcome::Interrupted => return INTERRUPTED_STATUS,
-                    Outcome::Killed => return KILLED_STATUS,
-                }
-            }
-            return 0;
-        }
-        let mut status = 0;
-        for arg in args {
-            let id = match resolve(session, arg) {
-                Target::Job(id) => id,
-                Target::Finished(code) => {
-                    status = code;
-                    continue;
-                }
-                Target::Unknown => {
-                    sink.stderr_line(&format!("wait: {arg}: not a job or child of this shell"));
-                    status = 127;
-                    continue;
-                }
-            };
-            match wait_for(session, id) {
-                Outcome::Finished(code) => status = code,
-                Outcome::Stopped(code) => return report_stopped(session, sink, id, code),
-                Outcome::Interrupted => return INTERRUPTED_STATUS,
-                Outcome::Killed => return KILLED_STATUS,
+fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+    let _guard = InterruptGuard::install(session.interactive);
+    let mut status = 0;
+    if args.is_empty() {
+        let running: Vec<usize> = session
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Running)
+            .map(|j| j.id)
+            .collect();
+        for id in running {
+            if settle(session, sink, id, &mut status).is_some() {
+                return status;
             }
         }
-        status
+        return 0;
+    }
+    for arg in args {
+        let id = match resolve(session, arg) {
+            Target::Job(id) => id,
+            Target::Finished(code) => {
+                status = code;
+                continue;
+            }
+            Target::Unknown => {
+                sink.stderr_line(&format!("wait: {arg}: not a job or child of this shell"));
+                status = 127;
+                continue;
+            }
+        };
+        if let Some(early) = settle(session, sink, id, &mut status) {
+            return early;
+        }
+    }
+    status
+}
+
+fn settle(session: &mut Session, sink: &Sink, id: usize, status: &mut i32) -> Option<i32> {
+    match wait_for(session, id) {
+        Outcome::Finished(code) => {
+            *status = code;
+            None
+        }
+        Outcome::Stopped(code) => Some(report_stopped(session, sink, id, code)),
+        Outcome::Interrupted => Some(INTERRUPTED_STATUS),
+        Outcome::Killed => Some(KILLED_STATUS),
     }
 }
 
