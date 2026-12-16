@@ -1,33 +1,33 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use shell_builtins::{REGISTRY, lookup};
 
-static PATH_EXEC_CACHE: OnceLock<Vec<String>> = OnceLock::new();
-
-fn cached_path_executables() -> &'static [String] {
-    PATH_EXEC_CACHE.get_or_init(|| {
-        let mut bins = Vec::new();
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let Ok(entries) = std::fs::read_dir(dir) else {
+static PATH_EXECUTABLES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut bins = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                        bins.push(entry.file_name().to_string_lossy().to_string());
-                    }
+                if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                    bins.push(entry.file_name().to_string_lossy().to_string());
                 }
             }
         }
-        bins.sort();
-        bins.dedup();
-        bins
-    })
+    }
+    bins.sort();
+    bins.dedup();
+    bins
+});
+
+pub(crate) fn has_in_path(name: &str) -> bool {
+    PATH_EXECUTABLES.iter().any(|bin| bin == name)
 }
 
 pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
@@ -70,20 +70,21 @@ pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
     }
 
     if matches!(cmd_name, "select" | "where") {
-        let upstream_cmd = prefix
+        let upstream = prefix
             .rsplit('|')
             .nth(1)
             .and_then(|seg| seg.split_whitespace().next());
-        let mut cols = Vec::new();
-        if let Some(up) = upstream_cmd
-            && let Some(builtin) = lookup(up)
-        {
-            for col in builtin.signature().column_names() {
-                if col.starts_with(current_word) {
-                    cols.push(col.to_string());
-                }
-            }
-        }
+        let mut cols: Vec<String> = upstream
+            .and_then(lookup)
+            .map(|builtin| {
+                builtin
+                    .signature()
+                    .column_names()
+                    .filter(|col| col.starts_with(current_word))
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
         if !cols.is_empty() {
             cols.sort();
             cols.dedup();
@@ -95,18 +96,18 @@ pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
 }
 
 fn complete_commands(prefix: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for builtin in REGISTRY {
-        let name = builtin.signature().name;
-        if name.starts_with(prefix) {
-            out.push(name.to_string());
-        }
-    }
-    for bin in cached_path_executables() {
-        if bin.starts_with(prefix) {
-            out.push(bin.clone());
-        }
-    }
+    let mut out: Vec<String> = REGISTRY
+        .iter()
+        .map(|builtin| builtin.signature().name)
+        .filter(|name| name.starts_with(prefix))
+        .map(String::from)
+        .collect();
+    out.extend(
+        PATH_EXECUTABLES
+            .iter()
+            .filter(|bin| bin.starts_with(prefix))
+            .cloned(),
+    );
     out.sort();
     out.dedup();
     out
@@ -118,10 +119,9 @@ fn complete_paths(prefix: &str, cwd: &Path) -> Vec<String> {
         None => ("", prefix),
     };
 
-    let search_dir = if dir_part.is_empty() {
-        cwd.to_path_buf()
-    } else if Path::new(dir_part).is_absolute() {
-        Path::new(dir_part).to_path_buf()
+    let dir = Path::new(dir_part);
+    let search_dir = if dir.is_absolute() {
+        dir.to_path_buf()
     } else {
         cwd.join(dir_part)
     };

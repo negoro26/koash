@@ -47,12 +47,6 @@ pub struct LineEditor {
     pub history: History,
 }
 
-impl Default for LineEditor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LineEditor {
     pub fn new() -> Self {
         Self {
@@ -91,16 +85,11 @@ impl LineEditor {
             };
 
             if let Some(mut s) = search.take() {
-                match s.key(&self.history, code, modifiers) {
+                let key = s.key(&self.history, code, modifiers);
+                match key {
                     SearchKey::Stay => {
                         s.draw(&mut stdout, &self.history)?;
                         search = Some(s);
-                        continue;
-                    }
-                    SearchKey::Cancel => {
-                        buf = s.origin;
-                        cur = s.origin_cur;
-                        redraw(&mut stdout, prompt, &buf, cur)?;
                         continue;
                     }
                     SearchKey::Run => {
@@ -110,10 +99,13 @@ impl LineEditor {
                         let _ = stdout.flush();
                         return Ok(ReadLineResult::Line(line));
                     }
-                    SearchKey::Abort => {
+                    SearchKey::Cancel | SearchKey::Abort => {
                         buf = s.origin;
                         cur = s.origin_cur;
                         redraw(&mut stdout, prompt, &buf, cur)?;
+                        if matches!(key, SearchKey::Cancel) {
+                            continue;
+                        }
                     }
                     SearchKey::Leave => {
                         match s.found.and_then(|i| self.history.get(i).map(|e| (i, e))) {
@@ -125,10 +117,7 @@ impl LineEditor {
                                 cur = s.at;
                                 hist_idx = Some(i);
                             }
-                            None => {
-                                buf = s.origin;
-                                cur = s.origin_cur;
-                            }
+                            None => (buf, cur) = (s.origin, s.origin_cur),
                         }
                         redraw(&mut stdout, prompt, &buf, cur)?;
                         if code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL) {
@@ -138,84 +127,70 @@ impl LineEditor {
                 }
             }
 
+            let mut dirty = false;
             match (code, modifiers) {
                 (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.clear();
                     cur = 0;
                     hist_idx = None;
                     let _ = write!(stdout, "^C\r\n");
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
-                (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    if buf.is_empty() {
-                        let _ = write!(stdout, "\r\n");
-                        let _ = stdout.flush();
-                        return Ok(ReadLineResult::Eof);
-                    }
+                (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) && buf.is_empty() => {
+                    let _ = write!(stdout, "\r\n");
+                    let _ = stdout.flush();
+                    return Ok(ReadLineResult::Eof);
                 }
                 (KeyCode::Enter, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
                     let _ = write!(stdout, "\r\n");
                     let _ = stdout.flush();
                     return Ok(ReadLineResult::Line(buf));
                 }
-                (KeyCode::Backspace, _) => {
-                    if cur > 0 {
-                        let prev = prev_char_boundary(&buf, cur);
-                        buf.drain(prev..cur);
-                        cur = prev;
-                        redraw(&mut stdout, prompt, &buf, cur)?;
-                    }
+                (KeyCode::Backspace, _) if cur > 0 => {
+                    cur = prev_char_boundary(&buf, cur);
+                    buf.remove(cur);
+                    dirty = true;
                 }
-                (KeyCode::Delete, _) => {
-                    if cur < buf.len() {
-                        let next = next_char_boundary(&buf, cur);
-                        buf.drain(cur..next);
-                        redraw(&mut stdout, prompt, &buf, cur)?;
-                    }
+                (KeyCode::Delete, _) if cur < buf.len() => {
+                    buf.remove(cur);
+                    dirty = true;
                 }
-                (KeyCode::Left, _) => {
-                    if cur > 0 {
-                        cur = prev_char_boundary(&buf, cur);
-                        redraw(&mut stdout, prompt, &buf, cur)?;
-                    }
+                (KeyCode::Left, _) if cur > 0 => {
+                    cur = prev_char_boundary(&buf, cur);
+                    dirty = true;
                 }
-                (KeyCode::Right, _) => {
-                    if cur < buf.len() {
-                        cur = next_char_boundary(&buf, cur);
-                        redraw(&mut stdout, prompt, &buf, cur)?;
-                    }
+                (KeyCode::Right, _) if cur < buf.len() => {
+                    cur = next_char_boundary(&buf, cur);
+                    dirty = true;
                 }
                 (KeyCode::Home, _) => {
                     cur = 0;
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
                 (KeyCode::End, _) => {
                     cur = buf.len();
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
-                (KeyCode::Up, _) => {
-                    if !self.history.is_empty() {
-                        let next_idx = match hist_idx {
-                            None => {
-                                saved_draft = buf.clone();
-                                self.history.len().saturating_sub(1)
-                            }
-                            Some(i) => i.saturating_sub(1),
-                        };
-                        hist_idx = Some(next_idx);
-                        if let Some(entry) = self.history.get(next_idx) {
-                            buf = entry.command.clone();
-                            cur = buf.len();
-                            redraw(&mut stdout, prompt, &buf, cur)?;
+                (KeyCode::Up, _) if !self.history.is_empty() => {
+                    let next = match hist_idx {
+                        None => {
+                            saved_draft = buf.clone();
+                            self.history.len() - 1
                         }
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    hist_idx = Some(next);
+                    if let Some(entry) = self.history.get(next) {
+                        buf = entry.command.clone();
+                        cur = buf.len();
+                        dirty = true;
                     }
                 }
                 (KeyCode::Down, _) => {
                     if let Some(i) = hist_idx {
                         if i + 1 < self.history.len() {
-                            let next_idx = i + 1;
-                            hist_idx = Some(next_idx);
-                            if let Some(entry) = self.history.get(next_idx) {
+                            hist_idx = Some(i + 1);
+                            if let Some(entry) = self.history.get(i + 1) {
                                 buf = entry.command.clone();
                                 cur = buf.len();
                             }
@@ -224,24 +199,23 @@ impl LineEditor {
                             buf = saved_draft.clone();
                             cur = buf.len();
                         }
-                        redraw(&mut stdout, prompt, &buf, cur)?;
+                        dirty = true;
                     }
                 }
                 (KeyCode::Tab, _) => {
                     let candidates = complete_line(&buf, cur, cwd);
                     if candidates.len() == 1 {
                         apply_completion(&mut buf, &mut cur, &candidates[0], false);
-                        redraw(&mut stdout, prompt, &buf, cur)?;
-                    } else if candidates.len() > 1 {
+                        dirty = true;
+                    } else if !candidates.is_empty() {
                         let lcp = longest_common_prefix(&candidates);
                         let token_start = current_token_start(&buf, cur);
-                        let current_tok = &buf[token_start..cur];
-                        if lcp.len() > current_tok.len() {
+                        if lcp.len() > buf[token_start..cur].len() {
                             apply_completion(&mut buf, &mut cur, &lcp, true);
                         } else {
                             let _ = write!(stdout, "\r\n{}\r\n", candidates.join("  "));
                         }
-                        redraw(&mut stdout, prompt, &buf, cur)?;
+                        dirty = true;
                     }
                 }
                 (KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
@@ -249,46 +223,59 @@ impl LineEditor {
                     s.draw(&mut stdout, &self.history)?;
                     search = Some(s);
                 }
-                (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    cur = 0;
-                    redraw(&mut stdout, prompt, &buf, cur)?;
-                }
-                (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    cur = buf.len();
-                    redraw(&mut stdout, prompt, &buf, cur)?;
-                }
                 (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.drain(..cur);
                     cur = 0;
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
                 (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.truncate(cur);
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
+                }
+                (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
+                    cur = 0;
+                    dirty = true;
+                }
+                (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
+                    cur = buf.len();
+                    dirty = true;
                 }
                 (KeyCode::Char('w'), m) if m.contains(KeyModifiers::CONTROL) => {
                     let start = word_back(&buf, cur, char::is_whitespace);
                     buf.drain(start..cur);
                     cur = start;
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
                 (KeyCode::Char('b'), m) if m.contains(KeyModifiers::ALT) => {
                     cur = word_back(&buf, cur, not_alnum);
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
                 (KeyCode::Char('f'), m) if m.contains(KeyModifiers::ALT) => {
                     cur = word_forward(&buf, cur, not_alnum);
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
                 (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
                     buf.insert(cur, c);
                     cur += c.len_utf8();
-                    redraw(&mut stdout, prompt, &buf, cur)?;
+                    dirty = true;
                 }
                 _ => {}
             }
+            if dirty {
+                redraw(&mut stdout, prompt, &buf, cur)?;
+            }
         }
     }
+}
+
+impl Default for LineEditor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn term_write(e: std::io::Error) -> StructuredDiagnostic {
+    StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None)
 }
 
 fn redraw(
@@ -299,22 +286,17 @@ fn redraw(
 ) -> Result<(), StructuredDiagnostic> {
     let highlighted = highlight_line(buf);
     let char_offset = buf.get(..cur).map(|s| s.chars().count()).unwrap_or(0);
-    let prompt_chars = prompt.chars().count();
-    let target_col = (prompt_chars + char_offset) as u16;
+    let target_col = (prompt.chars().count() + char_offset) as u16;
 
     queue!(
         stdout,
         cursor::MoveToColumn(0),
-        Clear(ClearType::UntilNewLine),
+        Clear(ClearType::UntilNewLine)
     )
-    .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
-    write!(stdout, "{prompt}{highlighted}")
-        .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
-    queue!(stdout, cursor::MoveToColumn(target_col))
-        .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
-    stdout
-        .flush()
-        .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
+    .map_err(term_write)?;
+    write!(stdout, "{prompt}{highlighted}").map_err(term_write)?;
+    queue!(stdout, cursor::MoveToColumn(target_col)).map_err(term_write)?;
+    stdout.flush().map_err(term_write)?;
     Ok(())
 }
 
@@ -464,19 +446,13 @@ fn not_alnum(c: char) -> bool {
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+    (0..idx).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
 }
 
 fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = (idx + 1).min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
+    ((idx + 1)..=s.len())
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(s.len())
 }
 
 fn current_token_start(buf: &str, cur: usize) -> usize {

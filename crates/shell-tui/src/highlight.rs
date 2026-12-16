@@ -86,18 +86,7 @@ pub fn highlight_line(input: &str) -> String {
 }
 
 fn command_exists(name: &str) -> bool {
-    if lookup(name).is_some() {
-        return true;
-    }
-    if name.contains('/') {
-        return Path::new(name).is_file();
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    lookup(name).is_some()
+        || (name.contains('/') && Path::new(name).is_file())
+        || crate::complete::has_in_path(name)
 }
