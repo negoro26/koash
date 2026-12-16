@@ -2,21 +2,16 @@ use crate::pathname::{Kind, Sym};
 
 const MAX_SEQUENCE: i128 = 1_000_000;
 
-struct Group {
-    open: usize,
-    close: usize,
-}
-
 pub fn expand(syms: &[Sym]) -> Vec<Vec<Sym>> {
-    let Some((group, alternatives)) = find_group(syms) else {
+    let Some((open, close, alternatives)) = find_group(syms) else {
         return vec![syms.to_vec()];
     };
-    let suffixes = expand(&syms[group.close + 1..]);
+    let suffixes = expand(&syms[close + 1..]);
     let mut out = Vec::with_capacity(alternatives.len() * suffixes.len());
     for alternative in &alternatives {
         for suffix in &suffixes {
-            let mut word = Vec::with_capacity(group.open + alternative.len() + suffix.len());
-            word.extend_from_slice(&syms[..group.open]);
+            let mut word = Vec::with_capacity(open + alternative.len() + suffix.len());
+            word.extend_from_slice(&syms[..open]);
             word.extend_from_slice(alternative);
             word.extend_from_slice(suffix);
             out.push(word);
@@ -29,54 +24,36 @@ fn is_brace(sym: Sym, ch: char) -> bool {
     sym.kind == Kind::Raw && sym.ch == ch
 }
 
-fn find_group(syms: &[Sym]) -> Option<(Group, Vec<Vec<Sym>>)> {
-    for (open, _) in syms.iter().enumerate().filter(|(_, s)| is_brace(**s, '{')) {
-        let Some(close) = matching_close(syms, open) else {
+fn find_group(syms: &[Sym]) -> Option<(usize, usize, Vec<Vec<Sym>>)> {
+    for open in (0..syms.len()).filter(|&i| is_brace(syms[i], '{')) {
+        let mut depth = 0usize;
+        let mut commas = Vec::new();
+        let close = syms.iter().enumerate().skip(open).find_map(|(i, &sym)| {
+            match (is_brace(sym, '{'), is_brace(sym, '}')) {
+                (true, _) => depth += 1,
+                (_, true) => depth -= 1,
+                _ if depth == 1 && is_brace(sym, ',') => commas.push(i),
+                _ => {}
+            }
+            (depth == 0).then_some(i)
+        });
+        let Some(close) = close else {
             continue;
         };
         let inner = &syms[open + 1..close];
-        let alternatives = comma_alternatives(inner).or_else(|| sequence(inner));
+        let alternatives = if commas.is_empty() {
+            sequence(inner)
+        } else {
+            let bounds = [open].into_iter().chain(commas).chain([close]);
+            let bounds: Vec<usize> = bounds.collect();
+            let pieces = bounds.windows(2).map(|w| &syms[w[0] + 1..w[1]]);
+            Some(pieces.flat_map(expand).collect())
+        };
         if let Some(alternatives) = alternatives {
-            return Some((Group { open, close }, alternatives));
+            return Some((open, close, alternatives));
         }
     }
     None
-}
-
-fn matching_close(syms: &[Sym], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, &sym) in syms.iter().enumerate().skip(open) {
-        if is_brace(sym, '{') {
-            depth += 1;
-        } else if is_brace(sym, '}') {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-fn comma_alternatives(inner: &[Sym]) -> Option<Vec<Vec<Sym>>> {
-    let mut depth = 0usize;
-    let mut start = 0;
-    let mut pieces = Vec::new();
-    for (i, &sym) in inner.iter().enumerate() {
-        if is_brace(sym, '{') {
-            depth += 1;
-        } else if is_brace(sym, '}') {
-            depth -= 1;
-        } else if depth == 0 && is_brace(sym, ',') {
-            pieces.push(&inner[start..i]);
-            start = i + 1;
-        }
-    }
-    if pieces.is_empty() {
-        return None;
-    }
-    pieces.push(&inner[start..]);
-    Some(pieces.into_iter().flat_map(expand).collect())
 }
 
 fn sequence(inner: &[Sym]) -> Option<Vec<Vec<Sym>>> {
