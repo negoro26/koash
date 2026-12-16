@@ -1,13 +1,10 @@
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use rustc_hash::FxHashMap;
 use shell_value::StructuredDiagnostic;
 
-use crate::fs_util::{
-    Lease, LeaseError, reflink_or_copy, state_dir, state_subdir, sweep_unleased_dirs,
-};
+use crate::fs_util::{Lease, LeaseError, state_dir, state_subdir, sweep_unleased_dirs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationState {
@@ -26,13 +23,13 @@ pub struct CowWorkspace {
 
 impl CowWorkspace {
     pub fn new(root: &Path, session_id: &str) -> Result<Self, StructuredDiagnostic> {
-        let state =
-            state_dir(root).map_err(|e| StructuredDiagnostic::from_io("E_COW_DIR", &e, None))?;
-        let session_dir = state.join("sessions").join(session_id);
+        let dir_error = |e: std::io::Error| StructuredDiagnostic::from_io("E_COW_DIR", &e, None);
+        let session_dir = state_dir(root)
+            .map_err(dir_error)?
+            .join("sessions")
+            .join(session_id);
         let work_dir = session_dir.join("work");
-        std::fs::create_dir_all(&work_dir)
-            .map_err(|e| StructuredDiagnostic::from_io("E_COW_DIR", &e, None))?;
-
+        std::fs::create_dir_all(&work_dir).map_err(dir_error)?;
         let lease = Lease::acquire(&session_dir).map_err(|e| match e {
             LeaseError::Io(e) => StructuredDiagnostic::from_io("E_COW_LOCK", &e, None),
             LeaseError::Held => StructuredDiagnostic::new(
@@ -42,7 +39,6 @@ impl CowWorkspace {
                 None,
             ),
         })?;
-
         Ok(Self {
             session_id: session_id.to_string(),
             root: root.to_path_buf(),
@@ -53,90 +49,46 @@ impl CowWorkspace {
         })
     }
 
-    pub fn resolve_read<'a>(&'a self, rel: &'a Path) -> Option<Cow<'a, Path>> {
-        match self.mutations.get(rel) {
-            Some(MutationState::Whiteout) => None,
-            Some(MutationState::Modified) => Some(Cow::Owned(self.work_dir.join(rel))),
-            None => Some(Cow::Borrowed(rel)),
-        }
-    }
-
-    pub fn prepare_write(&mut self, rel: &Path) -> Result<PathBuf, StructuredDiagnostic> {
-        let shadow = self.work_dir.join(rel);
-        if let Some(parent) = shadow.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| StructuredDiagnostic::from_io("E_COW_MKDIR", &e, None))?;
-        }
-        if !matches!(self.mutations.get(rel), Some(MutationState::Modified)) {
-            let real = self.root.join(rel);
-            if real.is_file() {
-                reflink_or_copy(&real, &shadow)
-                    .map_err(|e| StructuredDiagnostic::from_io("E_COW_COPY", &e, None))?;
-            }
-            self.mutations
-                .insert(rel.to_path_buf(), MutationState::Modified);
-        }
-        Ok(shadow)
-    }
-
-    pub fn mark_whiteout(&mut self, rel: &Path) {
-        let shadow = self.work_dir.join(rel);
-        if shadow.is_file() {
-            let _ = std::fs::remove_file(&shadow);
-        }
-        self.mutations
-            .insert(rel.to_path_buf(), MutationState::Whiteout);
-    }
-
     pub fn diff(&self) -> Vec<(String, &'static str)> {
-        let mut out: Vec<(String, &'static str)> = self
+        let mut out: Vec<_> = self
             .mutations
             .iter()
-            .map(|(p, st)| {
-                let label = match st {
+            .map(|(path, state)| {
+                let label = match state {
                     MutationState::Modified => "modified",
                     MutationState::Whiteout => "deleted",
                 };
-                (p.to_string_lossy().to_string(), label)
+                (path.to_string_lossy().to_string(), label)
             })
             .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort();
         out
     }
 
     pub fn merge(&mut self) -> Result<Vec<String>, StructuredDiagnostic> {
+        let merge_error =
+            |e: std::io::Error| StructuredDiagnostic::from_io("E_COW_MERGE", &e, None);
         let mut merged = Vec::new();
-        let entries: Vec<(PathBuf, MutationState)> = self
-            .mutations
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-
-        for (rel, st) in entries {
+        for (rel, state) in std::mem::take(&mut self.mutations) {
             let dst = self.root.join(&rel);
-            match st {
+            match state {
                 MutationState::Modified => {
                     let src = self.work_dir.join(&rel);
                     if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| StructuredDiagnostic::from_io("E_COW_MERGE", &e, None))?;
+                        std::fs::create_dir_all(parent).map_err(merge_error)?;
                     }
                     if std::fs::rename(&src, &dst).is_err() {
-                        std::fs::copy(&src, &dst)
-                            .map_err(|e| StructuredDiagnostic::from_io("E_COW_MERGE", &e, None))?;
+                        std::fs::copy(&src, &dst).map_err(merge_error)?;
                         let _ = std::fs::remove_file(&src);
                     }
                 }
-                MutationState::Whiteout => {
-                    if dst.is_file() {
-                        std::fs::remove_file(&dst)
-                            .map_err(|e| StructuredDiagnostic::from_io("E_COW_MERGE", &e, None))?;
-                    }
+                MutationState::Whiteout if dst.is_file() => {
+                    std::fs::remove_file(&dst).map_err(merge_error)?;
                 }
+                MutationState::Whiteout => {}
             }
             merged.push(rel.to_string_lossy().to_string());
         }
-        self.mutations.clear();
         Ok(merged)
     }
 
@@ -149,27 +101,23 @@ impl CowWorkspace {
     }
 
     pub fn sweep_stale_spills(max_age: Duration) -> usize {
-        let tmp = std::env::temp_dir();
-        let Ok(entries) = std::fs::read_dir(&tmp) else {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
             return 0;
         };
-        let now = SystemTime::now();
-        let mut reaped = 0usize;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("koa-spill-") {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && let Ok(age) = now.duration_since(modified)
-                && age > max_age
-                && std::fs::remove_file(entry.path()).is_ok()
-            {
-                reaped += 1;
-            }
-        }
-        reaped
+        let stale = |entry: &std::fs::DirEntry| {
+            let age = entry.metadata().and_then(|m| m.modified()).ok();
+            let age = age.and_then(|modified| SystemTime::now().duration_since(modified).ok());
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("koa-spill-")
+                && age.is_some_and(|age| age > max_age)
+        };
+        entries
+            .flatten()
+            .filter(stale)
+            .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+            .count()
     }
 }
 

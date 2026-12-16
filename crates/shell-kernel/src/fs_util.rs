@@ -25,11 +25,7 @@ pub(crate) fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn reflink_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    if reflink(src, dst).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(src, dst)?;
-    Ok(())
+    reflink(src, dst).or_else(|_| std::fs::copy(src, dst).map(drop))
 }
 
 pub(crate) enum LeaseError {
@@ -69,25 +65,27 @@ pub(crate) fn sweep_unleased_dirs(parent: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return 0;
     };
-    let mut reaped = 0usize;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let path = entry.path();
-        let can_reap = match OpenOptions::new()
+    let reapable = |path: &PathBuf| {
+        let lock = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(path.join("lease.lock"))
-        {
+            .open(path.join("lease.lock"));
+        match lock {
             Ok(file) => try_lock_exclusive(&file),
-            Err(_) => is_older_than(&path, LEASE_GRACE),
-        };
-        if can_reap && std::fs::remove_dir_all(&path).is_ok() {
-            reaped += 1;
+            Err(_) => std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age > LEASE_GRACE),
         }
-    }
-    reaped
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .filter(reapable)
+        .filter(|path| std::fs::remove_dir_all(path).is_ok())
+        .count()
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -115,12 +113,4 @@ pub(crate) fn state_dir(root: &Path) -> io::Result<PathBuf> {
         std::fs::write(&ignore, "*\n")?;
     }
     Ok(dir)
-}
-
-fn is_older_than(path: &Path, age: Duration) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|elapsed| elapsed > age)
 }

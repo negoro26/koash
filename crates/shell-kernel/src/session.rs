@@ -20,18 +20,13 @@ use crate::kill::KillSwitch;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
 use crate::vars::{Vars, VarsSnapshot};
 
-fn restore_mode(path: &Path, mode: u32) -> Result<(), StructuredDiagnostic> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|e| StructuredDiagnostic::from_io("E_ROLLBACK", &e, None))
+fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
+    StructuredDiagnostic::from_io("E_ROLLBACK", &e, None)
 }
 
 fn next_session_uid() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-fn undo_store_for(root: PathBuf, uid: u64) -> UndoStore {
-    UndoStore::new(root, format!("{}-{uid}", std::process::id()))
 }
 
 const CAPTURE_LIMIT: &str = "capture limit exceeded";
@@ -71,31 +66,30 @@ fn save_state(
 }
 
 fn restore_state(path: &Path, state: &Preimage) -> Result<(), StructuredDiagnostic> {
-    match state {
+    let mode = match state {
         Preimage::File { snapshot, mode } => {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            reflink_or_copy(snapshot.path(), path)
-                .map_err(|e| StructuredDiagnostic::from_io("E_ROLLBACK", &e, None))?;
-            restore_mode(path, *mode)?;
+            reflink_or_copy(snapshot.path(), path).map_err(rollback_error)?;
+            *mode
         }
         Preimage::Dir { mode } => {
-            std::fs::create_dir_all(path)
-                .map_err(|e| StructuredDiagnostic::from_io("E_ROLLBACK", &e, None))?;
-            restore_mode(path, *mode)?;
+            std::fs::create_dir_all(path).map_err(rollback_error)?;
+            *mode
         }
-        Preimage::Absent => match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => {
-                let _ = std::fs::remove_dir_all(path);
+        Preimage::Absent => {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                let _ = if meta.is_dir() {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                };
             }
-            Ok(_) => {
-                let _ = std::fs::remove_file(path);
-            }
-            Err(_) => {}
-        },
-    }
-    Ok(())
+            return Ok(());
+        }
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(rollback_error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -186,6 +180,54 @@ pub struct TxRecord {
     copied_bytes: u64,
 }
 
+impl TxRecord {
+    fn new(id: String, command: String) -> Self {
+        Self {
+            id,
+            command,
+            preimages: Vec::new(),
+            opaque_after: None,
+            index: HashMap::new(),
+            copied_bytes: 0,
+        }
+    }
+
+    /// Returns whether the path was captured just now and whether it is a directory worth descending into.
+    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<(bool, bool), String> {
+        let meta = stat_for_capture(path)?;
+        if let Some(&idx) = self.index.get(path) {
+            let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
+            return Ok((false, was_dir && meta.is_some_and(|m| m.is_dir())));
+        }
+        if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
+            return Err(CAPTURE_LIMIT.to_string());
+        }
+        let budget = TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(self.copied_bytes);
+        let pre = save_state(store, path, meta.as_ref(), budget)?;
+        let is_dir = matches!(pre, Preimage::Dir { .. });
+        self.copied_bytes += pre.copied_bytes();
+        self.index.insert(path.to_path_buf(), self.preimages.len());
+        self.preimages.push((path.to_path_buf(), pre));
+        Ok((true, is_dir))
+    }
+}
+
+fn walk(
+    roots: Vec<PathBuf>,
+    mut visit: impl FnMut(&Path) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut pending = roots;
+    while let Some(path) = pending.pop() {
+        if visit(&path)? {
+            let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+            for entry in std::fs::read_dir(&path).map_err(unreadable)? {
+                pending.push(entry.map_err(unreadable)?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct RedoRecord {
     txs: Vec<TxRecord>,
@@ -242,7 +284,7 @@ impl Session {
     fn blank(cwd: PathBuf, vars: Vars) -> Self {
         let uid = next_session_uid();
         Self {
-            undo_store: undo_store_for(cwd.clone(), uid),
+            undo_store: UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id())),
             cwd,
             vars,
             fds: Fds::default(),
@@ -317,12 +359,14 @@ impl Session {
                 let _ = nix::sys::signal::killpg(shell_pgid, Some(Signal::SIGTTIN));
             }
 
-            unsafe {
-                let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
-                let _ = signal(Signal::SIGQUIT, SigHandler::SigIgn);
-                let _ = signal(Signal::SIGTSTP, SigHandler::SigIgn);
-                let _ = signal(Signal::SIGTTIN, SigHandler::SigIgn);
-                let _ = signal(Signal::SIGTTOU, SigHandler::SigIgn);
+            for sig in [
+                Signal::SIGINT,
+                Signal::SIGQUIT,
+                Signal::SIGTSTP,
+                Signal::SIGTTIN,
+                Signal::SIGTTOU,
+            ] {
+                let _ = unsafe { signal(sig, SigHandler::SigIgn) };
             }
 
             let my_pid = nix::unistd::getpid();
@@ -461,7 +505,7 @@ impl Session {
     }
 
     pub fn fork_detached(&self) -> Self {
-        Self {
+        let mut child = Self {
             functions: Arc::clone(&self.functions),
             traps: self.traps.clone(),
             last_status: self.last_status,
@@ -472,14 +516,10 @@ impl Session {
             ephemeral: true,
             aliases: self.aliases.clone(),
             dir_stack: self.dir_stack.clone(),
-            errexit: self.errexit,
-            pipefail: self.pipefail,
-            noglob: self.noglob,
-            nullglob: self.nullglob,
-            nounset: self.nounset,
-            unbound_status: self.unbound_status,
             ..Self::blank(self.cwd.clone(), self.vars.clone())
-        }
+        };
+        child.set_options(self.options());
+        child
     }
 
     pub fn fork_isolated(
@@ -529,14 +569,7 @@ impl Session {
         }
         let id = format!("tx_{:03}", self.next_tx_id);
         self.next_tx_id += 1;
-        self.tx_log.push(TxRecord {
-            id: id.clone(),
-            command: command.into(),
-            preimages: Vec::new(),
-            opaque_after: None,
-            index: HashMap::new(),
-            copied_bytes: 0,
-        });
+        self.tx_log.push(TxRecord::new(id.clone(), command.into()));
         id
     }
 
@@ -551,63 +584,24 @@ impl Session {
     }
 
     pub fn record_tree(&mut self, path: &Path) -> bool {
-        let mut pending = vec![path.to_path_buf()];
-        while let Some(next) = pending.pop() {
-            match self.capture_one(&next) {
-                Ok(false) => {}
-                Ok(true) => match std::fs::read_dir(&next) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            match entry {
-                                Ok(entry) => pending.push(entry.path()),
-                                Err(e) => {
-                                    self.mark_capture_failed(&format!(
-                                        "cannot read {}: {e}",
-                                        next.display()
-                                    ));
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.mark_capture_failed(&format!("cannot read {}: {e}", next.display()));
-                        return false;
-                    }
-                },
-                Err(reason) => {
-                    self.mark_capture_failed(&reason);
-                    return false;
-                }
+        match walk(vec![path.to_path_buf()], |next| self.capture_one(next)) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.mark_capture_failed(&reason);
+                false
             }
         }
-        true
     }
 
     fn capture_one(&mut self, path: &Path) -> Result<bool, String> {
         let Some(tx) = self.tx_log.last_mut() else {
             return Ok(false);
         };
-        let meta = stat_for_capture(path)?;
-        if let Some(&idx) = tx.index.get(path) {
-            let was_dir = matches!(tx.preimages[idx].1, Preimage::Dir { .. });
-            return Ok(was_dir && meta.is_some_and(|m| m.is_dir()));
+        let (fresh, descend) = tx.capture(&mut self.undo_store, path)?;
+        if fresh {
+            self.redo_log.clear();
+            self.opaque_floor = None;
         }
-        if tx.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
-            return Err(CAPTURE_LIMIT.to_string());
-        }
-        let pre = save_state(
-            &mut self.undo_store,
-            path,
-            meta.as_ref(),
-            TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(tx.copied_bytes),
-        )?;
-        let descend = matches!(pre, Preimage::Dir { .. });
-        tx.copied_bytes += pre.copied_bytes();
-        tx.index.insert(path.to_path_buf(), tx.preimages.len());
-        tx.preimages.push((path.to_path_buf(), pre));
-        self.redo_log.clear();
-        self.opaque_floor = None;
         Ok(descend)
     }
 
@@ -692,9 +686,7 @@ impl Session {
     }
 
     fn save_replaced(&mut self, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
-        let mut saved: Vec<(PathBuf, Preimage)> = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        let mut copied = 0u64;
+        let mut saved = TxRecord::new(String::new(), String::new());
         // Restoring an absent path deletes whatever is there, including a whole tree. Those roots
         // go first so a plain visit of the same path from another record cannot hide its children.
         let mut roots: Vec<(&PathBuf, bool)> = txs
@@ -704,32 +696,13 @@ impl Session {
             .collect();
         roots.sort_by_key(|&(_, descend)| !descend);
         for (root, descend) in roots {
-            let mut pending = vec![root.clone()];
-            while let Some(path) = pending.pop() {
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
-                if saved.len() >= TX_CAPTURE_MAX_ENTRIES {
-                    return None;
-                }
-                let meta = stat_for_capture(&path).ok()?;
-                let state = save_state(
-                    &mut self.undo_store,
-                    &path,
-                    meta.as_ref(),
-                    TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(copied),
-                )
-                .ok()?;
-                copied += state.copied_bytes();
-                if descend && matches!(state, Preimage::Dir { .. }) {
-                    for entry in std::fs::read_dir(&path).ok()? {
-                        pending.push(entry.ok()?.path());
-                    }
-                }
-                saved.push((path, state));
-            }
+            walk(vec![root.clone()], |path| {
+                let (fresh, is_dir) = saved.capture(&mut self.undo_store, path)?;
+                Ok(fresh && is_dir && descend)
+            })
+            .ok()?;
         }
-        Some(saved)
+        Some(saved.preimages)
     }
 
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
@@ -756,27 +729,21 @@ impl Session {
 
     pub fn undo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
+        let opaque =
+            |message: String| StructuredDiagnostic::new("E_TX_OPAQUE", message, None, None);
         let Some(last) = self.tx_log.last() else {
-            if let Some(cmd) = &self.opaque_floor {
-                return Err(StructuredDiagnostic::new(
-                    "E_TX_OPAQUE",
-                    format!("\"{cmd}\" ran and is not undoable; nothing is recorded before it"),
-                    None,
-                    None,
-                ));
-            }
-            return Ok(None);
+            return match &self.opaque_floor {
+                Some(cmd) => Err(opaque(format!(
+                    "\"{cmd}\" ran and is not undoable; nothing is recorded before it"
+                ))),
+                None => Ok(None),
+            };
         };
         if let Some(cmd) = &last.opaque_after {
-            return Err(StructuredDiagnostic::new(
-                "E_TX_OPAQUE",
-                format!(
-                    "\"{cmd}\" ran after {id} and is not undoable; run \"rollback {id}\" to revert {id} anyway",
-                    id = last.id
-                ),
-                None,
-                None,
-            ));
+            let id = &last.id;
+            return Err(opaque(format!(
+                "\"{cmd}\" ran after {id} and is not undoable; run \"rollback {id}\" to revert {id} anyway"
+            )));
         }
         let last = last.id.clone();
         let count = self.rollback_tx(&last)?;

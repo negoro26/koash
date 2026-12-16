@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
@@ -114,16 +115,68 @@ pub struct VarsSnapshot {
     pub script_name: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct Vars {
+#[derive(Debug, Clone, Default)]
+struct Store {
     table: FxHashMap<Box<str>, Variable>,
     foreign: Vec<(OsString, OsString)>,
+}
+
+impl Store {
+    fn from_process_env() -> Self {
+        let mut store = Self::default();
+        let env = std::env::vars_os();
+        store.table.reserve(env.size_hint().0);
+        for (key, value) in env {
+            match (key.into_string(), value.into_string()) {
+                (Ok(key), Ok(value)) if is_name(&key) => {
+                    if key != "IFS" {
+                        store.table.insert(
+                            key.into_boxed_str(),
+                            Variable {
+                                value: VarValue::Scalar(value),
+                                exported: true,
+                                ..Variable::default()
+                            },
+                        );
+                    }
+                }
+                (key, value) => store.foreign.push((
+                    key.map_or_else(|raw| raw, OsString::from),
+                    value.map_or_else(|raw| raw, OsString::from),
+                )),
+            }
+        }
+        store
+    }
+}
+
+#[derive(Debug)]
+pub struct Vars {
+    store: LazyCell<Store>,
+    pipestatus: Variable,
     frames: Vec<Frame>,
     positional: Vec<String>,
     script_name: String,
     last_background: Option<i32>,
     pristine: bool,
     cache: Option<EnvPairs>,
+}
+
+impl Clone for Vars {
+    fn clone(&self) -> Self {
+        let mut vars = Self {
+            store: LazyCell::new(Store::default),
+            pipestatus: self.pipestatus.clone(),
+            frames: self.frames.clone(),
+            positional: self.positional.clone(),
+            script_name: self.script_name.clone(),
+            last_background: self.last_background,
+            pristine: self.pristine,
+            cache: self.cache.clone(),
+        };
+        *LazyCell::force_mut(&mut vars.store) = Store::clone(&self.store);
+        vars
+    }
 }
 
 impl Default for Vars {
@@ -141,8 +194,8 @@ fn is_name(text: &str) -> bool {
 impl Vars {
     pub fn new() -> Self {
         Self {
-            table: FxHashMap::default(),
-            foreign: Vec::new(),
+            store: LazyCell::new(Store::default),
+            pipestatus: Variable::default(),
             frames: Vec::new(),
             positional: Vec::new(),
             script_name: "koa".to_string(),
@@ -153,35 +206,22 @@ impl Vars {
     }
 
     pub fn from_process_env() -> Self {
-        let mut vars = Self::new();
-        let env = std::env::vars_os();
-        vars.table.reserve(env.size_hint().0);
-        for (key, value) in env {
-            match (key.into_string(), value.into_string()) {
-                (Ok(key), Ok(value)) if is_name(&key) => {
-                    if key != "IFS" {
-                        vars.table.insert(
-                            key.into_boxed_str(),
-                            Variable {
-                                value: VarValue::Scalar(value),
-                                exported: true,
-                                ..Variable::default()
-                            },
-                        );
-                    }
-                }
-                (key, value) => vars.foreign.push((
-                    key.map_or_else(|raw| raw, OsString::from),
-                    value.map_or_else(|raw| raw, OsString::from),
-                )),
-            }
+        Self {
+            store: LazyCell::new(Store::from_process_env),
+            pristine: true,
+            ..Self::new()
         }
-        vars.pristine = true;
-        vars
+    }
+
+    fn table_mut(&mut self) -> &mut FxHashMap<Box<str>, Variable> {
+        &mut LazyCell::force_mut(&mut self.store).table
     }
 
     pub fn get(&self, name: &str) -> Option<&Variable> {
-        self.table.get(name)
+        if name == "PIPESTATUS" {
+            return self.pipestatus.value.is_set().then_some(&self.pipestatus);
+        }
+        self.store.table.get(name)
     }
 
     pub fn get_scalar(&self, name: &str) -> Option<&str> {
@@ -193,7 +233,10 @@ impl Vars {
     }
 
     pub fn ifs(&self) -> &str {
-        self.get_scalar("IFS").unwrap_or(DEFAULT_IFS)
+        let assigned = LazyCell::get(&self.store).and_then(|s| s.table.get("IFS"));
+        assigned
+            .and_then(|v| v.value.first())
+            .unwrap_or(DEFAULT_IFS)
     }
 
     pub fn script_name(&self) -> &str {
@@ -233,8 +276,7 @@ impl Vars {
     }
 
     pub fn set_pipestatus(&mut self, codes: &[i32]) {
-        let slot = self.table.entry("PIPESTATUS".into()).or_default();
-        match &mut slot.value {
+        match &mut self.pipestatus.value {
             VarValue::Indexed(map) if map.len() == codes.len() => {
                 for (text, code) in map.values_mut().zip(codes) {
                     text.clear();
@@ -274,19 +316,24 @@ impl Vars {
         if !frame.saved.contains_key(name) {
             frame
                 .saved
-                .insert(name.into(), self.table.get(name).cloned());
+                .insert(name.into(), self.store.table.get(name).cloned());
         }
         true
     }
 
     fn slot(&mut self, name: &str) -> &mut Variable {
         self.journal(name, FrameKind::Isolated);
-        self.touch_env(self.table.get(name).is_some_and(|v| v.exported));
-        self.table.entry(name.into()).or_default()
+        self.touch_env(self.store.table.get(name).is_some_and(|v| v.exported));
+        self.table_mut().entry(name.into()).or_default()
     }
 
     fn writable(&mut self, name: &Name) -> Result<&mut Variable, VarError> {
-        if self.table.get(name.as_str()).is_some_and(|v| v.readonly) {
+        if self
+            .store
+            .table
+            .get(name.as_str())
+            .is_some_and(|v| v.readonly)
+        {
             return Err(VarError::Readonly(name.to_string()));
         }
         Ok(self.slot(name.as_str()))
@@ -294,13 +341,13 @@ impl Vars {
 
     fn put(&mut self, name: Box<str>, var: Option<Variable>) {
         match var {
-            Some(var) => self.table.insert(name, var),
-            None => self.table.remove(&name),
+            Some(var) => self.table_mut().insert(name, var),
+            None => self.table_mut().remove(&name),
         };
     }
 
     fn drop_var(&mut self, name: &str) {
-        if let Some(old) = self.table.remove(name) {
+        if let Some(old) = self.table_mut().remove(name) {
             self.touch_env(old.exported);
         }
     }
@@ -430,7 +477,7 @@ impl Vars {
             return;
         };
         for (name, old) in frame.saved {
-            let exported = [self.table.get(&name), old.as_ref()]
+            let exported = [self.store.table.get(&name), old.as_ref()]
                 .into_iter()
                 .flatten()
                 .any(|v| v.exported);
@@ -440,7 +487,7 @@ impl Vars {
     }
 
     fn exported_scalars(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.table.iter().filter_map(|(k, v)| match &v.value {
+        self.store.table.iter().filter_map(|(k, v)| match &v.value {
             VarValue::Scalar(s) if v.exported => Some((&**k, s.as_str())),
             _ => None,
         })
@@ -454,7 +501,7 @@ impl Vars {
             let pairs: Vec<_> = self
                 .exported_scalars()
                 .map(|(k, v)| (k.into(), v.into()))
-                .chain(self.foreign.iter().cloned())
+                .chain(self.store.foreign.iter().cloned())
                 .collect();
             self.cache = Some(pairs.into());
         }
@@ -470,6 +517,7 @@ impl Vars {
     pub fn snapshot(&self) -> VarsSnapshot {
         VarsSnapshot {
             vars: self
+                .store
                 .table
                 .iter()
                 .filter(|(_, v)| v.value.is_set() || v.exported || v.readonly)
@@ -482,7 +530,7 @@ impl Vars {
 
     pub fn from_snapshot(snapshot: VarsSnapshot) -> Self {
         let mut vars = Self::new();
-        vars.table = snapshot
+        *vars.table_mut() = snapshot
             .vars
             .into_iter()
             .filter(|(k, _)| is_name(k))
