@@ -15,25 +15,16 @@ impl CellValue for &str {
         row.put_str(self);
     }
 }
-
 impl CellValue for u64 {
     fn put(&self, row: &mut RowSink<'_>) {
         row.put(Datum::UInt(*self));
     }
 }
-
-impl CellValue for Datum<'_> {
-    fn put(&self, row: &mut RowSink<'_>) {
-        row.put(*self);
-    }
-}
-
 impl CellValue for bool {
     fn put(&self, row: &mut RowSink<'_>) {
         row.put(Datum::Bool(*self));
     }
 }
-
 impl CellValue for UnixTime {
     const TYPE: ColType = ColType::Timestamp;
 
@@ -41,7 +32,6 @@ impl CellValue for UnixTime {
         row.put(Datum::Time(*self));
     }
 }
-
 impl CellValue for FileMode {
     const TYPE: ColType = ColType::Mode;
 
@@ -49,7 +39,6 @@ impl CellValue for FileMode {
         row.put(Datum::Mode(*self));
     }
 }
-
 impl<T: CellValue> CellValue for OrBlank<T> {
     const TYPE: ColType = T::TYPE;
 
@@ -170,12 +159,12 @@ impl RowSink<'_> {
             Datum::Null => self.push(Cell::Null),
             Datum::Bool(b) => self.push(Cell::Bool(b)),
             Datum::Int(n) => self.push(Cell::Int(n)),
+            Datum::Float(n) => self.push(Cell::Float(n)),
+            Datum::Str(s) => self.put_str(s),
             Datum::UInt(n) => match self.ty() {
                 ColType::Any => self.push(Cell::UInt(n)),
                 _ => self.put_str(&n.to_string()),
             },
-            Datum::Float(n) => self.push(Cell::Float(n)),
-            Datum::Str(s) => self.put_str(s),
             Datum::Time(time) => match self.ty() {
                 ColType::Timestamp => self.push(Cell::UInt(time.0)),
                 _ => self.put_str(time.text().as_str()),
@@ -184,24 +173,19 @@ impl RowSink<'_> {
                 ColType::Mode => self.push(Cell::UInt(u64::from(mode.0))),
                 _ => self.put_str(mode.text().as_str()),
             },
-            Datum::Json(s) => {
-                let cell = match self.builder.append(s) {
-                    Some((len, off)) => Cell::Json { len, off },
-                    None => Cell::Null,
-                };
-                self.push(cell);
-            }
+            Datum::Json(s) => match self.builder.append(s) {
+                Some((len, off)) => self.push(Cell::Json { len, off }),
+                None => self.push(Cell::Null),
+            },
         }
     }
 
     pub fn put_str(&mut self, s: &str) {
-        let above = self.above();
-        let builder = &mut *self.builder;
-        let cell = match above {
-            Some(Cell::Str { len, off }) if span(&builder.text, len, off) == s => {
+        let cell = match self.above() {
+            Some(Cell::Str { len, off }) if span(&self.builder.text, len, off) == s => {
                 Cell::Str { len, off }
             }
-            _ => match builder.append(s) {
+            _ => match self.builder.append(s) {
                 Some((len, off)) => Cell::Str { len, off },
                 None => Cell::Null,
             },
@@ -213,16 +197,15 @@ impl RowSink<'_> {
         if !self.builder.typed {
             return ColType::Any;
         }
-        let columns = self.builder.schema.columns();
-        columns.get(self.col).map_or(ColType::Any, Column::ty)
+        let column = self.builder.schema.columns().get(self.col);
+        column.map_or(ColType::Any, Column::ty)
     }
 
     fn above(&self) -> Option<Cell> {
-        let ncols = self.builder.ncols;
-        if self.col >= ncols {
+        if self.col >= self.builder.ncols {
             return None;
         }
-        let at = (self.start + self.col).checked_sub(ncols)?;
+        let at = (self.start + self.col).checked_sub(self.builder.ncols)?;
         self.builder.cells.get(at).copied()
     }
 
