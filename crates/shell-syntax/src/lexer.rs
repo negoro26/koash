@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::ast::{CaseEnd, Name, RedirectKind, Word};
 use crate::parser::Parser;
 use crate::span::Span;
+use crate::word::Mode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxError {
@@ -12,22 +13,6 @@ pub struct SyntaxError {
     pub message: String,
     pub span: Span,
     pub hint: Option<String>,
-}
-
-impl SyntaxError {
-    pub fn new(
-        code: impl Into<String>,
-        message: impl Into<String>,
-        span: Span,
-        hint: Option<String>,
-    ) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            span,
-            hint,
-        }
-    }
 }
 
 impl fmt::Display for SyntaxError {
@@ -112,21 +97,16 @@ impl<'a> Lexer<'a> {
         let mut tokens = Vec::new();
         loop {
             let tok = self.next_token()?;
-            let is_eof = tok.kind == TokenKind::Eof;
+            let eof = tok.kind == TokenKind::Eof;
             tokens.push(tok);
-            if is_eof {
-                break;
+            if eof {
+                return Ok(tokens);
             }
         }
-        Ok(tokens)
     }
 
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
-        self.next_boxed().map_err(|e| *e)
-    }
-
-    fn next_boxed(&mut self) -> PResult<Token> {
-        let tok = self.parser.lex()?;
+        let tok = self.parser.lex().map_err(|e| *e)?;
         match &tok.kind {
             TokenKind::Redirect {
                 kind: RedirectKind::HereDoc,
@@ -135,9 +115,9 @@ impl<'a> Lexer<'a> {
             } => self.heredoc_pending = Some(*strip_tabs),
             TokenKind::Word(_) => {
                 if let Some(strip) = self.heredoc_pending.take() {
-                    let (delim, _) = self.parser.heredoc_delimiter(tok.start, tok.end);
                     self.parser
-                        .locate_heredoc(&delim, strip, tok.start, tok.end)?;
+                        .heredoc_range(tok.start, tok.end, strip)
+                        .map_err(|e| *e)?;
                 }
             }
             _ => self.heredoc_pending = None,
@@ -149,13 +129,22 @@ impl<'a> Lexer<'a> {
     }
 }
 
+fn redirect(kind: RedirectKind, strip_tabs: bool) -> TokenKind {
+    TokenKind::Redirect {
+        fd: None,
+        kind,
+        strip_tabs,
+    }
+}
+
 impl<'a> Parser<'a> {
-    pub(crate) fn skip_blanks(&mut self) {
+    pub(crate) fn blanks(&mut self, newlines: bool, comments: bool) {
         while let Some(b) = self.byte() {
             match b {
                 b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'\n' if newlines => self.pos += 1,
                 b'\\' if self.byte_at(self.pos + 1) == Some(b'\n') => self.pos += 2,
-                b'#' => {
+                b'#' if comments => {
                     while self.byte().is_some_and(|c| c != b'\n') {
                         self.pos += 1;
                     }
@@ -170,234 +159,145 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..)
             .is_some_and(|rest| rest.starts_with(text));
-        if matched {
-            self.pos += text.len();
-        }
+        self.pos += if matched { text.len() } else { 0 };
         matched
     }
 
-    pub(crate) fn lex(&mut self) -> PResult<Tok> {
-        if self.in_test {
-            return self.lex_test();
+    fn operator(&self, at: usize) -> Option<(usize, TokenKind)> {
+        use RedirectKind::*;
+        let r = |len, kind, tabs| Some((len, redirect(kind, tabs)));
+        match self.bytes.get(at..)? {
+            [b'<' | b'>', b'(', ..] => None,
+            [b'&', b'>', b'>', ..] => r(3, AppendBoth, false),
+            [b'&', b'>', ..] => r(2, WriteBoth, false),
+            [b'<', b'<', b'<', ..] => r(3, HereString, false),
+            [b'<', b'<', b'-', ..] => r(3, HereDoc, true),
+            [b'<', b'<', ..] => r(2, HereDoc, false),
+            [b'<', b'&', ..] => r(2, DupRead, false),
+            [b'<', b'>', ..] => r(2, ReadWrite, false),
+            [b'<', ..] => r(1, Read, false),
+            [b'>', b'>', ..] => r(2, Append, false),
+            [b'>', b'&', ..] => r(2, DupWrite, false),
+            [b'>', b'|', ..] => r(2, Clobber, false),
+            [b'>', ..] => r(1, Write, false),
+            [b'&', b'&', ..] => Some((2, TokenKind::AndIf)),
+            [b'|', b'|', ..] => Some((2, TokenKind::OrIf)),
+            [b'|', b'&', ..] => Some((2, TokenKind::PipeAmp)),
+            [b';', b';', b'&', ..] => Some((3, TokenKind::CaseEnd(CaseEnd::TestNext))),
+            [b';', b';', ..] => Some((2, TokenKind::CaseEnd(CaseEnd::Break))),
+            [b';', b'&', ..] => Some((2, TokenKind::CaseEnd(CaseEnd::FallThrough))),
+            [b'|', ..] => Some((1, TokenKind::Pipe)),
+            [b'&', ..] => Some((1, TokenKind::Amp)),
+            [b';', ..] => Some((1, TokenKind::Semi)),
+            [b'(', ..] => Some((1, TokenKind::LParen)),
+            [b')', ..] => Some((1, TokenKind::RParen)),
+            _ => None,
         }
-        self.skip_blanks();
+    }
+
+    pub(crate) fn lex(&mut self) -> PResult<Tok> {
+        let test = self.in_test;
+        self.blanks(test, !test);
         let start = self.pos;
         let Some(b) = self.byte() else {
             return Ok(Tok::plain(TokenKind::Eof, start, start));
         };
-        let kind = match b {
-            b'\n' => {
-                self.pos += 1;
-                let end = self.pos;
-                if let Some(resume) = self.resume.take() {
-                    self.pos = resume;
-                }
-                return Ok(Tok::plain(TokenKind::Newline, start, end));
+        if b == b'\n' {
+            self.pos += 1;
+            let end = self.pos;
+            if let Some(resume) = self.resume.take() {
+                self.pos = resume;
             }
-            b'|' => {
-                if self.eat(b"||") {
-                    TokenKind::OrIf
-                } else if self.eat(b"|&") {
-                    TokenKind::PipeAmp
-                } else {
-                    self.pos += 1;
-                    TokenKind::Pipe
-                }
-            }
-            b'&' => {
-                if self.eat(b"&&") {
-                    TokenKind::AndIf
-                } else if self.eat(b"&>>") {
-                    redirect(None, RedirectKind::AppendBoth, false)
-                } else if self.eat(b"&>") {
-                    redirect(None, RedirectKind::WriteBoth, false)
-                } else {
-                    self.pos += 1;
-                    TokenKind::Amp
-                }
-            }
-            b';' => {
-                if self.eat(b";;&") {
-                    TokenKind::CaseEnd(CaseEnd::TestNext)
-                } else if self.eat(b";;") {
-                    TokenKind::CaseEnd(CaseEnd::Break)
-                } else if self.eat(b";&") {
-                    TokenKind::CaseEnd(CaseEnd::FallThrough)
-                } else {
-                    self.pos += 1;
-                    TokenKind::Semi
-                }
-            }
-            b'(' => {
-                self.pos += 1;
-                TokenKind::LParen
-            }
-            b')' => {
-                self.pos += 1;
-                TokenKind::RParen
-            }
-            b'<' | b'>' if self.byte_at(self.pos + 1) != Some(b'(') => self.lex_redirect(None),
-            b'0'..=b'9' => match self.fd_prefix() {
-                Some((fd, op_pos)) => {
-                    self.pos = op_pos;
-                    let fd = fd.ok_or_else(|| {
-                        self.err(
-                            "E_BAD_FD",
-                            "file descriptor number is too large",
-                            start,
-                            op_pos,
-                            None,
-                        )
-                    })?;
-                    self.lex_redirect(Some(fd))
-                }
-                None => return self.lex_word_token(start),
-            },
-            _ => return self.lex_word_token(start),
+            return Ok(Tok::plain(TokenKind::Newline, start, end));
+        }
+        let at = if b.is_ascii_digit() && !test {
+            start
+                + self.bytes[start..]
+                    .iter()
+                    .take_while(|d| d.is_ascii_digit())
+                    .count()
+        } else {
+            start
         };
+        let op = self
+            .operator(at)
+            .filter(|_| at == start || matches!(self.byte_at(at), Some(b'<' | b'>')));
+        let Some((mut len, mut kind)) = op else {
+            if !test {
+                self.reject_named_fd(start)?;
+            }
+            let (word, head) = self.word_parts(Mode::Command, !test)?;
+            let span = self.sp(start, self.pos);
+            let kind = TokenKind::Word(Word { parts: word, span });
+            return Ok(Tok {
+                kind,
+                start,
+                end: self.pos,
+                head,
+            });
+        };
+        if test {
+            match (&kind, b) {
+                (TokenKind::AndIf | TokenKind::OrIf | TokenKind::LParen | TokenKind::RParen, _) => {
+                }
+                (TokenKind::Redirect { .. }, b'<' | b'>') => {
+                    let read = if b == b'<' {
+                        RedirectKind::Read
+                    } else {
+                        RedirectKind::Write
+                    };
+                    (len, kind) = (1, redirect(read, false));
+                }
+                _ => {
+                    return Err(self.err(
+                        false,
+                        "E_UNEXPECTED_TOKEN",
+                        format!("unexpected `{}` inside `[[ ]]`", b as char),
+                        (start, start + 1),
+                        "use `&&` or `||` to combine tests",
+                    ));
+                }
+            }
+        }
+        if let TokenKind::Redirect { fd, .. } = &mut kind
+            && at > start
+        {
+            let digits = self.slice(start, at);
+            *fd = Some(digits.parse().map_err(|_| {
+                self.err(
+                    false,
+                    "E_BAD_FD",
+                    "file descriptor number is too large",
+                    (start, at),
+                    "",
+                )
+            })?);
+        }
+        self.pos = at + len;
         Ok(Tok::plain(kind, start, self.pos))
     }
 
-    fn fd_prefix(&self) -> Option<(Option<u32>, usize)> {
-        let mut end = self.pos;
-        while self.byte_at(end).is_some_and(|b| b.is_ascii_digit()) {
-            end += 1;
-        }
-        let op = self.byte_at(end)?;
-        if !matches!(op, b'<' | b'>') || self.byte_at(end + 1) == Some(b'(') {
-            return None;
-        }
-        let fd = self.slice(self.pos, end).parse::<u32>().ok();
-        Some((fd, end))
-    }
-
-    fn lex_redirect(&mut self, fd: Option<u32>) -> TokenKind {
-        if self.byte() == Some(b'<') {
-            if self.eat(b"<<<") {
-                redirect(fd, RedirectKind::HereString, false)
-            } else if self.eat(b"<<-") {
-                redirect(fd, RedirectKind::HereDoc, true)
-            } else if self.eat(b"<<") {
-                redirect(fd, RedirectKind::HereDoc, false)
-            } else if self.eat(b"<&") {
-                redirect(fd, RedirectKind::DupRead, false)
-            } else if self.eat(b"<>") {
-                redirect(fd, RedirectKind::ReadWrite, false)
-            } else {
-                self.pos += 1;
-                redirect(fd, RedirectKind::Read, false)
-            }
-        } else if self.eat(b">>") {
-            redirect(fd, RedirectKind::Append, false)
-        } else if self.eat(b">&") {
-            redirect(fd, RedirectKind::DupWrite, false)
-        } else if self.eat(b">|") {
-            redirect(fd, RedirectKind::Clobber, false)
-        } else {
-            self.pos += 1;
-            redirect(fd, RedirectKind::Write, false)
-        }
-    }
-
-    fn lex_word_token(&mut self, start: usize) -> PResult<Tok> {
-        self.reject_named_fd(start)?;
-        let (word, head) = self.lex_command_word()?;
-        Ok(Tok {
-            kind: TokenKind::Word(word),
-            start,
-            end: self.pos,
-            head,
-        })
-    }
-
-    fn reject_named_fd(&self, start: usize) -> PResult<()> {
-        if self.lenient || self.byte_at(start) != Some(b'{') {
+    fn reject_named_fd(&mut self, start: usize) -> PResult<()> {
+        let rest = self.bytes.get(start + 1..).unwrap_or_default();
+        let n = rest
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count();
+        if self.byte_at(start) != Some(b'{')
+            || n == 0
+            || !matches!(rest.get(n..), Some([b'}', b'<' | b'>', ..]))
+            || rest.get(n + 2) == Some(&b'(')
+            || Name::parse(self.slice(start + 1, start + 1 + n)).is_none()
+        {
             return Ok(());
         }
-        let mut end = start + 1;
-        while self
-            .byte_at(end)
-            .is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric())
-        {
-            end += 1;
-        }
-        let named = end > start + 1
-            && self.byte_at(end) == Some(b'}')
-            && matches!(self.byte_at(end + 1), Some(b'<' | b'>'))
-            && self.byte_at(end + 2) != Some(b'(')
-            && Name::parse(self.slice(start + 1, end)).is_some();
-        if named {
-            return Err(self.err(
-                "E_UNSUPPORTED",
-                "named file descriptor redirection `{name}>` is not supported",
-                start,
-                end + 1,
-                Some("use an explicit descriptor number such as `3>file`, or run it with `bash -c '...'`"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn lex_test(&mut self) -> PResult<Tok> {
-        while let Some(b) = self.byte() {
-            match b {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                b'\\' if self.byte_at(self.pos + 1) == Some(b'\n') => self.pos += 2,
-                _ => break,
-            }
-        }
-        let start = self.pos;
-        let Some(b) = self.byte() else {
-            return Ok(Tok::plain(TokenKind::Eof, start, start));
-        };
-        let kind = match b {
-            b'&' if self.eat(b"&&") => TokenKind::AndIf,
-            b'|' if self.eat(b"||") => TokenKind::OrIf,
-            b'(' => {
-                self.pos += 1;
-                TokenKind::LParen
-            }
-            b')' => {
-                self.pos += 1;
-                TokenKind::RParen
-            }
-            b'<' | b'>' if self.byte_at(self.pos + 1) != Some(b'(') => {
-                self.pos += 1;
-                let kind = if b == b'<' {
-                    RedirectKind::Read
-                } else {
-                    RedirectKind::Write
-                };
-                redirect(None, kind, false)
-            }
-            b'&' | b'|' | b';' => {
-                return Err(self.err(
-                    "E_UNEXPECTED_TOKEN",
-                    format!("unexpected `{}` inside `[[ ]]`", b as char),
-                    start,
-                    start + 1,
-                    Some("use `&&` or `||` to combine tests"),
-                ));
-            }
-            _ => {
-                let word = self.lex_test_word()?;
-                return Ok(Tok {
-                    kind: TokenKind::Word(word),
-                    start,
-                    end: self.pos,
-                    head: None,
-                });
-            }
-        };
-        Ok(Tok::plain(kind, start, self.pos))
-    }
-}
-
-fn redirect(fd: Option<u32>, kind: RedirectKind, strip_tabs: bool) -> TokenKind {
-    TokenKind::Redirect {
-        fd,
-        kind,
-        strip_tabs,
+        Err(self.err(
+            false,
+            "E_UNSUPPORTED",
+            "named file descriptor redirection `{name}>` is not supported",
+            (start, start + n + 2),
+            "use an explicit descriptor number such as `3>file`, or run it with `bash -c '...'`",
+        ))
     }
 }
 

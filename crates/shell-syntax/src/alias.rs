@@ -1,13 +1,8 @@
 use std::borrow::Cow;
 
-use crate::ast::WordPart;
+use crate::ast::{Name, WordPart};
 use crate::lexer::{Lexer, TokenKind};
 use crate::reserved;
-
-struct Scan {
-    text: String,
-    next_eligible: bool,
-}
 
 struct Expander<L> {
     lookup: L,
@@ -26,32 +21,21 @@ pub fn expand_aliases<'a>(src: &'a str, lookup: impl Fn(&str) -> Option<String>)
         lookup,
         active: Vec::new(),
     };
-    let scan = expander.scan(src);
-    if scan.text == src {
+    let (text, _) = expander.scan(src);
+    if text == src {
         Cow::Borrowed(src)
     } else {
-        Cow::Owned(scan.text)
+        Cow::Owned(text)
     }
 }
 
-fn is_blank(c: char) -> bool {
-    c == ' ' || c == '\t'
-}
-
 fn assignment_shaped(text: &str) -> bool {
-    let Some((name, _)) = text.split_once('=') else {
-        return false;
-    };
-    let name = name.strip_suffix('+').unwrap_or(name);
-    let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
-        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    text.split_once('=')
+        .is_some_and(|(name, _)| Name::parse(name.strip_suffix('+').unwrap_or(name)).is_some())
 }
 
 impl<L: Fn(&str) -> Option<String>> Expander<L> {
-    fn scan(&mut self, src: &str) -> Scan {
+    fn scan(&mut self, src: &str) -> (String, bool) {
         let mut lexer = Lexer::new(src);
         let mut text = String::with_capacity(src.len());
         let mut copied = 0;
@@ -64,13 +48,15 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                 break;
             };
             let span = token.span;
-            let in_patterns = matches!(cases.last(), Some(CaseState::Head | CaseState::Patterns));
+            let state = cases.last().copied();
+            let in_patterns = matches!(state, Some(CaseState::Head | CaseState::Patterns));
             match token.kind {
                 TokenKind::Eof => break,
-                TokenKind::Pipe | TokenKind::PipeAmp | TokenKind::Newline if in_patterns => {
+                TokenKind::Pipe | TokenKind::PipeAmp | TokenKind::Newline | TokenKind::LParen
+                    if in_patterns =>
+                {
                     eligible = false;
                 }
-                TokenKind::LParen if in_patterns => eligible = false,
                 TokenKind::Pipe
                 | TokenKind::PipeAmp
                 | TokenKind::AndIf
@@ -78,25 +64,17 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                 | TokenKind::Semi
                 | TokenKind::Amp
                 | TokenKind::Newline
-                | TokenKind::LParen => {
-                    eligible = true;
-                    redirect_target = false;
-                }
+                | TokenKind::LParen => (eligible, redirect_target) = (true, false),
                 TokenKind::CaseEnd(_) => {
                     if let Some(state) = cases.last_mut() {
                         *state = CaseState::Patterns;
                     }
-                    eligible = false;
-                    redirect_target = false;
+                    (eligible, redirect_target) = (false, false);
                 }
                 TokenKind::RParen => {
-                    if let Some(state) = cases.last_mut()
-                        && *state == CaseState::Patterns
-                    {
+                    eligible = state == Some(CaseState::Patterns);
+                    if eligible && let Some(state) = cases.last_mut() {
                         *state = CaseState::Body;
-                        eligible = true;
-                    } else {
-                        eligible = false;
                     }
                 }
                 TokenKind::Redirect { .. } => redirect_target = true,
@@ -109,11 +87,10 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                         [WordPart::Literal { text, .. }] if text == raw => Some(text.as_str()),
                         _ => None,
                     };
-                    match (plain, cases.last().copied()) {
+                    match (plain, state) {
                         (Some("in"), Some(CaseState::Head)) => {
-                            if let Some(state) = cases.last_mut() {
-                                *state = CaseState::Patterns;
-                            }
+                            cases.pop();
+                            cases.push(CaseState::Patterns);
                             eligible = false;
                             continue;
                         }
@@ -124,21 +101,18 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                         }
                         _ => {}
                     }
-                    if !eligible || in_patterns {
-                        continue;
-                    }
-                    if assignment_shaped(raw) {
+                    if !eligible || in_patterns || assignment_shaped(raw) {
                         continue;
                     }
                     let Some(name) = plain else {
                         eligible = false;
                         continue;
                     };
-                    if reserved::lookup(name).is_some() {
+                    if let Some(reserved) = reserved::lookup(name) {
                         if name == "case" {
                             cases.push(CaseState::Head);
                         }
-                        eligible = reserved::command_follows(name);
+                        eligible = reserved.command_follows;
                         continue;
                     }
                     let value =
@@ -149,18 +123,15 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                     };
                     text.push_str(&src[copied..span.start]);
                     self.active.push(name.to_string());
-                    let inner = self.scan(&value);
+                    let (inner, next_eligible) = self.scan(&value);
                     self.active.pop();
-                    eligible = inner.next_eligible || inner.text.ends_with(is_blank);
-                    text.push_str(&inner.text);
+                    eligible = next_eligible || inner.ends_with([' ', '\t']);
+                    text.push_str(&inner);
                     copied = span.end;
                 }
             }
         }
         text.push_str(&src[copied..]);
-        Scan {
-            text,
-            next_eligible: eligible,
-        }
+        (text, eligible)
     }
 }

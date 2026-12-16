@@ -47,7 +47,3 @@ pub const RESERVED: &[Reserved] = &[
 pub fn lookup(word: &str) -> Option<&'static Reserved> {
     RESERVED.iter().find(|r| r.word == word)
 }
-
-pub fn command_follows(word: &str) -> bool {
-    lookup(word).is_some_and(|r| r.command_follows)
-}

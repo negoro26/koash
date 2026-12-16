@@ -1,5 +1,5 @@
 use crate::ast::{
-    Arith, ArrayElement, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp, ReplaceMode,
+    ArrayElement, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp, ReplaceMode,
     Special, Subscript, Word, WordPart,
 };
 use crate::lexer::{AssignHead, PResult, SyntaxError};
@@ -31,6 +31,57 @@ pub(crate) fn merge_literals(parts: &mut Vec<WordPart>) {
     });
 }
 
+const fn mask(set: &[u8]) -> u128 {
+    let mut m = 0;
+    let mut i = 0;
+    while i < set.len() {
+        m |= 1 << set[i];
+        i += 1;
+    }
+    m
+}
+
+fn has(set: u128, b: u8) -> bool {
+    b < 128 && set >> b & 1 == 1
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b == b'_' || b.is_ascii_alphanumeric()
+}
+
+const SPECIALS: [(u8, Special); 7] = [
+    (b'@', Special::All),
+    (b'*', Special::Joined),
+    (b'#', Special::Count),
+    (b'?', Special::Status),
+    (b'-', Special::Flags),
+    (b'$', Special::ShellPid),
+    (b'!', Special::LastBackground),
+];
+
+fn special_param(b: u8) -> Option<Param> {
+    let (_, special) = SPECIALS.iter().find(|(c, _)| *c == b)?;
+    Some(Param::Special(*special))
+}
+
+const ANSI_ESCAPES: [(u8, u8); 13] = [
+    (b'n', 10),
+    (b't', 9),
+    (b'a', 7),
+    (b'b', 8),
+    (b'e', 27),
+    (b'E', 27),
+    (b'f', 12),
+    (b'r', 13),
+    (b'v', 11),
+    (b'\\', b'\\'),
+    (b'\'', b'\''),
+    (b'"', b'"'),
+    (b'?', b'?'),
+];
+
+const NEW: usize = usize::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Command,
@@ -41,79 +92,54 @@ pub(crate) enum Mode {
     AssignSubscript,
     Arith,
     Operand { dq: bool, slash: bool },
+    Dq,
+    Heredoc,
 }
 
 impl Mode {
-    fn stops(self, b: u8) -> bool {
-        match self {
-            Mode::Command => matches!(
-                b,
-                b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>'
-            ),
-            Mode::Index => matches!(
-                b,
-                b' ' | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b'|'
-                    | b'&'
-                    | b';'
-                    | b'('
-                    | b')'
-                    | b'<'
-                    | b'>'
-                    | b']'
-            ),
-            Mode::Regex => matches!(b, b' ' | b'\t' | b'\r' | b'\n'),
-            Mode::Elem => matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b')'),
-            Mode::Subscript => b == b']',
-            Mode::AssignSubscript => false,
-            Mode::Arith => matches!(
-                b,
-                b' ' | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b'+'
-                    | b'-'
-                    | b'*'
-                    | b'/'
-                    | b'%'
-                    | b'<'
-                    | b'>'
-                    | b'='
-                    | b'!'
-                    | b'&'
-                    | b'|'
-                    | b'^'
-                    | b'~'
-                    | b'?'
-                    | b':'
-                    | b','
-                    | b')'
-                    | b'}'
-            ),
-            Mode::Operand { slash, .. } => b == b'}' || (slash && b == b'/'),
-        }
-    }
-
     fn in_dq(self) -> bool {
-        matches!(self, Mode::Operand { dq: true, .. })
+        matches!(
+            self,
+            Mode::Operand { dq: true, .. } | Mode::Dq | Mode::Heredoc
+        )
     }
 
-    fn special(self, b: u8, colon: bool) -> bool {
-        self.stops(b)
-            || matches!(b, b'\\' | b'$' | b'`' | b'"' | b'(')
-            || (b == b'\'' && !self.in_dq())
-            || (colon && b == b':')
-            || (self == Mode::Regex && b == b')')
-            || (self == Mode::AssignSubscript && matches!(b, b'[' | b']'))
+    fn stops(self, b: u8) -> bool {
+        has(self.masks(false).0, b)
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DqEnd {
-    Quote,
-    Heredoc,
+    fn escapable(self, ch: char) -> bool {
+        match self {
+            Mode::Dq => "$`\"\\",
+            Mode::Heredoc => "$`\\",
+            _ => "$`\"\\}",
+        }
+        .contains(ch)
+    }
+
+    fn masks(self, colon: bool) -> (u128, u128) {
+        let stops = match self {
+            Mode::Command => const { mask(b" \t\r\n|&;()<>") },
+            Mode::Index => const { mask(b" \t\r\n|&;()<>]") },
+            Mode::Regex => const { mask(b" \t\r\n") },
+            Mode::Elem => const { mask(b" \t\r\n)") },
+            Mode::Subscript => const { mask(b"]") },
+            Mode::AssignSubscript | Mode::Heredoc => 0,
+            Mode::Arith => const { mask(b" \t\r\n+-*/%<>=!&|^~?:,)}") },
+            Mode::Operand { slash: true, .. } => const { mask(b"}/") },
+            Mode::Operand { .. } => const { mask(b"}") },
+            Mode::Dq => const { mask(b"\"") },
+        };
+        let special = match self {
+            Mode::Dq | Mode::Heredoc => const { mask(b"\\$`") },
+            Mode::Regex => const { mask(b"\\$`\"()'") },
+            Mode::AssignSubscript => const { mask(b"\\$`\"()'[]") },
+            Mode::Operand { dq: true, .. } => const { mask(b"\\$`\"(") },
+            _ => const { mask(b"\\$`\"('") },
+        };
+        let colon = if colon { const { mask(b":") } } else { 0 };
+        (stops, stops | special | colon)
+    }
 }
 
 fn push_literal(parts: &mut Vec<WordPart>, floor: usize, text: &str, span: Span) {
@@ -143,78 +169,104 @@ fn push_part(parts: &mut Vec<WordPart>, floor: usize, part: WordPart) {
     }
 }
 
-fn is_name_byte(b: u8) -> bool {
-    b == b'_' || b.is_ascii_alphanumeric()
+fn ansi_decode(s: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let digits = |i: &mut usize, radix: u32, max: usize, (mut value, mut count): (u32, usize)| {
+        while count < max
+            && let Some(d) = s.get(*i).and_then(|&b| char::from(b).to_digit(radix))
+        {
+            (value, count) = (value.wrapping_mul(radix).wrapping_add(d), count + 1);
+            *i += 1;
+        }
+        (value, count)
+    };
+    while i < s.len() {
+        let b = s[i];
+        i += 1;
+        let Some(&c) = s.get(i).filter(|_| b == b'\\') else {
+            out.push(b);
+            continue;
+        };
+        i += 1;
+        if let Some((_, byte)) = ANSI_ESCAPES.iter().find(|(k, _)| *k == c) {
+            out.push(*byte);
+            continue;
+        }
+        match c {
+            b'x' | b'u' | b'U' => match digits(
+                &mut i,
+                16,
+                [2, 4, 8][usize::from(c != b'x') + usize::from(c == b'U')],
+                (0, 0),
+            ) {
+                (_, 0) => out.extend([b'\\', c]),
+                (v, _) if c == b'x' => out.push(v as u8),
+                (v, _) => {
+                    let ch = char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    out.extend(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            },
+            b'0'..=b'7' => out.push(digits(&mut i, 8, 3, (u32::from(c - b'0'), 1)).0 as u8),
+            b'c' => match s.get(i) {
+                Some(next) => {
+                    out.push(next & 0x1f);
+                    i += 1;
+                }
+                None => out.extend(b"\\c"),
+            },
+            _ => out.extend([b'\\', c]),
+        }
+    }
+    if let Some(nul) = out.iter().position(|&b| b == 0) {
+        out.truncate(nul);
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn lex_command_word(&mut self) -> PResult<(Word, Option<AssignHead>)> {
+    pub(crate) fn take(&mut self, f: impl Fn(u8) -> bool) -> &'a str {
         let start = self.pos;
-        let (parts, head) = self.word_parts(Mode::Command, true)?;
-        let span = self.sp(start, self.pos);
-        Ok((Word { parts, span }, head))
-    }
-
-    pub(crate) fn lex_test_word(&mut self) -> PResult<Word> {
-        let start = self.pos;
-        let (parts, _) = self.word_parts(Mode::Command, false)?;
-        let span = self.sp(start, self.pos);
-        Ok(Word { parts, span })
-    }
-
-    pub(crate) fn lex_regex_word(&mut self) -> PResult<Word> {
-        while self
-            .byte()
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
+        while self.byte().is_some_and(&f) {
             self.pos += 1;
         }
+        self.slice(start, self.pos)
+    }
+
+    pub(crate) fn name(&mut self) -> Option<Name> {
+        self.byte()
+            .filter(|b| *b == b'_' || b.is_ascii_alphabetic())?;
+        Name::parse(self.take(is_name_byte))
+    }
+
+    pub(crate) fn word(&mut self, mode: Mode) -> PResult<Word> {
         let start = self.pos;
-        let (parts, _) = self.word_parts(Mode::Regex, false)?;
-        if parts.is_empty() {
-            return Err(self.err(
-                "E_TEST_SYNTAX",
-                "expected a regular expression after `=~`",
-                start,
-                start,
-                None,
-            ));
-        }
-        let span = self.sp(start, self.pos);
-        Ok(Word { parts, span })
+        let (parts, _) = self.word_parts(mode, false)?;
+        Ok(Word {
+            parts,
+            span: self.sp(start, self.pos),
+        })
+    }
+
+    fn lit(&self, parts: &mut Vec<WordPart>, floor: usize, from: usize) {
+        let span = self.sp(from, self.pos);
+        push_literal(parts, floor, self.slice(from, self.pos), span);
     }
 
     fn assign_head(&mut self, parts: &mut Vec<WordPart>) -> PResult<Option<AssignHead>> {
         let start = self.pos;
-        let mut name_end = start;
-        if !self
-            .byte_at(name_end)
-            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
-        {
-            return Ok(None);
-        }
-        while self.byte_at(name_end).is_some_and(is_name_byte) {
-            name_end += 1;
-        }
-        let Some(name) = Name::parse(self.slice(start, name_end)) else {
+        let Some(name) = self.name() else {
             return Ok(None);
         };
-        match self.byte_at(name_end) {
-            Some(b'=') | Some(b'+') => {
-                let append = self.byte_at(name_end) == Some(b'+');
-                let eq = name_end + usize::from(append);
-                if self.byte_at(eq) != Some(b'=') {
-                    return Ok(None);
-                }
+        let append = self.byte() == Some(b'+');
+        let eq = self.pos + usize::from(append);
+        match self.byte() {
+            Some(b'=' | b'+') if self.byte_at(eq) == Some(b'=') => {
                 self.pos = eq + 1;
-                parts.push(WordPart::Literal {
-                    text: self.slice(start, self.pos).to_string(),
-                    span: self.sp(start, self.pos),
-                });
+                self.lit(parts, NEW, start);
                 let value_start = self.pos;
                 if self.byte() == Some(b'(') {
-                    let array = self.lex_array()?;
-                    parts.push(array);
+                    parts.push(self.lex_array()?);
                 }
                 Ok(Some(AssignHead {
                     name,
@@ -225,55 +277,37 @@ impl<'a> Parser<'a> {
                 }))
             }
             Some(b'[') => {
-                self.pos = name_end + 1;
-                parts.push(WordPart::Literal {
-                    text: self.slice(start, self.pos).to_string(),
-                    span: self.sp(start, self.pos),
-                });
+                self.pos += 1;
+                self.lit(parts, NEW, start);
                 let index_start = self.pos;
-                if let Some(close) = scan::bracket_close(self.bytes, index_start, 0)
-                    && close > index_start
-                {
-                    let append = self.bytes.get(close + 1) == Some(&b'+')
-                        && self.bytes.get(close + 2) == Some(&b'=');
-                    let eq = close + 1 + usize::from(append);
-                    if self.bytes.get(eq) == Some(&b'=') {
-                        let (index_parts, _) = self.word_parts(Mode::AssignSubscript, false)?;
-                        let index = Word {
-                            parts: index_parts.clone(),
-                            span: self.sp(index_start, self.pos),
-                        };
-                        parts.extend(index_parts);
-                        let tail_start = self.pos;
-                        self.pos = eq + 1;
-                        parts.push(WordPart::Literal {
-                            text: self.slice(tail_start, self.pos).to_string(),
-                            span: self.sp(tail_start, self.pos),
-                        });
-                        return Ok(Some(AssignHead {
-                            name,
-                            index: Some(index),
-                            append,
-                            head_parts: parts.len(),
-                            value_start: self.pos,
-                        }));
-                    }
-                }
-                let (index_parts, _) = self.word_parts(Mode::Index, false)?;
+                let tail = |close: usize| {
+                    let plus = self.bytes.get(close + 1..close + 3) == Some(b"+=");
+                    (plus, close + 1 + usize::from(plus))
+                };
+                let known = scan::skip(self.bytes, index_start, b']', 1, 0)
+                    .map(|end| end - 1)
+                    .filter(|&close| {
+                        close > index_start && self.byte_at(tail(close).1) == Some(b'=')
+                    });
+                let mode = if known.is_some() {
+                    Mode::AssignSubscript
+                } else {
+                    Mode::Index
+                };
+                let (index_parts, _) = self.word_parts(mode, false)?;
                 let index_end = self.pos;
-                let closes = self.byte() == Some(b']');
-                let append = closes && self.byte_at(self.pos + 1) == Some(b'+');
-                let eq = self.pos + 1 + usize::from(append);
-                let assignment =
-                    closes && !index_parts.is_empty() && self.byte_at(eq) == Some(b'=');
+                let (append, eq) = tail(known.unwrap_or(self.pos));
+                let assignment = known.is_some()
+                    || (self.byte() == Some(b']')
+                        && !index_parts.is_empty()
+                        && self.byte_at(eq) == Some(b'='));
                 if !assignment {
                     for part in index_parts {
                         push_part(parts, 0, part);
                     }
-                    if closes {
+                    if self.byte() == Some(b']') {
                         self.pos += 1;
-                        let at = self.pos - 1;
-                        push_literal(parts, 0, "]", self.sp(at, self.pos));
+                        self.lit(parts, 0, self.pos - 1);
                     }
                     return Ok(None);
                 }
@@ -284,10 +318,7 @@ impl<'a> Parser<'a> {
                 parts.extend(index_parts);
                 let tail_start = self.pos;
                 self.pos = eq + 1;
-                parts.push(WordPart::Literal {
-                    text: self.slice(tail_start, self.pos).to_string(),
-                    span: self.sp(tail_start, self.pos),
-                });
+                self.lit(parts, NEW, tail_start);
                 Ok(Some(AssignHead {
                     name,
                     index: Some(index),
@@ -296,7 +327,10 @@ impl<'a> Parser<'a> {
                     value_start: self.pos,
                 }))
             }
-            _ => Ok(None),
+            _ => {
+                self.pos = start;
+                Ok(None)
+            }
         }
     }
 
@@ -310,43 +344,38 @@ impl<'a> Parser<'a> {
             return None;
         }
         let start = self.pos;
-        let mut end = start + 1;
-        while self
-            .byte_at(end)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
-        {
-            end += 1;
-        }
-        let valid = match self.byte_at(end) {
+        self.pos += 1;
+        let user = self.take(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b));
+        let valid = match self.byte() {
             None | Some(b'/') => true,
             Some(b':') => colon,
             Some(b) => mode.stops(b),
         };
         if !valid {
+            self.pos = start;
             return None;
         }
-        let user = self.slice(start + 1, end);
-        self.pos = end;
         Some(WordPart::Tilde {
             user: (!user.is_empty()).then(|| user.to_string()),
-            span: self.sp(start, end),
+            span: self.sp(start, self.pos),
         })
     }
 
-    fn check_extglob(&self, at: usize, literal_end: usize) -> PResult<()> {
-        let glob_byte = at
+    fn check_extglob(&mut self, parts: &[WordPart], at: usize) -> PResult<()> {
+        let glob = at
             .checked_sub(1)
             .and_then(|i| self.byte_at(i))
-            .is_some_and(|b| matches!(b, b'?' | b'*' | b'+' | b'@' | b'!'));
-        if self.lenient || !glob_byte || literal_end != at {
+            .is_some_and(|b| b"?*+@!".contains(&b));
+        let literal = matches!(parts.last(), Some(WordPart::Literal { span, .. }) if span.end == self.sp(at, at).end);
+        if !glob || !literal {
             return Ok(());
         }
         Err(self.err(
+            false,
             "E_UNSUPPORTED",
             "extglob patterns such as `@(a|b)` are not supported",
-            at - 1,
-            at + 1,
-            Some("use a `case` with several patterns, or run it explicitly with `bash -c '...'`"),
+            (at - 1, at + 1),
+            "use a `case` with several patterns, or run it explicitly with `bash -c '...'`",
         ))
     }
 
@@ -358,9 +387,7 @@ impl<'a> Parser<'a> {
         let mut parts: Vec<WordPart> = Vec::new();
         let mut head = None;
         let mut floor = 0;
-        let mut literal_end = usize::MAX;
-        let mut regex_depth = 0usize;
-        let mut sub_depth = 0usize;
+        let mut nest = 0usize;
         let mut colon = false;
         if assign {
             head = self.assign_head(&mut parts)?;
@@ -378,100 +405,53 @@ impl<'a> Parser<'a> {
             parts.push(tilde);
             floor = parts.len();
         }
+        let (stops, special) = mode.masks(colon);
         loop {
             let run = self.pos;
-            while let Some(b) = self.byte() {
-                if mode.special(b, colon) {
-                    break;
-                }
+            while self.byte().is_some_and(|b| !has(special, b)) {
                 self.pos += 1;
             }
-            if self.pos > run {
-                let span = self.sp(run, self.pos);
-                push_literal(&mut parts, floor, self.slice(run, self.pos), span);
-                literal_end = self.pos;
-            }
+            self.lit(&mut parts, floor, run);
             let Some(b) = self.byte() else { break };
             let at = self.pos;
             match b {
                 b'\\' => self.lex_escape(mode, &mut parts, floor),
-                b'\'' => {
-                    let part = self.lex_single_quoted()?;
-                    parts.push(part);
-                }
-                b'"' => {
-                    self.pos += 1;
-                    let inner = self.dq_parts(at, DqEnd::Quote)?;
-                    parts.push(WordPart::DoubleQuoted {
-                        parts: inner,
-                        span: self.sp(at, self.pos),
-                    });
-                }
+                b'\'' => parts.push(self.lex_single_quoted()?),
+                b'"' if mode == Mode::Dq => break,
+                b'"' => parts.push(self.double_quoted(at)?),
                 b'$' => {
                     let part = self.lex_dollar(mode.in_dq())?;
                     push_part(&mut parts, floor, part);
                 }
-                b'`' => {
-                    let part = self.lex_backtick(mode.in_dq())?;
-                    parts.push(part);
-                }
+                b'`' => parts.push(self.lex_backtick(mode.in_dq())?),
                 b':' if colon => {
                     self.pos += 1;
-                    let span = self.sp(at, self.pos);
-                    push_literal(&mut parts, floor, ":", span);
-                    literal_end = self.pos;
+                    self.lit(&mut parts, floor, at);
                     if let Some(tilde) = self.try_tilde(mode, colon) {
                         parts.push(tilde);
                         floor = parts.len();
                     }
                 }
                 b'<' | b'>' if mode == Mode::Command && self.byte_at(at + 1) == Some(b'(') => {
-                    let part = self.lex_process_subst(b == b'>')?;
-                    parts.push(part);
+                    parts.push(self.lex_process_subst(b == b'>')?);
                 }
-                b'(' if mode == Mode::Regex => {
-                    regex_depth += 1;
-                    self.pos += 1;
-                    push_literal(&mut parts, floor, "(", self.sp(at, self.pos));
-                    literal_end = self.pos;
-                }
-                b')' if mode == Mode::Regex => {
-                    regex_depth = regex_depth.saturating_sub(1);
-                    self.pos += 1;
-                    push_literal(&mut parts, floor, ")", self.sp(at, self.pos));
-                    literal_end = self.pos;
-                }
-                b'(' => {
-                    self.check_extglob(at, literal_end)?;
-                    if mode.stops(b) {
-                        break;
-                    }
-                    self.pos += 1;
-                    push_literal(&mut parts, floor, "(", self.sp(at, self.pos));
-                    literal_end = self.pos;
-                }
-                b'[' if mode == Mode::AssignSubscript => {
-                    sub_depth += 1;
-                    self.pos += 1;
-                    push_literal(&mut parts, floor, "[", self.sp(at, self.pos));
-                    literal_end = self.pos;
-                }
-                b']' if mode == Mode::AssignSubscript => {
-                    if sub_depth == 0 {
-                        break;
-                    }
-                    sub_depth -= 1;
-                    self.pos += 1;
-                    push_literal(&mut parts, floor, "]", self.sp(at, self.pos));
-                    literal_end = self.pos;
-                }
-                _ if mode.stops(b) && !(mode == Mode::Regex && regex_depth > 0) => break,
                 _ => {
-                    let len = self.char_at(at).map_or(1, char::len_utf8);
-                    self.pos += len;
-                    let span = self.sp(at, self.pos);
-                    push_literal(&mut parts, floor, self.slice(at, self.pos), span);
-                    literal_end = self.pos;
+                    match (mode, b) {
+                        (Mode::Regex, b'(') | (Mode::AssignSubscript, b'[') => nest += 1,
+                        (Mode::Regex, b')') => nest = nest.saturating_sub(1),
+                        (Mode::AssignSubscript, b']') if nest == 0 => break,
+                        (Mode::AssignSubscript, b']') => nest -= 1,
+                        _ => {
+                            if b == b'(' {
+                                self.check_extglob(&parts, at)?;
+                            }
+                            if has(stops, b) && !(mode == Mode::Regex && nest > 0) {
+                                break;
+                            }
+                        }
+                    }
+                    self.pos += 1;
+                    self.lit(&mut parts, floor, at);
                 }
             }
         }
@@ -480,112 +460,61 @@ impl<'a> Parser<'a> {
 
     fn lex_escape(&mut self, mode: Mode, parts: &mut Vec<WordPart>, floor: usize) {
         let at = self.pos;
-        match self.byte_at(at + 1) {
-            None => {
-                self.dangling |= mode == Mode::Command;
-                self.pos += 1;
-                push_literal(parts, floor, "\\", self.sp(at, self.pos));
+        let next = self.char_at(at + 1);
+        match next {
+            Some('\n') => self.pos += 2,
+            Some(ch) if !mode.in_dq() || mode.escapable(ch) => {
+                self.pos = at + 1 + ch.len_utf8();
+                parts.push(WordPart::Escaped {
+                    ch,
+                    span: self.sp(at, self.pos),
+                });
             }
-            Some(b'\n') => self.pos += 2,
-            Some(_) => {
-                let ch = self.char_at(at + 1).unwrap_or('\\');
-                if mode.in_dq() && !matches!(ch, '$' | '`' | '"' | '\\' | '}') {
-                    self.pos += 1;
-                    push_literal(parts, floor, "\\", self.sp(at, self.pos));
-                } else {
-                    self.pos = at + 1 + ch.len_utf8();
-                    parts.push(WordPart::Escaped {
-                        ch,
-                        span: self.sp(at, self.pos),
-                    });
-                }
+            _ => {
+                self.dangling |= next.is_none() && mode == Mode::Command;
+                self.pos += 1;
+                self.lit(parts, floor, at);
             }
         }
     }
 
     fn lex_single_quoted(&mut self) -> PResult<WordPart> {
         let start = self.pos;
-        let body = start + 1;
-        let close = self
-            .bytes
-            .get(body..)
-            .and_then(|rest| rest.iter().position(|&b| b == b'\''));
-        let Some(offset) = close else {
+        let Some(end) = scan::quote(self.bytes, start + 1, false) else {
             self.pos = self.bytes.len();
-            return Err(self.eof_err(
+            return Err(self.err(
+                true,
                 "E_UNCLOSED_SINGLE_QUOTE",
                 "unterminated single-quoted string",
-                start,
-                start + 1,
-                Some("add a closing `'`"),
+                (start, start + 1),
+                "add a closing `'`",
             ));
         };
-        self.pos = body + offset + 1;
+        self.pos = end;
         Ok(WordPart::SingleQuoted {
-            text: self.slice(body, body + offset).to_string(),
-            span: self.sp(start, self.pos),
+            text: self.slice(start + 1, end - 1).to_string(),
+            span: self.sp(start, end),
         })
     }
 
-    pub(crate) fn dq_parts(&mut self, open: usize, end: DqEnd) -> PResult<Vec<WordPart>> {
-        let mut parts = Vec::new();
-        loop {
-            let run = self.pos;
-            while let Some(b) = self.byte() {
-                if matches!(b, b'$' | b'`' | b'\\') || (end == DqEnd::Quote && b == b'"') {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if self.pos > run {
-                let span = self.sp(run, self.pos);
-                push_literal(&mut parts, 0, self.slice(run, self.pos), span);
-            }
-            let at = self.pos;
-            match self.byte() {
-                None => {
-                    if end == DqEnd::Heredoc {
-                        return Ok(parts);
-                    }
-                    return Err(self.eof_err(
-                        "E_UNCLOSED_DOUBLE_QUOTE",
-                        "unterminated double-quoted string",
-                        open,
-                        open + 1,
-                        Some("add a closing `\"`"),
-                    ));
-                }
-                Some(b'"') => {
-                    self.pos += 1;
-                    return Ok(parts);
-                }
-                Some(b'$') => {
-                    let part = self.lex_dollar(true)?;
-                    push_part(&mut parts, 0, part);
-                }
-                Some(b'`') => {
-                    let part = self.lex_backtick(true)?;
-                    parts.push(part);
-                }
-                _ => match self.byte_at(at + 1) {
-                    Some(b'\n') => self.pos += 2,
-                    Some(c)
-                        if matches!(c, b'$' | b'`' | b'\\')
-                            || (end == DqEnd::Quote && c == b'"') =>
-                    {
-                        self.pos += 2;
-                        parts.push(WordPart::Escaped {
-                            ch: char::from(c),
-                            span: self.sp(at, self.pos),
-                        });
-                    }
-                    _ => {
-                        self.pos += 1;
-                        push_literal(&mut parts, 0, "\\", self.sp(at, self.pos));
-                    }
-                },
-            }
+    fn double_quoted(&mut self, start: usize) -> PResult<WordPart> {
+        let open = self.pos;
+        self.pos += 1;
+        let (parts, _) = self.word_parts(Mode::Dq, false)?;
+        if self.byte() != Some(b'"') {
+            return Err(self.err(
+                true,
+                "E_UNCLOSED_DOUBLE_QUOTE",
+                "unterminated double-quoted string",
+                (open, open + 1),
+                "add a closing `\"`",
+            ));
         }
+        self.pos += 1;
+        Ok(WordPart::DoubleQuoted {
+            parts,
+            span: self.sp(start, self.pos),
+        })
     }
 
     pub(crate) fn lex_dollar(&mut self, in_dq: bool) -> PResult<WordPart> {
@@ -595,93 +524,62 @@ impl<'a> Parser<'a> {
             text: "$".to_string(),
             span: p.sp(start, start + 1),
         };
+        let param = |p: &Self, param| {
+            WordPart::Param(Box::new(ParamExpansion {
+                param,
+                op: ParamOp::Get,
+                span: p.sp(start, p.pos),
+            }))
+        };
         let Some(b) = self.byte() else {
             return Ok(literal(self));
         };
-        match b {
+        Ok(match b {
+            b'(' if self.byte_at(self.pos + 1) == Some(b'(') && self.arith_closes(self.pos + 2) => {
+                self.pos += 2;
+                let expr = self.nested(|p| {
+                    let expr = p.arith_or_zero()?;
+                    p.arith_close("`$((`")?;
+                    Ok(expr)
+                })?;
+                WordPart::Arith {
+                    expr,
+                    span: self.sp(start, self.pos),
+                }
+            }
             b'(' => {
-                if self.byte_at(self.pos + 1) == Some(b'(') && self.arith_closes(self.pos + 2) {
-                    self.pos += 2;
-                    let expr = self.nested(|p| {
-                        let expr = p.arith_or_zero()?;
-                        p.arith_blanks();
-                        if p.eat(b"))") {
-                            Ok(expr)
-                        } else {
-                            Err(p.arith_error("expected `))` to close `$((`"))
-                        }
-                    })?;
-                    Ok(WordPart::Arith {
-                        expr,
-                        span: self.sp(start, self.pos),
-                    })
-                } else {
-                    self.pos += 1;
-                    let body = self.comsub_body(start)?;
-                    Ok(WordPart::CommandSubst {
-                        body,
-                        span: self.sp(start, self.pos),
-                    })
+                self.pos += 1;
+                let body = self.comsub_body(start)?;
+                WordPart::CommandSubst {
+                    body,
+                    span: self.sp(start, self.pos),
                 }
             }
             b'{' => {
                 self.pos += 1;
-                self.nested(|p| p.brace_body(start, in_dq))
+                self.nested(|p| p.brace_body(start, in_dq))?
             }
-            b'\'' if !in_dq => self.lex_ansi_c(start),
-            b'"' if !in_dq => {
-                self.pos += 1;
-                let parts = self.dq_parts(start + 1, DqEnd::Quote)?;
-                Ok(WordPart::DoubleQuoted {
-                    parts,
-                    span: self.sp(start, self.pos),
-                })
-            }
-            b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' => {
-                self.pos += 1;
-                Ok(self.simple_param(Self::special_for(b), start))
-            }
+            b'\'' if !in_dq => self.lex_ansi_c(start)?,
+            b'"' if !in_dq => self.double_quoted(start)?,
             b'0'..=b'9' => {
                 self.pos += 1;
-                let param = if b == b'0' {
-                    Param::Special(Special::ShellName)
-                } else {
-                    Param::Positional(u32::from(b - b'0'))
-                };
-                Ok(self.simple_param(param, start))
+                match b {
+                    b'0' => param(self, Param::Special(Special::ShellName)),
+                    _ => param(self, Param::Positional(u32::from(b - b'0'))),
+                }
             }
             _ if b == b'_' || b.is_ascii_alphabetic() => {
-                let name_start = self.pos;
-                while self.byte().is_some_and(is_name_byte) {
-                    self.pos += 1;
-                }
-                match Name::parse(self.slice(name_start, self.pos)) {
-                    Some(name) => Ok(self.simple_param(Param::Named(name), start)),
-                    None => Ok(literal(self)),
-                }
+                let name = self.name();
+                name.map_or_else(|| literal(self), |name| param(self, Param::Named(name)))
             }
-            _ => Ok(literal(self)),
-        }
-    }
-
-    fn special_for(b: u8) -> Param {
-        Param::Special(match b {
-            b'@' => Special::All,
-            b'*' => Special::Joined,
-            b'#' => Special::Count,
-            b'?' => Special::Status,
-            b'-' => Special::Flags,
-            b'$' => Special::ShellPid,
-            _ => Special::LastBackground,
+            _ => match special_param(b) {
+                Some(special) => {
+                    self.pos += 1;
+                    param(self, special)
+                }
+                None => literal(self),
+            },
         })
-    }
-
-    fn simple_param(&self, param: Param, start: usize) -> WordPart {
-        WordPart::Param(Box::new(ParamExpansion {
-            param,
-            op: ParamOp::Get,
-            span: self.sp(start, self.pos),
-        }))
     }
 
     fn comsub_body(&mut self, start: usize) -> PResult<Vec<ListItem>> {
@@ -691,12 +589,12 @@ impl<'a> Parser<'a> {
                 p.bump();
                 return Ok(items);
             }
-            Err(p.eof_err(
+            Err(p.err(
+                true,
                 "E_UNCLOSED_SUBST",
                 "unterminated command substitution",
-                start,
-                start + 2,
-                Some("add a closing `)`"),
+                (start, start + 2),
+                "add a closing `)`",
             ))
         })
     }
@@ -719,32 +617,29 @@ impl<'a> Parser<'a> {
         let mut map: Vec<usize> = Vec::new();
         loop {
             let at = self.pos;
+            let next = self.byte_at(at + 1);
             match self.byte() {
                 None => {
-                    return Err(self.eof_err(
+                    return Err(self.err(
+                        true,
                         "E_UNCLOSED_BACKTICK",
                         "unterminated backtick command substitution",
-                        start,
-                        start + 1,
-                        Some("add a closing `` ` ``"),
+                        (start, start + 1),
+                        "add a closing `` ` ``",
                     ));
                 }
                 Some(b'`') => break,
                 Some(b'\\')
-                    if self.byte_at(at + 1).is_some_and(|c| {
-                        matches!(c, b'\\' | b'$' | b'`') || (in_dq && c == b'"')
-                    }) =>
+                    if next.is_some_and(|c| b"\\$`".contains(&c) || (in_dq && c == b'"')) =>
                 {
-                    text.push(char::from(self.byte_at(at + 1).unwrap_or(b'\\')));
+                    text.push(char::from(next.unwrap_or(b'\\')));
                     map.push(self.coords.at(at + 1));
                     self.pos += 2;
                 }
                 Some(_) => {
                     let ch = self.char_at(at).unwrap_or('\0');
                     text.push(ch);
-                    for i in 0..ch.len_utf8() {
-                        map.push(self.coords.at(at + i));
-                    }
+                    map.extend((at..at + ch.len_utf8()).map(|i| self.coords.at(i)));
                     self.pos += ch.len_utf8();
                 }
             }
@@ -761,192 +656,76 @@ impl<'a> Parser<'a> {
     }
 
     fn lex_ansi_c(&mut self, start: usize) -> PResult<WordPart> {
-        self.pos += 1;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let Some(b) = self.byte() else {
-                return Err(self.unclosed_ansi(start));
-            };
-            self.pos += 1;
-            match b {
-                b'\'' => break,
-                b'\\' => {
-                    let Some(c) = self.byte() else {
-                        return Err(self.unclosed_ansi(start));
-                    };
-                    self.pos += 1;
-                    self.ansi_escape(c, &mut out);
-                }
-                _ => out.push(b),
-            }
-        }
-        if let Some(nul) = out.iter().position(|&b| b == 0) {
-            out.truncate(nul);
-        }
-        let text = match String::from_utf8(out) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        let Some(end) = scan::quote(self.bytes, start + 2, true) else {
+            self.pos = self.bytes.len();
+            return Err(self.err(
+                true,
+                "E_UNCLOSED_SINGLE_QUOTE",
+                "unterminated `$'...'` string",
+                (start, start + 2),
+                "add a closing `'`",
+            ));
         };
+        self.pos = end;
         Ok(WordPart::SingleQuoted {
-            text,
-            span: self.sp(start, self.pos),
+            text: ansi_decode(&self.bytes[start + 2..end - 1]),
+            span: self.sp(start, end),
         })
     }
 
-    fn unclosed_ansi(&mut self, start: usize) -> Box<SyntaxError> {
-        self.pos = self.bytes.len();
-        self.eof_err(
-            "E_UNCLOSED_SINGLE_QUOTE",
-            "unterminated `$'...'` string",
-            start,
-            start + 2,
-            Some("add a closing `'`"),
-        )
-    }
-
-    fn hex_run(&mut self, max: usize) -> Option<u32> {
-        let mut value = 0u32;
-        let mut count = 0;
-        while count < max
-            && let Some(digit) = self.byte().and_then(|b| char::from(b).to_digit(16))
-        {
-            value = value.wrapping_mul(16).wrapping_add(digit);
-            self.pos += 1;
-            count += 1;
-        }
-        (count > 0).then_some(value)
-    }
-
-    fn ansi_escape(&mut self, c: u8, out: &mut Vec<u8>) {
-        match c {
-            b'n' => out.push(b'\n'),
-            b't' => out.push(b'\t'),
-            b'a' => out.push(7),
-            b'b' => out.push(8),
-            b'e' | b'E' => out.push(27),
-            b'f' => out.push(12),
-            b'r' => out.push(b'\r'),
-            b'v' => out.push(11),
-            b'\\' | b'\'' | b'"' | b'?' => out.push(c),
-            b'x' => match self.hex_run(2) {
-                Some(v) => out.push(v as u8),
-                None => out.extend_from_slice(b"\\x"),
-            },
-            b'u' | b'U' => {
-                let max = if c == b'u' { 4 } else { 8 };
-                match self.hex_run(max) {
-                    Some(v) => {
-                        let ch = char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER);
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
-                    None => {
-                        out.push(b'\\');
-                        out.push(c);
-                    }
-                }
-            }
-            b'0'..=b'7' => {
-                let mut value = u32::from(c - b'0');
-                let mut count = 1;
-                while count < 3
-                    && let Some(d) = self.byte().filter(|b| matches!(b, b'0'..=b'7'))
-                {
-                    value = value * 8 + u32::from(d - b'0');
-                    self.pos += 1;
-                    count += 1;
-                }
-                out.push(value as u8);
-            }
-            b'c' => match self.byte() {
-                Some(next) => {
-                    self.pos += 1;
-                    out.push(next & 0x1f);
-                }
-                None => out.extend_from_slice(b"\\c"),
-            },
-            _ => {
-                out.push(b'\\');
-                out.push(c);
-            }
-        }
-    }
-
     fn unclosed_brace(&mut self, start: usize) -> Box<SyntaxError> {
-        self.eof_err(
+        self.err(
+            true,
             "E_UNCLOSED_BRACE",
             "unterminated `${...}` expansion",
-            start,
-            start + 2,
-            Some("add a closing `}`"),
+            (start, start + 2),
+            "add a closing `}`",
         )
     }
 
-    fn bad_subst(&self, start: usize) -> Box<SyntaxError> {
-        let end = self
-            .char_at(self.pos)
-            .map_or(self.pos, |c| self.pos + c.len_utf8());
+    fn bad_subst(&mut self, start: usize) -> Box<SyntaxError> {
+        let end = self.pos + self.char_at(self.pos).map_or(0, char::len_utf8);
         self.err(
+            false,
             "E_BAD_SUBST",
             "bad substitution",
-            start,
-            end,
-            Some("check the parameter name and the operator after it"),
+            (start, end),
+            "check the parameter name and the operator after it",
         )
     }
 
-    fn unsupported_param(&self, start: usize, what: &str, hint: &str) -> Box<SyntaxError> {
-        self.err(
-            "E_UNSUPPORTED",
-            what,
-            start,
-            self.pos.max(start),
-            Some(hint),
-        )
+    fn unsupported_param(&mut self, start: usize, what: &str, hint: &str) -> Box<SyntaxError> {
+        self.err(false, "E_UNSUPPORTED", what, (start, self.pos), hint)
     }
 
     fn brace_body(&mut self, start: usize, in_dq: bool) -> PResult<WordPart> {
-        let mut length = false;
-        let mut indirect = false;
-        match self.byte() {
+        let next = self.byte_at(self.pos + 1);
+        let prefix = match self.byte() {
             None => return Err(self.unclosed_brace(start)),
             Some(b'#')
-                if self.byte_at(self.pos + 1).is_some_and(|n| {
-                    n.is_ascii_alphanumeric() || matches!(n, b'_' | b'@' | b'*')
-                }) =>
+                if next.is_some_and(|n| n.is_ascii_alphanumeric() || b"_@*".contains(&n)) =>
             {
-                self.pos += 1;
-                length = true;
+                Some(b'#')
             }
-            Some(b'!')
-                if self
-                    .byte_at(self.pos + 1)
-                    .is_some_and(|n| n == b'_' || n.is_ascii_alphanumeric()) =>
-            {
-                self.pos += 1;
-                indirect = true;
-            }
-            _ => {}
-        }
+            Some(b'!') if next.is_some_and(is_name_byte) => Some(b'!'),
+            _ => None,
+        };
+        self.pos += usize::from(prefix.is_some());
         let param = self.brace_param(start)?;
-        let op = if length {
-            self.expect_close_brace(start)?;
-            ParamOp::Length
-        } else if indirect {
-            let keys = matches!(
-                param,
-                Param::Element {
-                    index: Subscript::All | Subscript::Joined,
-                    ..
-                }
-            );
-            match self.byte() {
+        let op = match prefix {
+            Some(b'#') => {
+                self.expect_close_brace(start)?;
+                ParamOp::Length
+            }
+            Some(_) => match self.byte() {
                 Some(b'}') => {
                     self.pos += 1;
-                    if keys {
-                        ParamOp::Keys
-                    } else {
-                        ParamOp::Indirect
+                    match param {
+                        Param::Element {
+                            index: Subscript::All | Subscript::Joined,
+                            ..
+                        } => ParamOp::Keys,
+                        _ => ParamOp::Indirect,
                     }
                 }
                 None => return Err(self.unclosed_brace(start)),
@@ -964,9 +743,8 @@ impl<'a> Parser<'a> {
                         "expand the indirection into a variable first, then apply the operator",
                     ));
                 }
-            }
-        } else {
-            self.brace_op(start, in_dq)?
+            },
+            None => self.brace_op(start, in_dq)?,
         };
         Ok(WordPart::Param(Box::new(ParamExpansion {
             param,
@@ -977,55 +755,42 @@ impl<'a> Parser<'a> {
 
     fn expect_close_brace(&mut self, start: usize) -> PResult<()> {
         match self.byte() {
-            Some(b'}') => {
-                self.pos += 1;
-                Ok(())
-            }
-            None => Err(self.unclosed_brace(start)),
-            Some(_) => Err(self.bad_subst(start)),
+            Some(b'}') => self.pos += 1,
+            None => return Err(self.unclosed_brace(start)),
+            Some(_) => return Err(self.bad_subst(start)),
         }
+        Ok(())
     }
 
     fn brace_param(&mut self, start: usize) -> PResult<Param> {
         let Some(b) = self.byte() else {
             return Err(self.unclosed_brace(start));
         };
-        if b == b'_' || b.is_ascii_alphabetic() {
-            let name_start = self.pos;
-            while self.byte().is_some_and(is_name_byte) {
-                self.pos += 1;
+        if let Some(name) = self.name() {
+            if self.byte() != Some(b'[') {
+                return Ok(Param::Named(name));
             }
-            let Some(name) = Name::parse(self.slice(name_start, self.pos)) else {
-                return Err(self.bad_subst(start));
-            };
-            if self.byte() == Some(b'[') {
-                let index = self.subscript(start)?;
-                return Ok(Param::Element { name, index });
-            }
-            return Ok(Param::Named(name));
+            let index = self.subscript(start)?;
+            return Ok(Param::Element { name, index });
         }
         if b.is_ascii_digit() {
-            let digits_start = self.pos;
-            while self.byte().is_some_and(|c| c.is_ascii_digit()) {
-                self.pos += 1;
-            }
-            return match self.slice(digits_start, self.pos).parse::<u32>() {
+            return match self.take(|c| c.is_ascii_digit()).parse::<u32>() {
                 Ok(0) => Ok(Param::Special(Special::ShellName)),
                 Ok(n) => Ok(Param::Positional(n)),
                 Err(_) => Err(self.bad_subst(start)),
             };
         }
-        if matches!(b, b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!') {
-            self.pos += 1;
-            return Ok(Self::special_for(b));
-        }
-        Err(self.bad_subst(start))
+        let Some(param) = special_param(b) else {
+            return Err(self.bad_subst(start));
+        };
+        self.pos += 1;
+        Ok(param)
     }
 
     fn subscript(&mut self, start: usize) -> PResult<Subscript> {
         self.pos += 1;
+        let all = self.byte() == Some(b'@');
         if matches!(self.byte(), Some(b'@' | b'*')) && self.byte_at(self.pos + 1) == Some(b']') {
-            let all = self.byte() == Some(b'@');
             self.pos += 2;
             return Ok(if all {
                 Subscript::All
@@ -1033,32 +798,23 @@ impl<'a> Parser<'a> {
                 Subscript::Joined
             });
         }
-        let key_start = self.pos;
-        let (parts, _) = self.word_parts(Mode::Subscript, false)?;
+        let key = self.word(Mode::Subscript)?;
         match self.byte() {
-            Some(b']') if !parts.is_empty() => {
-                let span = self.sp(key_start, self.pos);
+            Some(b']') if !key.parts.is_empty() => {
                 self.pos += 1;
-                Ok(Subscript::Key(Word { parts, span }))
+                Ok(Subscript::Key(key))
             }
             None => Err(self.unclosed_brace(start)),
             Some(_) => Err(self.bad_subst(start)),
         }
     }
 
-    fn operand(&mut self, start: usize, in_dq: bool, slash: bool) -> PResult<Word> {
-        let word_start = self.pos;
-        let (parts, _) = self.word_parts(Mode::Operand { dq: in_dq, slash }, false)?;
-        let span = self.sp(word_start, self.pos);
+    fn operand(&mut self, start: usize, in_dq: bool, slash: bool, close: bool) -> PResult<Word> {
+        let word = self.word(Mode::Operand { dq: in_dq, slash })?;
         if self.byte().is_none() {
             return Err(self.unclosed_brace(start));
         }
-        Ok(Word { parts, span })
-    }
-
-    fn operand_close(&mut self, start: usize, in_dq: bool) -> PResult<Word> {
-        let word = self.operand(start, in_dq, false)?;
-        self.pos += 1;
+        self.pos += usize::from(close);
         Ok(word)
     }
 
@@ -1066,82 +822,65 @@ impl<'a> Parser<'a> {
         let Some(b) = self.byte() else {
             return Err(self.unclosed_brace(start));
         };
-        let default_kind = |c: u8| match c {
+        self.pos += 1;
+        let default = |c: u8| match c {
             b'-' => DefaultKind::Use,
             b'=' => DefaultKind::Assign,
             b'?' => DefaultKind::Error,
             _ => DefaultKind::Alternative,
         };
-        match b {
-            b'}' => {
+        Ok(match (b, self.byte()) {
+            (b'}', _) => ParamOp::Get,
+            (b':', Some(c @ (b'-' | b'=' | b'?' | b'+'))) => {
                 self.pos += 1;
-                Ok(ParamOp::Get)
+                let word = self.operand(start, in_dq, false, true)?;
+                ParamOp::Default {
+                    kind: default(c),
+                    null_too: true,
+                    word,
+                }
             }
-            b':' => match self.byte_at(self.pos + 1) {
-                Some(c @ (b'-' | b'=' | b'?' | b'+')) => {
-                    self.pos += 2;
-                    let word = self.operand_close(start, in_dq)?;
-                    Ok(ParamOp::Default {
-                        kind: default_kind(c),
-                        null_too: true,
-                        word,
-                    })
-                }
-                _ => {
-                    self.pos += 1;
-                    let offset = self.arith_or_zero()?;
-                    self.arith_blanks();
-                    let length = if self.byte() == Some(b':') {
-                        self.pos += 1;
-                        Some(self.arith_or_zero()?)
-                    } else {
-                        None
-                    };
-                    self.arith_blanks();
-                    self.expect_close_brace(start)?;
-                    Ok(ParamOp::Slice { offset, length })
-                }
-            },
-            b'-' | b'=' | b'?' | b'+' => {
-                self.pos += 1;
-                let word = self.operand_close(start, in_dq)?;
-                Ok(ParamOp::Default {
-                    kind: default_kind(b),
+            (b':', _) => {
+                let offset = self.arith_or_zero()?;
+                self.blanks(true, false);
+                let length = if self.eat(b":") {
+                    Some(self.arith_or_zero()?)
+                } else {
+                    None
+                };
+                self.blanks(true, false);
+                self.expect_close_brace(start)?;
+                ParamOp::Slice { offset, length }
+            }
+            (b'-' | b'=' | b'?' | b'+', _) => {
+                let word = self.operand(start, in_dq, false, true)?;
+                ParamOp::Default {
+                    kind: default(b),
                     null_too: false,
                     word,
-                })
+                }
             }
-            b'#' | b'%' => {
-                self.pos += 1;
+            (b'#' | b'%', _) => {
                 let longest = self.eat(&[b]);
-                let pattern = self.operand_close(start, in_dq)?;
-                Ok(if b == b'#' {
+                let pattern = self.operand(start, in_dq, false, true)?;
+                if b == b'#' {
                     ParamOp::TrimPrefix { longest, pattern }
                 } else {
                     ParamOp::TrimSuffix { longest, pattern }
-                })
+                }
             }
-            b'/' => {
-                self.pos += 1;
-                let mode = match self.byte() {
-                    Some(b'/') => {
-                        self.pos += 1;
-                        ReplaceMode::All
-                    }
-                    Some(b'#') => {
-                        self.pos += 1;
-                        ReplaceMode::Prefix
-                    }
-                    Some(b'%') => {
-                        self.pos += 1;
-                        ReplaceMode::Suffix
-                    }
+            (b'/', next) => {
+                let mode = match next {
+                    Some(b'/') => ReplaceMode::All,
+                    Some(b'#') => ReplaceMode::Prefix,
+                    Some(b'%') => ReplaceMode::Suffix,
                     _ => ReplaceMode::First,
                 };
-                let pattern = self.operand(start, in_dq, true)?;
-                let replacement = if self.byte() == Some(b'/') {
-                    self.pos += 1;
-                    self.operand_close(start, in_dq)?
+                self.pos += usize::from(mode != ReplaceMode::First);
+                let pattern = self.operand(start, in_dq, true, false)?;
+                let slash = self.eat(b"/");
+                let replacement = if slash {
+                    self.operand(start, in_dq, false, true)?
                 } else {
                     self.pos += 1;
                     Word {
@@ -1149,48 +888,47 @@ impl<'a> Parser<'a> {
                         span: self.sp(self.pos - 1, self.pos - 1),
                     }
                 };
-                Ok(ParamOp::Replace {
+                ParamOp::Replace {
                     mode,
                     pattern,
                     replacement,
-                })
+                }
             }
-            b'^' | b',' => {
-                self.pos += 1;
+            (b'^' | b',', _) => {
                 let all = self.eat(&[b]);
                 match self.byte() {
-                    Some(b'}') => {
-                        self.pos += 1;
-                        Ok(ParamOp::Case {
-                            upper: b == b'^',
-                            all,
-                        })
+                    Some(b'}') => self.pos += 1,
+                    None => return Err(self.unclosed_brace(start)),
+                    Some(_) => {
+                        return Err(self.unsupported_param(
+                            start,
+                            "a pattern after `^` or `,` in `${...}` is not supported",
+                            "apply the case change to the whole value, or run it explicitly with `bash -c '...'`",
+                        ));
                     }
-                    None => Err(self.unclosed_brace(start)),
-                    Some(_) => Err(self.unsupported_param(
-                        start,
-                        "a pattern after `^` or `,` in `${...}` is not supported",
-                        "apply the case change to the whole value, or run it explicitly with `bash -c '...'`",
-                    )),
+                }
+                ParamOp::Case {
+                    upper: b == b'^',
+                    all,
                 }
             }
-            b'@' => {
-                self.pos += 1;
-                match (self.byte(), self.byte_at(self.pos + 1)) {
-                    (Some(b'Q'), Some(b'}')) => {
-                        self.pos += 2;
-                        Ok(ParamOp::Quote)
-                    }
-                    (None, _) => Err(self.unclosed_brace(start)),
-                    _ => Err(self.unsupported_param(
-                        start,
-                        "only the `@Q` transformation is supported in `${...}`",
-                        "run the other transformation explicitly with `bash -c '...'`",
-                    )),
-                }
+            (b'@', Some(b'Q')) if self.byte_at(self.pos + 1) == Some(b'}') => {
+                self.pos += 2;
+                ParamOp::Quote
             }
-            _ => Err(self.bad_subst(start)),
-        }
+            (b'@', None) => return Err(self.unclosed_brace(start)),
+            (b'@', _) => {
+                return Err(self.unsupported_param(
+                    start,
+                    "only the `@Q` transformation is supported in `${...}`",
+                    "run the other transformation explicitly with `bash -c '...'`",
+                ));
+            }
+            _ => {
+                self.pos -= 1;
+                return Err(self.bad_subst(start));
+            }
+        })
     }
 
     fn lex_array(&mut self) -> PResult<WordPart> {
@@ -1199,15 +937,15 @@ impl<'a> Parser<'a> {
         let elements = self.nested(|p| {
             let mut elements: Vec<ArrayElement> = Vec::new();
             loop {
-                p.skip_array_blanks();
+                p.blanks(true, true);
                 match p.byte() {
                     None => {
-                        return Err(p.eof_err(
+                        return Err(p.err(
+                            true,
                             "E_UNEXPECTED_EOF",
                             "unterminated array literal",
-                            start,
-                            start + 1,
-                            Some("add a closing `)`"),
+                            (start, start + 1),
+                            "add a closing `)`",
                         ));
                     }
                     Some(b')') => {
@@ -1216,83 +954,37 @@ impl<'a> Parser<'a> {
                     }
                     Some(_) => {}
                 }
-                let key = if p.byte() == Some(b'[') {
-                    p.pos += 1;
-                    let key_start = p.pos;
-                    let (parts, _) = p.word_parts(Mode::Subscript, false)?;
-                    let span = p.sp(key_start, p.pos);
+                let key = if p.eat(b"[") {
+                    let key = p.word(Mode::Subscript)?;
                     if !p.eat(b"]=") {
                         return Err(p.err(
+                            false,
                             "E_BAD_ASSIGN",
                             "expected `]=` after the array key",
-                            key_start - 1,
-                            p.pos,
-                            Some("write elements as `[key]=value`"),
+                            (key.span.start - 1, p.pos),
+                            "write elements as `[key]=value`",
                         ));
                     }
-                    Some(Word { parts, span })
+                    Some(key)
                 } else {
                     None
                 };
-                let value_start = p.pos;
-                let (parts, _) = p.word_parts(Mode::Elem, false)?;
-                if parts.is_empty() && key.is_none() {
+                let value = p.word(Mode::Elem)?;
+                if value.parts.is_empty() && key.is_none() {
                     return Err(p.err(
+                        false,
                         "E_UNEXPECTED_TOKEN",
                         "unexpected character in array literal",
-                        value_start,
-                        value_start + 1,
-                        None,
+                        (value.span.start, value.span.start + 1),
+                        "",
                     ));
                 }
-                let span = p.sp(value_start, p.pos);
-                elements.push(ArrayElement {
-                    key,
-                    value: Word { parts, span },
-                });
+                elements.push(ArrayElement { key, value });
             }
         })?;
         Ok(WordPart::Array {
             elements,
             span: self.sp(start, self.pos),
         })
-    }
-
-    fn skip_array_blanks(&mut self) {
-        while let Some(b) = self.byte() {
-            match b {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                b'\\' if self.byte_at(self.pos + 1) == Some(b'\n') => self.pos += 2,
-                b'#' => {
-                    while self.byte().is_some_and(|c| c != b'\n') {
-                        self.pos += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
-    }
-
-    pub(crate) fn arith_part(&mut self) -> PResult<Arith> {
-        let at = self.pos;
-        let part = self.lex_dollar(false)?;
-        if self
-            .byte()
-            .is_some_and(|b| b == b'$' || b == b'_' || b.is_ascii_alphanumeric())
-        {
-            self.pos = at;
-            let (parts, _) = self.word_parts(Mode::Arith, false)?;
-            let span = self.sp(at, self.pos);
-            return Ok(Arith::Expand(Word { parts, span }));
-        }
-        match part {
-            WordPart::Param(param) => Ok(Arith::Param(param)),
-            WordPart::CommandSubst { body, .. } => Ok(Arith::CommandSubst(body)),
-            WordPart::Arith { expr, .. } => Ok(expr),
-            _ => {
-                self.pos = at + 1;
-                Err(self.arith_error("expected a variable or number after `$`"))
-            }
-        }
     }
 }

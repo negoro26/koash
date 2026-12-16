@@ -1,7 +1,7 @@
 use crate::ast::{BinaryTest, CompoundKind, RedirectKind, TestExpr, UnaryTest, Word};
-use crate::lexer::{PResult, Tok, TokenKind};
+use crate::lexer::{PResult, TokenKind};
 use crate::parser::{Op, Parser};
-use crate::word::plain_text;
+use crate::word::{Mode, plain_text};
 
 enum Relation {
     Match { negated: bool },
@@ -16,12 +16,12 @@ impl<'a> Parser<'a> {
         let look = self.look()?;
         if !self.front_is_word("]]") {
             return Err(if look.op == Op::Eof {
-                self.eof_err(
+                self.err(
+                    true,
                     "E_UNEXPECTED_EOF",
                     "unterminated `[[`: expected `]]`",
-                    open_start,
-                    open_start + 2,
-                    Some("add `]]` to close the `[[`"),
+                    (open_start, open_start + 2),
+                    "add `]]` to close the `[[`",
                 )
             } else {
                 self.unexpected(look, "`]]`")
@@ -37,8 +37,7 @@ impl<'a> Parser<'a> {
             let mut lhs = p.test_and()?;
             while p.look()?.op == Op::OrIf {
                 p.bump();
-                let rhs = p.test_and()?;
-                lhs = TestExpr::Or(Box::new(lhs), Box::new(rhs));
+                lhs = TestExpr::Or(Box::new(lhs), Box::new(p.test_and()?));
             }
             Ok(lhs)
         })
@@ -48,8 +47,7 @@ impl<'a> Parser<'a> {
         let mut lhs = self.test_not()?;
         while self.look()?.op == Op::AndIf {
             self.bump();
-            let rhs = self.test_not()?;
-            lhs = TestExpr::And(Box::new(lhs), Box::new(rhs));
+            lhs = TestExpr::And(Box::new(lhs), Box::new(self.test_not()?));
         }
         Ok(lhs)
     }
@@ -81,11 +79,11 @@ impl<'a> Parser<'a> {
                 self.test_after_word(word)
             }
             Op::Word => Err(self.err(
+                false,
                 "E_TEST_SYNTAX",
                 "expected an expression before `]]`",
-                look.start,
-                look.end,
-                Some("put a test between `[[` and `]]`"),
+                (look.start, look.end),
+                "put a test between `[[` and `]]`",
             )),
             _ => Err(self.unexpected(look, "a test expression")),
         }
@@ -95,41 +93,30 @@ impl<'a> Parser<'a> {
         let look = self.look()?;
         if self.front_is_word("]]") {
             return Err(self.err(
+                false,
                 "E_TEST_SYNTAX",
                 "expected an operand before `]]`",
-                look.start,
-                look.end,
-                Some("give the operator a right-hand side"),
+                (look.start, look.end),
+                "give the operator a right-hand side",
             ));
         }
         self.take_word("a test operand")
     }
 
     fn front_relation(&self) -> Option<Relation> {
-        match self.ahead.front()? {
-            Tok {
-                kind: TokenKind::Word(word),
-                ..
-            } => match plain_text(word)? {
+        match &self.ahead.as_ref()?.kind {
+            TokenKind::Word(word) => match plain_text(word)? {
                 "=" | "==" => Some(Relation::Match { negated: false }),
                 "!=" => Some(Relation::Match { negated: true }),
                 "=~" => Some(Relation::Regex),
                 text => BinaryTest::parse(text).map(Relation::Binary),
             },
-            Tok {
-                kind:
-                    TokenKind::Redirect {
-                        kind: RedirectKind::Read,
-                        ..
-                    },
+            TokenKind::Redirect {
+                kind: RedirectKind::Read,
                 ..
             } => Some(Relation::Binary(BinaryTest::StrLt)),
-            Tok {
-                kind:
-                    TokenKind::Redirect {
-                        kind: RedirectKind::Write,
-                        ..
-                    },
+            TokenKind::Redirect {
+                kind: RedirectKind::Write,
                 ..
             } => Some(Relation::Binary(BinaryTest::StrGt)),
             _ => None,
@@ -140,34 +127,38 @@ impl<'a> Parser<'a> {
         let next = self.look()?;
         if let Some(relation) = self.front_relation() {
             self.bump();
-            return match relation {
-                Relation::Match { negated } => {
-                    let pattern = self.take_operand()?;
-                    Ok(TestExpr::Match {
-                        negated,
-                        subject: word,
-                        pattern,
-                    })
-                }
+            return Ok(match relation {
+                Relation::Match { negated } => TestExpr::Match {
+                    negated,
+                    subject: word,
+                    pattern: self.take_operand()?,
+                },
                 Relation::Regex => {
-                    let pattern = self.lex_regex_word()?;
-                    Ok(TestExpr::Regex {
+                    self.blanks(true, false);
+                    let start = self.pos;
+                    let pattern = self.word(Mode::Regex)?;
+                    if pattern.parts.is_empty() {
+                        return Err(self.err(
+                            false,
+                            "E_TEST_SYNTAX",
+                            "expected a regular expression after `=~`",
+                            (start, start),
+                            "",
+                        ));
+                    }
+                    TestExpr::Regex {
                         subject: word,
                         pattern,
-                    })
+                    }
                 }
-                Relation::Binary(op) => {
-                    let rhs = self.take_operand()?;
-                    Ok(TestExpr::Binary(op, word, rhs))
-                }
-            };
+                Relation::Binary(op) => TestExpr::Binary(op, word, self.take_operand()?),
+            });
         }
         if let Some(op) = plain_text(&word).and_then(UnaryTest::parse)
             && next.op == Op::Word
             && !self.front_is_word("]]")
         {
-            let operand = self.take_word("a test operand")?;
-            return Ok(TestExpr::Unary(op, operand));
+            return Ok(TestExpr::Unary(op, self.take_word("a test operand")?));
         }
         Ok(TestExpr::NonEmpty(word))
     }

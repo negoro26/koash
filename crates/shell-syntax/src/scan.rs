@@ -1,209 +1,53 @@
-// Region nesting recurses; the cap keeps adversarial quoting from overflowing
-// the stack. The parser itself rejects constructs nested past 64 anyway.
-
 const MAX_REGION_DEPTH: usize = 512;
-
-// Without a cap, `a[ a[ a[ ...` (no `]`) rescans the whole tail from every
-// candidate word, turning the parse quadratic. The parser rejects nesting
-// past 64 anyway, so a deeper subscript is not worth chasing.
 const MAX_BRACKET_DEPTH: usize = 64;
 
-pub(crate) fn single_quoted(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            return i + 1;
+pub(crate) fn quote(b: &[u8], mut i: usize, ansi: bool) -> Option<usize> {
+    while let Some(&c) = b.get(i) {
+        i += 1 + usize::from(ansi && c == b'\\');
+        if c == b'\'' {
+            return Some(i);
         }
-        i += 1;
     }
-    bytes.len()
+    None
 }
 
-pub(crate) fn ansi_c(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => return i + 1,
-            b'\\' => i += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-pub(crate) fn double_quoted(bytes: &[u8], mut i: usize, depth: usize) -> usize {
-    if depth >= MAX_REGION_DEPTH {
-        return bytes.len();
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return i + 1,
-            b'\\' => i += 1,
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                i = parens(bytes, i + 2, 1, depth + 1);
-                continue;
-            }
-            b'`' => {
-                i = backquote(bytes, i + 1, depth + 1);
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-pub(crate) fn backquote(bytes: &[u8], mut i: usize, depth: usize) -> usize {
-    if depth >= MAX_REGION_DEPTH {
-        return bytes.len();
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b'`' => return i + 1,
-            b'\\' => i += 1,
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                i = parens(bytes, i + 2, 1, depth + 1);
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-pub(crate) fn parens(bytes: &[u8], mut i: usize, mut open: usize, depth: usize) -> usize {
-    if depth >= MAX_REGION_DEPTH {
-        return bytes.len();
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => open += 1,
-            b')' => {
-                open -= 1;
-                if open == 0 {
-                    return i + 1;
-                }
-            }
-            b'\\' => i += 1,
-            b'\'' => {
-                i = single_quoted(bytes, i + 1);
-                continue;
-            }
-            b'"' => {
-                i = double_quoted(bytes, i + 1, depth + 1);
-                continue;
-            }
-            b'`' => {
-                i = backquote(bytes, i + 1, depth + 1);
-                continue;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                i = braces(bytes, i + 2, 1, depth + 1);
-                continue;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
-                i = ansi_c(bytes, i + 2);
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-pub(crate) fn braces(bytes: &[u8], mut i: usize, mut open: usize, depth: usize) -> usize {
-    if depth >= MAX_REGION_DEPTH {
-        return bytes.len();
-    }
-    while i < bytes.len() {
-        match bytes[i] {
-            b'}' => {
-                open -= 1;
-                if open == 0 {
-                    return i + 1;
-                }
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                open += 1;
-                i += 1;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                i = parens(bytes, i + 2, 1, depth + 1);
-                continue;
-            }
-            b'\\' => i += 1,
-            b'\'' => {
-                i = single_quoted(bytes, i + 1);
-                continue;
-            }
-            b'"' => {
-                i = double_quoted(bytes, i + 1, depth + 1);
-                continue;
-            }
-            b'`' => {
-                i = backquote(bytes, i + 1, depth + 1);
-                continue;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
-                i = ansi_c(bytes, i + 2);
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-pub(crate) fn bracket_close(bytes: &[u8], mut i: usize, depth: usize) -> Option<usize> {
+pub(crate) fn skip(
+    b: &[u8],
+    mut i: usize,
+    close: u8,
+    mut open: usize,
+    depth: usize,
+) -> Option<usize> {
     if depth >= MAX_REGION_DEPTH {
         return None;
     }
-    let mut open = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => {
-                open += 1;
-                if open > MAX_BRACKET_DEPTH {
-                    return None;
-                }
-            }
-            b']' => {
+    let quoted = matches!(close, b'"' | b'`');
+    while let Some(&c) = b.get(i) {
+        i += 1;
+        let next = b.get(i).copied();
+        match c {
+            _ if c == close => {
                 open -= 1;
                 if open == 0 {
                     return Some(i);
                 }
             }
             b'\\' => i += 1,
-            b'\'' => {
-                i = single_quoted(bytes, i + 1);
-                continue;
+            b'(' if close == b')' => open += 1,
+            b'[' if close == b']' => {
+                open += 1;
+                if open > MAX_BRACKET_DEPTH {
+                    return None;
+                }
             }
-            b'"' => {
-                i = double_quoted(bytes, i + 1, depth + 1);
-                continue;
-            }
-            b'`' => {
-                i = backquote(bytes, i + 1, depth + 1);
-                continue;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                i = parens(bytes, i + 2, 1, depth + 1);
-                continue;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                i = braces(bytes, i + 2, 1, depth + 1);
-                continue;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
-                i = ansi_c(bytes, i + 2);
-                continue;
-            }
+            b'\'' if !quoted => i = quote(b, i, false)?,
+            b'"' if close != b'`' => i = skip(b, i, c, 1, depth + 1)?,
+            b'`' => i = skip(b, i, c, 1, depth + 1)?,
+            b'$' if next == Some(b'(') => i = skip(b, i + 1, b')', 1, depth + 1)?,
+            b'$' if next == Some(b'{') && !quoted => i = skip(b, i + 1, b'}', 1, depth + 1)?,
+            b'$' if next == Some(b'\'') && !quoted => i = quote(b, i + 1, true)?,
             _ => {}
         }
-        i += 1;
     }
     None
 }

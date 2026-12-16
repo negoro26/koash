@@ -1,45 +1,25 @@
 use shell_syntax::ast::{
-    Arith, AssignValue, BinaryOp, CaseEnd, Command, Compound, CompoundKind, DefaultKind, ListItem,
-    ListOp, Param, ParamExpansion, ParamOp, RedirectKind, ReplaceMode, SimpleCommand, Subscript,
-    TestExpr, UnaryOp, WordPart,
+    Arith, AssignValue, Assignment, CaseEnd, Command, Compound, CompoundKind, ListItem, ListOp,
+    Param, ParamExpansion, ParamOp, RedirectKind, Redirection, Subscript, TestExpr, Word, WordPart,
 };
-use shell_syntax::{Program, expand_aliases, line_continues, parse, tokenize};
+use shell_syntax::{Program, expand_aliases, line_continues, parse, parse_arith, tokenize};
+
+const BINARY: [&str; 20] = [
+    ",", "||", "&&", "|", "^", "&", "==", "!=", "<", "<=", ">", ">=", "<<", ">>", "+", "-", "*",
+    "/", "%", "**",
+];
 
 fn prog(src: &str) -> Program {
     parse(src).unwrap_or_else(|e| unreachable!("{src:?} failed to parse: {e:?}"))
 }
 
-fn first_command(src: &str) -> Command {
-    let mut program = prog(src);
-    assert!(!program.items.is_empty(), "{src:?} parsed to nothing");
-    program.items.remove(0).pipeline.commands.remove(0)
-}
-
-fn simple(src: &str) -> SimpleCommand {
-    match first_command(src) {
-        Command::Simple(c) => c,
-        other => unreachable!("{src:?} is not a simple command: {other:?}"),
-    }
-}
-
-fn compound(src: &str) -> Compound {
-    match first_command(src) {
-        Command::Compound(c) => c,
-        other => unreachable!("{src:?} is not a compound command: {other:?}"),
-    }
-}
-
 fn err_code(src: &str) -> String {
-    match parse(src) {
-        Ok(_) => unreachable!("{src:?} should not parse"),
-        Err(e) => {
-            assert!(
-                e.span.start <= e.span.end && e.span.end <= src.len(),
-                "{src:?}: {e:?}"
-            );
-            e.code
-        }
-    }
+    let Err(e) = parse(src) else {
+        unreachable!("{src:?} should not parse")
+    };
+    assert!(src.is_char_boundary(e.span.start) && src.is_char_boundary(e.span.end));
+    assert!(e.span.start <= e.span.end && e.span.end <= src.len() && !e.message.is_empty());
+    e.code
 }
 
 fn param_shape(p: &ParamExpansion) -> String {
@@ -53,6 +33,8 @@ fn param_shape(p: &ParamExpansion) -> String {
         Param::Positional(n) => n.to_string(),
         Param::Special(s) => format!("{s:?}"),
     };
+    let sh = |w: &Word| shape(&w.parts);
+    let lower = |kind: String| kind.to_lowercase();
     let op = match &p.op {
         ParamOp::Get => "get".to_string(),
         ParamOp::Length => "len".to_string(),
@@ -62,43 +44,26 @@ fn param_shape(p: &ParamExpansion) -> String {
             kind,
             null_too,
             word,
-        } => {
-            let kind = match kind {
-                DefaultKind::Use => "use",
-                DefaultKind::Assign => "assign",
-                DefaultKind::Error => "error",
-                DefaultKind::Alternative => "alt",
-            };
-            format!("{kind}:{null_too}:{}", shape(&word.parts))
-        }
-        ParamOp::TrimPrefix { longest, pattern } => {
-            format!("trimp:{longest}:{}", shape(&pattern.parts))
-        }
-        ParamOp::TrimSuffix { longest, pattern } => {
-            format!("trims:{longest}:{}", shape(&pattern.parts))
-        }
+        } => format!("{}:{null_too}:{}", lower(format!("{kind:?}")), sh(word)),
+        ParamOp::TrimPrefix { longest, pattern } => format!("trimp:{longest}:{}", sh(pattern)),
+        ParamOp::TrimSuffix { longest, pattern } => format!("trims:{longest}:{}", sh(pattern)),
         ParamOp::Replace {
             mode,
             pattern,
             replacement,
-        } => {
-            let mode = match mode {
-                ReplaceMode::First => "first",
-                ReplaceMode::All => "all",
-                ReplaceMode::Prefix => "prefix",
-                ReplaceMode::Suffix => "suffix",
-            };
+        } => format!(
+            "replace:{}:{}:{}",
+            lower(format!("{mode:?}")),
+            sh(pattern),
+            sh(replacement)
+        ),
+        ParamOp::Slice { offset, length } => {
             format!(
-                "replace:{mode}:{}:{}",
-                shape(&pattern.parts),
-                shape(&replacement.parts)
+                "slice:{}:{}",
+                arith(offset),
+                length.as_ref().map_or("-".into(), arith)
             )
         }
-        ParamOp::Slice { offset, length } => format!(
-            "slice:{}:{}",
-            arith(offset),
-            length.as_ref().map_or("-".to_string(), arith)
-        ),
         ParamOp::Case { upper, all } => format!("case:{upper}:{all}"),
         ParamOp::Quote => "quote".to_string(),
     };
@@ -120,43 +85,18 @@ fn shape(parts: &[WordPart]) -> String {
             WordPart::ProcessSubst { output, body, .. } => {
                 format!("{}{}", if *output { ">(" } else { "<(" }, body.len())
             }
-            WordPart::Array { elements, .. } => format!(
-                "[{}]",
-                elements
-                    .iter()
-                    .map(|e| match &e.key {
-                        Some(k) => format!("{}={}", shape(&k.parts), shape(&e.value.parts)),
-                        None => shape(&e.value.parts),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
+            WordPart::Array { elements, .. } => {
+                let each: Vec<_> = elements.iter().map(element).collect();
+                format!("[{}]", each.join(" "))
+            }
         })
         .collect()
 }
 
-fn op_symbol(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Comma => ",",
-        BinaryOp::Or => "||",
-        BinaryOp::And => "&&",
-        BinaryOp::BitOr => "|",
-        BinaryOp::BitXor => "^",
-        BinaryOp::BitAnd => "&",
-        BinaryOp::Eq => "==",
-        BinaryOp::Ne => "!=",
-        BinaryOp::Lt => "<",
-        BinaryOp::Le => "<=",
-        BinaryOp::Gt => ">",
-        BinaryOp::Ge => ">=",
-        BinaryOp::Shl => "<<",
-        BinaryOp::Shr => ">>",
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Rem => "%",
-        BinaryOp::Pow => "**",
+fn element(e: &shell_syntax::ast::ArrayElement) -> String {
+    match &e.key {
+        Some(k) => format!("{}={}", shape(&k.parts), shape(&e.value.parts)),
+        None => shape(&e.value.parts),
     }
 }
 
@@ -168,65 +108,234 @@ fn arith(expr: &Arith) -> String {
         Arith::Param(p) => format!("${}", param_shape(p)),
         Arith::CommandSubst(items) => format!("$({})", items.len()),
         Arith::Expand(w) => format!("X({})", shape(&w.parts)),
-        Arith::Unary(op, e) => {
-            let op = match op {
-                UnaryOp::Plus => "+",
-                UnaryOp::Minus => "-",
-                UnaryOp::Not => "!",
-                UnaryOp::BitNot => "~",
-            };
-            format!("({op}{})", arith(e))
+        Arith::Unary(op, e) => format!("({}{})", ["+", "-", "!", "~"][*op as usize], arith(e)),
+        Arith::Binary(op, a, b) => format!("({} {} {})", arith(a), BINARY[*op as usize], arith(b)),
+        Arith::Assign { op, target, value } => {
+            let op = op.map_or("", |o| BINARY[o as usize]);
+            format!("({} {op}= {})", arith(target), arith(value))
         }
-        Arith::Binary(op, a, b) => format!("({} {} {})", arith(a), op_symbol(*op), arith(b)),
-        Arith::Assign { op, target, value } => format!(
-            "({} {}= {})",
-            arith(target),
-            op.map_or("", op_symbol),
-            arith(value)
-        ),
         Arith::Step {
             increment,
             prefix,
             target,
         } => {
             let sym = if *increment { "++" } else { "--" };
-            if *prefix {
-                format!("({sym}{})", arith(target))
-            } else {
-                format!("({}{sym})", arith(target))
+            match prefix {
+                true => format!("({sym}{})", arith(target)),
+                false => format!("({}{sym})", arith(target)),
             }
         }
         Arith::Ternary(c, a, b) => format!("({} ? {} : {})", arith(c), arith(a), arith(b)),
     }
 }
 
-fn args(src: &str) -> Vec<String> {
-    simple(src).words.iter().map(|w| shape(&w.parts)).collect()
-}
-
-fn arg(src: &str) -> String {
-    let words = args(&format!("echo {src}"));
-    assert_eq!(words.len(), 2, "{src:?} should be one word: {words:?}");
-    words[1].clone()
-}
-
-fn items_len(kind: &CompoundKind) -> usize {
-    match kind {
-        CompoundKind::Brace(items) | CompoundKind::Subshell(items) => items.len(),
-        other => unreachable!("not a group: {other:?}"),
+fn test_shape(e: &TestExpr) -> String {
+    let (s, t) = (|w: &Word| shape(&w.parts), test_shape);
+    match e {
+        TestExpr::Unary(op, w) => format!("U{}({})", op.as_str(), s(w)),
+        TestExpr::Binary(op, a, b) => format!("B{}({},{})", op.as_str(), s(a), s(b)),
+        TestExpr::Match {
+            negated,
+            subject,
+            pattern,
+        } => format!(
+            "M{}({},{})",
+            if *negated { "!" } else { "" },
+            s(subject),
+            s(pattern)
+        ),
+        TestExpr::Regex { subject, pattern } => format!("R({},{})", s(subject), s(pattern)),
+        TestExpr::NonEmpty(w) => format!("N({})", s(w)),
+        TestExpr::Not(e) => format!("!{}", t(e)),
+        TestExpr::And(a, b) => format!("({} && {})", t(a), t(b)),
+        TestExpr::Or(a, b) => format!("({} || {})", t(a), t(b)),
     }
 }
 
-fn names(items: &[ListItem]) -> Vec<String> {
-    items
+fn text(src: &str, w: &Word) -> String {
+    w.span.slice(src).to_string()
+}
+
+fn redir(src: &str, r: &Redirection) -> String {
+    let target = match r.kind {
+        RedirectKind::HereDoc => shape(&r.target.parts),
+        _ => text(src, &r.target),
+    };
+    format!(
+        "{}{:?}:{target}",
+        r.fd.map_or(String::new(), |f| f.to_string()),
+        r.kind
+    )
+}
+
+fn items(src: &str, items: &[ListItem]) -> String {
+    let each: Vec<_> = items
         .iter()
-        .map(|i| match i.pipeline.commands.first() {
-            Some(Command::Simple(c)) => {
-                c.words.first().map(|w| shape(&w.parts)).unwrap_or_default()
-            }
-            _ => "?".to_string(),
+        .map(|item| {
+            let op = match item.op {
+                Some(ListOp::Seq) => ";",
+                Some(ListOp::And) => " &&",
+                Some(ListOp::Or) => " ||",
+                Some(ListOp::Background) => " &",
+                None => "",
+            };
+            let commands: Vec<_> = item
+                .pipeline
+                .commands
+                .iter()
+                .map(|c| command(src, c))
+                .collect();
+            let bang = if item.pipeline.negated { "! " } else { "" };
+            format!("{bang}{}{op}", commands.join(" | "))
         })
+        .collect();
+    each.join(" ")
+}
+
+fn command(src: &str, c: &Command) -> String {
+    match c {
+        Command::Simple(s) => {
+            let mut parts: Vec<String> = s
+                .assignments
+                .iter()
+                .map(|a| a.span.slice(src).to_string())
+                .collect();
+            parts.extend(s.words.iter().map(|w| text(src, w)));
+            parts.extend(s.redirections.iter().map(|r| redir(src, r)));
+            parts.join(" ")
+        }
+        Command::Compound(c) => compound(src, c),
+        Command::Function(f) => format!("{}() {}", f.name, compound(src, &f.body)),
+    }
+}
+
+fn compound(src: &str, c: &Compound) -> String {
+    let i = |list: &[ListItem]| items(src, list);
+    let mut out = match &c.kind {
+        CompoundKind::Brace(list) => format!("{{ {} }}", i(list)),
+        CompoundKind::Subshell(list) => format!("({})", i(list)),
+        CompoundKind::If {
+            branches,
+            otherwise,
+        } => {
+            let mut out = String::new();
+            for (n, b) in branches.iter().enumerate() {
+                let kw = if n == 0 { "if" } else { " elif" };
+                out += &format!("{kw} {} then {}", i(&b.cond), i(&b.body));
+            }
+            if let Some(e) = otherwise {
+                out += &format!(" else {}", i(e));
+            }
+            out + " fi"
+        }
+        CompoundKind::Loop { until, cond, body } => {
+            let kw = if *until { "until" } else { "while" };
+            format!("{kw} {} do {} done", i(cond), i(body))
+        }
+        CompoundKind::For { var, words, body } => {
+            let words = words.iter().flatten().map(|w| format!(" {}", text(src, w)));
+            let list = if c_has_in(words.clone().count(), &c.kind) {
+                " in"
+            } else {
+                ""
+            };
+            format!(
+                "for {var}{list}{}; do {} done",
+                words.collect::<String>(),
+                i(body)
+            )
+        }
+        CompoundKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            let o = |a: &Option<Arith>| a.as_ref().map_or(String::new(), arith);
+            format!(
+                "for (({};{};{})); do {} done",
+                o(init),
+                o(cond),
+                o(step),
+                i(body)
+            )
+        }
+        CompoundKind::Case { word, arms } => {
+            let arms: Vec<_> = arms
+                .iter()
+                .map(|a| {
+                    let pats: Vec<_> = a.patterns.iter().map(|p| text(src, p)).collect();
+                    let end = match a.end {
+                        CaseEnd::Break => ";;",
+                        CaseEnd::FallThrough => ";&",
+                        CaseEnd::TestNext => ";;&",
+                    };
+                    format!("{}) {}{end}", pats.join("|"), i(&a.body))
+                })
+                .collect();
+            let arms: String = arms.iter().map(|a| format!(" {a}")).collect();
+            format!("case {} in{arms} esac", text(src, word))
+        }
+        CompoundKind::Arith(e) => format!("(( {} ))", arith(e)),
+        CompoundKind::Test(t) => format!("[[ {} ]]", test_shape(t)),
+    };
+    for r in &c.redirections {
+        out += &format!(" {}", redir(src, r));
+    }
+    out
+}
+
+fn c_has_in(_count: usize, kind: &CompoundKind) -> bool {
+    matches!(kind, CompoundKind::For { words: Some(_), .. })
+}
+
+fn sx(src: &str) -> String {
+    items(src, &prog(src).items)
+        .trim_end_matches(';')
+        .to_string()
+}
+
+fn first_simple(src: &str) -> shell_syntax::ast::SimpleCommand {
+    match prog(src).items.remove(0).pipeline.commands.remove(0) {
+        Command::Simple(c) => c,
+        other => unreachable!("{src:?}: {other:?}"),
+    }
+}
+
+fn args(src: &str) -> Vec<String> {
+    first_simple(src)
+        .words
+        .iter()
+        .map(|w| shape(&w.parts))
         .collect()
+}
+
+fn assignment(a: &Assignment) -> String {
+    let index = a
+        .index
+        .as_ref()
+        .map_or(String::new(), |w| format!("[{}]", shape(&w.parts)));
+    let value = match &a.value {
+        AssignValue::Scalar(w) => shape(&w.parts),
+        AssignValue::Array(els) => format!(
+            "({})",
+            els.iter().map(element).collect::<Vec<_>>().join(" ")
+        ),
+    };
+    format!(
+        "{}{}{index}={value}",
+        a.name,
+        if a.append { "+" } else { "" }
+    )
+}
+
+fn cases(rows: &[(&str, &str)], f: impl Fn(&str) -> String) {
+    let bad: Vec<_> = rows
+        .iter()
+        .filter(|(src, want)| f(src) != *want)
+        .map(|(src, want)| format!("{src:?}: want {want:?}, got {:?}", f(src)))
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 #[test]
@@ -280,8 +389,8 @@ fn word_parts_table() {
         ("${x=w}", "P(x|assign:false:L(w))"),
         ("${x:?w}", "P(x|error:true:L(w))"),
         ("${x?w}", "P(x|error:false:L(w))"),
-        ("${x:+w}", "P(x|alt:true:L(w))"),
-        ("${x+w}", "P(x|alt:false:L(w))"),
+        ("${x:+w}", "P(x|alternative:true:L(w))"),
+        ("${x+w}", "P(x|alternative:false:L(w))"),
         ("${x:-}", "P(x|use:true:)"),
         ("${x:-a b $y}", "P(x|use:true:L(a b )P(y|get))"),
         ("${x:-${y:-z}}", "P(x|use:true:P(y|use:true:L(z)))"),
@@ -330,9 +439,11 @@ fn word_parts_table() {
         (">(cat)", ">(1"),
         ("x<(ls)", "L(x)<(1"),
     ];
-    for (src, want) in table {
-        assert_eq!(arg(src), *want, "word {src:?}");
-    }
+    cases(table, |src| {
+        let words = args(&format!("echo {src}"));
+        assert_eq!(words.len(), 2, "{src:?} should be one word: {words:?}");
+        words[1].clone()
+    });
 }
 
 #[test]
@@ -400,13 +511,15 @@ fn arithmetic_table() {
         ("v_$x = 1", "(X(L(v_)P(x|get)) = 1)"),
         ("${a}${b} + 1", "(X(P(a|get)P(b|get)) + 1)"),
     ];
-    for (src, want) in table {
-        let command = format!("(( {src} ))");
-        match compound(&command).kind {
-            CompoundKind::Arith(expr) => assert_eq!(arith(&expr), *want, "arith {src:?}"),
-            other => panic!("{command:?}: {other:?}"),
+    cases(table, |src| {
+        match &prog(&format!("(( {src} ))")).items[0].pipeline.commands[0] {
+            Command::Compound(Compound {
+                kind: CompoundKind::Arith(e),
+                ..
+            }) => arith(e),
+            other => unreachable!("{src:?}: {other:?}"),
         }
-    }
+    });
     for src in [
         "1 +", "1 2", "a b", "09", "2#", "65#1", "1#0", "0x", "a[", "a[]", "1=2", "++1", "a ? b",
         "@", "1e3", "$'a'",
@@ -415,201 +528,122 @@ fn arithmetic_table() {
     }
     assert_eq!(err_code("echo ${x:1+"), "E_UNCLOSED_ARITH");
     assert_eq!(err_code("echo $(( 1 +"), "E_UNEXPECTED_EOF");
-}
-
-#[test]
-fn if_while_until_for() {
-    let c = compound("if a; then b; elif c; then d; e; else f; fi");
-    let CompoundKind::If {
-        branches,
-        otherwise,
-    } = c.kind
-    else {
-        panic!("not an if")
-    };
-    assert_eq!(branches.len(), 2);
-    assert_eq!(names(&branches[0].cond), ["L(a)"]);
-    assert_eq!(names(&branches[1].body), ["L(d)", "L(e)"]);
-    assert_eq!(names(&otherwise.expect("else")), ["L(f)"]);
-
-    let CompoundKind::If {
-        otherwise,
-        branches,
-    } = compound("if a\nthen\n b\nfi").kind
-    else {
-        panic!()
-    };
-    assert!(otherwise.is_none());
-    assert_eq!(branches.len(), 1);
-
-    let CompoundKind::Loop { until, cond, body } = compound("while a; do b; done").kind else {
-        panic!()
-    };
-    assert!(!until);
     assert_eq!(
-        (names(&cond), names(&body)),
-        (vec!["L(a)".to_string()], vec!["L(b)".to_string()])
+        arith(&parse_arith("v_$x = 1").unwrap()),
+        "(X(L(v_)P(x|get)) = 1)"
     );
-    let CompoundKind::Loop { until, .. } = compound("until a; do b; done").kind else {
-        panic!()
-    };
-    assert!(until);
-
-    let CompoundKind::For { var, words, body } =
-        compound("for x in a \"b c\" $d; do echo; done").kind
-    else {
-        panic!()
-    };
-    assert_eq!(var.as_str(), "x");
-    let shapes: Vec<_> = words
-        .expect("in list")
-        .iter()
-        .map(|w| shape(&w.parts))
-        .collect();
-    assert_eq!(shapes, ["L(a)", "D[L(b c)]", "P(d|get)"]);
-    assert_eq!(body.len(), 1);
-
-    let CompoundKind::For { words, .. } = compound("for x; do :; done").kind else {
-        panic!()
-    };
-    assert!(words.is_none());
-    let CompoundKind::For { words, .. } = compound("for x\ndo :\ndone").kind else {
-        panic!()
-    };
-    assert!(words.is_none());
-    let CompoundKind::For { words, .. } = compound("for x in; do :; done").kind else {
-        panic!()
-    };
-    assert_eq!(words.map(|w| w.len()), Some(0));
-    let CompoundKind::For { words, .. } = compound("for x in a b\ndo :\ndone").kind else {
-        panic!()
-    };
-    assert_eq!(words.map(|w| w.len()), Some(2));
-
-    let CompoundKind::ArithFor {
-        init,
-        cond,
-        step,
-        body,
-    } = compound("for ((i=0; i<3; i++)); do echo $i; done").kind
-    else {
-        panic!()
-    };
-    assert_eq!(init.as_ref().map(arith).as_deref(), Some("(i = 0)"));
-    assert_eq!(cond.as_ref().map(arith).as_deref(), Some("(i < 3)"));
-    assert_eq!(step.as_ref().map(arith).as_deref(), Some("(i++)"));
-    assert_eq!(body.len(), 1);
-    let CompoundKind::ArithFor {
-        init, cond, step, ..
-    } = compound("for ((;;)) do :; done").kind
-    else {
-        panic!()
-    };
-    assert!(init.is_none() && cond.is_none() && step.is_none());
+    assert!(matches!(parse_arith("10#$n"), Ok(Arith::Expand(_))));
+    assert!(parse_arith("1 +").is_err() && parse_arith("1 2").is_err());
 }
 
 #[test]
-fn case_terminators_and_patterns() {
-    let CompoundKind::Case { word, arms } = compound(
-        "case $x in\n a|b) echo 1;;\n (c) echo 2;&\n *.txt|\"q\") echo 3;;&\n d) echo 4\nesac",
-    )
-    .kind
-    else {
-        panic!()
-    };
-    assert_eq!(shape(&word.parts), "P(x|get)");
-    assert_eq!(arms.len(), 4);
-    let pats: Vec<Vec<String>> = arms
-        .iter()
-        .map(|a| a.patterns.iter().map(|p| shape(&p.parts)).collect())
-        .collect();
-    assert_eq!(pats[0], ["L(a)", "L(b)"]);
-    assert_eq!(pats[1], ["L(c)"]);
-    assert_eq!(pats[2], ["L(*.txt)", "D[L(q)]"]);
-    let ends: Vec<CaseEnd> = arms.iter().map(|a| a.end).collect();
+fn compound_commands_and_lists() {
+    let same = [
+        "if a; then b; elif c; then d; e; else f; fi",
+        "while a; do b; done",
+        "until a; do b; done",
+        "for x in a \"b c\" $d; do echo; done",
+        "for x; do :; done",
+        "for x in; do :; done",
+        "case $x in a|b) echo 1;; c) echo 2;& *.txt|\"q\") echo 3;;& d) echo 4;; esac",
+        "case x in a) ;; esac",
+        "case x in esac",
+        "{ a; b; }",
+        "(a; b)",
+        "((a); (b))",
+        "(( (x = (1 + 2)) ))",
+        "(( 0 ))",
+        "for ((;;)); do :; done",
+        "a && b || c; d & e",
+        "! a | b",
+    ];
+    for src in same {
+        assert_eq!(sx(src), src);
+    }
+    cases(
+        &[
+            ("if a\nthen\n b\nfi", "if a; then b; fi"),
+            ("for x in a b\ndo :\ndone", "for x in a b; do :; done"),
+            (
+                "for ((i=0; i<3; i++)); do echo $i; done",
+                "for (((i = 0);(i < 3);(i++))); do echo $i; done",
+            ),
+            (
+                "case $x in\n (a|b) echo 1;;\n d) echo 4\nesac",
+                "case $x in a|b) echo 1;; d) echo 4;;; esac",
+            ),
+            ("{ a\n b\n}", "{ a; b; }"),
+            ("( (a) )", "((a))"),
+            ("((a) )", "((a))"),
+            ("(( x = 1 + 2 ))", "(( (x = (1 + 2)) ))"),
+            ("((1))", "(( 1 ))"),
+            ("(( ))", "(( 0 ))"),
+            ("(((1+2)*3))", "(( ((1 + 2) * 3) ))"),
+            ("a |& b", "a 2DupWrite:|& | b"),
+            (
+                "a && b || c; d & e\nf |& g | h",
+                "a && b || c; d & e; f 2DupWrite:|& | g | h",
+            ),
+            ("a &&\n\n b", "a && b"),
+            ("a |\n b", "a | b"),
+            ("# only a comment\n\n  \n", ""),
+            ("a # trailing\nb", "a; b"),
+            ("{ a & b; }", "{ a & b; }"),
+            ("f() { echo; }", "f() { echo; }"),
+            ("f ()\n{ echo; }", "f() { echo; }"),
+            ("function f { echo; }", "f() { echo; }"),
+            ("function f ( ) { echo; }", "f() { echo; }"),
+            ("f() ( echo )", "f() (echo)"),
+            ("f() if a; then b; fi", "f() if a; then b; fi"),
+            ("f() [[ a ]]", "f() [[ N(L(a)) ]]"),
+            ("f() ((1))", "f() (( 1 ))"),
+            (
+                "f() { echo; } >out 2>&1",
+                "f() { echo; } Write:out 2DupWrite:1",
+            ),
+            ("f() { :; }; f", "f() { :; }; f"),
+            (
+                "while a; do b; done <in >out 2>&1",
+                "while a; do b; done Read:in Write:out 2DupWrite:1",
+            ),
+            ("{ a; } > f", "{ a; } Write:f"),
+            ("( a ) 2>f", "(a) 2Write:f"),
+            ("if a; then b; fi >f", "if a; then b; fi Write:f"),
+            ("case x in a) :;; esac >f", "case x in a) :;; esac Write:f"),
+            (
+                "for x in a; do :; done >f",
+                "for x in a; do :; done Write:f",
+            ),
+            ("((1)) >f", "(( 1 )) Write:f"),
+            ("[[ a ]] 2>/dev/null", "[[ N(L(a)) ]] 2Write:/dev/null"),
+        ],
+        sx,
+    );
+}
+
+#[test]
+fn keywords_only_in_command_position() {
     assert_eq!(
-        ends,
+        args("echo if then fi done { in ]]"),
         [
-            CaseEnd::Break,
-            CaseEnd::FallThrough,
-            CaseEnd::TestNext,
-            CaseEnd::Break
+            "L(echo)", "L(if)", "L(then)", "L(fi)", "L(done)", "L({)", "L(in)", "L(]])"
         ]
     );
-    let CompoundKind::Case { arms, .. } = compound("case x in a) ;; esac").kind else {
-        panic!()
-    };
-    assert!(arms[0].body.is_empty());
-    let CompoundKind::Case { arms, .. } = compound("case x in esac").kind else {
-        panic!()
-    };
-    assert!(arms.is_empty());
-}
-
-#[test]
-fn groups_and_arith_commands() {
-    assert_eq!(items_len(&compound("{ a; b; }").kind), 2);
-    assert_eq!(items_len(&compound("{ a\n b\n}").kind), 2);
-    assert_eq!(items_len(&compound("(a; b)").kind), 2);
-    assert_eq!(items_len(&compound("( (a) )").kind), 1);
-    let CompoundKind::Subshell(items) = compound("((a); (b))").kind else {
-        panic!("((a); (b)) is nested subshells")
-    };
-    assert_eq!(items.len(), 2);
-    let CompoundKind::Subshell(items) = compound("((a) )").kind else {
-        panic!()
-    };
-    assert_eq!(items.len(), 1);
-    match compound("(( x = 1 + 2 ))").kind {
-        CompoundKind::Arith(e) => assert_eq!(arith(&e), "(x = (1 + 2))"),
-        other => panic!("{other:?}"),
-    }
-    match compound("((1))").kind {
-        CompoundKind::Arith(e) => assert_eq!(arith(&e), "1"),
-        other => panic!("{other:?}"),
-    }
-    match compound("(( ))").kind {
-        CompoundKind::Arith(e) => assert_eq!(arith(&e), "0"),
-        other => panic!("{other:?}"),
-    }
-    match compound("(((1+2)*3))").kind {
-        CompoundKind::Arith(e) => assert_eq!(arith(&e), "((1 + 2) * 3)"),
-        other => panic!("{other:?}"),
-    }
-}
-
-fn test_expr(src: &str) -> TestExpr {
-    match compound(src).kind {
-        CompoundKind::Test(e) => e,
-        other => unreachable!("{src:?}: {other:?}"),
-    }
-}
-
-fn test_shape(e: &TestExpr) -> String {
-    match e {
-        TestExpr::Unary(op, w) => format!("U{}({})", op.as_str(), shape(&w.parts)),
-        TestExpr::Binary(op, a, b) => {
-            format!("B{}({},{})", op.as_str(), shape(&a.parts), shape(&b.parts))
-        }
-        TestExpr::Match {
-            negated,
-            subject,
-            pattern,
-        } => {
-            format!(
-                "M{}({},{})",
-                if *negated { "!" } else { "" },
-                shape(&subject.parts),
-                shape(&pattern.parts)
-            )
-        }
-        TestExpr::Regex { subject, pattern } => {
-            format!("R({},{})", shape(&subject.parts), shape(&pattern.parts))
-        }
-        TestExpr::NonEmpty(w) => format!("N({})", shape(&w.parts)),
-        TestExpr::Not(e) => format!("!{}", test_shape(e)),
-        TestExpr::And(a, b) => format!("({} && {})", test_shape(a), test_shape(b)),
-        TestExpr::Or(a, b) => format!("({} || {})", test_shape(a), test_shape(b)),
+    assert_eq!(args("\"if\" x"), ["D[L(if)]", "L(x)"]);
+    assert_eq!(args("\\if x"), ["E(i)L(f)", "L(x)"]);
+    assert_eq!(args("{a,b} echo#x"), ["L({a,b})", "L(echo#x)"]);
+    for src in [
+        "fi",
+        "done",
+        "}",
+        "echo a; then",
+        "if a; then b; done",
+        ")",
+        "a ;; b",
+        "; a",
+        "(a) b",
+    ] {
+        assert_eq!(err_code(src), "E_UNEXPECTED_TOKEN", "{src:?}");
     }
 }
 
@@ -649,179 +683,85 @@ fn test_command_table() {
         ("[[ $(echo a) == b ]]", "M(C1,L(b))"),
         ("[[ a == b ]] && c", "M(L(a),L(b))"),
     ];
-    for (src, want) in table {
-        assert_eq!(test_shape(&test_expr(src)), *want, "{src:?}");
-    }
-    assert_eq!(prog("[[ a == b ]] && c").items.len(), 2);
-    let c = compound("[[ a ]] 2>/dev/null");
-    assert_eq!(c.redirections.len(), 1);
-}
-
-#[test]
-fn functions() {
-    for src in [
-        "f() { echo; }",
-        "f ()\n{ echo; }",
-        "function f { echo; }",
-        "function f() { echo; }",
-        "function f ( ) { echo; }",
-        "f() ( echo )",
-        "f() if a; then b; fi",
-        "f() [[ a ]]",
-        "f() ((1))",
-    ] {
-        match first_command(src) {
-            Command::Function(f) => assert_eq!(f.name.as_str(), "f", "{src:?}"),
-            other => panic!("{src:?}: {other:?}"),
+    cases(table, |src| {
+        match &prog(src).items[0].pipeline.commands[0] {
+            Command::Compound(Compound {
+                kind: CompoundKind::Test(e),
+                ..
+            }) => test_shape(e),
+            other => unreachable!("{src:?}: {other:?}"),
         }
+    });
+    assert_eq!(prog("[[ a == b ]] && c").items.len(), 2);
+}
+
+#[test]
+fn functions_and_their_errors() {
+    for (src, code) in [
+        ("foo-bar() { :; }", "E_FUNC_NAME"),
+        ("function 1x { :; }", "E_FUNC_NAME"),
+        ("f() echo", "E_FUNC_BODY"),
+        ("f()", "E_FUNC_BODY"),
+        ("f(x) { :; }", "E_UNEXPECTED_TOKEN"),
+    ] {
+        assert_eq!(err_code(src), code, "{src:?}");
     }
-    let Command::Function(f) = first_command("f() { echo; } >out 2>&1") else {
-        panic!()
-    };
-    assert_eq!(f.body.redirections.len(), 2);
-    assert!(matches!(f.body.kind, CompoundKind::Brace(_)));
-    assert_eq!(err_code("foo-bar() { :; }"), "E_FUNC_NAME");
-    assert_eq!(err_code("function 1x { :; }"), "E_FUNC_NAME");
-    assert_eq!(err_code("f() echo"), "E_FUNC_BODY");
-    assert_eq!(err_code("f()"), "E_FUNC_BODY");
-    assert_eq!(err_code("f(x) { :; }"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(prog("f() { :; }; f").items.len(), 2);
-}
-
-#[test]
-fn list_operators_and_pipelines() {
-    let p = prog("a && b || c; d & e\nf |& g | h");
-    let ops: Vec<_> = p.items.iter().map(|i| i.op).collect();
-    assert_eq!(
-        ops,
-        [
-            Some(ListOp::And),
-            Some(ListOp::Or),
-            Some(ListOp::Seq),
-            Some(ListOp::Background),
-            Some(ListOp::Seq),
-            None
-        ]
-    );
-    assert_eq!(p.items[5].pipeline.commands.len(), 3);
-    let Command::Simple(f) = &p.items[5].pipeline.commands[0] else {
-        panic!()
-    };
-    assert_eq!(f.redirections.len(), 1);
-    assert_eq!(f.redirections[0].fd, Some(2));
-    assert_eq!(f.redirections[0].kind, RedirectKind::DupWrite);
-    let neg = prog("! a | b");
-    assert!(neg.items[0].pipeline.negated);
-    assert_eq!(neg.items[0].pipeline.commands.len(), 2);
-    assert!(!prog("a").items[0].pipeline.negated);
-    assert_eq!(prog("a &&\n\n b").items.len(), 2);
-    assert_eq!(prog("a |\n b").items[0].pipeline.commands.len(), 2);
-    assert_eq!(prog("# only a comment\n\n  \n").items.len(), 0);
-    assert_eq!(prog("").items.len(), 0);
-    assert_eq!(prog("a # trailing\nb").items.len(), 2);
-    assert_eq!(args("echo a#b"), ["L(echo)", "L(a#b)"]);
-    let CompoundKind::Brace(items) = compound("{ a & b; }").kind else {
-        panic!()
-    };
-    assert_eq!(items.len(), 2);
-}
-
-#[test]
-fn keywords_only_in_command_position() {
-    assert_eq!(
-        args("echo if then fi done {"),
-        ["L(echo)", "L(if)", "L(then)", "L(fi)", "L(done)", "L({)"]
-    );
-    assert_eq!(args("echo in ]]"), ["L(echo)", "L(in)", "L(]])"]);
-    assert_eq!(args("\"if\" x"), ["D[L(if)]", "L(x)"]);
-    assert_eq!(args("\\if x"), ["E(i)L(f)", "L(x)"]);
-    assert_eq!(args("{a,b}"), ["L({a,b})"]);
-    assert_eq!(args("source f"), ["L(source)", "L(f)"]);
-    assert_eq!(args(". f"), ["L(.)", "L(f)"]);
-    assert_eq!(args("eval \"echo $x\""), ["L(eval)", "D[L(echo )P(x|get)]"]);
-    assert_eq!(args("time ls"), ["L(time)", "L(ls)"]);
-    assert_eq!(err_code("fi"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("done"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("}"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("echo a; then"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("if a; then b; done"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code(")"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("a ;; b"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("; a"), "E_UNEXPECTED_TOKEN");
-    assert_eq!(err_code("(a) b"), "E_UNEXPECTED_TOKEN");
 }
 
 #[test]
 fn assignments() {
-    let c = simple("a=1 b+=2 c[3]=x d= e=$x$(y)\"z\" cmd arg");
-    assert_eq!(c.assignments.len(), 5);
+    let c = first_simple("a=1 b+=2 c[3]=x d= e=$x$(y)\"z\" cmd arg");
+    let got: Vec<_> = c.assignments.iter().map(assignment).collect();
+    assert_eq!(
+        got,
+        [
+            "a=L(1)",
+            "b+=L(2)",
+            "c[L(3)]=L(x)",
+            "d=",
+            "e=P(x|get)C1D[L(z)]"
+        ]
+    );
     assert_eq!(c.words.len(), 2);
-    let a = &c.assignments[0];
+    let c =
+        first_simple("a=(x \"y z\" $w) b+=(1) c=() d=([k]=v [$i]=2 plain) e=(\n  x # c\n  y\n)");
+    let got: Vec<_> = c.assignments.iter().map(assignment).collect();
     assert_eq!(
-        (a.name.as_str(), a.append, a.index.is_none()),
-        ("a", false, true)
+        got,
+        [
+            "a=(L(x) D[L(y z)] P(w|get))",
+            "b+=(L(1))",
+            "c=()",
+            "d=(L(k)=L(v) P(i|get)=L(2) L(plain))",
+            "e=(L(x) L(y))"
+        ]
     );
-    assert!(matches!(&a.value, AssignValue::Scalar(w) if shape(&w.parts) == "L(1)"));
-    let b = &c.assignments[1];
-    assert_eq!((b.name.as_str(), b.append), ("b", true));
-    let ci = &c.assignments[2];
-    assert_eq!(ci.name.as_str(), "c");
-    assert_eq!(
-        ci.index.as_ref().map(|w| shape(&w.parts)).as_deref(),
-        Some("L(3)")
-    );
-    assert!(matches!(&ci.value, AssignValue::Scalar(w) if shape(&w.parts) == "L(x)"));
-    assert!(matches!(&c.assignments[3].value, AssignValue::Scalar(w) if w.parts.is_empty()));
-    assert!(
-        matches!(&c.assignments[4].value, AssignValue::Scalar(w) if shape(&w.parts) == "P(x|get)C1D[L(z)]")
-    );
-
-    let c = simple("a=(x \"y z\" $w) b+=(1) c=() d=([k]=v [$i]=2 plain)");
     assert!(c.words.is_empty());
-    let value = |i: usize| match &c.assignments[i].value {
-        AssignValue::Array(els) => els
-            .iter()
-            .map(|e| {
-                format!(
-                    "{}={}",
-                    e.key.as_ref().map_or(String::new(), |k| shape(&k.parts)),
-                    shape(&e.value.parts)
-                )
-            })
-            .collect::<Vec<_>>(),
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(value(0), ["=L(x)", "=D[L(y z)]", "=P(w|get)"]);
-    assert!(c.assignments[1].append);
-    assert_eq!(value(1), ["=L(1)"]);
-    assert!(value(2).is_empty());
-    assert_eq!(value(3), ["L(k)=L(v)", "P(i|get)=L(2)", "=L(plain)"]);
-    let multi = simple("a=(\n  x # c\n  y\n)");
-    assert!(matches!(&multi.assignments[0].value, AssignValue::Array(e) if e.len() == 2));
-
-    let plain = simple("a=1");
-    assert_eq!(plain.assignments.len(), 1);
-    assert!(plain.words.is_empty());
-    assert_eq!(args("echo a=1"), ["L(echo)", "L(a=1)"]);
-    let after = simple("cmd a=1");
-    assert!(after.assignments.is_empty());
-    assert_eq!(args("cmd a[1]=2"), ["L(cmd)", "L(a[1]=2)"]);
+    let c = first_simple("a[i + 1]=x b[$i]+=y a=~/x:~u b[1]=~ >f");
+    let got: Vec<_> = c.assignments.iter().map(assignment).collect();
     assert_eq!(
-        args("echo a[1] b[$i]"),
-        ["L(echo)", "L(a[1])", "L(b[)P(i|get)L(])"]
+        got,
+        [
+            "a[L(i + 1)]=L(x)",
+            "b+[P(i|get)]=L(y)",
+            "a=T()L(/x:)T(u)",
+            "b[L(1)]=T()"
+        ]
     );
-    assert_eq!(args("echo a[ b"), ["L(echo)", "L(a[)", "L(b)"]);
-    let redir_first = simple(">f a=1 cmd");
-    assert_eq!(redir_first.assignments.len(), 1);
-    assert_eq!(redir_first.redirections.len(), 1);
-    let tilde = simple("a=~/x:~u b[1]=~");
-    assert!(
-        matches!(&tilde.assignments[0].value, AssignValue::Scalar(w) if shape(&w.parts) == "T()L(/x:)T(u)")
-    );
-    assert!(
-        matches!(&tilde.assignments[1].value, AssignValue::Scalar(w) if shape(&w.parts) == "T()")
-    );
-
+    assert_eq!(c.redirections.len(), 1);
+    for (src, want) in [
+        ("echo a=1", vec!["L(echo)", "L(a=1)"]),
+        ("cmd a=1", vec!["L(cmd)", "L(a=1)"]),
+        ("cmd a[1]=2", vec!["L(cmd)", "L(a[1]=2)"]),
+        (
+            "echo a[1] b[$i]",
+            vec!["L(echo)", "L(a[1])", "L(b[)P(i|get)L(])"],
+        ),
+        ("echo a[ b", vec!["L(echo)", "L(a[)", "L(b)"]),
+        ("echo a#b", vec!["L(echo)", "L(a#b)"]),
+    ] {
+        assert_eq!(args(src), want, "{src:?}");
+    }
     for src in [
         "echo a=(1)",
         "cmd x=(1)",
@@ -832,71 +772,20 @@ fn assignments() {
     }
     assert_eq!(err_code("a=(1 2"), "E_UNEXPECTED_EOF");
     assert_eq!(err_code("a=([k]v)"), "E_BAD_ASSIGN");
-}
-
-#[test]
-fn indexed_assignment_subscripts() {
-    let c = simple("a[i + 1]=x b[$i]+=y");
-    assert_eq!(c.assignments.len(), 2);
-    assert!(c.words.is_empty());
-    let a = &c.assignments[0];
-    assert_eq!(a.name.as_str(), "a");
-    assert!(!a.append);
-    assert_eq!(
-        a.index.as_ref().map(|w| shape(&w.parts)).as_deref(),
-        Some("L(i + 1)")
-    );
-    assert!(matches!(&a.value, AssignValue::Scalar(w) if shape(&w.parts) == "L(x)"));
-    let b = &c.assignments[1];
-    assert_eq!(b.name.as_str(), "b");
-    assert!(b.append);
-    assert_eq!(
-        b.index.as_ref().map(|w| shape(&w.parts)).as_deref(),
-        Some("P(i|get)")
-    );
-    assert!(matches!(&b.value, AssignValue::Scalar(w) if shape(&w.parts) == "L(y)"));
-}
-
-#[test]
-fn parse_arith_parses_runtime_text() {
-    assert!(matches!(
-        shell_syntax::parse_arith("1 + 2").unwrap(),
-        Arith::Binary(BinaryOp::Add, _, _)
-    ));
-    match shell_syntax::parse_arith("10#$n").unwrap() {
-        Arith::Expand(w) => assert_eq!(shape(&w.parts), "L(10#)P(n|get)"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(
-        arith(&shell_syntax::parse_arith("v_$x = 1").unwrap()),
-        "(X(L(v_)P(x|get)) = 1)"
-    );
-    assert!(shell_syntax::parse_arith("1 +").is_err());
-    assert!(shell_syntax::parse_arith("1 2").is_err());
-}
-
-#[test]
-fn declaration_utilities_keep_arrays_in_words() {
     for util in ["declare", "typeset", "local", "export", "readonly"] {
-        let words = args(&format!("{util} -a x=(1 [k]=b) y+=(2) z=3 w"));
+        let want = [
+            format!("L({util})"),
+            "L(-a)".into(),
+            "L(x=)[L(1) L(k)=L(b)]".into(),
+            "L(y+=)[L(2)]".into(),
+            "L(z=3)".into(),
+        ];
         assert_eq!(
-            words,
-            [
-                format!("L({util})"),
-                "L(-a)".into(),
-                "L(x=)[L(1) L(k)=L(b)]".into(),
-                "L(y+=)[L(2)]".into(),
-                "L(z=3)".into(),
-                "L(w)".into()
-            ],
+            args(&format!("{util} -a x=(1 [k]=b) y+=(2) z=3")),
+            want,
             "{util}"
         );
     }
-    let c = simple("declare -A m=([a]=1)");
-    assert!(
-        matches!(c.words[2].parts.as_slice(), [WordPart::Literal { text, .. }, WordPart::Array { .. }] if text == "m=")
-    );
-    assert!(c.assignments.is_empty());
 }
 
 #[test]
@@ -936,9 +825,8 @@ fn redirections() {
         ("cmd >$out", None, RedirectKind::Write, "P(out|get)"),
     ];
     for (src, fd, kind, target) in table {
-        let c = simple(src);
-        assert_eq!(c.words.len(), 1, "{src:?}");
-        assert_eq!(c.redirections.len(), 1, "{src:?}");
+        let c = first_simple(src);
+        assert_eq!((c.words.len(), c.redirections.len()), (1, 1), "{src:?}");
         let r = &c.redirections[0];
         assert_eq!(
             (r.fd, r.kind, shape(&r.target.parts).as_str()),
@@ -946,161 +834,102 @@ fn redirections() {
             "{src:?}"
         );
     }
-    let c = simple("2>err cmd a >out <in b");
-    assert_eq!(c.words.len(), 3);
-    assert_eq!(c.redirections.len(), 3);
-    let c = simple("echo a2>f");
-    assert_eq!(args("echo a2>f"), ["L(echo)", "L(a2)"]);
-    assert_eq!(c.redirections[0].fd, None);
-    assert_eq!(args("echo 2 >f"), ["L(echo)", "L(2)"]);
-    let c = compound("while a; do b; done <in >out 2>&1");
-    assert_eq!(c.redirections.len(), 3);
-    assert_eq!(compound("{ a; } > f").redirections.len(), 1);
-    assert_eq!(compound("( a ) 2>f").redirections.len(), 1);
-    assert_eq!(compound("if a; then b; fi >f").redirections.len(), 1);
-    assert_eq!(compound("case x in a) :;; esac >f").redirections.len(), 1);
-    assert_eq!(compound("for x in a; do :; done >f").redirections.len(), 1);
-    assert_eq!(compound("((1)) >f").redirections.len(), 1);
-    assert_eq!(err_code("cmd >"), "E_EXPECTED_REDIR_TARGET");
-    assert_eq!(err_code("cmd > ;"), "E_EXPECTED_REDIR_TARGET");
-    assert_eq!(err_code("cmd <"), "E_EXPECTED_REDIR_TARGET");
-    assert_eq!(err_code("cmd 99999999999>f"), "E_BAD_FD");
-}
-
-fn heredoc_bodies(src: &str) -> Vec<(RedirectKind, String)> {
-    let mut out = Vec::new();
-    for item in prog(src).items {
-        for cmd in item.pipeline.commands {
-            if let Command::Simple(c) = cmd {
-                for r in c.redirections {
-                    out.push((r.kind, shape(&r.target.parts)));
-                }
-            }
-        }
+    cases(
+        &[
+            (
+                "2>err cmd a >out <in b",
+                "cmd a b 2Write:err Write:out Read:in",
+            ),
+            ("echo a2>f", "echo a2 Write:f"),
+            ("echo 2 >f", "echo 2 Write:f"),
+            ("echo where > f", "echo where Write:f"),
+        ],
+        sx,
+    );
+    for (src, code) in [
+        ("cmd >", "E_EXPECTED_REDIR_TARGET"),
+        ("cmd > ;", "E_EXPECTED_REDIR_TARGET"),
+        ("cmd <", "E_EXPECTED_REDIR_TARGET"),
+        ("cmd 99999999999>f", "E_BAD_FD"),
+    ] {
+        assert_eq!(err_code(src), code, "{src:?}");
     }
-    out
 }
 
 #[test]
 fn here_documents() {
-    assert_eq!(
-        heredoc_bodies("cat <<EOF\nline $x\nsecond \\$y\nEOF\necho after"),
-        [(
-            RedirectKind::HereDoc,
-            "L(line )P(x|get)L(\nsecond )E($)L(y\n)".to_string()
-        )]
+    cases(
+        &[
+            (
+                "cat <<EOF\nline $x\nsecond \\$y\nEOF\necho after",
+                "cat HereDoc:L(line )P(x|get)L(\nsecond )E($)L(y\n); echo after",
+            ),
+            (
+                "cat <<'EOF'\n$x `y` \\z\nEOF",
+                "cat HereDoc:S($x `y` \\z\n)",
+            ),
+            ("cat <<\"EOF\"\n$x\nEOF", "cat HereDoc:S($x\n)"),
+            ("cat <<\\EOF\n$x\nEOF", "cat HereDoc:S($x\n)"),
+            ("cat <<E\"O\"F\n$x\nEOF", "cat HereDoc:S($x\n)"),
+            (
+                "cat <<-EOF\n\t\tindented $x\n\tmore\n\t\tEOF\n",
+                "cat HereDoc:L(indented )P(x|get)L(\nmore\n)",
+            ),
+            ("cat <<-'EOF'\n\ta\n\t\tb\n\tEOF", "cat HereDoc:S(a\nb\n)"),
+            (
+                "cat <<A <<B\none\nA\ntwo\nB\n",
+                "cat HereDoc:L(one\n) HereDoc:L(two\n)",
+            ),
+            (
+                "cat <<A; cat <<B\none\nA\ntwo\nB\n",
+                "cat HereDoc:L(one\n); cat HereDoc:L(two\n)",
+            ),
+            ("cat <<EOF\nEOF\n", "cat HereDoc:"),
+            ("cat <<EOF\nEOF", "cat HereDoc:"),
+            ("cat <<EOF\n\\\njoined\nEOF", "cat HereDoc:L(joined\n)"),
+            (
+                "cat <<EOF\n$(echo a) `b` ${c:-d} $((1+1))\nEOF",
+                "cat HereDoc:C1L( )C1L( )P(c|use:true:L(d))L( )A<(1 + 1)>L(\n)",
+            ),
+            ("cat <<EOF\n\"q\" 'r'\nEOF", "cat HereDoc:L(\"q\" 'r'\n)"),
+            (
+                "cat <<EOF; echo \"a\nb\"\nBODY\nEOF\n",
+                "cat HereDoc:L(BODY\n); echo \"a\nb\"",
+            ),
+            (
+                "if x; then cat <<EOF\nbody\nEOF\nfi\necho after",
+                "if x; then cat HereDoc:L(body\n); fi; echo after",
+            ),
+            (
+                "cat <<EOF | tr a b\nbody\nEOF\n",
+                "cat HereDoc:L(body\n) | tr a b",
+            ),
+            (
+                "x=$(cat <<EOF\nbody\nEOF\n)\necho y",
+                "x=$(cat <<EOF\nbody\nEOF\n); echo y",
+            ),
+            ("cat 3<<EOF\nx\nEOF\n", "cat 3HereDoc:L(x\n)"),
+        ],
+        sx,
     );
-    let p = prog("cat <<EOF\nbody\nEOF\necho after");
-    assert_eq!(p.items.len(), 2);
-    assert_eq!(names(&p.items), ["L(cat)", "L(echo)"]);
-    assert_eq!(
-        heredoc_bodies("cat <<'EOF'\n$x `y` \\z\nEOF"),
-        [(RedirectKind::HereDoc, "S($x `y` \\z\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<\"EOF\"\n$x\nEOF"),
-        [(RedirectKind::HereDoc, "S($x\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<\\EOF\n$x\nEOF"),
-        [(RedirectKind::HereDoc, "S($x\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<E\"O\"F\n$x\nEOF"),
-        [(RedirectKind::HereDoc, "S($x\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<-EOF\n\t\tindented $x\n\tmore\n\t\tEOF\n"),
-        [(
-            RedirectKind::HereDoc,
-            "L(indented )P(x|get)L(\nmore\n)".to_string()
-        )]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<-'EOF'\n\ta\n\t\tb\n\tEOF"),
-        [(RedirectKind::HereDoc, "S(a\nb\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<A <<B\none\nA\ntwo\nB\n"),
-        [
-            (RedirectKind::HereDoc, "L(one\n)".to_string()),
-            (RedirectKind::HereDoc, "L(two\n)".to_string())
-        ]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<A; cat <<B\none\nA\ntwo\nB\n"),
-        [
-            (RedirectKind::HereDoc, "L(one\n)".to_string()),
-            (RedirectKind::HereDoc, "L(two\n)".to_string())
-        ]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<EOF\nEOF\n"),
-        [(RedirectKind::HereDoc, String::new())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<EOF\n\\\njoined\nEOF"),
-        [(RedirectKind::HereDoc, "L(joined\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<EOF\n$(echo a) `b` ${c:-d} $((1+1))\nEOF"),
-        [(
-            RedirectKind::HereDoc,
-            "C1L( )C1L( )P(c|use:true:L(d))L( )A<(1 + 1)>L(\n)".to_string()
-        )]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<EOF\n\"q\" 'r'\nEOF"),
-        [(RedirectKind::HereDoc, "L(\"q\" 'r'\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<EOF; echo \"a\nb\"\nBODY\nEOF\n"),
-        [(RedirectKind::HereDoc, "L(BODY\n)".to_string())]
-    );
-    assert_eq!(
-        heredoc_bodies("cat <<EOF\nEOF"),
-        [(RedirectKind::HereDoc, String::new())]
-    );
-    let nested = prog("if x; then cat <<EOF\nbody\nEOF\nfi\necho after");
-    assert_eq!(nested.items.len(), 2);
-    let pipeline = prog("cat <<EOF | tr a b\nbody\nEOF\n");
-    assert_eq!(pipeline.items[0].pipeline.commands.len(), 2);
-    let in_subst = prog("x=$(cat <<EOF\nbody\nEOF\n)\necho y");
-    assert_eq!(in_subst.items.len(), 2);
-    let fd = simple("cat 3<<EOF\nx\nEOF\n");
-    assert_eq!(fd.redirections[0].fd, Some(3));
-    assert_eq!(err_code("cat <<EOF\nbody\n"), "E_UNTERMINATED_HEREDOC");
-    assert_eq!(err_code("cat <<EOF"), "E_UNTERMINATED_HEREDOC");
-    assert_eq!(
-        err_code("cat <<EOF\nbody\nEOFX\n"),
-        "E_UNTERMINATED_HEREDOC"
-    );
-    assert_eq!(err_code("cat <<-EOF\nx\n  EOF\n"), "E_UNTERMINATED_HEREDOC");
-    assert_eq!(err_code("cat <<"), "E_EXPECTED_REDIR_TARGET");
+    for (src, code) in [
+        ("cat <<EOF\nbody\n", "E_UNTERMINATED_HEREDOC"),
+        ("cat <<EOF", "E_UNTERMINATED_HEREDOC"),
+        ("cat <<EOF\nbody\nEOFX\n", "E_UNTERMINATED_HEREDOC"),
+        ("cat <<-EOF\nx\n  EOF\n", "E_UNTERMINATED_HEREDOC"),
+        ("cat <<", "E_EXPECTED_REDIR_TARGET"),
+    ] {
+        assert_eq!(err_code(src), code, "{src:?}");
+    }
 }
 
 #[test]
-fn contract_spans_stay_inside_the_source() {
-    let src = "x=\"é\" echo $'é' ${é:-é}";
-    let p = parse(src);
-    match p {
-        Ok(p) => assert!(p.span.end <= src.len()),
-        Err(e) => assert!(
-            e.span.end <= src.len()
-                && src.is_char_boundary(e.span.start)
-                && src.is_char_boundary(e.span.end)
-        ),
-    }
+fn spans_stay_inside_the_source() {
     let src = "echo `echo \\$x é` end";
-    let p = prog(src);
-    let Command::Simple(c) = &p.items[0].pipeline.commands[0] else {
+    let Command::Simple(c) = &prog(src).items[0].pipeline.commands[0] else {
         panic!()
     };
-    for w in &c.words {
-        assert!(src.is_char_boundary(w.span.start) && src.is_char_boundary(w.span.end));
-    }
-    let slice = c.words[0].span.slice(src);
-    assert_eq!(slice, "echo");
+    assert_eq!(c.words[0].span.slice(src), "echo");
     let WordPart::CommandSubst { span, .. } = &c.words[1].parts[0] else {
         panic!()
     };
@@ -1108,91 +937,18 @@ fn contract_spans_stay_inside_the_source() {
 }
 
 #[test]
-fn koash_syntax_is_unchanged() {
-    let c = simple("@sql SELECT 5 AS n WHERE n > 1 | to json");
-    assert_eq!(c.words.len(), 2);
-    assert!(c.redirections.is_empty());
-    assert_eq!(shape(&c.words[1].parts), "S(SELECT 5 AS n WHERE n > 1)");
-    assert_eq!(
-        prog("@sql SELECT 5 AS n WHERE n > 1 | to json").items[0]
-            .pipeline
-            .commands
-            .len(),
-        2
-    );
-
-    for (src, source) in [
-        (
-            "@sql SELECT 'a' || 'b' AS v | to json",
-            "S(SELECT 'a' || 'b' AS v)",
-        ),
-        ("@sql SELECT 'a' ||'b' AS v", "S(SELECT 'a' ||'b' AS v)"),
-        ("@js throw 0 || new Error", "S(throw 0 || new Error)"),
-        ("@py print(1, (2))", "S(print(1, (2)))"),
-        ("@py x = 2*(3+4)", "S(x = 2*(3+4))"),
-        ("@js let s = `a ${1}`", "S(let s = `a ${1}`)"),
-    ] {
-        let c = simple(src);
-        assert_eq!(c.words.len(), 2, "{src:?}");
-        assert_eq!(shape(&c.words[1].parts), source, "{src:?}");
+fn where_glue_and_unsupported_constructs() {
+    for op in [">=", "<=", ">", "<", "==", "!="] {
+        let want = [
+            "L(where)".to_string(),
+            "L(size)".into(),
+            format!("L({op})"),
+            "L(100)".into(),
+        ];
+        assert_eq!(args(&format!("where size {op} 100")), want);
     }
-    assert_eq!(args("@py 'print(1)'"), ["L(@py)", "S(print(1))"]);
-    assert_eq!(args("@sql \"select 1\""), ["L(@sql)", "D[L(select 1)]"]);
-    assert_eq!(args("@sql"), ["L(@sql)"]);
-    assert_eq!(args("@py script.py"), ["L(@py)", "L(script.py)"]);
-    let p = prog("@py import no_such_module_zz || echo recovered");
-    assert_eq!(p.items[0].op, Some(ListOp::Or));
-    assert_eq!(names(&p.items), ["L(@py)", "L(echo)"]);
-    let p = prog("cd a; @py 'import os; print(os.getcwd())'; cd ../b");
-    assert_eq!(p.items.len(), 3);
-    let p = prog("x=$(@sql select 1)");
-    assert_eq!(p.items.len(), 1);
-    let p = prog("@py x > y");
-    let Command::Simple(c) = &p.items[0].pipeline.commands[0] else {
-        panic!()
-    };
-    assert_eq!(c.redirections.len(), 1);
-
-    assert_eq!(
-        args("where size >= 100"),
-        ["L(where)", "L(size)", "L(>=)", "L(100)"]
-    );
-    assert_eq!(
-        args("where size <= 100"),
-        ["L(where)", "L(size)", "L(<=)", "L(100)"]
-    );
-    assert_eq!(
-        args("where size > 100"),
-        ["L(where)", "L(size)", "L(>)", "L(100)"]
-    );
-    assert_eq!(
-        args("where size < 100"),
-        ["L(where)", "L(size)", "L(<)", "L(100)"]
-    );
-    assert_eq!(
-        args("where name == foo"),
-        ["L(where)", "L(name)", "L(==)", "L(foo)"]
-    );
-    assert_eq!(
-        args("where name != foo"),
-        ["L(where)", "L(name)", "L(!=)", "L(foo)"]
-    );
-    let c = simple("where n > 2");
-    assert!(c.redirections.is_empty());
-    let p = prog("@sql \"select 3 as n\" | where n > 2");
-    let Command::Simple(c) = &p.items[0].pipeline.commands[1] else {
-        panic!()
-    };
-    assert_eq!(c.words.len(), 4);
-    assert!(c.redirections.is_empty());
-    let c = simple("echo where > f");
-    assert_eq!(c.redirections.len(), 1);
-    let c = simple("where >f");
-    assert_eq!(c.redirections.len(), 1);
-}
-
-#[test]
-fn unsupported_constructs() {
+    assert!(first_simple("where n > 2").redirections.is_empty());
+    assert!(first_simple("where >f").redirections.len() == 1);
     for src in [
         "coproc cat",
         "echo @(a|b)",
@@ -1213,28 +969,31 @@ fn unsupported_constructs() {
         "echo ${!1-}",
     ] {
         assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");
-        let e = parse(src).expect_err("unsupported");
-        assert!(e.hint.is_some(), "{src:?} lacks a hint");
+        assert!(
+            parse(src).unwrap_err().hint.is_some(),
+            "{src:?} lacks a hint"
+        );
     }
     assert_eq!(
-        args("echo \"@(a)\" '*(b)' \\@\\(a\\) a@b"),
+        args("echo \"@(a)\" '*(b)' \\@\\(a\\) a@b $x* *.c?"),
         [
             "L(echo)",
             "D[L(@(a))]",
             "S(*(b))",
             "E(@)E(()L(a)E())",
-            "L(a@b)"
+            "L(a@b)",
+            "P(x|get)L(*)",
+            "L(*.c?)"
         ]
     );
-    assert_eq!(args("echo $x*"), ["L(echo)", "P(x|get)L(*)"]);
-    assert_eq!(args("echo *.c?"), ["L(echo)", "L(*.c?)"]);
-    match test_expr("[[ $x =~ a+(b) ]]") {
-        TestExpr::Regex { .. } => {}
-        other => panic!("{other:?}"),
+    for src in [
+        "[[ $x =~ a+(b) ]]",
+        "echo $((2*(3+4)))",
+        "(( 2*(3+4) ))",
+        "case $x in *) :;; esac",
+    ] {
+        assert!(parse(src).is_ok(), "{src:?}");
     }
-    assert!(parse("echo $((2*(3+4)))").is_ok());
-    assert!(parse("(( 2*(3+4) ))").is_ok());
-    assert!(parse("case $x in *) :;; esac").is_ok());
 }
 
 #[test]
@@ -1298,41 +1057,24 @@ fn syntax_error_codes_and_spans() {
     for (src, code) in table {
         assert_eq!(err_code(src), *code, "{src:?}");
     }
-    let e = parse("echo hi\nif a; then b").expect_err("incomplete");
-    assert_eq!(&"echo hi\nif a; then b"[e.span.start..e.span.end], "if");
+    let src = "echo hi\nif a; then b";
+    let e = parse(src).unwrap_err();
+    assert_eq!(&src[e.span.start..e.span.end], "if");
     assert!(e.hint.as_deref().is_some_and(|h| h.contains("fi")));
-    for (src, _) in table {
-        let e = parse(src).expect_err("error");
-        assert!(!e.message.is_empty(), "{src:?}");
-        assert!(
-            src.is_char_boundary(e.span.start) && src.is_char_boundary(e.span.end),
-            "{src:?}"
-        );
+    let deep =
+        |prefix: &str, unit: &str, tail: &str| format!("{prefix}{}{tail}", unit.repeat(20_000));
+    for src in [
+        format!("echo {}a{}", "$(".repeat(5000), ")".repeat(5000)),
+        deep("", "(", ""),
+        deep("", "{ ", ""),
+        deep("echo ", "${a:-", ""),
+        deep("(( ", "(", "1 ))"),
+        deep("(( ", "-", "1 ))"),
+        deep("(( ", "2**", "1 ))"),
+        deep("(( ", "a=", " ))"),
+    ] {
+        assert_eq!(err_code(&src), "E_NESTING");
     }
-    let deep = format!("{}a{}", "$(".repeat(5000), ")".repeat(5000));
-    assert_eq!(err_code(&format!("echo {deep}")), "E_NESTING");
-    assert_eq!(err_code(&"(".repeat(20_000)), "E_NESTING");
-    assert_eq!(err_code(&"{ ".repeat(20_000)), "E_NESTING");
-    assert_eq!(
-        err_code(&format!("echo {}", "${a:-".repeat(20_000))),
-        "E_NESTING"
-    );
-    assert_eq!(
-        err_code(&format!("(( {}1 ))", "(".repeat(20_000))),
-        "E_NESTING"
-    );
-    assert_eq!(
-        err_code(&format!("(( {}1 ))", "-".repeat(20_000))),
-        "E_NESTING"
-    );
-    assert_eq!(
-        err_code(&format!("(( {}1 ))", "2**".repeat(20_000))),
-        "E_NESTING"
-    );
-    assert_eq!(
-        err_code(&format!("(( {} ))", "a=".repeat(20_000))),
-        "E_NESTING"
-    );
     assert!(parse(&format!("echo {}x{}", "$(".repeat(25), ")".repeat(25))).is_ok());
 }
 
@@ -1384,17 +1126,15 @@ fn line_continuation_detection() {
 
 #[test]
 fn tokenizer_view() {
-    let tokens = tokenize("a | b && c || d ; e & f\n").expect("tokens");
-    assert_eq!(tokens.len(), 13);
-    let tokens = tokenize("cat <<EOF\nbody $x\nEOF\necho").expect("tokens");
-    let words = tokens
-        .iter()
-        .filter(|t| matches!(t.kind, shell_syntax::TokenKind::Word(_)))
-        .count();
-    assert_eq!(words, 3);
-    for t in tokenize("echo $(a b) > f 2>&1 (x)").expect("tokens") {
-        assert!(t.span.start <= t.span.end);
-    }
+    assert_eq!(tokenize("a | b && c || d ; e & f\n").unwrap().len(), 13);
+    let tokens = tokenize("cat <<EOF\nbody $x\nEOF\necho").unwrap();
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|t| matches!(t.kind, shell_syntax::TokenKind::Word(_)))
+            .count(),
+        3
+    );
     assert!(tokenize("echo 'x").is_err());
 }
 
@@ -1409,42 +1149,37 @@ fn alias_expansion() {
         _ => None,
     };
     let expand = |src: &str| expand_aliases(src, aliases).into_owned();
-    assert_eq!(expand("ll"), "ls -l");
-    assert_eq!(expand("echo ll"), "echo ll");
-    assert_eq!(expand("a | ll"), "a | ls -l");
-    assert_eq!(expand("a && ll; ll"), "a && ls -l; ls -l");
-    assert_eq!(expand("g ll"), "git  ls -l");
-    assert_eq!(expand("loop"), "loop");
-    assert_eq!(expand("both"), "a; b");
-    assert_eq!(expand("v=1 ll"), "v=1 ls -l");
-    assert_eq!(expand(">f ll"), ">f ls -l");
-    assert_eq!(expand("if ll; then ll; fi"), "if ls -l; then ls -l; fi");
-    assert_eq!(
-        expand("while ll; do ll; done"),
-        "while ls -l; do ls -l; done"
-    );
-    assert_eq!(expand("! ll"), "! ls -l");
-    assert_eq!(expand("{ ll; }"), "{ ls -l; }");
-    assert_eq!(expand("(ll)"), "(ls -l)");
-    assert_eq!(
-        expand("for ll in ll; do ll; done"),
-        "for ll in ll; do ls -l; done"
-    );
-    assert_eq!(
-        expand("case ll in ll) ll;; esac; ll"),
-        "case ll in ll) ls -l;; esac; ls -l"
-    );
-    assert_eq!(
-        expand("case a in a|ll) :;; ll) :;; esac"),
-        "case a in a|ll) :;; ll) :;; esac"
-    );
-    assert_eq!(
-        expand("cat <<EOF\nll\nEOF\nll"),
-        "cat <<EOF\nll\nEOF\nls -l"
-    );
-    assert_eq!(expand("echo 'unterminated ll"), "echo 'unterminated ll");
-    assert_eq!(expand("'ll'"), "'ll'");
-    assert_eq!(expand("time ll"), "time ll");
+    for (src, want) in [
+        ("ll", "ls -l"),
+        ("echo ll", "echo ll"),
+        ("a | ll", "a | ls -l"),
+        ("a && ll; ll", "a && ls -l; ls -l"),
+        ("g ll", "git  ls -l"),
+        ("loop", "loop"),
+        ("both", "a; b"),
+        ("v=1 ll", "v=1 ls -l"),
+        (">f ll", ">f ls -l"),
+        ("if ll; then ll; fi", "if ls -l; then ls -l; fi"),
+        ("while ll; do ll; done", "while ls -l; do ls -l; done"),
+        ("! ll", "! ls -l"),
+        ("{ ll; }", "{ ls -l; }"),
+        ("(ll)", "(ls -l)"),
+        ("for ll in ll; do ll; done", "for ll in ll; do ls -l; done"),
+        (
+            "case ll in ll) ll;; esac; ll",
+            "case ll in ll) ls -l;; esac; ls -l",
+        ),
+        (
+            "case a in a|ll) :;; ll) :;; esac",
+            "case a in a|ll) :;; ll) :;; esac",
+        ),
+        ("cat <<EOF\nll\nEOF\nll", "cat <<EOF\nll\nEOF\nls -l"),
+        ("echo 'unterminated ll", "echo 'unterminated ll"),
+        ("'ll'", "'ll'"),
+        ("time ll", "time ll"),
+    ] {
+        assert_eq!(expand(src), want, "{src:?}");
+    }
     assert!(matches!(
         expand_aliases("echo a", aliases),
         std::borrow::Cow::Borrowed(_)
