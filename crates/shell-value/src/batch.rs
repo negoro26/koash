@@ -103,10 +103,10 @@ impl RecordBatch {
     }
 
     pub fn tail_rows(&mut self, n: usize) {
-        let nrows = self.nrows();
-        let drop_rows = nrows.saturating_sub(n);
+        let drop_rows = self.nrows().saturating_sub(n);
         if drop_rows > 0 {
-            self.cells.drain(..drop_rows * self.schema.len());
+            let tail = self.cells.split_off(drop_rows * self.schema.len());
+            self.cells = tail;
         }
     }
 

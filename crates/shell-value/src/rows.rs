@@ -90,25 +90,28 @@ struct Builder {
     schema: Schema,
     cells: Vec<Cell>,
     text: String,
+    ncols: usize,
     too_large: bool,
     typed: bool,
 }
 
 impl Builder {
     fn new(schema: Schema, row_cap: usize) -> Self {
-        let cells = Vec::with_capacity(row_cap * schema.len());
+        let ncols = schema.len();
+        let cells = Vec::with_capacity(row_cap * ncols);
         let typed = schema.columns().iter().any(|c| c.ty() != ColType::Any);
         Self {
             schema,
             cells,
             text: String::new(),
+            ncols,
             too_large: false,
             typed,
         }
     }
 
     fn push_row(&mut self, fill: impl FnOnce(&mut RowSink<'_>)) {
-        let ncols = self.schema.len();
+        let ncols = self.ncols;
         let start = self.cells.len();
         let mut sink = RowSink {
             builder: self,
@@ -215,7 +218,7 @@ impl RowSink<'_> {
     }
 
     fn above(&self) -> Option<Cell> {
-        let ncols = self.builder.schema.len();
+        let ncols = self.builder.ncols;
         if self.col >= ncols {
             return None;
         }
@@ -224,7 +227,7 @@ impl RowSink<'_> {
     }
 
     fn push(&mut self, cell: Cell) {
-        if self.col < self.builder.schema.len() {
+        if self.col < self.builder.ncols {
             self.builder.cells.push(cell);
         }
         self.col += 1;
