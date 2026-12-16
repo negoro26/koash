@@ -13,13 +13,6 @@ use invocation::Invocation;
 
 const INTERPRETER_STACK: usize = 256 * 1024 * 1024;
 
-fn build_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
-    tokio::runtime::Builder::new_current_thread()
-        .thread_stack_size(INTERPRETER_STACK)
-        .enable_all()
-        .build()
-}
-
 fn print_help() {
     println!(
         "koa {} — agent-native structured shell (koash)
@@ -73,27 +66,14 @@ fn on_big_stack(work: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
         })
 }
 
-fn serve<F, Fut>(server: F) -> ExitCode
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), shell_value::StructuredDiagnostic>>,
-{
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("koa: runtime error: {e}");
-            return ExitCode::from(1);
+fn serve(result: Result<(), shell_value::StructuredDiagnostic>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(diag) => {
+            eprintln!("koa: {diag}");
+            ExitCode::from(1)
         }
-    };
-    rt.block_on(async {
-        match server().await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(diag) => {
-                eprintln!("koa: {diag}");
-                ExitCode::from(1)
-            }
-        }
-    })
+    }
 }
 
 fn main() -> ExitCode {
@@ -114,10 +94,8 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
-        Invocation::Rpc => serve(|| async { RpcServer::new().serve_stdio().await }),
-        Invocation::Socket(path) => {
-            serve(move || async move { RpcServer::new().serve_socket(Path::new(&path)).await })
-        }
+        Invocation::Rpc => serve(RpcServer::new().serve_stdio()),
+        Invocation::Socket(path) => serve(RpcServer::new().serve_socket(Path::new(&path))),
         Invocation::Interactive { tsp, read_rc } => {
             on_big_stack(move || repl::run_interactive(tsp, read_rc))
         }

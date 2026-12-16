@@ -1,7 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shell_builtins::walk::{Node, walk_items};
@@ -15,17 +20,17 @@ use shell_syntax::ast::{Redirection, SimpleCommand};
 use shell_value::{
     RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
-use tokio::sync::Mutex;
 
 use crate::protocol::{
     ExecParams, ForkParams, PolicyConfig, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
     SessionIdParams, StreamRule,
 };
 
-const KILL_GRACE: Duration = Duration::from_millis(500);
+const STACK: usize = 256 * 1024 * 1024;
 const TIMEOUT_EXIT_CODE: i32 = 124;
+const CHUNK_CAP: usize = 256;
+const KILL_GRACE: Duration = Duration::from_millis(500);
+const REAPER_INTERVAL: Duration = Duration::from_secs(30);
 
 enum Slot {
     Ready(Box<Session>),
@@ -33,52 +38,44 @@ enum Slot {
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Slot>>>;
+type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
+fn diag(code: &str, message: impl Into<String>) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(code, message, None, None)
+}
 
 fn not_found(id: &str) -> StructuredDiagnostic {
-    StructuredDiagnostic::new(
-        "E_SESSION_NOT_FOUND",
-        format!("session `{id}` not found"),
-        None,
-        None,
-    )
+    diag("E_SESSION_NOT_FOUND", format!("session `{id}` not found"))
 }
 
 fn busy(id: &str) -> StructuredDiagnostic {
-    StructuredDiagnostic::new(
+    diag(
         "E_SESSION_BUSY",
         format!("session `{id}` is still running a previous command"),
-        None,
-        None,
     )
 }
 
 fn ready<'a>(
-    sessions: &'a HashMap<String, Slot>,
+    slots: &'a mut HashMap<String, Slot>,
     id: &str,
-) -> Result<&'a Session, StructuredDiagnostic> {
-    match sessions.get(id) {
+) -> Result<&'a mut Session, StructuredDiagnostic> {
+    match slots.get_mut(id) {
         Some(Slot::Ready(session)) => Ok(session),
         Some(Slot::Busy) => Err(busy(id)),
         None => Err(not_found(id)),
     }
 }
 
-fn ready_mut<'a>(
-    sessions: &'a mut HashMap<String, Slot>,
-    id: &str,
-) -> Result<&'a mut Session, StructuredDiagnostic> {
-    match sessions.get_mut(id) {
-        Some(Slot::Ready(session)) => Ok(session),
-        Some(Slot::Busy) => Err(busy(id)),
-        None => Err(not_found(id)),
-    }
+fn lock(sessions: &Sessions) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(
     params: serde_json::Value,
 ) -> Result<T, StructuredDiagnostic> {
-    serde_json::from_value(params)
-        .map_err(|e| StructuredDiagnostic::new("E_RPC_PARAMS", e.to_string(), None, None))
+    serde_json::from_value(params).map_err(|e| diag("E_RPC_PARAMS", e.to_string()))
 }
 
 fn schema_json(sig: &Signature) -> serde_json::Value {
@@ -91,8 +88,19 @@ fn schema_json(sig: &Signature) -> serde_json::Value {
     })
 }
 
-async fn respond<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+fn send(writer: &Writer, msg: &impl serde::Serialize) -> Result<(), StructuredDiagnostic> {
+    let mut line = serde_json::to_string(msg).map_err(|e| diag("E_RPC_SER", e.to_string()))?;
+    line.push('\n');
+    let mut guard = writer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .write_all(line.as_bytes())
+        .map_err(|e| StructuredDiagnostic::from_io("E_RPC_WRITE", &e, None))
+}
+
+fn respond(
+    writer: &Writer,
     id: Option<serde_json::Value>,
     result: Result<serde_json::Value, StructuredDiagnostic>,
 ) -> Result<(), StructuredDiagnostic> {
@@ -108,513 +116,514 @@ async fn respond<W: AsyncWrite + Unpin>(
             error: Some(diag),
         },
     };
-    send_json(writer, &resp).await
+    send(writer, &resp)
+}
+
+fn restore(sessions: &Sessions, key: String, session: Box<Session>) {
+    lock(sessions).insert(key, Slot::Ready(session));
 }
 
 pub struct RpcServer {
     sessions: Sessions,
-    next_id: Arc<Mutex<u64>>,
-}
-
-impl Default for RpcServer {
-    fn default() -> Self {
-        Self::new()
-    }
+    next_id: Arc<AtomicU64>,
 }
 
 impl RpcServer {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            next_id: Arc::new(Mutex::new(1)),
+            next_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    pub async fn serve_stdio(&self) -> Result<(), StructuredDiagnostic> {
-        self.spawn_reaper();
-        let stdin = tokio::io::stdin();
-        let stdout = tokio::io::stdout();
-        self.serve_stream(stdin, stdout).await
+    pub fn serve_stdio(&self) -> Result<(), StructuredDiagnostic> {
+        self.sweep();
+        let stdin = std::io::stdin();
+        self.serve_stream(stdin.lock(), std::io::stdout())
     }
 
-    pub async fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
-        self.spawn_reaper();
+    pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
+        self.sweep();
         if socket_path.exists() {
             let _ = std::fs::remove_file(socket_path);
         }
         let listener = UnixListener::bind(socket_path)
             .map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_BIND", &e, None))?;
-
-        loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_ACCEPT", &e, None))?;
+        for stream in listener.incoming() {
+            let stream =
+                stream.map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_ACCEPT", &e, None))?;
             let server = Self {
                 sessions: Arc::clone(&self.sessions),
                 next_id: Arc::clone(&self.next_id),
             };
-            tokio::spawn(async move {
-                let (reader, writer) = stream.into_split();
-                let _ = server.serve_stream(reader, writer).await;
-            });
+            thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || {
+                    if let Ok(peer) = stream.try_clone() {
+                        let _ = server.serve_stream(BufReader::new(peer), stream);
+                    }
+                })
+                .map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_THREAD", &e, None))?;
         }
+        Ok(())
     }
 
-    pub async fn serve_stream<R, W>(
-        &self,
-        reader: R,
-        mut writer: W,
-    ) -> Result<(), StructuredDiagnostic>
+    fn serve_stream<R, W>(&self, reader: R, writer: W) -> Result<(), StructuredDiagnostic>
     where
-        R: AsyncRead + Unpin,
-        W: AsyncWrite + Unpin,
+        R: BufRead,
+        W: Write + Send + 'static,
     {
-        let mut lines = BufReader::new(reader).lines();
-        while let Some(line) = lines
-            .next_line()
-            .await
-            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_READ", &e, None))?
-        {
+        let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
+        let sessions = Arc::clone(&self.sessions);
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (drain_tx, drain_rx) = mpsc::channel::<DrainJob>();
+        thread::Builder::new()
+            .spawn(move || run_drains(drain_rx))
+            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
+        let worker_writer = Arc::clone(&writer);
+        thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || run_jobs(rx, drain_tx, sessions, worker_writer))
+            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
+        let mut lines = reader.lines();
+        while let Some(line) = lines.next() {
+            let line = line.map_err(|e| StructuredDiagnostic::from_io("E_RPC_READ", &e, None))?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let req: RpcRequest = match serde_json::from_str(trimmed) {
-                Ok(r) => r,
+                Ok(req) => req,
                 Err(e) => {
                     let resp = RpcResponse {
                         id: None,
                         result: None,
-                        error: Some(StructuredDiagnostic::new(
-                            "E_RPC_PARSE",
-                            e.to_string(),
-                            None,
-                            None,
-                        )),
+                        error: Some(diag("E_RPC_PARSE", e.to_string())),
                     };
-                    send_json(&mut writer, &resp).await?;
+                    send(&writer, &resp)?;
                     continue;
                 }
             };
-
-            self.handle_request(req, &mut writer).await?;
+            self.handle_request(req, &writer, &tx)?;
         }
         Ok(())
     }
 
-    async fn handle_request<W: AsyncWrite + Unpin>(
+    fn handle_request(
         &self,
         req: RpcRequest,
-        writer: &mut W,
+        writer: &Writer,
+        tx: &Sender<Job>,
     ) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
-            "session.create" => {
-                let outcome = match Session::new(false) {
-                    Ok(session) => {
-                        let sid = self.alloc_session_id().await;
-                        self.sessions
-                            .lock()
-                            .await
-                            .insert(sid.clone(), Slot::Ready(Box::new(session)));
-                        Ok(serde_json::json!({ "session_id": sid }))
-                    }
-                    Err(diag) => Err(diag),
-                };
-                respond(writer, req.id, outcome).await
+            "session.create" => respond(writer, req.id, self.create()),
+            "session.fork" => self.params_call(req, writer, Self::fork),
+            "session.diff" => self.params_call(req, writer, Self::diff),
+            "session.merge" => self.params_call(req, writer, Self::merge),
+            "session.snapshot" => self.params_call(req, writer, Self::snapshot),
+            "session.restore" => self.params_call(req, writer, Self::restore),
+            "session.schemas" => respond(
+                writer,
+                req.id,
+                Ok(
+                    serde_json::json!({ "schemas": catalog().map(schema_json).collect::<Vec<_>>() }),
+                ),
+            ),
+            "exec" => match parse_params::<ExecParams>(req.params) {
+                Ok(params) => self.handle_exec(req.id, params, writer, tx),
+                Err(diag) => respond(writer, req.id, Err(diag)),
+            },
+            other => respond(
+                writer,
+                req.id,
+                Err(diag("E_RPC_METHOD", format!("unknown method `{other}`"))),
+            ),
+        }
+    }
+
+    fn params_call<T, F>(
+        &self,
+        req: RpcRequest,
+        writer: &Writer,
+        f: F,
+    ) -> Result<(), StructuredDiagnostic>
+    where
+        T: serde::de::DeserializeOwned,
+        F: FnOnce(&Self, T) -> Result<serde_json::Value, StructuredDiagnostic>,
+    {
+        match parse_params::<T>(req.params) {
+            Ok(params) => respond(writer, req.id, f(self, params)),
+            Err(diag) => respond(writer, req.id, Err(diag)),
+        }
+    }
+
+    fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let session = Session::new(false)?;
+        let sid = self.alloc_session_id();
+        lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
+        Ok(serde_json::json!({ "session_id": sid }))
+    }
+
+    fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let new_sid = self.alloc_session_id();
+        let forked = {
+            let mut slots = lock(&self.sessions);
+            let session = ready(&mut slots, &params.session_id)?;
+            if params.isolated {
+                session.fork_isolated(Some(params.session_id.clone()), &new_sid)?
+            } else {
+                session.fork_detached()
             }
-            "session.fork" => {
-                let params: ForkParams = match parse_params(req.params) {
-                    Ok(p) => p,
-                    Err(diag) => return respond(writer, req.id, Err(diag)).await,
-                };
-                let new_sid = self.alloc_session_id().await;
-                let forked = {
-                    let guard = self.sessions.lock().await;
-                    ready(&guard, &params.session_id).and_then(|s| {
-                        if params.isolated {
-                            s.fork_isolated(Some(params.session_id.clone()), &new_sid)
-                        } else {
-                            Ok(s.fork_detached())
-                        }
-                    })
-                };
-                let outcome = forked.map(|session| (new_sid.clone(), session));
-                match outcome {
-                    Ok((sid, session)) => {
-                        self.sessions
-                            .lock()
-                            .await
-                            .insert(sid.clone(), Slot::Ready(Box::new(session)));
-                        respond(writer, req.id, Ok(serde_json::json!({ "session_id": sid }))).await
+        };
+        lock(&self.sessions).insert(new_sid.clone(), Slot::Ready(Box::new(forked)));
+        Ok(serde_json::json!({ "session_id": new_sid }))
+    }
+
+    fn diff(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let mut slots = lock(&self.sessions);
+        ready(&mut slots, &params.session_id).map(|session| {
+            let changes = session
+                .cow
+                .as_ref()
+                .map(|cow| {
+                    cow.diff()
+                        .into_iter()
+                        .map(|(path, state)| serde_json::json!({ "path": path, "state": state }))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            serde_json::json!({ "changes": changes })
+        })
+    }
+
+    fn merge(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let mut slots = lock(&self.sessions);
+        ready(&mut slots, &params.session_id).and_then(|session| {
+            let files = match session.cow.as_mut() {
+                Some(cow) => cow.merge()?,
+                None => Vec::new(),
+            };
+            Ok(serde_json::json!({ "merged": files }))
+        })
+    }
+
+    fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let mut slots = lock(&self.sessions);
+        ready(&mut slots, &params.session_id)
+            .and_then(|session| session.snapshot())
+            .map(|snapshot| serde_json::json!({ "snapshot": snapshot }))
+    }
+
+    fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let session = Session::restore(&params.snapshot)?;
+        let sid = self.alloc_session_id();
+        lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
+        Ok(serde_json::json!({ "session_id": sid }))
+    }
+
+    fn alloc_session_id(&self) -> String {
+        format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn handle_exec(
+        &self,
+        id: Option<serde_json::Value>,
+        params: ExecParams,
+        writer: &Writer,
+        tx: &Sender<Job>,
+    ) -> Result<(), StructuredDiagnostic> {
+        let started = Instant::now();
+        let key = params.session_id.clone();
+        let admission = {
+            let mut slots = lock(&self.sessions);
+            admit(&mut slots, &key, &params)
+        };
+        let (session, program, kill) = match admission {
+            Admission::Run {
+                session,
+                program,
+                kill,
+            } => (session, program, kill),
+            Admission::Reject(diag) => return respond(writer, id, Err(diag)),
+            Admission::Blocked(reason) => return blocked(writer, &id, &params, started, reason),
+        };
+        let watch = Arc::new(WatchFlags::default());
+        let done = match params.timeout_ms {
+            None => None,
+            Some(ms) => {
+                let (done_tx, done_rx) = mpsc::channel();
+                let watchdog_writer = Arc::clone(writer);
+                let watchdog_watch = Arc::clone(&watch);
+                let watchdog_id = id.clone();
+                let watchdog = thread::Builder::new().spawn(move || {
+                    if done_rx.recv_timeout(Duration::from_millis(ms)).is_ok() {
+                        return;
                     }
-                    Err(diag) => respond(writer, req.id, Err(diag)).await,
+                    kill.kill();
+                    watchdog_watch.killed.store(true, Ordering::Relaxed);
+                    if done_rx.recv_timeout(KILL_GRACE).is_ok() {
+                        return;
+                    }
+                    if watchdog_watch.claimed.swap(true, Ordering::Relaxed) {
+                        return;
+                    }
+                    let completed = RpcEvent::Completed {
+                        id: watchdog_id,
+                        exit_code: TIMEOUT_EXIT_CODE,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        mutated_files_manifest: Vec::new(),
+                        truncated: false,
+                        spill_uri: None,
+                    };
+                    let _ = send(&watchdog_writer, &completed);
+                });
+                match watchdog {
+                    Ok(_) => Some(done_tx),
+                    Err(e) => {
+                        restore(&self.sessions, key.clone(), session);
+                        return Err(StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None));
+                    }
                 }
             }
-            "session.diff" => {
-                let params: SessionIdParams = match parse_params(req.params) {
-                    Ok(p) => p,
-                    Err(diag) => return respond(writer, req.id, Err(diag)).await,
-                };
-                let outcome = {
-                    let guard = self.sessions.lock().await;
-                    ready(&guard, &params.session_id).map(|s| {
-                        let entries = s
-                            .cow
-                            .as_ref()
-                            .map(|c| {
-                                c.diff()
-                                    .into_iter()
-                                    .map(|(path, state)| serde_json::json!({ "path": path, "state": state }))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        serde_json::json!({ "changes": entries })
-                    })
-                };
-                respond(writer, req.id, outcome).await
-            }
-            "session.merge" => {
-                let params: SessionIdParams = match parse_params(req.params) {
-                    Ok(p) => p,
-                    Err(diag) => return respond(writer, req.id, Err(diag)).await,
-                };
-                let outcome = {
-                    let mut guard = self.sessions.lock().await;
-                    ready_mut(&mut guard, &params.session_id).and_then(|s| {
-                        let files = match s.cow.as_mut() {
-                            Some(cow) => cow.merge()?,
-                            None => Vec::new(),
-                        };
-                        Ok(serde_json::json!({ "merged": files }))
-                    })
-                };
-                respond(writer, req.id, outcome).await
-            }
-            "session.snapshot" => {
-                let params: SessionIdParams = match parse_params(req.params) {
-                    Ok(p) => p,
-                    Err(diag) => return respond(writer, req.id, Err(diag)).await,
-                };
-                let outcome = {
-                    let guard = self.sessions.lock().await;
-                    ready(&guard, &params.session_id)
-                        .and_then(|s| s.snapshot())
-                        .map(|snapshot| serde_json::json!({ "snapshot": snapshot }))
-                };
-                respond(writer, req.id, outcome).await
-            }
-            "session.restore" => {
-                let params: RestoreParams = match parse_params(req.params) {
-                    Ok(p) => p,
-                    Err(diag) => return respond(writer, req.id, Err(diag)).await,
-                };
-                let outcome = match Session::restore(&params.snapshot) {
-                    Ok(session) => {
-                        let sid = self.alloc_session_id().await;
-                        self.sessions
-                            .lock()
-                            .await
-                            .insert(sid.clone(), Slot::Ready(Box::new(session)));
-                        Ok(serde_json::json!({ "session_id": sid }))
-                    }
-                    Err(diag) => Err(diag),
-                };
-                respond(writer, req.id, outcome).await
-            }
-            "session.schemas" => {
-                respond(
-                    writer,
-                    req.id,
-                    Ok(serde_json::json!({ "schemas": catalog().map(schema_json).collect::<Vec<_>>() })),
-                )
-                .await
-            }
-            "exec" => match parse_params::<ExecParams>(req.params) {
-                Ok(params) => self.handle_exec(req.id, params, writer).await,
-                Err(diag) => respond(writer, req.id, Err(diag)).await,
-            },
-            other => {
-                let diag = StructuredDiagnostic::new(
-                    "E_RPC_METHOD",
-                    format!("unknown method `{other}`"),
-                    None,
-                    None,
-                );
-                respond(writer, req.id, Err(diag)).await
+        };
+        let job = Job {
+            id: id.clone(),
+            key: key.clone(),
+            session,
+            program,
+            params,
+            started,
+            done,
+            watch,
+        };
+        match tx.send(job) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(job)) => {
+                restore(&self.sessions, job.key, job.session);
+                Err(diag("E_RPC_WRITE", "exec worker is gone"))
             }
         }
     }
 
-    async fn handle_exec<W: AsyncWrite + Unpin>(
-        &self,
-        id: Option<serde_json::Value>,
-        params: ExecParams,
-        writer: &mut W,
-    ) -> Result<(), StructuredDiagnostic> {
-        let start = Instant::now();
-        let admission = {
-            let mut guard = self.sessions.lock().await;
-            admit(&self.sessions, &mut guard, &params)
-        };
-        let (lease, program) = match admission {
-            Admission::Run(lease, program) => (lease, program),
-            Admission::Reject(diag) => return respond(writer, id, Err(diag)).await,
-            Admission::Blocked(reason) => {
-                let blocked = RpcEvent::PolicyBlocked {
-                    id: id.clone(),
-                    reason,
-                    command: params.command.clone(),
-                };
-                send_json(writer, &blocked).await?;
-                let completed = RpcEvent::Completed {
-                    id,
-                    exit_code: 1,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                    mutated_files_manifest: Vec::new(),
-                    truncated: false,
-                    spill_uri: None,
-                };
-                return send_json(writer, &completed).await;
-            }
-        };
-
-        let spawned = RpcEvent::ProcessSpawned {
-            id: id.clone(),
-            pid: std::process::id(),
-            argv: vec![params.command.clone()],
-            cwd: lease.cwd.to_string_lossy().to_string(),
-        };
-        send_json(writer, &spawned).await?;
-
-        lease.kill.reset();
-        let kill = lease.kill.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(256);
-        let mut executor = tokio::task::spawn_blocking(move || {
-            lease.run_blocking(|session| {
-                let sink = Sink::capture(tx);
-                let code = run_program(session, &program, &sink);
-                RunSummary {
-                    code,
-                    redact_env: (session.taint == TaintLevel::UntrustedExternal)
-                        .then(|| session.vars.environment()),
-                    mutated_files: session.mutated_files.clone(),
-                }
-            })
-        });
-        let collector = tokio::task::spawn_blocking(move || RunOutput::from_chunks(rx));
-
-        let (finished, timed_out) = match params.timeout_ms {
-            None => (Some((&mut executor).await), false),
-            Some(ms) => {
-                match tokio::time::timeout(Duration::from_millis(ms), &mut executor).await {
-                    Ok(joined) => (Some(joined), false),
-                    Err(_) => {
-                        kill.kill();
-                        match tokio::time::timeout(KILL_GRACE, &mut executor).await {
-                            Ok(joined) => (Some(joined), true),
-                            Err(_) => (None, true),
-                        }
-                    }
-                }
-            }
-        };
-
-        let run = match finished {
-            Some(Ok(Some(run))) => run,
-            Some(Ok(None)) => {
-                let diag = StructuredDiagnostic::new(
-                    "E_EXEC_FAILED",
-                    "executor lost its session",
-                    None,
-                    None,
-                );
-                return respond(writer, id, Err(diag)).await;
-            }
-            Some(Err(join_err)) => {
-                let diag = StructuredDiagnostic::new(
-                    "E_EXEC_FAILED",
-                    format!("executor thread failed: {join_err}"),
-                    None,
-                    None,
-                );
-                return respond(writer, id, Err(diag)).await;
-            }
-            None => {
-                let completed = RpcEvent::Completed {
-                    id,
-                    exit_code: TIMEOUT_EXIT_CODE,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                    mutated_files_manifest: Vec::new(),
-                    truncated: false,
-                    spill_uri: None,
-                };
-                return send_json(writer, &completed).await;
-            }
-        };
-
-        let out = collector.await.unwrap_or_else(|_| RunOutput::empty());
-        let RunSummary {
-            code,
-            redact_env,
-            mutated_files,
-        } = run;
-
-        let exit_code = if timed_out { TIMEOUT_EXIT_CODE } else { code };
-        let summary =
-            send_output(writer, &id, &params, out, redact_env.as_ref(), exit_code).await?;
-
-        let completed = RpcEvent::Completed {
-            id,
-            exit_code: summary.exit_code,
-            duration_ms: start.elapsed().as_millis() as u64,
-            mutated_files_manifest: mutated_files,
-            truncated: summary.truncated,
-            spill_uri: summary.spill_uri,
-        };
-        send_json(writer, &completed).await
-    }
-
-    fn spawn_reaper(&self) {
+    fn sweep(&self) {
         if let Ok(cwd) = std::env::current_dir() {
             let _ = CowWorkspace::sweep_orphans(&cwd);
         }
         let _ = CowWorkspace::sweep_stale_spills(Duration::from_secs(3600));
         let sessions = Arc::clone(&self.sessions);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let _ = thread::Builder::new().spawn(move || {
             loop {
-                interval.tick().await;
-                let mut guard = sessions.lock().await;
-                let expired: Vec<String> = guard
-                    .iter()
-                    .filter(|(_, slot)| matches!(slot, Slot::Ready(s) if s.is_expired()))
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for id in &expired {
-                    guard.remove(id);
-                }
+                thread::sleep(REAPER_INTERVAL);
+                let mut slots = lock(&sessions);
+                slots.retain(
+                    |_, slot| !matches!(slot, Slot::Ready(session) if session.is_expired()),
+                );
                 loop {
-                    let active: std::collections::HashSet<String> = guard.keys().cloned().collect();
-                    let orphans: Vec<String> = guard
+                    let active: HashSet<String> = slots.keys().cloned().collect();
+                    let orphans: Vec<String> = slots
                         .iter()
                         .filter(|(_, slot)| {
-                            matches!(slot, Slot::Ready(s) if s.ephemeral
-                                && s.parent_id.as_ref().is_some_and(|pid| !active.contains(pid)))
+                            matches!(slot, Slot::Ready(session) if session.ephemeral
+                            && session.parent_id.as_ref().is_some_and(|pid| !active.contains(pid)))
                         })
-                        .map(|(k, _)| k.clone())
+                        .map(|(id, _)| id.clone())
                         .collect();
                     if orphans.is_empty() {
                         break;
                     }
                     for id in orphans {
-                        guard.remove(&id);
+                        slots.remove(&id);
                     }
                 }
             }
         });
     }
-
-    async fn alloc_session_id(&self) -> String {
-        let mut id = self.next_id.lock().await;
-        let cur = *id;
-        *id += 1;
-        format!("sess-{cur}")
-    }
 }
 
 enum Admission {
-    Run(Lease, Program),
+    Run {
+        session: Box<Session>,
+        program: Program,
+        kill: KillSwitch,
+    },
     Reject(StructuredDiagnostic),
     Blocked(String),
 }
 
-struct RunSummary {
-    code: i32,
-    redact_env: Option<BTreeMap<String, String>>,
-    mutated_files: Vec<String>,
-}
-
-struct Lease {
-    sessions: Sessions,
-    id: String,
-    runtime: tokio::runtime::Handle,
-    session: Option<Box<Session>>,
-    kill: KillSwitch,
-    cwd: PathBuf,
-}
-
-impl Lease {
-    /// Must run on a blocking thread: `blocking_lock` panics in async context.
-    fn run_blocking<R>(mut self, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
-        let result = f(self.session.as_deref_mut()?);
-        let session = self.session.take()?;
-        self.sessions
-            .blocking_lock()
-            .insert(std::mem::take(&mut self.id), Slot::Ready(session));
-        Some(result)
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let slot = (!std::thread::panicking()).then_some(Slot::Ready(session));
-        let id = std::mem::take(&mut self.id);
-        let settle = move |sessions: &mut HashMap<String, Slot>| match slot {
-            Some(slot) => {
-                sessions.insert(id, slot);
-            }
-            None => {
-                sessions.remove(&id);
-            }
-        };
-        match self.sessions.try_lock() {
-            Ok(mut sessions) => settle(&mut sessions),
-            Err(_) => {
-                let sessions = Arc::clone(&self.sessions);
-                self.runtime
-                    .spawn(async move { settle(&mut *sessions.lock().await) });
-            }
-        }
-    }
-}
-
-fn admit(sessions: &Sessions, slots: &mut HashMap<String, Slot>, params: &ExecParams) -> Admission {
-    let id = &params.session_id;
-    let program = {
-        let session = match ready_mut(slots, id) {
-            Ok(s) => s,
-            Err(diag) => return Admission::Reject(diag),
-        };
-        session.touch();
-        session.mutated_files.clear();
-        session.taint = TaintLevel::TrustedLocal;
-        session.clear_exit();
-        let program = match session.parse(&params.command) {
-            Ok(p) => p,
-            Err(err) => return Admission::Reject(err.into()),
-        };
-        if let Some(reason) = check_policy(session, &program, &params.policy) {
-            return Admission::Blocked(reason);
-        }
-        program
+fn admit(slots: &mut HashMap<String, Slot>, key: &str, params: &ExecParams) -> Admission {
+    let session = match ready(slots, key) {
+        Ok(session) => session,
+        Err(diag) => return Admission::Reject(diag),
     };
-    match slots.insert(id.clone(), Slot::Busy) {
-        Some(Slot::Ready(session)) => Admission::Run(
-            Lease {
-                sessions: Arc::clone(sessions),
-                id: id.clone(),
-                runtime: tokio::runtime::Handle::current(),
-                kill: session.kill.clone(),
-                cwd: session.cwd.clone(),
-                session: Some(session),
-            },
+    session.touch();
+    session.mutated_files.clear();
+    session.taint = TaintLevel::TrustedLocal;
+    session.clear_exit();
+    session.kill.reset();
+    let program = match session.parse(&params.command) {
+        Ok(program) => program,
+        Err(err) => return Admission::Reject(err.into()),
+    };
+    if let Some(reason) = check_policy(session, &program, &params.policy) {
+        return Admission::Blocked(reason);
+    }
+    let kill = session.kill.clone();
+    match slots.insert(key.to_string(), Slot::Busy) {
+        Some(Slot::Ready(session)) => Admission::Run {
+            session,
             program,
-        ),
-        _ => Admission::Reject(busy(id)),
+            kill,
+        },
+        _ => Admission::Reject(busy(key)),
+    }
+}
+
+fn blocked(
+    writer: &Writer,
+    id: &Option<serde_json::Value>,
+    params: &ExecParams,
+    started: Instant,
+    reason: String,
+) -> Result<(), StructuredDiagnostic> {
+    send(
+        writer,
+        &RpcEvent::PolicyBlocked {
+            id: id.clone(),
+            reason,
+            command: params.command.clone(),
+        },
+    )?;
+    let completed = RpcEvent::Completed {
+        id: id.clone(),
+        exit_code: 1,
+        duration_ms: started.elapsed().as_millis() as u64,
+        mutated_files_manifest: Vec::new(),
+        truncated: false,
+        spill_uri: None,
+    };
+    send(writer, &completed)
+}
+
+#[derive(Default)]
+struct WatchFlags {
+    killed: AtomicBool,
+    claimed: AtomicBool,
+}
+
+struct Job {
+    id: Option<serde_json::Value>,
+    key: String,
+    session: Box<Session>,
+    program: Program,
+    params: ExecParams,
+    started: Instant,
+    done: Option<Sender<()>>,
+    watch: Arc<WatchFlags>,
+}
+
+struct DrainJob {
+    rx: Receiver<Chunk>,
+    out_tx: Sender<RunOutput>,
+}
+
+fn run_jobs(rx: Receiver<Job>, drains: Sender<DrainJob>, sessions: Sessions, writer: Writer) {
+    while let Ok(job) = rx.recv() {
+        if run_job(job, &sessions, &writer, &drains).is_err() {
+            break;
+        }
+    }
+}
+
+fn run_job(
+    job: Job,
+    sessions: &Sessions,
+    writer: &Writer,
+    drains: &Sender<DrainJob>,
+) -> Result<(), StructuredDiagnostic> {
+    let Job {
+        id,
+        key,
+        mut session,
+        program,
+        params,
+        started,
+        done,
+        watch,
+    } = job;
+    let spawned = RpcEvent::ProcessSpawned {
+        id: id.clone(),
+        pid: std::process::id(),
+        argv: vec![params.command.clone()],
+        cwd: session.cwd.to_string_lossy().to_string(),
+    };
+    if let Err(e) = send(writer, &spawned) {
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+        restore(sessions, key, session);
+        return Err(e);
+    }
+    let (chunks_tx, chunks_rx) = sync_channel::<Chunk>(CHUNK_CAP);
+    let (out_tx, out_rx) = mpsc::channel();
+    if drains
+        .send(DrainJob {
+            rx: chunks_rx,
+            out_tx,
+        })
+        .is_err()
+    {
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+        restore(sessions, key, session);
+        return Err(diag("E_RPC_DRAIN", "output collector is gone"));
+    }
+    let code = {
+        let sink = Sink::capture(chunks_tx);
+        run_program(&mut session, &program, &sink)
+    };
+    if let Some(done) = done {
+        let _ = done.send(());
+    }
+    let out = out_rx.recv().unwrap_or_else(|_| RunOutput::empty());
+    if watch.claimed.swap(true, Ordering::Relaxed) {
+        restore(sessions, key, session);
+        return Ok(());
+    }
+    let timed_out = watch.killed.load(Ordering::Relaxed);
+    let mutated_files = std::mem::take(&mut session.mutated_files);
+    let redact_env =
+        (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
+    restore(sessions, key, session);
+    let exit_code = if timed_out { TIMEOUT_EXIT_CODE } else { code };
+    let summary = send_output(writer, &id, &params, out, redact_env.as_ref(), exit_code)?;
+    let completed = RpcEvent::Completed {
+        id,
+        exit_code: summary.exit_code,
+        duration_ms: started.elapsed().as_millis() as u64,
+        mutated_files_manifest: mutated_files,
+        truncated: summary.truncated,
+        spill_uri: summary.spill_uri,
+    };
+    send(writer, &completed)
+}
+
+fn run_drains(rx: Receiver<DrainJob>) {
+    while let Ok(job) = rx.recv() {
+        let DrainJob { rx, out_tx } = job;
+        let mut out = RunOutput::empty();
+        for chunk in rx {
+            match chunk {
+                Chunk::Stdout(bytes) => out.stdout.extend_from_slice(&bytes),
+                Chunk::Stderr(bytes) => out.stderr.push_str(&String::from_utf8_lossy(&bytes)),
+                Chunk::Batch(batch) => out.batches.push(batch),
+                Chunk::Diag(diag) => {
+                    out.stderr.push_str(&diag.to_string());
+                    out.stderr.push('\n');
+                }
+            }
+        }
+        let _ = out_tx.send(out);
     }
 }
 
@@ -751,22 +760,6 @@ impl RunOutput {
             stderr: String::new(),
         }
     }
-
-    fn from_chunks(chunks: impl IntoIterator<Item = Chunk>) -> Self {
-        let mut out = Self::empty();
-        for chunk in chunks {
-            match chunk {
-                Chunk::Stdout(bytes) => out.stdout.extend_from_slice(&bytes),
-                Chunk::Stderr(bytes) => out.stderr.push_str(&String::from_utf8_lossy(&bytes)),
-                Chunk::Batch(batch) => out.batches.push(batch),
-                Chunk::Diag(diag) => {
-                    out.stderr.push_str(&diag.to_string());
-                    out.stderr.push('\n');
-                }
-            }
-        }
-        out
-    }
 }
 
 struct OutputSummary {
@@ -775,8 +768,8 @@ struct OutputSummary {
     spill_uri: Option<String>,
 }
 
-async fn send_output<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+fn send_output(
+    writer: &Writer,
     id: &Option<serde_json::Value>,
     params: &ExecParams,
     out: RunOutput,
@@ -800,7 +793,7 @@ async fn send_output<W: AsyncWrite + Unpin>(
                     rule: rule.name.clone(),
                     matched_line: line,
                 };
-                send_json(writer, &ev).await?;
+                send(writer, &ev)?;
                 if rule.abort_on_match {
                     exit_code = 1;
                     break;
@@ -854,7 +847,7 @@ async fn send_output<W: AsyncWrite + Unpin>(
                     stderr: None,
                 }
             };
-            send_json(writer, &chunk).await?;
+            send(writer, &chunk)?;
         }
     }
 
@@ -871,7 +864,7 @@ async fn send_output<W: AsyncWrite + Unpin>(
             stdout: None,
             stderr: Some(text),
         };
-        send_json(writer, &chunk).await?;
+        send(writer, &chunk)?;
     }
 
     if !out.stdout.is_empty() {
@@ -885,7 +878,7 @@ async fn send_output<W: AsyncWrite + Unpin>(
                     rule: rule.name.clone(),
                     matched_line: matched,
                 };
-                send_json(writer, &ev).await?;
+                send(writer, &ev)?;
                 if rule.abort_on_match {
                     exit_code = 1;
                     aborted = true;
@@ -914,7 +907,7 @@ async fn send_output<W: AsyncWrite + Unpin>(
                     stdout: Some(text),
                     stderr: None,
                 };
-                send_json(writer, &chunk).await?;
+                send(writer, &chunk)?;
             }
         }
     }
@@ -924,22 +917,4 @@ async fn send_output<W: AsyncWrite + Unpin>(
         truncated,
         spill_uri,
     })
-}
-
-async fn send_json<W: AsyncWrite + Unpin, T: serde::Serialize>(
-    writer: &mut W,
-    msg: &T,
-) -> Result<(), StructuredDiagnostic> {
-    let mut line = serde_json::to_string(msg)
-        .map_err(|e| StructuredDiagnostic::new("E_RPC_SER", e.to_string(), None, None))?;
-    line.push('\n');
-    writer
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| StructuredDiagnostic::from_io("E_RPC_WRITE", &e, None))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| StructuredDiagnostic::from_io("E_RPC_WRITE", &e, None))?;
-    Ok(())
 }
