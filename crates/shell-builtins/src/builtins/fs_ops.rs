@@ -643,6 +643,9 @@ fn move_across_devices(
         return false;
     }
     let mut sink = Vec::new();
-    let leaf = if src_is_dir { Leaf::Dir } else { Leaf::File };
-    remove_entry(session, code, src, src_label, false, &mut sink, leaf)
+    if src_is_dir {
+        remove_tree(session, code, src, src_label, false, &mut sink)
+    } else {
+        remove_entry(session, code, src, src_label, false, &mut sink, Leaf::File)
+    }
 }
