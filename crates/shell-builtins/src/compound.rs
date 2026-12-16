@@ -8,9 +8,7 @@ use shell_value::StructuredDiagnostic;
 
 use crate::cond;
 use crate::expand::Expander;
-use crate::pipeline::{
-    Ctx, Flow, Outcome, failure, killed, redirect_failure, report, run_list, stop,
-};
+use crate::pipeline::{Ctx, Flow, Outcome, failure, killed, report, run_list, stop};
 use crate::redirect;
 use crate::sink::Sink;
 use crate::traps;
@@ -38,7 +36,7 @@ pub(crate) fn with_redirections(
     let mut fds = session.fds.clone();
     if let Err(err) = redirect::apply(session, ctx, &mut fds, redirs) {
         session.finish_tx();
-        return redirect_failure(session, ctx, err, true);
+        return failure(session, ctx, &err, true);
     }
     session.finish_tx();
     let saved = std::mem::replace(&mut session.fds, fds);

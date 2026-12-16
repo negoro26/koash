@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    ByteSource, Endpoint, Fds, Function, JobState, Session, Stream, find_executable,
+    ByteSource, Endpoint, Fds, Function, JobState, Session, Stream, Variable, find_executable,
     reap_background_jobs,
 };
 use shell_surface::SurfaceMode;
@@ -22,7 +22,7 @@ use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
 use crate::expand::{ExpandError, Expander, Failure, shell_quote};
-use crate::redirect::{self, RedirectError};
+use crate::redirect;
 use crate::sink::{Sink, diag_status, is_status_only};
 use crate::traps;
 use crate::wiring::{
@@ -54,45 +54,50 @@ pub(crate) enum Inline<'a> {
     Define(&'a FunctionDef),
 }
 
-pub(crate) enum StageKind<'a> {
-    Assign,
+pub(crate) enum Kind<'a> {
+    Assign(Option<i32>),
     ExecRedirs,
     Inline(Inline<'a>),
     Builtin(&'static dyn Builtin),
-    External,
-    Detached,
+    External(Option<String>),
+    Detached(OwnedFd),
 }
 
 pub(crate) struct Stage<'a> {
-    pub kind: StageKind<'a>,
-    pub label: String,
+    pub kind: Kind<'a>,
     pub argv: Vec<String>,
-    pub display: Option<String>,
     pub env: Vec<(String, String)>,
     pub redirs: &'a [Redirection],
     pub assigns: &'a [Assignment],
-    pub then_exit: bool,
-    pub state: Option<OwnedFd>,
     pub arrays: Vec<Assignment>,
-    pub word_status: Option<i32>,
-    pub notice: Option<String>,
+    pub then_exit: bool,
 }
 
 impl<'a> Stage<'a> {
-    pub fn new(kind: StageKind<'a>, label: String, argv: Vec<String>) -> Self {
+    pub fn new(kind: Kind<'a>, argv: Vec<String>) -> Self {
         Self {
             kind,
-            label,
             argv,
-            display: None,
             env: Vec::new(),
             redirs: &[],
             assigns: &[],
-            then_exit: false,
-            state: None,
             arrays: Vec::new(),
-            word_status: None,
-            notice: None,
+            then_exit: false,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        let name = match self.kind {
+            Kind::Detached(_) => self.argv.last(),
+            _ => self.argv.first(),
+        };
+        name.map_or("", String::as_str)
+    }
+
+    fn summary(&self) -> String {
+        match self.kind {
+            Kind::Detached(_) => self.label().to_string(),
+            _ => self.argv.join(" "),
         }
     }
 }
@@ -133,11 +138,6 @@ pub(crate) fn run_text(
 ) -> Result<Flow, StructuredDiagnostic> {
     let program = session.parse(text)?;
     Ok(run_parsed(session, &program, mode))
-}
-
-pub(crate) fn run_substitution(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> i32 {
-    run_list(session, items, ctx);
-    session.last_status
 }
 
 pub(crate) fn stop(session: &mut Session, status: i32) -> Flow {
@@ -247,25 +247,10 @@ pub(crate) fn failure(
     }
 }
 
-pub(crate) fn redirect_failure(
-    session: &mut Session,
-    ctx: &Ctx<'_>,
-    err: RedirectError,
-    single: bool,
-) -> Outcome {
-    match err {
-        RedirectError::Open(diag) => {
-            report(session, ctx, &diag);
-            Outcome::of(1)
-        }
-        RedirectError::Expand(err) => failure(session, ctx, &err, single),
-    }
-}
-
 fn begin_temporary(
     session: &mut Session,
     env: &[(String, String)],
-) -> Vec<(Name, Option<shell_kernel::Variable>)> {
+) -> Vec<(Name, Option<Variable>)> {
     let mut saved = Vec::with_capacity(env.len());
     for (name, value) in env {
         if let Some(name) = Name::parse(name) {
@@ -277,7 +262,7 @@ fn begin_temporary(
     saved
 }
 
-fn end_temporary(session: &mut Session, saved: Vec<(Name, Option<shell_kernel::Variable>)>) {
+fn end_temporary(session: &mut Session, saved: Vec<(Name, Option<Variable>)>) {
     for (name, previous) in saved.into_iter().rev() {
         session.vars.restore(&name, previous);
     }
@@ -288,11 +273,6 @@ fn flow_after(session: &mut Session) -> Flow {
         Flow::Next if session.exit_requested().is_some() => Flow::Exit,
         flow => flow,
     }
-}
-
-fn spawn_failure(session: &mut Session, ctx: &Ctx<'_>, diag: &StructuredDiagnostic) -> Outcome {
-    report(session, ctx, diag);
-    Outcome::of(1)
 }
 
 fn run_pipeline(
@@ -312,70 +292,66 @@ fn run_pipeline(
             status
         }
     };
-    let whole_text = || pipeline.span.slice(ctx.source).to_string();
-    let mut stages = if background
+    let whole = |session: &Session| {
+        detach::stage(session, ctx, pipeline.span.slice(ctx.source).to_string())
+    };
+    let compound_background = background
         && pipeline
             .commands
             .iter()
-            .any(|c| !matches!(c, Command::Simple(_)))
-    {
-        match detach::stage(session, ctx, whole_text()) {
-            Ok(stage) => vec![stage],
-            Err(diag) => return spawn_failure(session, ctx, &diag),
-        }
+            .any(|c| !matches!(c, Command::Simple(_)));
+    let mut stages = if compound_background {
+        Vec::new()
     } else {
         match build_stages(session, pipeline, ctx, !background && single) {
             Ok(stages) => stages,
-            Err(end) => return end,
+            Err(err) => return failure(session, ctx, &err, single),
         }
     };
-    if let [stage] = stages.as_slice()
-        && let StageKind::Inline(inline) = &stage.kind
+    if compound_background
+        || background
+            && stages.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    Kind::Builtin(_) | Kind::Assign(_) | Kind::ExecRedirs
+                )
+            })
     {
-        let mut end = run_inline(session, inline, stage, ctx);
+        match whole(session) {
+            Ok(stage) => stages = vec![stage],
+            Err(diag) => return failure(session, ctx, &ExpandError::from(diag), false),
+        }
+    }
+    let alone = match stages.as_slice() {
+        [stage] => match &stage.kind {
+            Kind::Inline(inline) => Some(run_inline(session, inline, stage, ctx)),
+            Kind::Assign(_) if stage.redirs.is_empty() => {
+                Some(run_assignments(session, stage, ctx, true))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(mut end) = alone {
         session.vars.set_pipestatus(&[end.status]);
-        end.flow = match end.flow {
-            Flow::Next => flow_after(session),
-            flow => flow,
-        };
+        if end.flow == Flow::Next {
+            end.flow = flow_after(session);
+        }
         if end.flow == Flow::Next {
             end.status = negate(end.status);
         }
         return end;
     }
 
+    begin_tx(session, &stages);
     let pipefail = session.pipefail;
-    begin_pipeline_tx(session, &stages);
-    if background
-        && stages.iter().any(|s| {
-            matches!(
-                s.kind,
-                StageKind::Builtin(_) | StageKind::Assign | StageKind::ExecRedirs
-            )
-        })
-    {
-        match detach::stage(session, ctx, whole_text()) {
-            Ok(stage) => stages = vec![stage],
-            Err(diag) => {
-                session.finish_tx();
-                return spawn_failure(session, ctx, &diag);
-            }
-        }
-    }
     let sink = Sink::from_fds(&session.fds, ctx.mode);
-    let captured = [1, 2].iter().any(|&fd| {
-        matches!(
-            session.fds.get(fd),
-            Some(Endpoint::Rpc(_) | Endpoint::Buffer(_))
-        )
-    });
     let end = std::thread::scope(|scope| {
         let plan = Plan {
             sink: &sink,
             ctx,
             scope,
             background,
-            captured,
         };
         run_stages(session, &stages, &plan, pipefail)
     });
@@ -403,9 +379,16 @@ fn run_inline(
     ctx: &Ctx<'_>,
 ) -> Outcome {
     match inline {
-        Inline::Builtin(builtin) => around_arrays(session, ctx, stage, |session| {
-            Outcome::of(run_alone(session, *builtin, stage, ctx))
-        }),
+        Inline::Builtin(builtin) => {
+            compound::with_redirections(session, ctx, stage.redirs, |session| {
+                let sink = Sink::from_fds(&session.fds, ctx.mode);
+                let status = builtin.run_alone(session, &stage.argv[1..], &sink);
+                for diag in session.take_reports().iter().filter(|d| !is_status_only(d)) {
+                    sink.diag(diag);
+                }
+                Outcome::of(status)
+            })
+        }
         Inline::Function(function) => {
             compound::with_redirections(session, ctx, stage.redirs, |session| {
                 let saved = begin_temporary(session, &stage.env);
@@ -428,11 +411,14 @@ fn run_inline(
     }
 }
 
-fn skips_tx(name: &str) -> bool {
-    lookup(name).is_some_and(|b| {
-        let sig = b.signature();
-        sig.tx == TxPolicy::Skip && sig.name == name
-    })
+fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
+    let mut text = String::new();
+    for (name, value) in env {
+        text.push_str(&format!("{name}={} ", shell_quote(value)));
+    }
+    let words: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+    text.push_str(&words.join(" "));
+    text
 }
 
 fn defers_to_executable(
@@ -446,108 +432,59 @@ fn defers_to_executable(
     }
     let option = Args::unknown_option(sig, &argv[1..])?;
     let path = find_executable(session, &argv[0])?;
-    let notice = session.first_fallback(&argv[0]).then(|| {
+    Some(session.first_fallback(&argv[0]).then(|| {
         format!(
             "koa: {}: '{option}' is not built in, running {}",
             argv[0],
             path.display()
         )
-    });
-    Some(notice)
+    }))
 }
-
-fn is_sigil_command(words: &[Word]) -> bool {
-    matches!(
-        words.first().map(|w| w.parts.as_slice()),
-        Some([WordPart::Literal { text, .. }]) if text.len() > 1 && text.starts_with('@')
-    )
-}
-
-fn expand_failure(diag: StructuredDiagnostic) -> ExpandError {
-    ExpandError {
-        diag,
-        failure: Failure::Plain,
-    }
-}
-
-fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
-    let mut text = String::new();
-    for (name, value) in env {
-        text.push_str(name);
-        text.push('=');
-        text.push_str(&shell_quote(value));
-        text.push(' ');
-    }
-    let words: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
-    text.push_str(&words.join(" "));
-    text
-}
-
-const DECLARATION_UTILITIES: [&str; 5] = ["declare", "typeset", "local", "readonly", "export"];
 
 fn is_declaration(words: &[Word]) -> bool {
     matches!(
         words.first().map(|w| w.parts.as_slice()),
-        Some([WordPart::Literal { text, .. }]) if DECLARATION_UTILITIES.contains(&text.as_str())
+        Some([WordPart::Literal { text, .. }])
+            if ["declare", "typeset", "local", "readonly", "export"].contains(&text.as_str())
     )
 }
 
-enum Shape {
-    Scalar,
-    Array(Assignment),
+fn is_assignment_word(word: &Word) -> bool {
+    matches!(
+        word.parts.first(),
+        Some(WordPart::Literal { text, .. }) if text.split_once('=').is_some_and(|(head, _)| {
+            Name::parse(head.strip_suffix('+').unwrap_or(head)).is_some()
+        })
+    )
 }
 
-fn assignment_shape(word: &Word) -> Option<Shape> {
-    let WordPart::Literal { text, .. } = word.parts.first()? else {
+fn array_assignment(word: &Word) -> Option<Assignment> {
+    let [
+        WordPart::Literal { text, .. },
+        WordPart::Array { elements, .. },
+    ] = word.parts.as_slice()
+    else {
         return None;
     };
-    let (head, _) = text.split_once('=')?;
+    let head = text.strip_suffix('=')?;
     let append = head.ends_with('+');
-    let name = Name::parse(head.strip_suffix('+').unwrap_or(head))?;
-    match word.parts.as_slice() {
-        [
-            WordPart::Literal { text, .. },
-            WordPart::Array { elements, .. },
-        ] if text.ends_with('=') => Some(Shape::Array(Assignment {
-            name,
-            index: None,
-            value: AssignValue::Array(elements.to_vec()),
-            append,
-            span: word.span,
-        })),
-        _ => Some(Shape::Scalar),
-    }
+    Some(Assignment {
+        name: Name::parse(head.strip_suffix('+').unwrap_or(head))?,
+        index: None,
+        value: AssignValue::Array(elements.to_vec()),
+        append,
+        span: word.span,
+    })
 }
 
-fn assigns_before(builtin: &str) -> bool {
-    matches!(builtin, "readonly" | "export")
-}
-
-fn apply_arrays(session: &mut Session, ctx: &Ctx<'_>, stage: &Stage<'_>) -> Result<(), Outcome> {
+fn apply_arrays(session: &mut Session, ctx: &Ctx<'_>, stage: &Stage<'_>) {
     let mut expander = Expander::new(session, ctx);
     for assignment in &stage.arrays {
         if let Err(err) = expander.assign(assignment) {
-            return Err(failure(session, ctx, &err, false));
+            failure(session, ctx, &err, false);
+            return;
         }
     }
-    Ok(())
-}
-
-fn around_arrays(
-    session: &mut Session,
-    ctx: &Ctx<'_>,
-    stage: &Stage<'_>,
-    run: impl FnOnce(&mut Session) -> Outcome,
-) -> Outcome {
-    let before = stage.argv.first().is_some_and(|n| assigns_before(n));
-    if before && let Err(out) = apply_arrays(session, ctx, stage) {
-        return out;
-    }
-    let out = run(session);
-    if !before && let Err(failed) = apply_arrays(session, ctx, stage) {
-        return failed;
-    }
-    out
 }
 
 fn peel_command(argv: &mut Vec<String>) -> bool {
@@ -578,21 +515,15 @@ fn build_simple<'a>(
 ) -> Result<Stage<'a>, ExpandError> {
     let mut expander = Expander::new(session, ctx);
     let mut arrays = Vec::new();
-    let (mut argv, word_status) = if is_sigil_command(&simple.words) {
+    let (mut argv, word_status) = if is_declaration(&simple.words) {
         let mut argv = expander.words(&simple.words[..1])?;
         for word in &simple.words[1..] {
-            argv.push(expander.string(word)?);
-        }
-        (argv, None)
-    } else if is_declaration(&simple.words) {
-        let mut argv = expander.words(&simple.words[..1])?;
-        for word in &simple.words[1..] {
-            match assignment_shape(word) {
-                Some(Shape::Array(assignment)) => {
+            match array_assignment(word) {
+                Some(assignment) => {
                     argv.push(assignment.name.to_string());
                     arrays.push(assignment);
                 }
-                Some(Shape::Scalar) => argv.push(expander.string(word)?),
+                None if is_assignment_word(word) => argv.push(expander.string(word)?),
                 None => argv.extend(expander.words(std::slice::from_ref(word))?),
             }
         }
@@ -604,71 +535,54 @@ fn build_simple<'a>(
     if !argv.is_empty() {
         for assignment in &simple.assignments {
             if assignment.index.is_none()
-                && let shell_syntax::ast::AssignValue::Scalar(word) = &assignment.value
+                && let AssignValue::Scalar(word) = &assignment.value
             {
                 env.push((assignment.name.to_string(), expander.string(word)?));
             }
         }
     }
     let bypass = peel_command(&mut argv);
-    let then_exit = argv.first().is_some_and(|name| name == "exec");
-    if then_exit && argv.len() > 1 {
+    let replaces = argv.first().is_some_and(|name| name == "exec");
+    if replaces && argv.len() > 1 {
         argv.remove(0);
     }
-    let finish = |mut stage: Stage<'a>, env, replaces_shell: bool| {
-        stage.env = env;
-        stage.arrays = arrays.clone();
-        stage.redirs = &simple.redirections;
-        stage.assigns = &simple.assignments;
-        stage.then_exit = replaces_shell;
-        stage
-    };
-    let Some(name) = argv.first().cloned() else {
-        let mut stage = Stage::new(StageKind::Assign, String::new(), argv);
-        stage.word_status = word_status;
-        return Ok(finish(stage, env, false));
-    };
-    if then_exit && argv.len() == 1 {
-        return Ok(finish(
-            Stage::new(StageKind::ExecRedirs, name, argv),
-            env,
-            false,
-        ));
-    }
-    let function = (!then_exit && !bypass)
-        .then(|| session.function(name.as_str()).cloned())
-        .flatten();
-    let builtin = lookup(&name);
-    let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
-    if !alone && (function.is_some() || sole) {
-        let text = argv_text(&env, &argv);
-        let mut stage = detach::stage(session, ctx, text).map_err(expand_failure)?;
-        stage.redirs = &simple.redirections;
-        return Ok(stage);
-    }
-    let mut notice = None;
-    let kind = if let Some(function) = function {
-        StageKind::Inline(Inline::Function(function))
+    let kind = if argv.is_empty() {
+        Kind::Assign(word_status)
+    } else if replaces && argv.len() == 1 {
+        Kind::ExecRedirs
     } else {
-        match builtin {
-            Some(b) if sole => StageKind::Inline(Inline::Builtin(b)),
-            Some(b) => match defers_to_executable(session, b, &argv) {
-                None => StageKind::Builtin(b),
-                Some(deferred) => {
-                    notice = deferred;
-                    StageKind::External
-                }
+        let name = argv[0].as_str();
+        let function = (!replaces && !bypass)
+            .then(|| session.function(name).cloned())
+            .flatten();
+        let builtin = lookup(name);
+        let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
+        if !alone && (function.is_some() || sole) {
+            let mut stage = detach::stage(session, ctx, argv_text(&env, &argv))?;
+            stage.redirs = &simple.redirections;
+            return Ok(stage);
+        }
+        match (function, builtin) {
+            (Some(function), _) => Kind::Inline(Inline::Function(function)),
+            (None, Some(b)) if sole => Kind::Inline(Inline::Builtin(b)),
+            (None, Some(b)) => match defers_to_executable(session, b, &argv) {
+                None => Kind::Builtin(b),
+                Some(notice) => Kind::External(notice),
             },
-            None => {
-                if NETWORK_COMMANDS.contains(&name.as_str()) {
+            (None, None) => {
+                if NETWORK_COMMANDS.contains(&name) {
                     session.taint = TaintLevel::UntrustedExternal;
                 }
-                StageKind::External
+                Kind::External(None)
             }
         }
     };
-    let mut stage = finish(Stage::new(kind, name, argv), env, then_exit);
-    stage.notice = notice;
+    let mut stage = Stage::new(kind, argv);
+    stage.then_exit = replaces && !matches!(stage.kind, Kind::ExecRedirs);
+    stage.env = env;
+    stage.arrays = arrays;
+    stage.redirs = &simple.redirections;
+    stage.assigns = &simple.assignments;
     Ok(stage)
 }
 
@@ -677,86 +591,46 @@ fn build_stages<'a>(
     pipeline: &'a Pipeline,
     ctx: &Ctx<'_>,
     alone: bool,
-) -> Result<Vec<Stage<'a>>, Outcome> {
-    let single = pipeline.commands.len() == 1;
+) -> Result<Vec<Stage<'a>>, ExpandError> {
     let mut stages = Vec::with_capacity(pipeline.commands.len());
-    for cmd in &pipeline.commands {
-        let stage = match cmd {
-            Command::Simple(simple) => match build_simple(session, ctx, simple, alone) {
-                Ok(stage) => stage,
-                Err(err) => return Err(failure(session, ctx, &err, single)),
-            },
-            Command::Compound(c) if alone => Stage::new(
-                StageKind::Inline(Inline::Compound(c)),
-                String::new(),
-                Vec::new(),
-            ),
-            Command::Compound(c) => {
-                let text = c.span.slice(ctx.source).to_string();
-                match detach::stage(session, ctx, text) {
-                    Ok(stage) => stage,
-                    Err(diag) => return Err(spawn_failure(session, ctx, &diag)),
-                }
+    for command in &pipeline.commands {
+        stages.push(match command {
+            Command::Simple(simple) => build_simple(session, ctx, simple, alone)?,
+            Command::Compound(c) if alone => {
+                Stage::new(Kind::Inline(Inline::Compound(c)), Vec::new())
             }
-            Command::Function(def) if alone => Stage::new(
-                StageKind::Inline(Inline::Define(def)),
-                String::new(),
-                Vec::new(),
-            ),
-            Command::Function(_) => Stage::new(StageKind::Assign, String::new(), Vec::new()),
-        };
-        stages.push(stage);
+            Command::Compound(c) => {
+                detach::stage(session, ctx, c.span.slice(ctx.source).to_string())?
+            }
+            Command::Function(def) if alone => {
+                Stage::new(Kind::Inline(Inline::Define(def)), Vec::new())
+            }
+            Command::Function(_) => Stage::new(Kind::Assign(None), Vec::new()),
+        });
     }
     Ok(stages)
 }
 
-fn begin_pipeline_tx(session: &mut Session, stages: &[Stage]) {
-    let first = stages.first().and_then(|s| match s.kind {
-        StageKind::Assign | StageKind::ExecRedirs | StageKind::Detached => None,
-        _ => s.argv.first(),
-    });
-    if !first.is_some_and(|name| skips_tx(name)) {
-        let summary = first.cloned().unwrap_or_else(|| "pipeline".to_string());
-        session.begin_tx(summary);
-    }
+fn begin_tx(session: &mut Session, stages: &[Stage]) {
+    let Some(first) = stages.first() else { return };
+    let summary = match &first.kind {
+        Kind::Builtin(b) if b.signature().tx == TxPolicy::Skip => return,
+        Kind::Builtin(_) | Kind::External(_) => first.label().to_string(),
+        _ => "pipeline".to_string(),
+    };
+    session.begin_tx(summary);
 }
 
-fn summarize(stages: &[Stage]) -> String {
-    stages
-        .iter()
-        .map(|s| s.display.clone().unwrap_or_else(|| s.argv.join(" ")))
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
-#[derive(Clone, Copy, Default)]
-struct StageOutcome {
-    status: Option<i32>,
-    pid: Option<Pid>,
+#[derive(Clone, Copy)]
+enum Exit {
+    Done(i32),
+    Child(Pid),
 }
 
 struct StagesEnd {
     status: i32,
     tracked: Option<Pid>,
     fatal: bool,
-}
-
-fn run_alone(session: &mut Session, builtin: &dyn Builtin, stage: &Stage, ctx: &Ctx<'_>) -> i32 {
-    let mut fds = session.fds.clone();
-    if let Err(err) = redirect::apply(session, ctx, &mut fds, stage.redirs) {
-        return redirect_failure(session, ctx, err, true).status;
-    }
-    let sink = Sink::from_fds(&fds, ctx.mode);
-    let redirected = !stage.redirs.is_empty();
-    let saved = redirected.then(|| std::mem::replace(&mut session.fds, fds));
-    let status = builtin.run_alone(session, &stage.argv[1..], &sink);
-    if let Some(saved) = saved {
-        session.fds = saved;
-    }
-    for diag in session.take_reports().iter().filter(|d| !is_status_only(d)) {
-        sink.diag(diag);
-    }
-    status
 }
 
 fn redirects_stdin(redirs: &[Redirection]) -> bool {
@@ -772,15 +646,13 @@ fn redirects_stdin(redirs: &[Redirection]) -> bool {
     })
 }
 
-enum Input {
-    Ambient,
-    Value(Value),
-    Pipe(OwnedFd),
-}
-
 fn run_assignments(session: &mut Session, stage: &Stage, ctx: &Ctx<'_>, single: bool) -> Outcome {
+    let word_status = match stage.kind {
+        Kind::Assign(status) => status,
+        _ => None,
+    };
     match Expander::new(session, ctx).assign_all(stage.assigns) {
-        Ok(status) => Outcome::of(status.or(stage.word_status).unwrap_or(0)),
+        Ok(status) => Outcome::of(status.or(word_status).unwrap_or(0)),
         Err(err) => failure(session, ctx, &err, single),
     }
 }
@@ -803,33 +675,30 @@ fn read_endpoint(endpoint: &Endpoint) -> std::io::Result<Vec<u8>> {
 fn builtin_input(
     builtin: &dyn Builtin,
     stage: &Stage,
-    input: Input,
+    input: Link,
     fds: &Fds,
     ambient: &Fds,
     watch: Option<Pid>,
     plan: &Plan,
 ) -> Result<Value, StructuredDiagnostic> {
+    let args = &stage.argv[1..];
     let stdin = fds.get(0).unwrap_or(&Endpoint::Closed);
     let redirected = !ambient.get(0).is_some_and(|e| e.same(stdin));
     let io_err = |e: std::io::Error| StructuredDiagnostic::from_io("E_STDIN", &e, None);
-    if redirected && redirects_stdin(stage.redirs) && builtin.reads_input(&stage.argv[1..]) {
+    if redirected && redirects_stdin(stage.redirs) && builtin.reads_input(args) {
         return read_endpoint(stdin).map(Value::Bytes).map_err(io_err);
     }
     match input {
-        Input::Value(value) => Ok(value),
-        Input::Pipe(fd) => match watch {
+        Link::Value(value) => Ok(value),
+        Link::Pipe(fd) => match watch {
             Some(producers) => read_all_watching(plan, fd, producers),
             None => read_all(fd),
         }
         .map(Value::Bytes)
         .map_err(|e| StructuredDiagnostic::from_io("E_PIPE", &e, None)),
-        Input::Ambient => {
-            let readable = match stdin {
-                Endpoint::Tty(Stream::In) => !nix::unistd::isatty(0).unwrap_or(true),
-                Endpoint::File(_) | Endpoint::Bytes(_) => true,
-                _ => false,
-            };
-            if readable && builtin.reads_input(&stage.argv[1..]) {
+        Link::None => {
+            if (is_live(stdin) || matches!(stdin, Endpoint::Bytes(_))) && builtin.reads_input(args)
+            {
                 read_endpoint(stdin).map(Value::Bytes).map_err(io_err)
             } else {
                 Ok(Value::Empty)
@@ -838,69 +707,97 @@ fn builtin_input(
     }
 }
 
+fn is_live(stdin: &Endpoint) -> bool {
+    match stdin {
+        Endpoint::Tty(Stream::In) => !nix::unistd::isatty(0).unwrap_or(true),
+        Endpoint::File(_) => true,
+        _ => false,
+    }
+}
+
+fn run_native(
+    session: &mut Session,
+    builtin: &dyn Builtin,
+    stage: &Stage,
+    value: Value,
+    fds: &Fds,
+    ctx: &Ctx<'_>,
+) -> Result<Value, StructuredDiagnostic> {
+    let saved = begin_temporary(session, &stage.env);
+    let before = stage
+        .argv
+        .first()
+        .is_some_and(|n| matches!(n.as_str(), "readonly" | "export"));
+    if before {
+        apply_arrays(session, ctx, stage);
+    }
+    let outer = std::mem::replace(&mut session.fds, fds.clone());
+    let result = builtin.run(session, &stage.argv[1..], value);
+    session.fds = outer;
+    if !before {
+        apply_arrays(session, ctx, stage);
+    }
+    end_temporary(session, saved);
+    result
+}
+
 fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bool) -> StagesEnd {
     let ambient = session.fds.clone();
+    let single = stages.len() == 1;
     let mut link = Link::None;
     let mut launched = Launched::default();
-    let mut final_status: Option<i32> = None;
-    let mut last_is_launched = false;
+    let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());
     let mut fatal = false;
-    let mut outcomes = vec![StageOutcome::default(); stages.len()];
-    let single = stages.len() == 1;
+    let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: i32| {
+        *link = Link::Value(Value::Empty);
+        exits.push(Exit::Done(status));
+    };
 
     for (idx, stage) in stages.iter().enumerate() {
-        let last = idx + 1 == stages.len();
         if session.kill.is_killed() {
-            final_status = Some(KILLED_STATUS);
-            outcomes[idx].status = Some(KILLED_STATUS);
+            exits.resize(stages.len(), Exit::Done(KILLED_STATUS));
             break;
         }
-        last_is_launched = false;
+        let last = idx + 1 == stages.len();
         let incoming = std::mem::replace(&mut link, Link::None);
         let reads_table = matches!(&incoming, Link::Value(Value::Batch(b)) if !is_hashline(b))
             && !redirects_stdin(stage.redirs);
         let live_input = match &incoming {
             Link::Pipe(_) => true,
-            Link::None => {
-                matches!(
-                    ambient.get(0),
-                    Some(Endpoint::Tty(Stream::In)) if !nix::unistd::isatty(0).unwrap_or(true)
-                ) || matches!(ambient.get(0), Some(Endpoint::File(_)))
-            }
+            Link::None => ambient.get(0).is_some_and(is_live),
             Link::Value(_) => false,
         };
         let twin = match stage.kind {
-            StageKind::Builtin(builtin)
+            Kind::Builtin(b)
                 if live_input
-                    && stops_early(builtin, &stage.argv[1..])
-                    && builtin.reads_input(&stage.argv[1..]) =>
+                    && stops_early(b, &stage.argv[1..])
+                    && b.reads_input(&stage.argv[1..]) =>
             {
                 find_executable(session, &stage.argv[0]).map(|_| Vec::new())
             }
-            StageKind::Builtin(builtin) => text_twin(session, builtin, stage, reads_table),
+            Kind::Builtin(b) => text_twin(session, b, stage, reads_table),
             _ => None,
         };
-        let native = matches!(stage.kind, StageKind::Builtin(_)) && twin.is_none();
+        let native = matches!(stage.kind, Kind::Builtin(_)) && twin.is_none();
 
         let mut fds = ambient.clone();
         let input = match incoming {
-            Link::None => Input::Ambient,
-            Link::Value(value) if native => Input::Value(value),
+            Link::Value(_) | Link::Pipe(_) if native => incoming,
             Link::Value(value) => {
                 fds.set(0, Endpoint::Bytes(ByteSource::new(value.into_text_bytes())));
-                Input::Ambient
+                Link::None
             }
-            Link::Pipe(fd) if native => Input::Pipe(fd),
             Link::Pipe(fd) => {
                 fds.set(0, Endpoint::File(Arc::new(fd)));
-                Input::Ambient
+                Link::None
             }
+            Link::None => Link::None,
         };
 
         let mut next_pipe: Option<OwnedFd> = None;
         let mut marker: Option<Endpoint> = None;
         if !last {
-            if native || matches!(stage.kind, StageKind::Assign | StageKind::ExecRedirs) {
+            if native || matches!(stage.kind, Kind::Assign(_) | Kind::ExecRedirs) {
                 let (endpoint, _) = Endpoint::buffer();
                 fds.set(1, endpoint.clone());
                 marker = Some(endpoint);
@@ -912,72 +809,42 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     }
                     Err(LaunchError { status, diag }) => {
                         plan.sink.diag(&diag);
-                        link = Link::Value(Value::Empty);
-                        final_status = Some(status);
-                        outcomes[idx].status = Some(status);
+                        settle(&mut exits, &mut link, status);
                         continue;
                     }
                 }
             }
         }
 
-        let view_mode = plan.ctx.mode;
         if let Err(err) = redirect::apply(session, plan.ctx, &mut fds, stage.redirs) {
-            let out = redirect_failure(session, plan.ctx, err, single);
+            let out = failure(session, plan.ctx, &err, single);
             fatal |= out.flow == Flow::Exit;
-            link = Link::Value(Value::Empty);
-            final_status = Some(out.status);
-            outcomes[idx].status = Some(out.status);
+            settle(&mut exits, &mut link, out.status);
             continue;
         }
 
-        if let Some(notice) = &stage.notice {
-            Sink::from_fds(&fds, view_mode).stderr_line(notice);
+        if let Kind::External(Some(notice)) = &stage.kind {
+            Sink::from_fds(&fds, plan.ctx.mode).stderr_line(notice);
         }
 
-        match stage.kind {
-            StageKind::Assign => {
+        match &stage.kind {
+            Kind::Assign(_) => {
                 let end = run_assignments(session, stage, plan.ctx, single);
                 fatal |= end.flow == Flow::Exit;
-                link = Link::Value(Value::Empty);
-                final_status = Some(end.status);
-                outcomes[idx].status = Some(end.status);
+                settle(&mut exits, &mut link, end.status);
             }
-            StageKind::ExecRedirs => {
+            Kind::ExecRedirs => {
                 if single {
                     session.fds = fds;
                 }
-                link = Link::Value(Value::Empty);
-                final_status = Some(0);
-                outcomes[idx].status = Some(0);
+                settle(&mut exits, &mut link, 0);
             }
-            StageKind::Inline(_) => {}
-            StageKind::Builtin(builtin) if native => {
-                let sink = Sink::from_fds(&fds, view_mode);
-                let result = builtin_input(
-                    builtin,
-                    stage,
-                    input,
-                    &fds,
-                    &ambient,
-                    launched.pgid.filter(|_| session.interactive),
-                    plan,
-                )
-                .and_then(|value| {
-                    let saved = begin_temporary(session, &stage.env);
-                    let before = stage.argv.first().is_some_and(|n| assigns_before(n));
-                    if before {
-                        let _ = apply_arrays(session, plan.ctx, stage);
-                    }
-                    let outer_fds = std::mem::replace(&mut session.fds, fds.clone());
-                    let result = builtin.run(session, &stage.argv[1..], value);
-                    session.fds = outer_fds;
-                    if !before {
-                        let _ = apply_arrays(session, plan.ctx, stage);
-                    }
-                    end_temporary(session, saved);
-                    result
-                });
+            Kind::Inline(_) => settle(&mut exits, &mut link, 0),
+            Kind::Builtin(builtin) if native => {
+                let sink = Sink::from_fds(&fds, plan.ctx.mode);
+                let watch = launched.pgid.filter(|_| session.interactive);
+                let result = builtin_input(*builtin, stage, input, &fds, &ambient, watch, plan)
+                    .and_then(|value| run_native(session, *builtin, stage, value, &fds, plan.ctx));
                 let reports = session.take_reports();
                 for report in reports.iter().filter(|r| !is_status_only(r)) {
                     sink.diag(report);
@@ -986,9 +853,10 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 let to_link = marker
                     .as_ref()
                     .is_some_and(|m| fds.get(1).is_some_and(|e| e.same(m)));
+                let mut produced = None;
                 let status = match result {
                     Ok(value) if to_link => {
-                        link = Link::Value(value);
+                        produced = Some(value);
                         soft_failure
                     }
                     Ok(value) => {
@@ -1004,14 +872,15 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     }
                     Err(diag) => {
                         sink.diag(&diag);
-                        link = Link::Value(Value::Empty);
                         diag_status(&diag)
                     }
                 };
-                final_status = Some(status);
-                outcomes[idx].status = Some(status);
+                settle(&mut exits, &mut link, status);
+                if let Some(value) = produced {
+                    link = Link::Value(value);
+                }
             }
-            StageKind::Builtin(_) | StageKind::External | StageKind::Detached => {
+            Kind::Builtin(_) | Kind::External(_) | Kind::Detached(_) => {
                 let targets = twin.unwrap_or_default();
                 for path in &targets {
                     session.record_output_target(path);
@@ -1021,9 +890,9 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         for path in targets {
                             session.record_mutation(path.to_string_lossy().to_string());
                         }
-                        last_is_launched = true;
-                        final_status = None;
-                        outcomes[idx].pid = launched.last_pid;
+                        if let Some(pid) = launched.last_pid {
+                            exits.push(Exit::Child(pid));
+                        }
                         link = match next_pipe {
                             Some(reader) => Link::Pipe(reader),
                             None if last => Link::None,
@@ -1031,10 +900,8 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         };
                     }
                     Err(LaunchError { status, diag }) => {
-                        Sink::from_fds(&fds, view_mode).diag(&diag);
-                        link = Link::Value(Value::Empty);
-                        final_status = Some(status);
-                        outcomes[idx].status = Some(status);
+                        Sink::from_fds(&fds, plan.ctx.mode).diag(&diag);
+                        settle(&mut exits, &mut link, status);
                     }
                 }
             }
@@ -1043,16 +910,30 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
     drop(link);
 
     let tracked = launched.tracked;
-    let summary = summarize(stages);
+    let last_done = match exits.last() {
+        Some(Exit::Done(status)) => Some(*status),
+        _ => None,
+    };
     let Some(pgid) = launched.pgid else {
-        let codes: Vec<i32> = outcomes.iter().map(|o| o.status.unwrap_or(0)).collect();
-        let status = record_pipestatus(session, &codes, final_status.unwrap_or(0), pipefail);
+        let codes: Vec<i32> = exits
+            .iter()
+            .map(|e| match e {
+                Exit::Done(status) => *status,
+                Exit::Child(_) => 0,
+            })
+            .collect();
+        let status = record_pipestatus(session, &codes, last_done.unwrap_or(0), pipefail);
         return StagesEnd {
             status,
             tracked,
             fatal,
         };
     };
+    let summary = stages
+        .iter()
+        .map(Stage::summary)
+        .collect::<Vec<_>>()
+        .join(" | ");
     if plan.background {
         let last = launched.last_pid.unwrap_or(pgid);
         session.vars.set_last_background(last.as_raw());
@@ -1068,12 +949,12 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             plan.sink.stderr_line(&format!("[{id}] {last}"));
         }
         return StagesEnd {
-            status: final_status.unwrap_or(0),
+            status: last_done.unwrap_or(0),
             tracked,
             fatal,
         };
     }
-    let watch = last_is_launched.then_some(launched.last_pid).flatten();
+    let watch = launched.last_pid.filter(|_| last_done.is_none());
     let finished = finish_foreground(
         session,
         plan.sink,
@@ -1083,23 +964,23 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         &summary,
         None,
     );
-    let waited = finished.status;
-    let codes: Vec<i32> = outcomes
+    let codes: Vec<i32> = exits
         .iter()
-        .map(|o| {
-            o.status
-                .or_else(|| {
-                    let pid = o.pid?;
-                    finished
-                        .exits
-                        .iter()
-                        .find(|(p, _)| *p == pid)
-                        .map(|(_, code)| *code)
-                })
-                .unwrap_or(waited)
+        .map(|exit| match exit {
+            Exit::Done(status) => *status,
+            Exit::Child(pid) => finished
+                .exits
+                .iter()
+                .find(|(p, _)| p == pid)
+                .map_or(finished.status, |(_, code)| *code),
         })
         .collect();
-    let status = record_pipestatus(session, &codes, final_status.unwrap_or(waited), pipefail);
+    let status = record_pipestatus(
+        session,
+        &codes,
+        last_done.unwrap_or(finished.status),
+        pipefail,
+    );
     StagesEnd {
         status,
         tracked,

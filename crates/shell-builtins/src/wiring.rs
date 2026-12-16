@@ -14,7 +14,7 @@ use shell_kernel::{
 use shell_value::{StructuredDiagnostic, Value};
 
 use crate::detach::STATE_FD;
-use crate::pipeline::{Ctx, Stage, StageKind};
+use crate::pipeline::{Ctx, Kind, Stage};
 use crate::sink::{Sink, write_endpoint};
 
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -60,7 +60,6 @@ pub(crate) struct Plan<'scope, 'env> {
     pub ctx: &'env Ctx<'env>,
     pub scope: &'scope Scope<'scope, 'env>,
     pub background: bool,
-    pub captured: bool,
 }
 
 pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), LaunchError> {
@@ -227,7 +226,7 @@ pub(crate) fn launch_external(
             ChildFd::Inherit | ChildFd::Null => {}
         }
     }
-    if let Some(state) = &stage.state {
+    if let Kind::Detached(state) = &stage.kind {
         let copy = state
             .try_clone()
             .map_err(|e| io_error("E_PIPE", "dup", &e))?;
@@ -238,7 +237,13 @@ pub(crate) fn launch_external(
         .map_err(|_| io_error("E_PIPE", "descriptors", &io::Error::other("three expected")))?;
 
     // Groups serve the terminal, the kill switch and background jobs; a foreground `koa -c` stays in the shell's group.
-    let grouped = session.interactive || plan.captured || plan.background;
+    let captured = [1, 2].iter().any(|&fd| {
+        matches!(
+            session.fds.get(fd),
+            Some(Endpoint::Rpc(_) | Endpoint::Buffer(_))
+        )
+    });
+    let grouped = session.interactive || captured || plan.background;
     let group = match (grouped, launched.pgid) {
         (false, _) => ChildGroup::Shared,
         (true, None) => ChildGroup::Leader,
@@ -260,8 +265,8 @@ pub(crate) fn launch_external(
     }
     let child = spawn_external(session, spec)?;
     drop(shared);
-    if matches!(stage.kind, StageKind::External | StageKind::Detached) {
-        session.mark_opaque(stage.label.clone());
+    if matches!(stage.kind, Kind::External(_) | Kind::Detached(_)) {
+        session.mark_opaque(stage.label().to_string());
     }
 
     let pid = Pid::from_raw(child.id() as i32);

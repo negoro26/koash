@@ -7,7 +7,7 @@ use shell_kernel::Session;
 use shell_surface::SurfaceMode;
 use shell_value::StructuredDiagnostic;
 
-use crate::pipeline::{Ctx, Stage, StageKind};
+use crate::pipeline::{Ctx, Kind, Stage};
 
 pub const STATE_FD: i32 = 63;
 
@@ -38,9 +38,6 @@ pub(crate) fn stage<'a>(
     argv.push("--state-fd".to_string());
     argv.push(STATE_FD.to_string());
     argv.push("-c".to_string());
-    argv.push(text.clone());
-    let mut stage = Stage::new(StageKind::Detached, text.clone(), argv);
-    stage.display = Some(text);
-    stage.state = Some(state_file(session)?);
-    Ok(stage)
+    argv.push(text);
+    Ok(Stage::new(Kind::Detached(state_file(session)?), argv))
 }

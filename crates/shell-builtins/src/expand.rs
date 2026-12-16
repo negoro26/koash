@@ -9,7 +9,7 @@ use shell_syntax::ast::{
 };
 use shell_value::StructuredDiagnostic;
 
-use crate::pipeline::{Ctx, run_substitution};
+use crate::pipeline::{Ctx, run_list};
 
 pub(crate) enum Failure {
     Unbound(String),
@@ -375,7 +375,8 @@ impl<'a> Expander<'a> {
         let status = self.session.scoped(|s| {
             s.errexit = false;
             s.fds.set(1, endpoint);
-            run_substitution(s, body, ctx)
+            run_list(s, body, ctx);
+            s.last_status
         });
         self.session.last_status = before;
         self.subst_status = Some(status);
