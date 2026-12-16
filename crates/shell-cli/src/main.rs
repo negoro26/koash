@@ -32,7 +32,7 @@ USAGE:
                               Execute command string and exit ($0 = NAME, $1.. = ARGS)
   koa --norc                  Interactive shell without reading the startup file
   koa -e -u -f -o pipefail    Start with errexit, nounset, noglob or pipefail set
-  koa --rpc | --acp           Run headless NDJSON-RPC or ACP server on stdio
+  koa --rpc                   Run headless NDJSON-RPC server on stdio
   koa --socket <path>         Run headless NDJSON-RPC server on Unix socket
   koa --tsp                   Force Tern Surface Protocol (TSP) JSON frames
   koa -V, --version           Print version
@@ -114,7 +114,6 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
-        Invocation::Acp => serve(|| async { shell_rpc::AcpServer::new().serve_stdio().await }),
         Invocation::Rpc => serve(|| async { RpcServer::new().serve_stdio().await }),
         Invocation::Socket(path) => {
             serve(move || async move { RpcServer::new().serve_socket(Path::new(&path)).await })

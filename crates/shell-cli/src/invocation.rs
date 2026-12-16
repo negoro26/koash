@@ -26,7 +26,6 @@ pub struct Run {
 pub enum Invocation {
     Version,
     Help,
-    Acp,
     Rpc,
     Socket(PathBuf),
     Interactive { tsp: bool, read_rc: bool },
@@ -56,7 +55,6 @@ impl Invocation {
             match arg.as_str() {
                 "--version" | "-V" => return Ok(Self::Version),
                 "--help" | "-h" => return Ok(Self::Help),
-                "--acp" => return Ok(Self::Acp),
                 "--rpc" => return Ok(Self::Rpc),
                 "--socket" => {
                     args.next();
