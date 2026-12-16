@@ -347,27 +347,8 @@ if tree(root) != before:
     bad.append("'rm *.log; undo': undo must restore every file the glob removed")
 shutil.rmtree(root)
 
-SIGILS = {
-    "@sql SELECT '{a,b}' AS v | to json": [{"v": "{a,b}"}],
-    "@sql SELECT '*' AS v | to json": [{"v": "*"}],
-}
-root = glob_scratch()
-open(os.path.join(root, "SELECT 'x' AS v"), "w").close()
-for cmd, want in SIGILS.items():
-    out = koa_run(cmd, root, False)
-    if out.returncode != 0 or json.loads(out.stdout or "null") != want:
-        bad.append(f"{cmd!r}: sigil code must reach SQLite as typed, want {want}, koa rc={out.returncode} {out.stdout!r} {out.stderr!r}")
-shutil.rmtree(root)
-
-root = tempfile.mkdtemp()
-open(os.path.join(root, "SELECT 42"), "w").close()
-out = koa_run("@sql *", root, False)
-if out.returncode == 0 or "42" in out.stdout:
-    bad.append(f"'@sql *' next to a file named 'SELECT 42' must reach SQLite as '*', koa rc={out.returncode} {out.stdout!r}")
-shutil.rmtree(root)
-
 checked = len(READS) + len(FAILS) + len(USAGE) + len(TREES) + len(RAW) + len(FINDS) + TABLE_FORMS
-checked += len(LS_ORDERS) + len(LS_FALLBACKS) + len(GLOB_ARGS) + len(GLOB_ASSIGNED) + len(GLOB_TREES) + len(SIGILS)
+checked += len(LS_ORDERS) + len(LS_FALLBACKS) + len(GLOB_ARGS) + len(GLOB_ASSIGNED) + len(GLOB_TREES)
 checked += len(BACKGROUND) + 4
 print(f"checked {checked} flag forms against GNU")
 for line in bad:

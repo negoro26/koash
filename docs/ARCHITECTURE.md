@@ -79,14 +79,14 @@ Its `Signature` is the single description of the command: name, aliases, descrip
 Everything else is derived from the signature.
 
 - The executor classifies stages with `lookup` and reads `placement`, `tx`, `strict_options`, and `reads_input`.
-- `help`, `discover`, and the RPC `session.schemas` method iterate `catalog()`.
+- `help` and the RPC `session.schemas` method iterate `catalog()`.
   The catalog is the registry without `SoleStage` commands, which are shell control rather than tools.
 - Completion and highlighting use `lookup` and the signature's flag spellings and columns.
 
 Invariants:
 
 - A name or alias appears in exactly one signature.
-- `catalog()` order is the order of `REGISTRY`. `discover` breaks score ties by that order.
+- `catalog()` order is the order of `REGISTRY`.
 - A `SoleStage` command implements `run_alone` and never runs as a pipeline stage.
 - Builtins take `&mut Session`. They do no terminal I/O except through the `Value` they return, apart from `SoleStage` commands, which get the `Sink`.
 - A builtin with `strict_options` owns exactly the options in its `flags`. When a stage uses another option and the session's `PATH` has an executable of that name, `build_stages` makes it an ordinary external stage with the original argv: text output, an opaque tx, policy and job control as for any external command. The first fallback of each command in a session prints one `koa: <cmd>: '<option>' is not built in, running <path>` line to stderr. A known option with a bad value stays `E_ARGS`, and a `SoleStage` command never falls back.
@@ -100,7 +100,7 @@ An unknown option or a missing value is `E_ARGS`, which `diag_status` maps to ex
 `Args::unknown_option` runs the same parser and reports the first undeclared option, so the executor can tell it from a bad value and hand the stage to the real program (see Registry).
 `Flag::predicate` declares a single-dash long option (`find -name`) and `Flag::numeric` lets `-5` stand for the flag's value (`head -5`, `kill -9`).
 `Args::parse_leading` is the `echo` variant: options only before the first operand, and a dash word it does not know is text.
-`help`, `discover`, the RPC `session.schemas` method, and Tab completion render the same list with `flag_spellings`.
+`help`, the RPC `session.schemas` method, and Tab completion render the same list with `flag_spellings`.
 
 ## Word expansion
 
@@ -134,7 +134,7 @@ A command that changes files calls `record_preimage` or `record_tree` before tou
 `finish_tx` drops entries that captured nothing.
 `undo` and `rollback <id>` restore preimages newest first.
 Commands with `TxPolicy::Skip` (`undo`, `redo`, `rollback`, `tx-log`) do not open an entry, so they do not appear in the ledger they read.
-An external process or a sub-kernel command (`@py`, `@js`) can change files the ledger cannot see.
+An external process can change files the ledger cannot see.
 It marks the newest entry `opaque_after`. `undo` then refuses, and `rollback <id>` still works.
 With an empty ledger there is no entry to mark, so the session keeps the marker itself until the next transaction captures a path. `undo` refuses with `E_TX_OPAQUE` meanwhile.
 
@@ -165,7 +165,7 @@ When the ledger is empty but a redo is pending, it prints one row with null `tx_
 2. Add `mod <name>;` and `&<name>::<Struct>` to `REGISTRY` in `builtins/mod.rs`.
 
 Nothing else changes.
-Help, discovery, schemas, completion, highlighting, tx handling, and stdin handling follow from the signature.
+Help, schemas, completion, highlighting, tx handling, and stdin handling follow from the signature.
 Put code shared by several commands in `builtins/common.rs`, or in a module of its own when it serves a few of them (`fs_ops.rs` for `rm`, `cp`, `mv`; `slice.rs` for `head`, `tail`).
 Declare every option as a `Flag` in the signature and read it through `Args::parse`. Do not write a flag loop.
 Override `Builtin::reads_input` when the command reads stdin only without file operands.

@@ -42,10 +42,9 @@ BASH TRANSITION QUICK GUIDE:
     count/length, uniq [-c] [col], group-by [--asc] <col>, schema/describe,
     stats/measure [cols...], tee [-a] <files...>,
     from json|csv|tsv|lines, to json|compact|csv|tsv|md.
-  * Undo & code intel: tx-log, undo, redo, rollback <id>, refs, rename.
+  * Undo: tx-log, undo, redo, rollback <id>.
   * Startup file: interactive koa runs ~/.koarc (or $KOA_RC) line by line; -c and --rpc never do.
-  * Shell state: alias/unalias, history [N], export, unset, set [-e|+e] [-o|+o pipefail].
-  * Sub-kernels & discovery: @sql \"...\", @py \"...\", @js \"...\", discover \"<intent>\".",
+  * Shell state: alias/unalias, history [N], export, unset, set [-e|+e] [-o|+o pipefail].",
         env!("CARGO_PKG_VERSION")
     );
 }

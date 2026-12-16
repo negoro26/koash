@@ -213,7 +213,6 @@ cells_cases() {
     r "$(rpc_script_opts '"format":"compact"' 'ls modes | select name name')"
 
     # zero-row batches
-    c 'refs nomatch | grep -c x'
     c 'find -name nomatch | grep -c x'
     c 'find -name nomatch | to json'
     c 'find -name nomatch | to compact'
@@ -254,11 +253,7 @@ cells_cases() {
     forms 'rm a.txt; ' 'undo'
     forms 'rm a.txt; mkdir z; ' 'tx-log'
     forms 'rm a.txt; mkdir z; ' 'rollback tx_001'
-    forms '' 'rename compute calc'
     forms '' 'patch a.txt 2:BETAHASH "BETA"'
-    forms '' 'discover process'
-    forms '' 'discover list files'
-    forms '' 'refs compute'
     forms '' 'help ls'
     forms '' 'cat a.txt b.txt'
     forms '' 'grep -rn fn sub proj'
@@ -270,19 +265,6 @@ cells_cases() {
     c 'cat a.txt b.txt | grep e | grep a'
     forms '' 'head -n 2 a.txt b.txt'
     forms '' 'tail -n 2 a.txt b.txt'
-
-    # @sql: columns come out sorted, a repeated name keeps its last value
-    forms '' '@sql "select 2 as b, 1 as a"'
-    forms '' '@sql "select 1 as a, 2 as a"'
-    forms '' '@sql "select 1 as a, 2 as b, 3 as a, 4 as b"'
-    forms '' '@sql "select 1.5 as f, 3.0 as g, '"'"'x'"'"' as s, null as n, x'"'"'0102'"'"' as b, -7 as i"'
-    forms '' '@sql "select 9223372036854775807 as big, -9223372036854775808 as small, 1e999 as inf"'
-    forms '' '@sql "select '"'"'a'"'"' as c union all select '"'"'b'"'"' union all select null"'
-    forms '' '@sql "select 1 as one where 0"'
-    forms '' '@sql "create table t(z int, a text, m real)"; @sql "insert into t values (1,'"'"'p'"'"',0.5),(2,null,1.5)"; @sql "select z, a, m from t"'
-    c '@sql "select 3 as n, 1 as m" | where n > 2'
-    c '@sql "select 3 as n union select 1 union select 2" | sort-by n'
-    c '@sql "select 3 as n, 1 as m" | select m n | to json'
 
     # JSON input: heterogeneous and nested cells
     forms '' 'cat --raw rich.json | from json'
@@ -346,23 +328,16 @@ not json
     r "$(rpc_script_opts '"stream_rules":[{"name":"r","pattern":"Capital","abort_on_match":false}],"max_output_bytes":200' 'ls modes')"
     r "$(rpc_script_opts '"format":"compact"' 'env | where key == HOME')"
     r "$(rpc_script_opts '"format":"compact"' 'ls modes; cat --raw data.json | from json')"
-    r "$(rpc_script_opts '"format":"compact"' 'ls modes; @sql "select 5 as modified, 7 as permissions, '"'"'q'"'"' as name"')"
     r "$(rpc_script_opts '"format":"table"' 'ls modes')"
 }
 
 source_cases() {
-    # discovery and help
+    # help
     c 'help'
     c 'help ls'
     c 'help sort'
     c 'help nonexistent-thing'
     c 'help | select command'
-    c 'discover search code hash'
-    c 'discover list files'
-    c 'discover --limit 8 process'
-    c 'discover'
-    c 'discover -x'
-    c 'discover undo transaction'
     t 'help'
 
     # navigation and environment
@@ -570,10 +545,6 @@ source_cases() {
     c 'mv nope x'
     c 'mv a.txt'
     c 'mv sub empty_dir; find empty_dir | select path'
-    c 'rename compute calc; cat --raw proj/src/lib.rs'
-    c 'rename compute'
-    c 'rename'
-    c 'rename nothing_here_xyz abc'
 
     # tx ledger
     c 'tx-log'
@@ -590,7 +561,6 @@ source_cases() {
     c 'mkdir z; mv z zz; undo; ls | select name'
     c 'cp a.txt c.txt; undo; ls | select name'
     c 'echo x > o.txt; undo; ls | select name'
-    c 'rename compute calc; tx-log; undo; cat --raw proj/src/lib.rs'
     c 'rm a.txt | cat'
     c 'undo | select tx_id'
     c 'tx-log | to json'
@@ -666,28 +636,6 @@ source_cases() {
     c 'kill -s CONT 999999999'
     c 'kill -s KILL 999999999'
 
-    # code intelligence
-    c 'refs'
-    c 'refs compute'
-    c 'refs helper'
-    c 'refs "("'
-    c 'refs compute | select file line'
-
-    # sub-kernels
-    c '@sql "select 1 as one, 2 as two"'
-    c '@sql "create table t(a int); insert into t values (1),(2); select * from t"'
-    c '@sql "select * from missing"'
-    c '@sql'
-    c '@sql select 40 + 2 as answer'
-    c '@py "print(40 + 2)"'
-    c '@py "import os; print(os.getcwd())"'
-    c '@py "raise ValueError(1)"'
-    c '@py "x = 5"; @py "print(x)"'
-    c '@py "print(1)"; tx-log'
-    c '@js "console.log(40 + 2)"'
-    c '@js "throw new Error(1)"'
-    c '@js "console.log(1)"; tx-log'
-
     # builtins that run alone
     c 'jobs'
     c 'fg'
@@ -745,9 +693,9 @@ source_cases() {
     # protocol
     r "$(printf '{"id":1,"method":"session.create"}\n{"id":2,"method":"session.schemas"}\n')"
     r "$(rpc_script 'ls | select name' 'rm a.txt' 'tx-log' 'undo' 'ls | select name')"
-    r "$(rpc_script 'help' 'discover process' 'jobs' 'exit 3' 'echo after')"
+    r "$(rpc_script 'help' 'jobs' 'exit 3' 'echo after')"
     r "$(rpc_script 'cat a.txt | head -n 2' 'grep -c a a.txt' 'cat nope' 'sort_by')"
-    r "$(rpc_script 'echo hi | cat' '@sql "select 1 as one"' '@py "print(1)"' 'tx-log')"
+    r "$(rpc_script 'echo hi | cat' 'tx-log')"
 }
 
 main() {

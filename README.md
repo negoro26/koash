@@ -48,7 +48,7 @@ koa -c 'find . | grep -v target'
 
 ## Undo
 
-koa saves a copy of a file before its own commands change it. That covers `rm`, `cp`, `mv`, `mkdir`, `patch`, `rename` and `>` or `>>` redirects.
+koa saves a copy of a file before its own commands change it. That covers `rm`, `cp`, `mv`, `mkdir`, `patch` and `>` or `>>` redirects.
 
 ```bash
 koa -c 'rm notes.txt; undo'
@@ -77,10 +77,6 @@ koa's own commands live inside the shell, so a background pipeline that uses one
 
 ## Other commands
 
-- `@sql SELECT 1 + 1` runs SQL in an SQLite database that lives as long as the session.
-- `@py` and `@js` send code to a Python or Node process that stays running, so variables persist between lines.
-- `refs NAME` finds every line that uses `NAME` as a whole word.
-- `discover "undo a change"` suggests commands for a task.
 - `help` lists every command and its columns. `help ls` shows one command in full, with every option.
 
 On a terminal a table never runs past the screen. The widest columns are cut first and a cut cell ends in `…`. koa reads the width from the terminal, or from `COLUMNS` when that is set. A table with one row that does not fit is printed as one `name  value` line per column, wrapped. Pipes, files, `to json` and RPC get the full table.

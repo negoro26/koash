@@ -593,15 +593,6 @@ fn stdout_of(lines: &[String]) -> String {
         .collect()
 }
 
-fn have(program: &str) -> bool {
-    Command::new(program)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
-}
-
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
@@ -937,98 +928,6 @@ fn external_in_a_deleted_directory_reports_the_directory() {
     );
     assert!(!stderr.contains("E_NOT_FOUND"), "stderr: {stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
-}
-
-fn child_pids(pid: u32) -> Vec<u32> {
-    let mut children = Vec::new();
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return children;
-    };
-    for task in tasks.flatten() {
-        if let Ok(list) = std::fs::read_to_string(task.path().join("children")) {
-            children.extend(
-                list.split_whitespace()
-                    .filter_map(|s| s.parse::<u32>().ok()),
-            );
-        }
-    }
-    children
-}
-
-fn is_gone(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rsplit(')')
-            .next()
-            .is_some_and(|rest| rest.trim_start().starts_with('Z')),
-    }
-}
-
-#[test]
-fn python_worker_dies_with_koa() {
-    if !have("python3") {
-        return;
-    }
-    let dir = scratch_dir("worker-pdeathsig");
-    let mut koa = Command::new(KOA)
-        .arg("-c")
-        .arg("@py 'import time; time.sleep(60)'")
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn koa");
-    let start = Instant::now();
-    let worker = loop {
-        if let Some(&pid) = child_pids(koa.id()).first() {
-            break pid;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "worker never started"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    koa.kill().expect("kill koa");
-    let _ = koa.wait();
-    let start = Instant::now();
-    while !is_gone(worker) {
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "worker {worker} outlived koa"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[test]
-fn workers_follow_the_session_cwd_and_see_eof_on_stdin() {
-    if !have("python3") {
-        return;
-    }
-    let dir = scratch_dir("worker-cwd");
-    std::fs::create_dir_all(dir.join("a")).expect("mkdir a");
-    std::fs::create_dir_all(dir.join("b")).expect("mkdir b");
-    let out = koa_c(
-        &dir,
-        "cd a; @py 'import os; print(os.getcwd())'; cd ../b; @py 'import os; print(os.getcwd())'",
-        Duration::from_secs(10),
-    )
-    .expect("koa -c finishes");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert!(
-        lines.len() == 2 && lines[0].ends_with("/a") && lines[1].ends_with("/b"),
-        "stdout: {stdout} stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let out = koa_c_with_stdin(&dir, "@py 'x = input()'; echo st=$?", b"", true)
-        .expect("input() must see EOF even though koa's own stdin is an open pipe");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "st=1\n");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("EOFError"));
 }
 
 fn koa_c_with_stdin(cwd: &Path, script: &str, stdin: &[u8], hold_open: bool) -> Option<Output> {
@@ -1787,81 +1686,6 @@ fn redirects_still_work_around_where_syntax() {
 }
 
 #[test]
-fn sql_keeps_the_quotes_the_user_wrote() {
-    let dir = scratch_dir("sql-quotes");
-    assert_eq!(
-        json_rows(&dir, "@sql SELECT 'a' AS v | to json"),
-        serde_json::json!([{"v": "a"}])
-    );
-    assert_eq!(
-        json_rows(&dir, r#"@sql SELECT "x" AS y | to json"#),
-        serde_json::json!([{"y": "x"}])
-    );
-    assert_eq!(
-        json_rows(&dir, "@sql SELECT 5 AS n WHERE n > 1 | to json"),
-        serde_json::json!([{"n": 5}])
-    );
-    assert!(
-        !dir.join("1").exists(),
-        "`> 1` inside SQL is not a redirect"
-    );
-    assert_eq!(
-        json_rows(&dir, "@sql \"SELECT 'q' AS w\" | to json"),
-        serde_json::json!([{"w": "q"}])
-    );
-}
-
-#[test]
-fn sql_concatenation_operator_is_part_of_the_query() {
-    let dir = scratch_dir("sql-concat");
-    for script in [
-        "@sql SELECT 'a' || 'b' AS v | to json",
-        "@sql SELECT 'a' ||'b' AS v | to json",
-        "@sql SELECT 'a'|| 'b' AS v | to json",
-    ] {
-        assert_eq!(
-            json_rows(&dir, script),
-            serde_json::json!([{"v": "ab"}]),
-            "{script}"
-        );
-    }
-}
-
-#[test]
-fn or_is_source_after_js_and_a_shell_chain_after_py() {
-    if !have("python3") || !have("node") {
-        return;
-    }
-    let dir = scratch_dir("sigil-or");
-    let (stdout, _, code) = run_koa(&dir, "@py import no_such_module_zz || echo recovered");
-    assert_eq!(code, Some(0));
-    assert_eq!(stdout, "recovered\n");
-
-    let (stdout, _, code) = run_koa(&dir, "@js throw 0 || new Error");
-    assert_eq!(code, Some(1), "`new Error` must not run as a shell command");
-    assert_eq!(stdout, "");
-}
-
-#[test]
-fn py_and_js_take_one_quoted_program_as_before() {
-    if !have("python3") || !have("node") {
-        return;
-    }
-    let dir = scratch_dir("py-js-quotes");
-    let (stdout, stderr, code) = run_koa(&dir, r#"@py 'print("a b")'"#);
-    assert_eq!(code, Some(0), "stderr {stderr}");
-    assert_eq!(stdout, "a b\n");
-
-    let (stdout, stderr, code) = run_koa(&dir, r#"@js 'console.log("x")'"#);
-    assert_eq!(code, Some(0), "stderr {stderr}");
-    assert_eq!(stdout, "x\n");
-
-    let (stdout, stderr, code) = run_koa(&dir, "@py 'print(1)'; @js 'console.log(2)'");
-    assert_eq!(code, Some(0), "stderr {stderr}");
-    assert_eq!(stdout, "1\n2\n");
-}
-
-#[test]
 fn hashline_builtins_print_the_columns_help_lists_for_them() {
     let dir = scratch_dir("hashline-columns");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").expect("write a.txt");
@@ -1874,7 +1698,6 @@ fn hashline_builtins_print_the_columns_help_lists_for_them() {
         ("head", "head -n 1 a.txt"),
         ("tail", "tail -n 1 a.txt"),
         ("grep", "grep alpha a.txt"),
-        ("refs", "refs alpha"),
     ] {
         let compact = run(&format!("{script} | to compact"));
         let header = compact.lines().next().unwrap_or_default();
@@ -1891,35 +1714,4 @@ fn hashline_builtins_print_the_columns_help_lists_for_them() {
             .unwrap_or_else(|| panic!("help lists no `{name}`: {listed}"));
         assert_eq!(row["columns"], printed, "{name}");
     }
-}
-
-#[test]
-fn rpc_timeout_stops_an_in_process_sql_query() {
-    let dir = scratch_dir("rpc-sql-timeout");
-    let mut rpc = RpcClient::start(&dir);
-    let sid = rpc.create_session();
-    let endless = "@sql 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c'";
-    let lines = exec_lines(&mut rpc, &sid, 2, endless, Some(200));
-    let completed: serde_json::Value = lines
-        .iter()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v["event"] == "completed" || v.get("error").is_some())
-        .expect("exec must finish with a completed event or an error");
-    assert_eq!(completed["exit_code"], 124, "{completed}");
-    let next = exec_lines(&mut rpc, &sid, 3, "echo next", None);
-    assert_eq!(
-        stdout_of(&next),
-        "next\n",
-        "the session must accept the next command once the query is stopped: {next:?}"
-    );
-    let after = exec_lines(
-        &mut rpc,
-        &sid,
-        4,
-        "@sql 'SELECT 41 + 1 AS v' | to json",
-        None,
-    );
-    let rows: serde_json::Value =
-        serde_json::from_str(&stdout_of(&after)).expect("to json prints JSON");
-    assert_eq!(rows, serde_json::json!([{"v": 42}]), "{after:?}");
 }

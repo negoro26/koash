@@ -216,10 +216,6 @@ for cols in [1, 2, 3, 5, 10]:
     preview = re.sub(r"\x1b\]9001;.*?\x07", "", out)
     expect(widest(preview) <= cols, f"{cols} cols tern preview: widest line is {widest(preview)}")
 
-out = on_tty("@sql SELECT 1.0 AS x, 2.5 AS y", 80, root, {"TERM_PROGRAM": "Tern"})
-preview = re.sub(r"\x1b\]9001;.*?\x07", "", out)
-expect("1.0" in preview and "2.5" in preview, "tern preview rewrote a float cell")
-
 out = piped("COLUMNS=40 ls", root)
 expect(LONG in out and "…" not in out, "piped ls with COLUMNS=40 must not cut")
 out = piped("help", root)

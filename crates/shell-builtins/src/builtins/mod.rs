@@ -12,7 +12,6 @@ mod count;
 mod cp;
 mod declare;
 mod dirstack;
-mod discover;
 mod echo;
 mod env;
 mod eval;
@@ -30,7 +29,6 @@ mod head;
 mod help;
 mod history;
 mod jobs;
-mod js;
 mod kill;
 mod last;
 mod let_;
@@ -43,13 +41,10 @@ mod patch;
 mod printf;
 mod ps;
 mod pwd;
-mod py;
 mod read;
 mod readonly;
 mod redo;
-mod refs;
 mod reject;
-mod rename;
 mod reverse;
 mod rm;
 mod rollback;
@@ -60,7 +55,6 @@ mod shift;
 mod shopt;
 mod skip;
 mod sort_by;
-mod sql;
 mod stat;
 mod stats;
 mod tail;
@@ -126,16 +120,10 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &from::FromFormat,
     &to::ToFormat,
     &set::Set,
-    &discover::Discover,
     &undo::Undo,
     &redo::Redo,
     &rollback::Rollback,
     &tx_log::TxLog,
-    &refs::Refs,
-    &rename::Rename,
-    &py::Py,
-    &js::Js,
-    &sql::Sql,
     &help::Help,
     &unset::Unset,
     &exit::Exit,

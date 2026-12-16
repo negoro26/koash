@@ -10,7 +10,6 @@ mod expand;
 pub mod pipeline;
 mod redirect;
 pub mod sink;
-pub mod subkernel;
 mod traps;
 pub mod walk;
 pub mod wiring;

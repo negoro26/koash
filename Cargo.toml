@@ -48,7 +48,6 @@ grep-regex = "0.1"
 globset = "0.4"
 rustc-hash = "2"
 memchr = "2"
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
