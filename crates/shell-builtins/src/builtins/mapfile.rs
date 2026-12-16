@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
-use shell_kernel::{Endpoint, Session, VarValue, Variable};
-use shell_syntax::ast::Name;
+use shell_kernel::{Endpoint, Session, VarValue};
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::fs_ops::fail;
-use super::read::{ScanEnd, Source, open_source, owned_input, scan_record};
+use super::read::{ScanEnd, Source, indexed_name, open_source, owned_input, scan_record};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -46,31 +45,9 @@ impl Builtin for Mapfile {
         let args = Args::parse(&SIGNATURE, args)?;
         let trim = args.has("trim");
         let name_word = args.operands.first().copied().unwrap_or("MAPFILE");
-        let name = match Name::parse(name_word) {
-            Some(name) => name,
-            None => {
-                fail(
-                    session,
-                    "E_MAPFILE",
-                    format!("mapfile: `{name_word}': not a valid identifier"),
-                );
-                return Ok(Value::Empty);
-            }
-        };
-        if matches!(
-            session.vars.get(name_word),
-            Some(Variable {
-                value: VarValue::Assoc(_),
-                ..
-            })
-        ) {
-            fail(
-                session,
-                "E_MAPFILE",
-                format!("mapfile: {name_word}: not an indexed array"),
-            );
+        let Some(name) = indexed_name(session, "mapfile", "E_MAPFILE", name_word) else {
             return Ok(Value::Empty);
-        }
+        };
         let count = match args.value("count") {
             None => None,
             Some(v) => match v.parse::<usize>() {

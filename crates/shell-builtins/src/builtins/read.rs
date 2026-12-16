@@ -8,16 +8,15 @@ use shell_value::{StructuredDiagnostic, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Flag, Placement, Signature, TxPolicy};
 use crate::sink::write_endpoint;
 
 pub(super) struct Read;
 
-static SIGNATURE: Signature = Signature {
-    name: "read",
-    aliases: &[],
-    description: "Read one record from standard input into variables",
-    flags: &[
+static SIGNATURE: Signature = Signature::new(
+    "read",
+    "Read one record from standard input into variables",
+    &[
         Flag::switch('r', "raw", "backslashes are literal"),
         Flag::valued('a', "array", "assign the fields to array ARR"),
         Flag::valued(
@@ -29,12 +28,11 @@ static SIGNATURE: Signature = Signature {
         Flag::valued('p', "prompt", "write PROMPT before reading"),
         Flag::switch('s', "silent", "do not echo what is typed"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: true,
-};
+    &[],
+    Placement::Any,
+    TxPolicy::Skip,
+    true,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanEnd {
@@ -155,6 +153,37 @@ pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
     }
 }
 
+pub(super) fn indexed_name(
+    session: &mut Session,
+    cmd: &str,
+    code: &'static str,
+    word: &str,
+) -> Option<Name> {
+    let Some(name) = Name::parse(word) else {
+        fail(
+            session,
+            code,
+            format!("{cmd}: `{word}': not a valid identifier"),
+        );
+        return None;
+    };
+    if matches!(
+        session.vars.get(word),
+        Some(Variable {
+            value: VarValue::Assoc(_),
+            ..
+        })
+    ) {
+        fail(
+            session,
+            code,
+            format!("{cmd}: {word}: not an indexed array"),
+        );
+        return None;
+    }
+    Some(name)
+}
+
 pub(super) fn scan_record(
     source: &mut Source<'_>,
     delim: Option<u8>,
@@ -173,14 +202,9 @@ pub(super) fn scan_record(
     let mut chars = 0usize;
     let mut pending = false;
     let mut esc_cont = false;
+    let mut end = ScanEnd::Eof;
     loop {
-        let Some(b) = source.next_byte()? else {
-            return Ok(Record {
-                bytes,
-                escaped,
-                end: ScanEnd::Eof,
-            });
-        };
+        let Some(b) = source.next_byte()? else { break };
         if esc_cont && b & 0xC0 == 0x80 {
             bytes.push(b);
             escaped.push(true);
@@ -197,11 +221,8 @@ pub(super) fn scan_record(
             esc_cont = b >= 0xC0;
             chars += 1;
             if max_chars.is_some_and(|m| chars >= m) {
-                return Ok(Record {
-                    bytes,
-                    escaped,
-                    end: ScanEnd::Limit,
-                });
+                end = ScanEnd::Limit;
+                break;
             }
             continue;
         }
@@ -210,11 +231,8 @@ pub(super) fn scan_record(
             continue;
         }
         if delim.is_some_and(|d| b == d) {
-            return Ok(Record {
-                bytes,
-                escaped,
-                end: ScanEnd::Delim,
-            });
+            end = ScanEnd::Delim;
+            break;
         }
         if b == 0 {
             continue;
@@ -223,13 +241,15 @@ pub(super) fn scan_record(
         escaped.push(false);
         chars += 1;
         if max_chars.is_some_and(|m| chars >= m) {
-            return Ok(Record {
-                bytes,
-                escaped,
-                end: ScanEnd::Limit,
-            });
+            end = ScanEnd::Limit;
+            break;
         }
     }
+    Ok(Record {
+        bytes,
+        escaped,
+        end,
+    })
 }
 
 pub(super) struct Splitter<'a> {
@@ -314,11 +334,7 @@ impl<'a> Splitter<'a> {
     }
 
     pub(super) fn all_words(&mut self) -> Vec<Vec<u8>> {
-        let mut words = Vec::new();
-        while let Some(word) = self.next_word() {
-            words.push(word);
-        }
-        words
+        std::iter::from_fn(|| self.next_word()).collect()
     }
 }
 
@@ -400,31 +416,9 @@ impl Builtin for Read {
         }
 
         if let Some(arr) = args.value("array") {
-            let name = match Name::parse(arr) {
-                Some(name) => name,
-                None => {
-                    fail(
-                        session,
-                        "E_READ",
-                        format!("read: `{arr}': not a valid identifier"),
-                    );
-                    return Ok(Value::Empty);
-                }
-            };
-            if matches!(
-                session.vars.get(arr),
-                Some(Variable {
-                    value: VarValue::Assoc(_),
-                    ..
-                })
-            ) {
-                fail(
-                    session,
-                    "E_READ",
-                    format!("read: {arr}: not an indexed array"),
-                );
+            let Some(name) = indexed_name(session, "read", "E_READ", arr) else {
                 return Ok(Value::Empty);
-            }
+            };
             let ifs = session.vars.ifs().to_string();
             let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
             let words = splitter.all_words();
@@ -446,17 +440,15 @@ impl Builtin for Read {
         } else {
             let mut names = Vec::with_capacity(args.operands.len());
             for operand in &args.operands {
-                match Name::parse(operand) {
-                    Some(name) => names.push(name),
-                    None => {
-                        fail(
-                            session,
-                            "E_READ",
-                            format!("read: `{operand}': not a valid identifier"),
-                        );
-                        return Ok(Value::Empty);
-                    }
-                }
+                let Some(name) = Name::parse(operand) else {
+                    fail(
+                        session,
+                        "E_READ",
+                        format!("read: `{operand}': not a valid identifier"),
+                    );
+                    return Ok(Value::Empty);
+                };
+                names.push(name);
             }
             let ifs = session.vars.ifs().to_string();
             let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);

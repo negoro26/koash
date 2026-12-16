@@ -1,15 +1,11 @@
 use shell_kernel::Session;
-use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Column, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::cd::{enter, resolve};
 use super::common::usage_error;
 use super::fs_ops::describe;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Pushd;
-pub(super) struct Popd;
-pub(super) struct Dirs;
+use crate::builtin::{Placement, Run, Signature, TxPolicy, simple};
 
 record! {
     struct DirRow<'a> {
@@ -18,155 +14,117 @@ record! {
     }
 }
 
-static PUSHD_SIG: Signature = Signature {
-    name: "pushd",
-    aliases: &[],
-    description: "Push current directory onto the directory stack and change to DIR",
-    flags: &[],
-    columns: <DirRow<'static> as Record>::COLUMNS,
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: true,
-};
+static DIR_COLUMNS: &[Column] = <DirRow<'static> as Record>::COLUMNS;
 
-static POPD_SIG: Signature = Signature {
-    name: "popd",
-    aliases: &[],
-    description: "Pop top directory from the directory stack and change to it",
-    flags: &[],
-    columns: <DirRow<'static> as Record>::COLUMNS,
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: true,
-};
+static PUSHD_SIG: Signature = Signature::new(
+    "pushd",
+    "Push current directory onto the directory stack and change to DIR",
+    &[],
+    DIR_COLUMNS,
+    Placement::Any,
+    TxPolicy::Skip,
+    true,
+);
 
-static DIRS_SIG: Signature = Signature {
-    name: "dirs",
-    aliases: &[],
-    description: "List the directory stack as a structured table",
-    flags: &[],
-    columns: <DirRow<'static> as Record>::COLUMNS,
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: true,
-};
+static POPD_SIG: Signature = Signature::new(
+    "popd",
+    "Pop top directory from the directory stack and change to it",
+    &[],
+    DIR_COLUMNS,
+    Placement::Any,
+    TxPolicy::Skip,
+    true,
+);
 
-impl Builtin for Pushd {
-    fn signature(&self) -> &'static Signature {
-        &PUSHD_SIG
-    }
+static DIRS_SIG: Signature = Signature::new(
+    "dirs",
+    "List the directory stack as a structured table",
+    &[],
+    DIR_COLUMNS,
+    Placement::Any,
+    TxPolicy::Skip,
+    true,
+);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&PUSHD_SIG, args)?;
-        match parsed.operands.as_slice() {
-            [] => {
-                let Some(top) = session
-                    .dir_stack
-                    .last()
-                    .map(|p| p.to_string_lossy().to_string())
-                else {
-                    return Err(StructuredDiagnostic::new(
-                        "E_DIRSTACK",
-                        "pushd: no other directory",
-                        None,
-                        None,
-                    ));
-                };
-                let old = session.cwd.clone();
-                change_dir(session, "pushd", &top, false)?;
-                if let Some(slot) = session.dir_stack.last_mut() {
-                    *slot = old;
-                }
-            }
-            [""] => return Err(dir_error("pushd: null directory")),
-            ["-"] => {
-                let Some(previous) = session
-                    .vars
-                    .get_scalar("OLDPWD")
-                    .filter(|d| !d.is_empty())
-                    .map(str::to_string)
-                else {
-                    return Err(dir_error("pushd: OLDPWD not set"));
-                };
-                let old = session.cwd.clone();
-                change_dir(session, "pushd", &previous, false)?;
-                session.dir_stack.push(old);
-            }
-            [rotation] if is_rotation(rotation) => {
-                return Err(usage_error(
-                    format!("pushd: {rotation}: stack rotation is not supported"),
-                    "pushd [DIR]",
-                ));
-            }
-            [dir] => {
-                let old = session.cwd.clone();
-                change_dir(session, "pushd", dir, true)?;
-                session.dir_stack.push(old);
-            }
-            _ => return Err(usage_error("pushd: too many arguments", "pushd [DIR]")),
-        }
-        render_stack(session)
-    }
+simple!(Pushd, &PUSHD_SIG, run_pushd);
+simple!(Popd, &POPD_SIG, run_popd);
+simple!(Dirs, &DIRS_SIG, run_dirs);
+
+fn stack_top(session: &Session) -> Option<String> {
+    session
+        .dir_stack
+        .last()
+        .map(|p| p.to_string_lossy().to_string())
 }
 
-impl Builtin for Popd {
-    fn signature(&self) -> &'static Signature {
-        &POPD_SIG
-    }
-
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&POPD_SIG, args)?;
-        if !parsed.operands.is_empty() {
-            return Err(usage_error("popd takes no arguments", "popd"));
-        }
-        let Some(top) = session
-            .dir_stack
-            .last()
-            .map(|p| p.to_string_lossy().to_string())
-        else {
-            return Err(StructuredDiagnostic::new(
+fn run_pushd(session: &mut Session, args: &[String]) -> Run {
+    let parsed = Args::parse(&PUSHD_SIG, args)?;
+    let (target, swap_top) = match parsed.operands.as_slice() {
+        [] => (
+            stack_top(session).ok_or(StructuredDiagnostic::new(
                 "E_DIRSTACK",
-                "popd: directory stack empty",
+                "pushd: no other directory",
                 None,
                 None,
+            ))?,
+            true,
+        ),
+        [""] => return Err(dir_error("pushd: null directory")),
+        ["-"] => (
+            session
+                .vars
+                .get_scalar("OLDPWD")
+                .filter(|d| !d.is_empty())
+                .map(str::to_string)
+                .ok_or(dir_error("pushd: OLDPWD not set"))?,
+            false,
+        ),
+        [rotation] if is_rotation(rotation) => {
+            return Err(usage_error(
+                format!("pushd: {rotation}: stack rotation is not supported"),
+                "pushd [DIR]",
             ));
-        };
-        change_dir(session, "popd", &top, false)?;
-        session.dir_stack.pop();
-        render_stack(session)
+        }
+        [dir] => (dir.to_string(), false),
+        _ => return Err(usage_error("pushd: too many arguments", "pushd [DIR]")),
+    };
+    let old = session.cwd.clone();
+    change_dir(session, "pushd", &target, false)?;
+    match swap_top {
+        true => {
+            if let Some(slot) = session.dir_stack.last_mut() {
+                *slot = old;
+            }
+        }
+        false => session.dir_stack.push(old),
     }
+    render_stack(session)
 }
 
-impl Builtin for Dirs {
-    fn signature(&self) -> &'static Signature {
-        &DIRS_SIG
+fn run_popd(session: &mut Session, args: &[String]) -> Run {
+    let parsed = Args::parse(&POPD_SIG, args)?;
+    if !parsed.operands.is_empty() {
+        return Err(usage_error("popd takes no arguments", "popd"));
     }
+    let Some(top) = stack_top(session) else {
+        return Err(StructuredDiagnostic::new(
+            "E_DIRSTACK",
+            "popd: directory stack empty",
+            None,
+            None,
+        ));
+    };
+    change_dir(session, "popd", &top, false)?;
+    session.dir_stack.pop();
+    render_stack(session)
+}
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&DIRS_SIG, args)?;
-        if !parsed.operands.is_empty() {
-            return Err(usage_error("dirs takes no arguments", "dirs"));
-        }
-        render_stack(session)
+fn run_dirs(session: &mut Session, args: &[String]) -> Run {
+    let parsed = Args::parse(&DIRS_SIG, args)?;
+    if !parsed.operands.is_empty() {
+        return Err(usage_error("dirs takes no arguments", "dirs"));
     }
+    render_stack(session)
 }
 
 fn is_rotation(operand: &str) -> bool {
