@@ -63,8 +63,8 @@ impl Builtin for Cat {
 
         let mut stdin = Some(input);
         let mut out = Vec::new();
-        let mut rows = HashlineRows::new();
-        let mut numbered = 0u64;
+        let mut sources: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut total = 0usize;
         for operand in operands {
             let (label, bytes) = if *operand == "-" {
                 let bytes = stdin.take().map(Value::into_raw_bytes).unwrap_or_default();
@@ -82,6 +82,12 @@ impl Builtin for Cat {
                     }
                 }
             };
+            total += bytes.len();
+            sources.push((label, bytes));
+        }
+        let mut rows = HashlineRows::with_capacity(total / 16 + 16);
+        let mut numbered = 0u64;
+        for (label, bytes) in sources {
             if !raw {
                 push_hashline_rows(&mut rows, label, 1, text_lines(&bytes));
             } else if number {

@@ -1,4 +1,5 @@
 use std::fs::Metadata;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
@@ -44,6 +45,12 @@ impl SortBy {
     }
 }
 
+fn extension(name: &[u8]) -> &str {
+    match name.iter().rposition(|b| *b == b'.') {
+        None | Some(0) => "",
+        Some(at) => std::str::from_utf8(&name[at + 1..]).unwrap_or(""),
+    }
+}
 struct Listing {
     rows: Rows<LsRow<'static>>,
     keys: Vec<i128>,
@@ -54,7 +61,10 @@ impl Listing {
     fn push(&mut self, name: &str, path: &Path, meta: &Metadata) {
         self.keys.push(self.sort.key(meta));
         self.rows.push(&LsRow {
-            ext: path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+            ext: path
+                .file_name()
+                .map(|n| extension(n.as_bytes()))
+                .unwrap_or(""),
             kind: kind_of(meta),
             modified: OrBlank(UnixTime::from_system(meta.modified())),
             name,
@@ -145,10 +155,12 @@ impl Builtin for Ls {
             }
         }
 
-        let Listing { rows, keys, .. } = listing;
+        let Listing { rows, keys, sort } = listing;
         let mut batch = rows.finish_or_empty()?;
-        let mut order =
-            batch.order_by_index(|i, row| (keys[i], row.get(NAME).as_str().unwrap_or("")));
+        let mut order = match sort {
+            SortBy::Name => batch.order_by_index(|_, row| row.get(NAME).as_str().unwrap_or("")),
+            _ => batch.order_by_index(|i, row| (keys[i], row.get(NAME).as_str().unwrap_or(""))),
+        };
         if args.has("reverse") {
             order = order.reverse();
         }
