@@ -6,10 +6,12 @@ mod heredoc;
 pub mod lexer;
 pub mod parser;
 pub mod reserved;
+mod scan;
 pub mod span;
 mod word;
 
 pub use alias::expand_aliases;
+pub use arith::parse_arith;
 pub use ast::{
     Assignment, Command, ListItem, ListOp, Pipeline, Program, RedirectKind, Redirection,
     SimpleCommand, Word, WordPart,

@@ -178,6 +178,7 @@ impl Spans<'_> {
             Arith::Element { index, .. } => self.arith(index),
             Arith::Param(p) => self.param(p),
             Arith::CommandSubst(items) => self.items(items),
+            Arith::Expand(w) => self.word(w),
             Arith::Unary(_, e) => self.arith(e),
             Arith::Binary(_, a, b) => {
                 self.arith(a);

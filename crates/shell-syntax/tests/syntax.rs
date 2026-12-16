@@ -167,6 +167,7 @@ fn arith(expr: &Arith) -> String {
         Arith::Element { name, index } => format!("{name}[{}]", arith(index)),
         Arith::Param(p) => format!("${}", param_shape(p)),
         Arith::CommandSubst(items) => format!("$({})", items.len()),
+        Arith::Expand(w) => format!("X({})", shape(&w.parts)),
         Arith::Unary(op, e) => {
             let op = match op {
                 UnaryOp::Plus => "+",
@@ -394,6 +395,10 @@ fn arithmetic_table() {
         ("$((1+2))*3", "((1 + 2) * 3)"),
         ("$1+$#", "($1|get + $Count|get)"),
         ("\"${#a[@]}\" == 0", "($a[@]|len == 0)"),
+        ("10#$n", "X(L(10#)P(n|get))"),
+        ("0x${h}", "X(L(0x)P(h|get))"),
+        ("v_$x = 1", "(X(L(v_)P(x|get)) = 1)"),
+        ("${a}${b} + 1", "(X(P(a|get)P(b|get)) + 1)"),
     ];
     for (src, want) in table {
         let command = format!("(( {src} ))");
@@ -830,6 +835,47 @@ fn assignments() {
 }
 
 #[test]
+fn indexed_assignment_subscripts() {
+    let c = simple("a[i + 1]=x b[$i]+=y");
+    assert_eq!(c.assignments.len(), 2);
+    assert!(c.words.is_empty());
+    let a = &c.assignments[0];
+    assert_eq!(a.name.as_str(), "a");
+    assert!(!a.append);
+    assert_eq!(
+        a.index.as_ref().map(|w| shape(&w.parts)).as_deref(),
+        Some("L(i + 1)")
+    );
+    assert!(matches!(&a.value, AssignValue::Scalar(w) if shape(&w.parts) == "L(x)"));
+    let b = &c.assignments[1];
+    assert_eq!(b.name.as_str(), "b");
+    assert!(b.append);
+    assert_eq!(
+        b.index.as_ref().map(|w| shape(&w.parts)).as_deref(),
+        Some("P(i|get)")
+    );
+    assert!(matches!(&b.value, AssignValue::Scalar(w) if shape(&w.parts) == "L(y)"));
+}
+
+#[test]
+fn parse_arith_parses_runtime_text() {
+    assert!(matches!(
+        shell_syntax::parse_arith("1 + 2").unwrap(),
+        Arith::Binary(BinaryOp::Add, _, _)
+    ));
+    match shell_syntax::parse_arith("10#$n").unwrap() {
+        Arith::Expand(w) => assert_eq!(shape(&w.parts), "L(10#)P(n|get)"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        arith(&shell_syntax::parse_arith("v_$x = 1").unwrap()),
+        "(X(L(v_)P(x|get)) = 1)"
+    );
+    assert!(shell_syntax::parse_arith("1 +").is_err());
+    assert!(shell_syntax::parse_arith("1 2").is_err());
+}
+
+#[test]
 fn declaration_utilities_keep_arrays_in_words() {
     for util in ["declare", "typeset", "local", "export", "readonly"] {
         let words = args(&format!("{util} -a x=(1 [k]=b) y+=(2) z=3 w"));
@@ -1008,6 +1054,10 @@ fn here_documents() {
         [(RedirectKind::HereDoc, "L(\"q\" 'r'\n)".to_string())]
     );
     assert_eq!(
+        heredoc_bodies("cat <<EOF; echo \"a\nb\"\nBODY\nEOF\n"),
+        [(RedirectKind::HereDoc, "L(BODY\n)".to_string())]
+    );
+    assert_eq!(
         heredoc_bodies("cat <<EOF\nEOF"),
         [(RedirectKind::HereDoc, String::new())]
     );
@@ -1161,9 +1211,6 @@ fn unsupported_constructs() {
         "echo ${x^^[a-z]}",
         "echo ${!x:-d}",
         "echo ${!1-}",
-        "echo $(( 10#$n ))",
-        "echo $(( 0x${h} ))",
-        "(( v_$x = 1 ))",
     ] {
         assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");
         let e = parse(src).expect_err("unsupported");

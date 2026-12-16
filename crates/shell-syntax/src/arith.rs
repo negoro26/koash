@@ -1,9 +1,13 @@
-use crate::ast::{Arith, BinaryOp, Name, UnaryOp};
+use crate::ast::{Arith, BinaryOp, Name, UnaryOp, Word};
 use crate::lexer::{PResult, SyntaxError};
 use crate::parser::Parser;
+use crate::word::Mode;
 
 fn is_lvalue(expr: &Arith) -> bool {
-    matches!(expr, Arith::Var(_) | Arith::Element { .. })
+    matches!(
+        expr,
+        Arith::Var(_) | Arith::Element { .. } | Arith::Expand(_)
+    )
 }
 
 fn digit_value(c: u8, base: u32) -> Option<u32> {
@@ -305,11 +309,22 @@ impl<'a> Parser<'a> {
     fn glued_error(&self) -> Box<SyntaxError> {
         self.err(
             "E_UNSUPPORTED",
-            "an expansion glued to a number or name inside arithmetic is not supported",
+            "a name or expansion glued after an indexed element inside arithmetic is not supported",
             self.pos,
             self.pos + 1,
-            Some("write the number and the variable as separate operands, or run it explicitly with `bash -c '...'`"),
+            Some("separate the element from what follows with an operator, or run it explicitly with `bash -c '...'`"),
         )
+    }
+
+    /// A number or name glued to an expansion is one operand: the evaluator
+    /// expands the whole word at run time and reads the result as arithmetic.
+    fn glued_operand(&mut self, start: usize) -> PResult<Arith> {
+        self.pos = start;
+        let (parts, _) = self.word_parts(Mode::Arith, false)?;
+        Ok(Arith::Expand(Word {
+            parts,
+            span: self.sp(start, self.pos),
+        }))
     }
 
     fn arith_postfix(&mut self) -> PResult<Arith> {
@@ -375,7 +390,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
                 if self.byte() == Some(b'$') {
-                    return Err(self.glued_error());
+                    return self.glued_operand(start);
                 }
                 match number_value(self.slice(start, self.pos)) {
                     Some(value) => Ok(Arith::Number(value)),
@@ -392,6 +407,9 @@ impl<'a> Parser<'a> {
                     .is_some_and(|c| c == b'_' || c.is_ascii_alphanumeric())
                 {
                     self.pos += 1;
+                }
+                if self.byte() == Some(b'$') {
+                    return self.glued_operand(start);
                 }
                 let Some(name) = Name::parse(self.slice(start, self.pos)) else {
                     return Err(self.arith_error("invalid variable name"));
@@ -418,4 +436,16 @@ impl<'a> Parser<'a> {
             _ => Err(self.arith_error("expected an expression")),
         }
     }
+}
+
+/// Parse arithmetic held as text: the interpreter reads the value of a
+/// variable it must evaluate arithmetically at run time.
+pub fn parse_arith(text: &str) -> Result<Arith, SyntaxError> {
+    let mut parser = Parser::new(text);
+    let expr = parser.arith_or_zero().map_err(|e| *e)?;
+    parser.arith_blanks();
+    if parser.byte().is_some() {
+        return Err(*parser.arith_error("trailing input after the expression"));
+    }
+    Ok(expr)
 }

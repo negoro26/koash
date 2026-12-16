@@ -4,6 +4,7 @@ use crate::ast::{
 };
 use crate::lexer::{AssignHead, PResult, SyntaxError};
 use crate::parser::{Coords, Op, Parser, Stop};
+use crate::scan;
 use crate::span::Span;
 
 pub(crate) fn plain_text(word: &Word) -> Option<&str> {
@@ -37,6 +38,8 @@ pub(crate) enum Mode {
     Elem,
     Index,
     Subscript,
+    AssignSubscript,
+    Arith,
     Operand { dq: bool, slash: bool },
 }
 
@@ -64,6 +67,31 @@ impl Mode {
             Mode::Regex => matches!(b, b' ' | b'\t' | b'\r' | b'\n'),
             Mode::Elem => matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b')'),
             Mode::Subscript => b == b']',
+            Mode::AssignSubscript => false,
+            Mode::Arith => matches!(
+                b,
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'%'
+                    | b'<'
+                    | b'>'
+                    | b'='
+                    | b'!'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'~'
+                    | b'?'
+                    | b':'
+                    | b','
+                    | b')'
+                    | b'}'
+            ),
             Mode::Operand { slash, .. } => b == b'}' || (slash && b == b'/'),
         }
     }
@@ -78,6 +106,7 @@ impl Mode {
             || (b == b'\'' && !self.in_dq())
             || (colon && b == b':')
             || (self == Mode::Regex && b == b')')
+            || (self == Mode::AssignSubscript && matches!(b, b'[' | b']'))
     }
 }
 
@@ -202,6 +231,34 @@ impl<'a> Parser<'a> {
                     span: self.sp(start, self.pos),
                 });
                 let index_start = self.pos;
+                if let Some(close) = scan::bracket_close(self.bytes, index_start, 0)
+                    && close > index_start
+                {
+                    let append = self.bytes.get(close + 1) == Some(&b'+')
+                        && self.bytes.get(close + 2) == Some(&b'=');
+                    let eq = close + 1 + usize::from(append);
+                    if self.bytes.get(eq) == Some(&b'=') {
+                        let (index_parts, _) = self.word_parts(Mode::AssignSubscript, false)?;
+                        let index = Word {
+                            parts: index_parts.clone(),
+                            span: self.sp(index_start, self.pos),
+                        };
+                        parts.extend(index_parts);
+                        let tail_start = self.pos;
+                        self.pos = eq + 1;
+                        parts.push(WordPart::Literal {
+                            text: self.slice(tail_start, self.pos).to_string(),
+                            span: self.sp(tail_start, self.pos),
+                        });
+                        return Ok(Some(AssignHead {
+                            name,
+                            index: Some(index),
+                            append,
+                            head_parts: parts.len(),
+                            value_start: self.pos,
+                        }));
+                    }
+                }
                 let (index_parts, _) = self.word_parts(Mode::Index, false)?;
                 let index_end = self.pos;
                 let closes = self.byte() == Some(b']');
@@ -303,6 +360,7 @@ impl<'a> Parser<'a> {
         let mut floor = 0;
         let mut literal_end = usize::MAX;
         let mut regex_depth = 0usize;
+        let mut sub_depth = 0usize;
         let mut colon = false;
         if assign {
             head = self.assign_head(&mut parts)?;
@@ -390,6 +448,21 @@ impl<'a> Parser<'a> {
                     }
                     self.pos += 1;
                     push_literal(&mut parts, floor, "(", self.sp(at, self.pos));
+                    literal_end = self.pos;
+                }
+                b'[' if mode == Mode::AssignSubscript => {
+                    sub_depth += 1;
+                    self.pos += 1;
+                    push_literal(&mut parts, floor, "[", self.sp(at, self.pos));
+                    literal_end = self.pos;
+                }
+                b']' if mode == Mode::AssignSubscript => {
+                    if sub_depth == 0 {
+                        break;
+                    }
+                    sub_depth -= 1;
+                    self.pos += 1;
+                    push_literal(&mut parts, floor, "]", self.sp(at, self.pos));
                     literal_end = self.pos;
                 }
                 _ if mode.stops(b) && !(mode == Mode::Regex && regex_depth > 0) => break,
@@ -1202,7 +1275,17 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn arith_part(&mut self) -> PResult<Arith> {
         let at = self.pos;
-        match self.lex_dollar(false)? {
+        let part = self.lex_dollar(false)?;
+        if self
+            .byte()
+            .is_some_and(|b| b == b'$' || b == b'_' || b.is_ascii_alphanumeric())
+        {
+            self.pos = at;
+            let (parts, _) = self.word_parts(Mode::Arith, false)?;
+            let span = self.sp(at, self.pos);
+            return Ok(Arith::Expand(Word { parts, span }));
+        }
+        match part {
             WordPart::Param(param) => Ok(Arith::Param(param)),
             WordPart::CommandSubst { body, .. } => Ok(Arith::CommandSubst(body)),
             WordPart::Arith { expr, .. } => Ok(expr),

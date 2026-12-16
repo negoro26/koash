@@ -1,6 +1,7 @@
 use crate::ast::{Word, WordPart};
 use crate::lexer::PResult;
 use crate::parser::{Coords, Parser};
+use crate::scan;
 use crate::word::DqEnd;
 
 impl<'a> Parser<'a> {
@@ -56,11 +57,10 @@ impl<'a> Parser<'a> {
         let len = self.bytes.len();
         let body_start = match self.resume {
             Some(resume) => resume,
-            None => self
-                .bytes
-                .get(tok_end..)
-                .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
-                .map_or(len, |i| tok_end + i + 1),
+            None => {
+                let end = logical_line_end(self.bytes, tok_end);
+                if end < len { end + 1 } else { len }
+            }
         };
         let mut line_start = body_start;
         while line_start < len {
@@ -144,4 +144,66 @@ impl<'a> Parser<'a> {
         };
         Ok(Word { parts, span })
     }
+}
+
+fn logical_line_end(bytes: &[u8], from: usize) -> usize {
+    let len = bytes.len();
+    let mut i = from;
+    let mut prev: Option<u8> = None;
+    while i < len {
+        match bytes[i] {
+            b'\n' => return i,
+            b'\\' => {
+                i += 2;
+                prev = None;
+            }
+            b'\'' => {
+                i = scan::single_quoted(bytes, i + 1);
+                prev = Some(b'\'');
+            }
+            b'"' => {
+                i = scan::double_quoted(bytes, i + 1, 0);
+                prev = Some(b'"');
+            }
+            b'`' => {
+                i = scan::backquote(bytes, i + 1, 0);
+                prev = Some(b'`');
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i = scan::parens(bytes, i + 2, 1, 0);
+                prev = Some(b')');
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = scan::braces(bytes, i + 2, 1, 0);
+                prev = Some(b'}');
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = scan::ansi_c(bytes, i + 2);
+                prev = Some(b'\'');
+            }
+            // `#` starts a comment only where a word could start; elsewhere it
+            // is part of a word such as an assignment value or `10#`.
+            b'#' if prev.is_none_or(|p| matches!(p, b';' | b'|' | b'&' | b'(' | b'!')) => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // bash keeps a `((` arithmetic command inside the line only where
+            // a command can start; a `((` inside a word does not.
+            b'(' if bytes.get(i + 1) == Some(&b'(')
+                && prev.is_none_or(|p| {
+                    matches!(p, b';' | b'|' | b'&' | b'(' | b'!' | b'{' | b')')
+                }) =>
+            {
+                i = scan::parens(bytes, i + 1, 1, 0);
+                prev = Some(b')');
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            _ => {
+                prev = Some(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    len
 }
