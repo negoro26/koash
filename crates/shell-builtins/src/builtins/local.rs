@@ -1,11 +1,8 @@
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::declare::{DeclFlags, apply_operand};
-use crate::args::Args;
+use super::declare::{DeclKind, decl_run};
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Local;
 
 static LOCAL_FLAGS: &[Flag] = &[
     Flag::short_switch('a', "indexed array"),
@@ -27,6 +24,8 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
+pub(super) struct Local;
+
 impl Builtin for Local {
     fn signature(&self) -> &'static Signature {
         &SIGNATURE
@@ -38,11 +37,6 @@ impl Builtin for Local {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let flags = DeclFlags::from_args(&args);
-        for operand in &args.operands {
-            apply_operand(session, "local", "E_LOCAL", operand, &flags, true);
-        }
-        Ok(Value::Empty)
+        decl_run(DeclKind::Local, &SIGNATURE, session, args)
     }
 }

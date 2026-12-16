@@ -11,7 +11,13 @@ use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 use crate::expand::{ExpandError, Expander};
 use crate::pipeline::Ctx;
 
-pub(super) struct Declare;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeclKind {
+    Declare,
+    Local,
+    Readonly,
+    Export,
+}
 
 static SIGNATURE: Signature = Signature {
     name: "declare",
@@ -35,6 +41,8 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
+pub(super) struct Declare;
+
 impl Builtin for Declare {
     fn signature(&self) -> &'static Signature {
         &SIGNATURE
@@ -46,75 +54,131 @@ impl Builtin for Declare {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        if args.has("f") || args.has("F") {
-            return Ok(list_functions(session, &args));
+        decl_run(DeclKind::Declare, &SIGNATURE, session, args)
+    }
+}
+
+pub(super) fn decl_run(
+    kind: DeclKind,
+    sig: &'static Signature,
+    session: &mut Session,
+    args: &[String],
+) -> Result<Value, StructuredDiagnostic> {
+    let args = Args::parse(sig, args)?;
+    match kind {
+        DeclKind::Declare => {
+            if args.has("f") || args.has("F") {
+                return Ok(list_functions(session, &args));
+            }
+            if args.has("p") {
+                return Ok(list_declarations(
+                    session,
+                    "declare",
+                    &args.operands,
+                    |_| true,
+                ));
+            }
         }
-        if args.has("p") {
-            return Ok(list_declarations(
-                session,
-                "declare",
-                &args.operands,
-                |_| true,
-            ));
+        DeclKind::Readonly if args.has("p") => {
+            return Ok(if args.operands.is_empty() {
+                list_declarations(session, "readonly", &[], |var| var.readonly)
+            } else {
+                Value::Empty
+            });
         }
-        let flags = DeclFlags::from_args(&args);
+        DeclKind::Export if args.has("p") || (args.operands.is_empty() && !args.has("n")) => {
+            return Ok(if args.operands.is_empty() {
+                list_declarations(session, "export", &[], |var| var.exported)
+            } else {
+                Value::Empty
+            });
+        }
+        _ => {}
+    }
+    if kind == DeclKind::Export && args.has("n") {
         for operand in &args.operands {
-            apply_operand(session, "declare", "E_DECLARE", operand, &flags, false);
+            let Some(name) = Name::parse(operand) else {
+                fail(
+                    session,
+                    "E_EXPORT",
+                    format!("export: '{operand}': not a valid identifier"),
+                );
+                continue;
+            };
+            session.vars.set_exported(&name, false);
         }
-        Ok(Value::Empty)
+        return Ok(Value::Empty);
+    }
+    let flags = DeclFlags {
+        array: array_kind(&args),
+        integer: args.has("i"),
+        export: args.has("x") || kind == DeclKind::Export,
+        readonly: args.has("r") || kind == DeclKind::Readonly,
+    };
+    let cmd = match kind {
+        DeclKind::Declare => "declare",
+        DeclKind::Local => "local",
+        DeclKind::Readonly => "readonly",
+        DeclKind::Export => "export",
+    };
+    for operand in &args.operands {
+        apply_operand(
+            session,
+            cmd,
+            error_code(kind),
+            operand,
+            &flags,
+            kind == DeclKind::Local,
+        );
+    }
+    Ok(Value::Empty)
+}
+
+const fn error_code(kind: DeclKind) -> &'static str {
+    match kind {
+        DeclKind::Declare => "E_DECLARE",
+        DeclKind::Local => "E_LOCAL",
+        DeclKind::Readonly => "E_READONLY",
+        DeclKind::Export => "E_EXPORT",
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArrayKind {
+enum ArrayKind {
     Indexed,
     Assoc,
 }
 
-pub(crate) struct DeclFlags {
-    pub array: Option<ArrayKind>,
-    pub integer: bool,
-    pub export: bool,
-    pub readonly: bool,
+struct DeclFlags {
+    array: Option<ArrayKind>,
+    integer: bool,
+    export: bool,
+    readonly: bool,
 }
 
-impl DeclFlags {
-    pub fn from_args(args: &Args) -> Self {
-        Self {
-            array: if args.has("A") {
-                Some(ArrayKind::Assoc)
-            } else if args.has("a") {
-                Some(ArrayKind::Indexed)
-            } else {
-                None
-            },
-            integer: args.has("i"),
-            export: args.has("x"),
-            readonly: args.has("r"),
-        }
+fn array_kind(args: &Args) -> Option<ArrayKind> {
+    if args.has("A") {
+        Some(ArrayKind::Assoc)
+    } else if args.has("a") {
+        Some(ArrayKind::Indexed)
+    } else {
+        None
     }
 }
 
-enum ValueSpec<'a> {
-    Scalar(&'a str),
-    Array(Vec<(Option<String>, String)>),
-}
-
-pub(crate) enum Action<'a> {
+enum Action<'a> {
     Attrs,
     Element { subscript: &'a str, value: &'a str },
     Scalar(&'a str),
-    Array(Vec<(Option<String>, String)>),
 }
 
-pub(crate) struct Operand<'a> {
-    pub name: Name,
-    pub append: bool,
-    pub action: Action<'a>,
+struct Operand<'a> {
+    name: Name,
+    append: bool,
+    action: Action<'a>,
 }
 
-pub fn parse_operand(operand: &str) -> Option<Operand<'_>> {
+fn parse_operand(operand: &str) -> Option<Operand<'_>> {
     let bytes = operand.as_bytes();
     let mut end = 0;
     while end < bytes.len() && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric()) {
@@ -142,15 +206,12 @@ pub fn parse_operand(operand: &str) -> Option<Operand<'_>> {
         }
         Action::Attrs
     } else if let Some(subscript) = subscript {
-        let ValueSpec::Scalar(value) = parse_value(rest) else {
-            return None;
-        };
-        Action::Element { subscript, value }
-    } else {
-        match parse_value(rest) {
-            ValueSpec::Scalar(value) => Action::Scalar(value),
-            ValueSpec::Array(elements) => Action::Array(elements),
+        Action::Element {
+            subscript,
+            value: rest,
         }
+    } else {
+        Action::Scalar(rest)
     };
     Some(Operand {
         name,
@@ -159,67 +220,43 @@ pub fn parse_operand(operand: &str) -> Option<Operand<'_>> {
     })
 }
 
-fn parse_value(value: &str) -> ValueSpec<'_> {
-    if value.len() >= 2 && value.starts_with('(') && value.ends_with(')') {
-        ValueSpec::Array(parse_elements(&value[1..value.len() - 1]))
-    } else {
-        ValueSpec::Scalar(value)
-    }
-}
-
-fn parse_elements(inner: &str) -> Vec<(Option<String>, String)> {
-    let mut out = Vec::new();
-    let mut rest = inner;
-    while !rest.trim().is_empty() {
-        let trimmed = rest.trim_start();
-        let (key, value_start) = if let Some(after_bracket) = trimmed.strip_prefix('[') {
-            let Some((key_raw, used)) = scan_bracket(after_bracket) else {
-                break;
-            };
-            let key = scan_token(key_raw).0;
-            let after_bracket = &trimmed[1 + used..];
-            let Some(after_eq) = after_bracket.trim_start().strip_prefix('=') else {
-                break;
-            };
-            (Some(key), after_eq)
-        } else {
-            (None, trimmed)
-        };
-        let (value, used) = scan_token(value_start);
-        out.push((key, value));
-        rest = &value_start[used..];
-    }
-    out
-}
-
-// Scan one element token: quoted runs and bare characters until unquoted
-// whitespace. Adjacent fragments concatenate, as in a shell word.
-fn scan_token(text: &str) -> (String, usize) {
-    let mut out = String::new();
+// Scan a `[...]` subscript body: text up to the first unquoted `]`, plus the
+// bytes consumed including that bracket.
+fn scan_bracket(text: &str) -> Option<(&str, usize)> {
+    let mut len = 0;
     let mut rest = text;
-    while let Some(ch) = rest.chars().next() {
-        if ch == ' ' || ch == '\t' || ch == '\n' {
-            break;
-        }
-        let (piece, used) = match ch {
-            '\'' => scan_single(rest),
-            '"' => scan_double(rest),
-            '\\' => {
-                let after = &rest[1..];
-                match after.chars().next() {
-                    Some(next) => (next.to_string(), 1 + next.len_utf8()),
-                    None => (String::new(), rest.len()),
-                }
+    loop {
+        let ch = rest.chars().next()?;
+        let ch_len = ch.len_utf8();
+        match ch {
+            ']' => return Some((&text[..len], len + 1)),
+            '\'' | '"' => {
+                let (_, used) = if ch == '\'' {
+                    scan_quoted(rest)
+                } else {
+                    scan_double(rest)
+                };
+                len += used;
+                rest = &rest[used..];
             }
-            _ => (ch.to_string(), ch.len_utf8()),
-        };
-        out.push_str(&piece);
-        rest = &rest[used..];
+            '\\' => {
+                let skip = ch_len
+                    + rest[ch_len..]
+                        .chars()
+                        .next()
+                        .map_or(0, |next| next.len_utf8());
+                len += skip;
+                rest = &rest[skip..];
+            }
+            _ => {
+                len += ch_len;
+                rest = &rest[ch_len..];
+            }
+        }
     }
-    (out, text.len() - rest.len())
 }
 
-fn scan_single(text: &str) -> (String, usize) {
+fn scan_quoted(text: &str) -> (String, usize) {
     match text[1..].find('\'') {
         Some(at) => (text[1..1 + at].to_string(), at + 2),
         None => (text[1..].to_string(), text.len()),
@@ -261,43 +298,7 @@ fn scan_double(text: &str) -> (String, usize) {
     }
 }
 
-// Scan a `[...]` subscript body: text up to the first unquoted `]`, plus the
-// bytes consumed including that bracket.
-fn scan_bracket(text: &str) -> Option<(&str, usize)> {
-    let mut len = 0;
-    let mut rest = text;
-    loop {
-        let ch = rest.chars().next()?;
-        let ch_len = ch.len_utf8();
-        match ch {
-            ']' => return Some((&text[..len], len + 1)),
-            '\'' | '"' => {
-                let (_, used) = if ch == '\'' {
-                    scan_single(rest)
-                } else {
-                    scan_double(rest)
-                };
-                len += used;
-                rest = &rest[used..];
-            }
-            '\\' => {
-                let skip = ch_len
-                    + rest[ch_len..]
-                        .chars()
-                        .next()
-                        .map_or(0, |next| next.len_utf8());
-                len += skip;
-                rest = &rest[skip..];
-            }
-            _ => {
-                len += ch_len;
-                rest = &rest[ch_len..];
-            }
-        }
-    }
-}
-
-pub fn apply_operand(
+fn apply_operand(
     session: &mut Session,
     cmd: &str,
     code: &'static str,
@@ -321,12 +322,6 @@ pub fn apply_operand(
         .vars
         .get(op.name.as_str())
         .map(|var| var.value.clone());
-    let existing_kind = match existing.as_ref() {
-        Some(VarValue::Assoc(_)) => Some(ArrayKind::Assoc),
-        Some(VarValue::Indexed(_)) => Some(ArrayKind::Indexed),
-        _ => None,
-    };
-    let target = flags.array.or(existing_kind).unwrap_or(ArrayKind::Indexed);
     if !apply_kind(session, cmd, code, &op, existing.as_ref(), flags) {
         return false;
     }
@@ -347,7 +342,6 @@ pub fn apply_operand(
             apply_element(session, cmd, code, &op, subscript, value)
         }
         Action::Scalar(text) => apply_scalar(session, &op, text),
-        Action::Array(elements) => apply_array(session, cmd, code, &op, elements, target),
     };
     if !applied {
         return false;
@@ -455,110 +449,18 @@ fn apply_element(
         .vars
         .get(op.name.as_str())
         .is_some_and(|var| var.integer);
-    let Some(text) = eval_element(session, integer, text) else {
-        return false;
-    };
-    match session.vars.set_element(&op.name, key, text, op.append) {
-        Ok(()) => true,
-        Err(err) => {
-            fail(session, code, format!("{cmd}: {err}"));
-            false
-        }
-    }
-}
-
-fn apply_array(
-    session: &mut Session,
-    cmd: &str,
-    code: &'static str,
-    op: &Operand,
-    elements: &[(Option<String>, String)],
-    target: ArrayKind,
-) -> bool {
-    let integer = session
-        .vars
-        .get(op.name.as_str())
-        .is_some_and(|var| var.integer);
-    let existing = session
-        .vars
-        .get(op.name.as_str())
-        .map(|var| var.value.clone());
-    match target {
-        ArrayKind::Assoc => {
-            let mut map = match (op.append, existing) {
-                (true, Some(VarValue::Assoc(map))) => map,
-                _ => BTreeMap::new(),
-            };
-            for (key, raw) in elements {
-                let Some(key) = key else {
-                    fail(
-                        session,
-                        code,
-                        format!("{}: associative array elements need a key", op.name),
-                    );
-                    return false;
-                };
-                let Some(text) = eval_element(session, integer, raw) else {
-                    return false;
-                };
-                map.insert(key.clone(), text);
-            }
-            finish(session, cmd, code, &op.name, VarValue::Assoc(map))
-        }
-        ArrayKind::Indexed => {
-            let mut map = match (op.append, existing) {
-                (true, Some(VarValue::Indexed(map))) => map,
-                (true, Some(VarValue::Scalar(text))) => [(0u64, text)].into_iter().collect(),
-                _ => BTreeMap::new(),
-            };
-            let mut next = map.keys().next_back().map_or(0, |key| key + 1);
-            for (key, raw) in elements {
-                let at = match key {
-                    None => {
-                        let at = next;
-                        next += 1;
-                        at
-                    }
-                    Some(key) => match arith(session, key) {
-                        Ok(index) if index >= 0 => index as u64,
-                        _ => {
-                            fail(session, code, format!("{cmd}: {key}: bad array subscript"));
-                            return false;
-                        }
-                    },
-                };
-                let Some(text) = eval_element(session, integer, raw) else {
-                    return false;
-                };
-                map.insert(at, text);
-            }
-            finish(session, cmd, code, &op.name, VarValue::Indexed(map))
-        }
-    }
-}
-
-fn eval_element(session: &mut Session, integer: bool, raw: &str) -> Option<String> {
-    if integer {
-        match arith(session, raw) {
-            Ok(value) => Some(value.to_string()),
+    let text = if integer {
+        match arith(session, text) {
+            Ok(value) => value.to_string(),
             Err(err) => {
                 session.report(err.diag);
-                None
+                return false;
             }
         }
     } else {
-        Some(raw.to_string())
-    }
-}
-
-fn finish(
-    session: &mut Session,
-    cmd: &str,
-    code: &'static str,
-    name: &Name,
-    value: VarValue,
-) -> bool {
-    match session.vars.assign(name, value) {
+        text.to_string()
+    };
+    match session.vars.set_element(&op.name, key, text, op.append) {
         Ok(()) => true,
         Err(err) => {
             fail(session, code, format!("{cmd}: {err}"));
@@ -596,7 +498,7 @@ fn list_functions(session: &mut Session, args: &Args) -> Value {
     join_lines(lines)
 }
 
-pub(crate) fn list_declarations(
+fn list_declarations(
     session: &mut Session,
     cmd: &str,
     operands: &[&str],
@@ -642,7 +544,7 @@ fn join_lines(lines: Vec<String>) -> Value {
     Value::from_bytes(out.into_bytes())
 }
 
-pub(crate) fn render_declaration(name: &str, var: &Variable) -> String {
+fn render_declaration(name: &str, var: &Variable) -> String {
     let mut attrs = String::new();
     match &var.value {
         VarValue::Indexed(_) => attrs.push('a'),
