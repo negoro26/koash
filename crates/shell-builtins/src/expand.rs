@@ -31,10 +31,12 @@ pub(crate) fn error(code: &str, message: impl Into<String>) -> ExpandError {
     }
 }
 
-fn plain(diag: StructuredDiagnostic) -> ExpandError {
-    ExpandError {
-        diag,
-        failure: Failure::Plain,
+impl From<StructuredDiagnostic> for ExpandError {
+    fn from(diag: StructuredDiagnostic) -> Self {
+        Self {
+            diag,
+            failure: Failure::Plain,
+        }
     }
 }
 
@@ -584,12 +586,14 @@ impl<'a> Expander<'a> {
             }
             ParamOp::TrimPrefix { longest, pattern } => {
                 self.map_items(val, quoted, out, pattern, |v, pat| {
-                    pattern_op(PatternOp::TrimPrefix { longest: *longest }, v, pat).map_err(plain)
+                    pattern_op(PatternOp::TrimPrefix { longest: *longest }, v, pat)
+                        .map_err(ExpandError::from)
                 })
             }
             ParamOp::TrimSuffix { longest, pattern } => {
                 self.map_items(val, quoted, out, pattern, |v, pat| {
-                    pattern_op(PatternOp::TrimSuffix { longest: *longest }, v, pat).map_err(plain)
+                    pattern_op(PatternOp::TrimSuffix { longest: *longest }, v, pat)
+                        .map_err(ExpandError::from)
                 })
             }
             ParamOp::Replace {
@@ -607,7 +611,7 @@ impl<'a> Expander<'a> {
                         v,
                         pat,
                     )
-                    .map_err(plain)
+                    .map_err(ExpandError::from)
                 })
             }
             ParamOp::Slice { offset, length } => {

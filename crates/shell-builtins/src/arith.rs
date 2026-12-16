@@ -1,57 +1,21 @@
 use shell_kernel::{Key, VarValue};
 use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
+use shell_syntax::parse_arith;
+use shell_value::StructuredDiagnostic;
 
-use crate::expand::{Expanded, Expander, error};
+use crate::expand::{ExpandError, Expanded, Expander, error};
 
 const MAX_DEPTH: u32 = 64;
 
 pub(crate) fn parse_int(text: &str) -> Option<i64> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (base, body) = if let Some(hex) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        (16, hex)
-    } else if let Some((base, body)) = digits.split_once('#') {
-        let base: u32 = base.parse().ok()?;
-        if !(2..=64).contains(&base) {
-            return None;
-        }
-        (base, body)
-    } else if digits.len() > 1 && digits.starts_with('0') {
-        (8, &digits[1..])
-    } else {
-        (10, digits)
-    };
-    if body.is_empty() {
-        return None;
+    match parse_arith(text.trim()).ok()? {
+        Arith::Number(n) => Some(n),
+        Arith::Unary(UnaryOp::Minus, operand) => match *operand {
+            Arith::Number(n) => Some(n.wrapping_neg()),
+            _ => None,
+        },
+        _ => None,
     }
-    let mut value: i64 = 0;
-    for ch in body.chars() {
-        let digit = match ch {
-            '0'..='9' => ch as u32 - '0' as u32,
-            'a'..='z' => ch as u32 - 'a' as u32 + 10,
-            'A'..='Z' if base <= 36 => ch as u32 - 'A' as u32 + 10,
-            'A'..='Z' => ch as u32 - 'A' as u32 + 36,
-            '@' => 62,
-            '_' => 63,
-            _ => return None,
-        };
-        if digit >= base {
-            return None;
-        }
-        value = value
-            .wrapping_mul(i64::from(base))
-            .wrapping_add(i64::from(digit));
-    }
-    Some(if negative {
-        value.wrapping_neg()
-    } else {
-        value
-    })
 }
 
 fn pow(base: i64, exponent: i64) -> Expanded<i64> {
@@ -238,10 +202,10 @@ impl Expander<'_> {
 
     pub fn arith_text(&mut self, text: &str) -> Expanded<i64> {
         let text = text.trim();
-        if text.is_empty() {
-            return Ok(0);
-        }
-        if let Some(n) = parse_int(text) {
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if let Ok(n) = text.parse::<i64>()
+            && (digits.len() == 1 || !digits.starts_with('0'))
+        {
             return Ok(n);
         }
         if self.depth >= MAX_DEPTH {
@@ -250,7 +214,9 @@ impl Expander<'_> {
                 format!("{text}: expression recursion level exceeded"),
             ));
         }
-        let expr = Parser::new(text).parse()?;
+        let expr = parse_arith(text).map_err(|e| {
+            ExpandError::from(StructuredDiagnostic::new(e.code, e.message, None, e.hint))
+        })?;
         self.depth += 1;
         let result = self.arith(&expr);
         self.depth -= 1;
@@ -258,296 +224,9 @@ impl Expander<'_> {
     }
 }
 
-struct Parser<'a> {
-    text: &'a str,
-    chars: Vec<char>,
-    pos: usize,
-}
-
-const ASSIGN_OPS: [(&str, Option<BinaryOp>); 11] = [
-    ("<<=", Some(BinaryOp::Shl)),
-    (">>=", Some(BinaryOp::Shr)),
-    ("+=", Some(BinaryOp::Add)),
-    ("-=", Some(BinaryOp::Sub)),
-    ("*=", Some(BinaryOp::Mul)),
-    ("/=", Some(BinaryOp::Div)),
-    ("%=", Some(BinaryOp::Rem)),
-    ("&=", Some(BinaryOp::BitAnd)),
-    ("^=", Some(BinaryOp::BitXor)),
-    ("|=", Some(BinaryOp::BitOr)),
-    ("=", None),
-];
-
-const LEVELS: [&[(&str, BinaryOp)]; 10] = [
-    &[("||", BinaryOp::Or)],
-    &[("&&", BinaryOp::And)],
-    &[("|", BinaryOp::BitOr)],
-    &[("^", BinaryOp::BitXor)],
-    &[("&", BinaryOp::BitAnd)],
-    &[("==", BinaryOp::Eq), ("!=", BinaryOp::Ne)],
-    &[
-        ("<=", BinaryOp::Le),
-        (">=", BinaryOp::Ge),
-        ("<", BinaryOp::Lt),
-        (">", BinaryOp::Gt),
-    ],
-    &[("<<", BinaryOp::Shl), (">>", BinaryOp::Shr)],
-    &[("+", BinaryOp::Add), ("-", BinaryOp::Sub)],
-    &[
-        ("*", BinaryOp::Mul),
-        ("/", BinaryOp::Div),
-        ("%", BinaryOp::Rem),
-    ],
-];
-
-fn extends(op: &str, next: Option<char>) -> bool {
-    match (op, next) {
-        (_, None) | ("||" | "&&" | "<=" | ">=" | "==" | "!=", _) => false,
-        ("<<" | ">>", Some(c)) => c == '=',
-        (_, Some('=')) => true,
-        (op, Some(c)) => matches!(op, "|" | "&" | "<" | ">" | "+" | "-" | "*") && op.starts_with(c),
-    }
-}
-
-impl<'a> Parser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            text,
-            chars: text.chars().collect(),
-            pos: 0,
-        }
-    }
-
-    fn fail<T>(&self) -> Expanded<T> {
-        Err(error(
-            "E_ARITH",
-            format!("{}: syntax error in expression", self.text),
-        ))
-    }
-
-    fn parse(mut self) -> Expanded<Arith> {
-        let expr = self.comma()?;
-        self.skip();
-        if self.pos < self.chars.len() {
-            return self.fail();
-        }
-        Ok(expr)
-    }
-
-    fn skip(&mut self) {
-        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
-            self.pos += 1;
-        }
-    }
-
-    fn eat(&mut self, op: &str) -> bool {
-        self.skip();
-        let n = op.chars().count();
-        let matches = self.chars.len() >= self.pos + n
-            && self.chars[self.pos..self.pos + n]
-                .iter()
-                .copied()
-                .eq(op.chars());
-        if matches {
-            self.pos += n;
-        }
-        matches
-    }
-
-    fn peek_is(&mut self, op: &str) -> bool {
-        let at = self.pos;
-        let found = self.eat(op);
-        self.pos = at;
-        found
-    }
-
-    fn comma(&mut self) -> Expanded<Arith> {
-        let mut left = self.assign()?;
-        while self.eat(",") {
-            let right = self.assign()?;
-            left = Arith::Binary(BinaryOp::Comma, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn assign(&mut self) -> Expanded<Arith> {
-        let left = self.ternary()?;
-        if matches!(left, Arith::Var(_) | Arith::Element { .. }) {
-            for (spelling, op) in ASSIGN_OPS {
-                let at = self.pos;
-                if self.eat(spelling) && !(spelling == "=" && self.peek_is("=")) {
-                    let value = self.assign()?;
-                    return Ok(Arith::Assign {
-                        op,
-                        target: Box::new(left),
-                        value: Box::new(value),
-                    });
-                }
-                self.pos = at;
-            }
-        }
-        Ok(left)
-    }
-
-    fn ternary(&mut self) -> Expanded<Arith> {
-        let cond = self.level(0)?;
-        if !self.eat("?") {
-            return Ok(cond);
-        }
-        let yes = self.assign()?;
-        if !self.eat(":") {
-            return self.fail();
-        }
-        let no = self.ternary()?;
-        Ok(Arith::Ternary(Box::new(cond), Box::new(yes), Box::new(no)))
-    }
-
-    fn eat_binary(&mut self, op: &str) -> bool {
-        let at = self.pos;
-        if self.eat(op) && !extends(op, self.chars.get(self.pos).copied()) {
-            return true;
-        }
-        self.pos = at;
-        false
-    }
-
-    fn level(&mut self, index: usize) -> Expanded<Arith> {
-        let Some(ops) = LEVELS.get(index) else {
-            return self.power();
-        };
-        let mut left = self.level(index + 1)?;
-        'again: loop {
-            for &(spelling, op) in *ops {
-                if self.eat_binary(spelling) {
-                    let right = self.level(index + 1)?;
-                    left = Arith::Binary(op, Box::new(left), Box::new(right));
-                    continue 'again;
-                }
-            }
-            return Ok(left);
-        }
-    }
-
-    fn power(&mut self) -> Expanded<Arith> {
-        let base = self.unary()?;
-        if self.eat("**") {
-            let exponent = self.power()?;
-            return Ok(Arith::Binary(
-                BinaryOp::Pow,
-                Box::new(base),
-                Box::new(exponent),
-            ));
-        }
-        Ok(base)
-    }
-
-    fn unary(&mut self) -> Expanded<Arith> {
-        for (spelling, increment) in [("++", true), ("--", false)] {
-            if self.eat(spelling) {
-                let target = self.unary()?;
-                return self.step(target, increment, true);
-            }
-        }
-        for (spelling, op) in [
-            ("!", UnaryOp::Not),
-            ("~", UnaryOp::BitNot),
-            ("+", UnaryOp::Plus),
-            ("-", UnaryOp::Minus),
-        ] {
-            if self.eat(spelling) {
-                let operand = self.unary()?;
-                return Ok(Arith::Unary(op, Box::new(operand)));
-            }
-        }
-        let primary = self.primary()?;
-        for (spelling, increment) in [("++", true), ("--", false)] {
-            if matches!(primary, Arith::Var(_) | Arith::Element { .. }) && self.eat(spelling) {
-                return self.step(primary, increment, false);
-            }
-        }
-        Ok(primary)
-    }
-
-    fn step(&self, target: Arith, increment: bool, prefix: bool) -> Expanded<Arith> {
-        if !matches!(target, Arith::Var(_) | Arith::Element { .. }) {
-            return self.fail();
-        }
-        Ok(Arith::Step {
-            increment,
-            prefix,
-            target: Box::new(target),
-        })
-    }
-
-    fn primary(&mut self) -> Expanded<Arith> {
-        self.skip();
-        let Some(&c) = self.chars.get(self.pos) else {
-            return self.fail();
-        };
-        if c == '(' {
-            self.pos += 1;
-            let inner = self.comma()?;
-            return if self.eat(")") {
-                Ok(inner)
-            } else {
-                self.fail()
-            };
-        }
-        let start = self.pos;
-        if c.is_ascii_digit() {
-            while self
-                .chars
-                .get(self.pos)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '@' | '_'))
-            {
-                self.pos += 1;
-            }
-            let word: String = self.chars[start..self.pos].iter().collect();
-            return parse_int(&word)
-                .map(Arith::Number)
-                .map_or_else(|| self.fail(), Ok);
-        }
-        if c == '_' || c.is_ascii_alphabetic() {
-            while self
-                .chars
-                .get(self.pos)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                self.pos += 1;
-            }
-            let word: String = self.chars[start..self.pos].iter().collect();
-            let Some(name) = Name::parse(&word) else {
-                return self.fail();
-            };
-            if self.eat("[") {
-                let index = self.comma()?;
-                if !self.eat("]") {
-                    return self.fail();
-                }
-                return Ok(Arith::Element {
-                    name,
-                    index: Box::new(index),
-                });
-            }
-            return Ok(Arith::Var(name));
-        }
-        self.fail()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn integer_literals_follow_bash() {
-        assert_eq!(parse_int("0x1F"), Some(31));
-        assert_eq!(parse_int("017"), Some(15));
-        assert_eq!(parse_int("2#101"), Some(5));
-        assert_eq!(parse_int("64#zZ"), Some(35 * 64 + 61));
-        assert_eq!(parse_int("08"), None);
-        assert_eq!(parse_int("12x"), None);
-    }
 
     #[test]
     fn power_wraps_and_rejects_negative_exponents() {
