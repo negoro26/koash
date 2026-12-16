@@ -203,8 +203,7 @@ pub(super) fn scan_record(
     let mut pending = false;
     let mut esc_cont = false;
     let mut end = ScanEnd::Eof;
-    loop {
-        let Some(b) = source.next_byte()? else { break };
+    while let Some(b) = source.next_byte()? {
         if esc_cont && b & 0xC0 == 0x80 {
             bytes.push(b);
             escaped.push(true);

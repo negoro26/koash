@@ -1,8 +1,6 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use grep_searcher::Searcher;
-use grep_searcher::sinks::UTF8;
 use shell_kernel::Session;
 use shell_value::{
     Column, Record, RecordBatch, Rows, StructuredDiagnostic, hashline_bytes, record,
@@ -92,25 +90,6 @@ pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> Structured
 
 pub(crate) fn operands_read_stdin(sig: &'static Signature, args: &[String]) -> bool {
     Args::parse(sig, args).is_ok_and(|a| a.operands.is_empty() || a.operands.contains(&"-"))
-}
-
-pub(crate) fn search_file_with_hashline(
-    searcher: &mut Searcher,
-    matcher: &grep_regex::RegexMatcher,
-    path: &Path,
-    label: &str,
-    rows: &mut HashlineRows,
-) {
-    let _ = searcher.search_path(
-        matcher,
-        path,
-        UTF8(|line_number, line| {
-            let trimmed = line.strip_suffix('\n').unwrap_or(line);
-            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-            push_hashline_row(rows, label, line_number, trimmed);
-            Ok(true)
-        }),
-    );
 }
 
 pub(crate) fn kind_of(meta: &std::fs::Metadata) -> &'static str {

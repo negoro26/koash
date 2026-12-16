@@ -8,8 +8,7 @@ use crate::builtin::{Builtin, Signature};
 
 pub(super) struct Reverse;
 
-static SIGNATURE: Signature =
-    slice_sig("reverse", "Reverse the order of structured records", true);
+static SIGNATURE: Signature = slice_sig("reverse", "Reverse the order of structured records", true);
 
 impl Builtin for Reverse {
     fn signature(&self) -> &'static Signature {
