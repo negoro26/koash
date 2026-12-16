@@ -1,10 +1,8 @@
 use serde_json::Value as JsonVal;
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{StructuredRecord, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Env;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "env",
@@ -18,28 +16,19 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Env {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+simple!(Env, &SIGNATURE, run_env);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let records = session
-            .vars
-            .environment()
-            .into_iter()
-            .map(|(k, v)| {
-                let mut rec = StructuredRecord::new();
-                rec.insert("key".to_string(), JsonVal::String(k));
-                rec.insert("value".to_string(), JsonVal::String(v));
-                rec
-            })
-            .collect();
-        Value::from_records(records)
-    }
+fn run_env(session: &mut Session, _args: &[String]) -> Run {
+    let records = session
+        .vars
+        .environment()
+        .into_iter()
+        .map(|(k, v)| {
+            let mut rec = StructuredRecord::new();
+            rec.insert("key".to_string(), JsonVal::String(k));
+            rec.insert("value".to_string(), JsonVal::String(v));
+            rec
+        })
+        .collect();
+    Value::from_records(records)
 }

@@ -1,10 +1,8 @@
 use shell_kernel::Session;
-use shell_value::{Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Rows, Value, record};
 
 use super::catalog;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy, flag_spellings};
-
-pub(super) struct Help;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, flag_spellings, simple};
 
 record! {
     struct HelpRow<'a> {
@@ -28,39 +26,30 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Help {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+simple!(Help, &SIGNATURE, run_help);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let filter = args.first().map(|s| s.as_str());
-        let exact = filter
-            .filter(|q| catalog().any(|s| s.name.eq_ignore_ascii_case(q) || s.aliases.contains(q)));
-        let mut rows = Rows::<HelpRow<'static>>::with_capacity(catalog().count());
-        for schema in catalog() {
-            if let Some(q) = exact {
-                if !schema.name.eq_ignore_ascii_case(q) && !schema.aliases.contains(&q) {
-                    continue;
-                }
-            } else if let Some(q) = filter
-                && !schema.name.contains(q)
-                && !schema.description.contains(q)
-            {
+fn run_help(_session: &mut Session, args: &[String]) -> Run {
+    let filter = args.first().map(|s| s.as_str());
+    let exact = filter
+        .filter(|q| catalog().any(|s| s.name.eq_ignore_ascii_case(q) || s.aliases.contains(q)));
+    let mut rows = Rows::<HelpRow<'static>>::with_capacity(catalog().count());
+    for schema in catalog() {
+        if let Some(q) = exact {
+            if !schema.name.eq_ignore_ascii_case(q) && !schema.aliases.contains(&q) {
                 continue;
             }
-            rows.push(&HelpRow {
-                command: schema.name,
-                flags: &flag_spellings(schema.flags).join(" "),
-                columns: &schema.column_names().collect::<Vec<_>>().join(", "),
-                description: schema.description,
-            });
+        } else if let Some(q) = filter
+            && !schema.name.contains(q)
+            && !schema.description.contains(q)
+        {
+            continue;
         }
-        Ok(Value::from_batch(rows.finish()?))
+        rows.push(&HelpRow {
+            command: schema.name,
+            flags: &flag_spellings(schema.flags).join(" "),
+            columns: &schema.column_names().collect::<Vec<_>>().join(", "),
+            description: schema.description,
+        });
     }
+    Ok(Value::from_batch(rows.finish()?))
 }
