@@ -4,21 +4,19 @@ use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Placement, Run, Signature, TxPolicy, simple};
 
-pub(super) struct Getopts;
+static SIGNATURE: Signature = Signature::new(
+    "getopts",
+    "Parse option characters from the positional parameters",
+    &[],
+    &[],
+    Placement::Any,
+    TxPolicy::Skip,
+    false,
+);
 
-static SIGNATURE: Signature = Signature {
-    name: "getopts",
-    aliases: &[],
-    description: "Parse option characters from the positional parameters",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: false,
-};
+simple!(Getopts, &SIGNATURE, run_getopts);
 
 const POS_VAR: &str = "KOA_GETOPTS_POS";
 
@@ -37,109 +35,98 @@ struct Ctx<'a> {
     names: Names,
 }
 
-impl Builtin for Getopts {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+fn run_getopts(session: &mut Session, args: &[String]) -> Run {
+    let (Some(optstring), Some(name_word)) = (args.first(), args.get(1)) else {
+        return Err(usage_error(
+            "getopts: optstring and name are required",
+            "getopts optstring name [arg ...]",
+        ));
+    };
+    if optstring.starts_with('-') {
+        return Err(usage_error(
+            format!("getopts: {optstring}: invalid option"),
+            "getopts optstring name [arg ...]",
+        ));
     }
-
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let (Some(optstring), Some(name_word)) = (args.first(), args.get(1)) else {
-            return Err(usage_error(
-                "getopts: optstring and name are required",
-                "getopts optstring name [arg ...]",
-            ));
-        };
-        if optstring.starts_with('-') {
-            return Err(usage_error(
-                format!("getopts: {optstring}: invalid option"),
-                "getopts optstring name [arg ...]",
-            ));
-        }
-        let target = match Name::parse(name_word) {
-            Some(name) => name,
-            None => {
-                fail(
-                    session,
-                    "E_GETOPTS",
-                    format!("getopts: `{name_word}': not a valid identifier"),
-                );
-                return Ok(Value::Empty);
-            }
-        };
-        let (Some(optind), Some(optarg), Some(pos)) = (
-            Name::parse("OPTIND"),
-            Name::parse("OPTARG"),
-            Name::parse(POS_VAR),
-        ) else {
-            return Ok(Value::Empty);
-        };
-
-        let words: Vec<String> = if args.len() > 2 {
-            args[2..].to_vec()
-        } else {
-            session.vars.positional().to_vec()
-        };
-        let silent = optstring.starts_with(':');
-        let chars = optstring.strip_prefix(':').unwrap_or(optstring);
-        let mut optind_value = session
-            .vars
-            .get_scalar("OPTIND")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1);
-
-        let mut pos_at = session
-            .vars
-            .get_scalar(POS_VAR)
-            .and_then(|v| v.parse::<usize>().ok());
-        if pos_at.is_some_and(|p| p >= 1)
-            && !words
-                .get(optind_value - 1)
-                .is_some_and(|word| pos_at.is_some_and(|p| p < word.len()))
-        {
-            pos_at = None;
-            let _ = session.vars.unset(&pos);
-        }
-
-        if optind_value > words.len() {
-            optind_value = words.len() + 1;
-            return end_of_options(session, &target, &optind, optind_value);
-        }
-        let word = words[optind_value - 1].clone();
-
-        let ctx = Ctx {
-            chars,
-            silent,
-            words: &words,
-            optind: optind_value,
-            names: Names {
-                target,
-                optind,
-                optarg,
-                pos,
-            },
-        };
-        if let Some(at) = pos_at {
-            return step(session, &ctx, &word, at);
-        }
-        if word.len() <= 1 || !word.starts_with('-') {
-            return end_of_options(session, &ctx.names.target, &ctx.names.optind, ctx.optind);
-        }
-        if word == "--" {
-            return end_of_options(
+    let target = match Name::parse(name_word) {
+        Some(name) => name,
+        None => {
+            fail(
                 session,
-                &ctx.names.target,
-                &ctx.names.optind,
-                ctx.optind + 1,
+                "E_GETOPTS",
+                format!("getopts: `{name_word}': not a valid identifier"),
             );
+            return Ok(Value::Empty);
         }
-        step(session, &ctx, &word, 1)
+    };
+    let (Some(optind), Some(optarg), Some(pos)) = (
+        Name::parse("OPTIND"),
+        Name::parse("OPTARG"),
+        Name::parse(POS_VAR),
+    ) else {
+        return Ok(Value::Empty);
+    };
+
+    let words: Vec<String> = if args.len() > 2 {
+        args[2..].to_vec()
+    } else {
+        session.vars.positional().to_vec()
+    };
+    let silent = optstring.starts_with(':');
+    let chars = optstring.strip_prefix(':').unwrap_or(optstring);
+    let mut optind_value = session
+        .vars
+        .get_scalar("OPTIND")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+
+    let mut pos_at = session
+        .vars
+        .get_scalar(POS_VAR)
+        .and_then(|v| v.parse::<usize>().ok());
+    if pos_at.is_some_and(|p| p >= 1)
+        && !words
+            .get(optind_value - 1)
+            .is_some_and(|word| pos_at.is_some_and(|p| p < word.len()))
+    {
+        pos_at = None;
+        let _ = session.vars.unset(&pos);
     }
+
+    if optind_value > words.len() {
+        optind_value = words.len() + 1;
+        return end_of_options(session, &target, &optind, optind_value);
+    }
+    let word = words[optind_value - 1].clone();
+
+    let ctx = Ctx {
+        chars,
+        silent,
+        words: &words,
+        optind: optind_value,
+        names: Names {
+            target,
+            optind,
+            optarg,
+            pos,
+        },
+    };
+    if let Some(at) = pos_at {
+        return step(session, &ctx, &word, at);
+    }
+    if word.len() <= 1 || !word.starts_with('-') {
+        return end_of_options(session, &ctx.names.target, &ctx.names.optind, ctx.optind);
+    }
+    if word == "--" {
+        return end_of_options(
+            session,
+            &ctx.names.target,
+            &ctx.names.optind,
+            ctx.optind + 1,
+        );
+    }
+    step(session, &ctx, &word, 1)
 }
 
 fn step(
@@ -149,61 +136,58 @@ fn step(
     at: usize,
 ) -> Result<Value, StructuredDiagnostic> {
     let c = word.as_bytes()[at];
-    let found = ctx.chars.as_bytes().iter().position(|&b| b == c);
-    let needs_arg = found.is_some_and(|i| ctx.chars.as_bytes().get(i + 1) == Some(&b':'));
+    let chars = ctx.chars.as_bytes();
+    let found = chars.iter().position(|&b| b == c);
+    let needs_arg = found.is_some_and(|i| chars.get(i + 1) == Some(&b':'));
+    let ch = (c as char).to_string();
     match (found, needs_arg) {
         (None, _) => {
-            set_var(session, &ctx.names.target, "?".to_string());
-            if ctx.silent {
-                set_var(session, &ctx.names.optarg, (c as char).to_string());
-            } else {
-                set_var(session, &ctx.names.optarg, String::new());
-                session.report(StructuredDiagnostic::new(
-                    "W_GETOPTS",
-                    format!("getopts: illegal option -- {}", c as char),
-                    None,
-                    None,
-                ));
+            if !ctx.silent {
+                warn(session, format!("getopts: illegal option -- {ch}"));
             }
+            emit(session, ctx, "?", if ctx.silent { &ch } else { "" });
             advance(session, ctx, word, at);
         }
         (Some(_), false) => {
-            set_var(session, &ctx.names.target, (c as char).to_string());
-            set_var(session, &ctx.names.optarg, String::new());
+            emit(session, ctx, &ch, "");
             advance(session, ctx, word, at);
         }
         (Some(_), true) => {
             let rest = &word[at + 1..];
             if !rest.is_empty() {
-                set_var(session, &ctx.names.target, (c as char).to_string());
-                set_var(session, &ctx.names.optarg, rest.to_string());
-                set_var(session, &ctx.names.optind, (ctx.optind + 1).to_string());
-                let _ = session.vars.unset(&ctx.names.pos);
+                emit(session, ctx, &ch, rest);
+                consume(session, ctx, ctx.optind + 1);
             } else if ctx.optind < ctx.words.len() {
-                set_var(session, &ctx.names.target, (c as char).to_string());
-                set_var(session, &ctx.names.optarg, ctx.words[ctx.optind].clone());
-                set_var(session, &ctx.names.optind, (ctx.optind + 2).to_string());
-                let _ = session.vars.unset(&ctx.names.pos);
+                emit(session, ctx, &ch, &ctx.words[ctx.optind]);
+                consume(session, ctx, ctx.optind + 2);
             } else if ctx.silent {
-                set_var(session, &ctx.names.target, ":".to_string());
-                set_var(session, &ctx.names.optarg, (c as char).to_string());
-                set_var(session, &ctx.names.optind, (ctx.optind + 1).to_string());
-                let _ = session.vars.unset(&ctx.names.pos);
+                emit(session, ctx, ":", &ch);
+                consume(session, ctx, ctx.optind + 1);
             } else {
-                set_var(session, &ctx.names.target, "?".to_string());
-                set_var(session, &ctx.names.optarg, String::new());
-                session.report(StructuredDiagnostic::new(
-                    "W_GETOPTS",
-                    format!("getopts: option requires an argument -- {}", c as char),
-                    None,
-                    None,
-                ));
-                set_var(session, &ctx.names.optind, (ctx.optind + 1).to_string());
-                let _ = session.vars.unset(&ctx.names.pos);
+                warn(
+                    session,
+                    format!("getopts: option requires an argument -- {ch}"),
+                );
+                emit(session, ctx, "?", "");
+                consume(session, ctx, ctx.optind + 1);
             }
         }
     }
     Ok(Value::Empty)
+}
+
+fn emit(session: &mut Session, ctx: &Ctx<'_>, target: &str, optarg: &str) {
+    set_var(session, &ctx.names.target, target.to_string());
+    set_var(session, &ctx.names.optarg, optarg.to_string());
+}
+
+fn consume(session: &mut Session, ctx: &Ctx<'_>, optind: usize) {
+    set_var(session, &ctx.names.optind, optind.to_string());
+    let _ = session.vars.unset(&ctx.names.pos);
+}
+
+fn warn(session: &mut Session, message: String) {
+    session.report(StructuredDiagnostic::new("W_GETOPTS", message, None, None));
 }
 
 fn end_of_options(
@@ -226,8 +210,7 @@ fn advance(session: &mut Session, ctx: &Ctx<'_>, word: &str, at: usize) {
     if at + 1 < word.len() {
         set_var(session, &ctx.names.pos, (at + 1).to_string());
     } else {
-        set_var(session, &ctx.names.optind, (ctx.optind + 1).to_string());
-        let _ = session.vars.unset(&ctx.names.pos);
+        consume(session, ctx, ctx.optind + 1);
     }
 }
 

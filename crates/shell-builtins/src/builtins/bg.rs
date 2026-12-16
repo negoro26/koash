@@ -18,7 +18,10 @@ static SIGNATURE: Signature = Signature::new(
 alone!(Bg, &SIGNATURE, run_bg);
 
 fn run_bg(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
-    let default = session.jobs.iter().rposition(|j| j.state == JobState::Stopped);
+    let default = session
+        .jobs
+        .iter()
+        .rposition(|j| j.state == JobState::Stopped);
     let Some(idx) = job_index(session, args.first(), default) else {
         sink.stderr_line("bg: no stopped job");
         return 1;

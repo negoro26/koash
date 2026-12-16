@@ -2,9 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Set;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
 
 record! {
     struct OptionRow<'a> {
@@ -25,69 +23,52 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Set {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+simple!(Set, &SIGNATURE, run_set);
+
+fn run_set(session: &mut Session, args: &[String]) -> Run {
+    if args.is_empty() || (args.len() == 1 && args[0] == "-o") {
+        let mut rows = Rows::<OptionRow<'static>>::with_capacity(4);
+        for (option, enabled) in [
+            ("errexit", session.errexit),
+            ("noglob", session.noglob),
+            ("nounset", session.nounset),
+            ("pipefail", session.pipefail),
+        ] {
+            rows.push(&OptionRow { option, enabled });
+        }
+        return Ok(Value::from_batch(rows.finish()?));
     }
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        if args.is_empty() || (args.len() == 1 && args[0] == "-o") {
-            let mut rows = Rows::<OptionRow<'static>>::with_capacity(4);
-            rows.push(&OptionRow {
-                option: "errexit",
-                enabled: session.errexit,
-            });
-            rows.push(&OptionRow {
-                option: "noglob",
-                enabled: session.noglob,
-            });
-            rows.push(&OptionRow {
-                option: "nounset",
-                enabled: session.nounset,
-            });
-            rows.push(&OptionRow {
-                option: "pipefail",
-                enabled: session.pipefail,
-            });
-            return Ok(Value::from_batch(rows.finish()?));
+    let (changes, positional, deferred) = parse(args).inspect_err(|diag| {
+        if diag.code == "E_NOCLOBBER" && !session.interactive {
+            session.request_exit(2);
         }
-
-        let (changes, positional, deferred) = parse(args).inspect_err(|diag| {
-            if diag.code == "E_NOCLOBBER" && !session.interactive {
-                session.request_exit(2);
-            }
-        })?;
-        let mut ignored = Vec::new();
-        for (option, enable) in changes {
-            match option.support {
-                Support::Errexit => session.errexit = enable,
-                Support::Noglob => session.noglob = enable,
-                Support::Nounset => session.nounset = enable,
-                Support::Pipefail => session.pipefail = enable,
-                Support::Ignored => ignored.push(option.name),
-                Support::Refused | Support::RefusedOn => {}
-            }
+    })?;
+    let mut ignored = Vec::new();
+    for (option, enable) in changes {
+        match option.support {
+            Support::Errexit => session.errexit = enable,
+            Support::Noglob => session.noglob = enable,
+            Support::Nounset => session.nounset = enable,
+            Support::Pipefail => session.pipefail = enable,
+            Support::Ignored => ignored.push(option.name),
+            Support::Refused | Support::RefusedOn => {}
         }
-        if let Some(params) = positional {
-            session.vars.set_positional(params);
-        }
-        if !ignored.is_empty() {
-            session.report(StructuredDiagnostic::new(
-                "W_UNSUPPORTED",
-                format!("set: {} not implemented, ignored", ignored.join(", ")),
-                None,
-                None,
-            ));
-        }
-        match deferred {
-            Some(diag) => Err(diag),
-            None => Ok(Value::Empty),
-        }
+    }
+    if let Some(params) = positional {
+        session.vars.set_positional(params);
+    }
+    if !ignored.is_empty() {
+        session.report(StructuredDiagnostic::new(
+            "W_UNSUPPORTED",
+            format!("set: {} not implemented, ignored", ignored.join(", ")),
+            None,
+            None,
+        ));
+    }
+    match deferred {
+        Some(diag) => Err(diag),
+        None => Ok(Value::Empty),
     }
 }
 
