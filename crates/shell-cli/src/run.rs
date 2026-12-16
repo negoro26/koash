@@ -111,20 +111,14 @@ fn report_syntax(label: &str, chunk: &str, first_line: usize, err: &SyntaxError)
 }
 
 pub fn execute(run: Run) -> ExitCode {
-    let (text, label) = match read_input(&run.input) {
-        Ok(read) => read,
-        Err(message) => {
-            eprintln!("koa: {message}");
-            return ExitCode::from(127);
-        }
-    };
-    let mut session = match Session::new(false) {
-        Ok(s) => s,
-        Err(diag) => {
-            eprintln!("koa: {diag}");
-            return ExitCode::from(1);
-        }
-    };
+    let (text, label) = read_input(&run.input).unwrap_or_else(|message| {
+        eprintln!("koa: {message}");
+        std::process::exit(127);
+    });
+    let mut session = Session::new(false).unwrap_or_else(|diag| {
+        eprintln!("koa: {diag}");
+        std::process::exit(1);
+    });
     shell_kernel::forward_to_jobs(false);
     session.owns_process = true;
     if matches!(run.input, Input::Command(_)) {
@@ -160,8 +154,7 @@ pub fn execute(run: Run) -> ExitCode {
             Flag::Pipefail => session.pipefail = true,
         }
     }
-    let mode = SurfaceMode::detect(run.tsp, false);
-    let sink = Sink::tty(mode);
+    let sink = Sink::tty(SurfaceMode::detect(run.tsp, false));
     let failed = match run.input {
         Input::Stdin => run_stdin(&mut session, &text, &label, &sink),
         _ => run_whole(&mut session, &text, &label, &sink),
