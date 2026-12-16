@@ -76,10 +76,7 @@ pub(crate) fn push_hashline_rows<'a>(
     lines: impl Iterator<Item = &'a [u8]>,
 ) {
     for (offset, line) in lines.enumerate() {
-        let text = match std::str::from_utf8(line) {
-            Ok(text) => std::borrow::Cow::Borrowed(text),
-            Err(_) => std::borrow::Cow::Owned(String::from_utf8_lossy(line).into_owned()),
-        };
+        let text = String::from_utf8_lossy(line);
         push_hashline_row(rows, label, first + offset as u64, &text);
     }
 }

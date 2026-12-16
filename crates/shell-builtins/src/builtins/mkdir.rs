@@ -5,7 +5,7 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::resolve_path;
-use super::fs_ops::{describe, fail};
+use super::fs_ops::{fail, fail_io};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -83,13 +83,14 @@ impl Builtin for Mkdir {
                     }
                 }
                 Err(e) => {
-                    fail(
+                    fail_io(
                         session,
                         "E_MKDIR",
-                        format!("cannot create directory '{operand}': {}", describe(&e)),
+                        format!("cannot create directory '{operand}'"),
+                        &e,
                     );
                 }
-            }
+            };
         }
         Ok(Value::from_bytes(out))
     }

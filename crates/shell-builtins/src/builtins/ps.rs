@@ -14,7 +14,7 @@ static SIGNATURE: Signature = Signature {
     columns: crate::builtin::columns!["pid", "name", "state", "cmdline"],
     input: InputMode::None,
     placement: Placement::Any,
-    tx: TxPolicy::Track,
+    tx: TxPolicy::Skip,
     strict_options: false,
 };
 
@@ -32,17 +32,14 @@ impl Builtin for Ps {
         let mut records = Vec::new();
         let entries = std::fs::read_dir("/proc")
             .map_err(|e| StructuredDiagnostic::from_io("E_PS", &e, None))?;
-
         for entry_res in entries {
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let Ok(pid) = fname.parse::<u32>() else {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
-            let stat_path = entry.path().join("stat");
-            let Ok(stat_str) = std::fs::read_to_string(&stat_path) else {
+            let Ok(stat_str) = std::fs::read_to_string(entry.path().join("stat")) else {
                 continue;
             };
             let (name, state) = parse_proc_stat(&stat_str);
@@ -55,7 +52,6 @@ impl Builtin for Ps {
                         .join(" ")
                 })
                 .unwrap_or_default();
-
             let mut rec = StructuredRecord::new();
             rec.insert("pid".to_string(), json!(pid));
             rec.insert("name".to_string(), JsonVal::String(name));
@@ -63,20 +59,17 @@ impl Builtin for Ps {
             rec.insert("cmdline".to_string(), JsonVal::String(cmdline));
             records.push(rec);
         }
-
         records.sort_by_key(|r| r.get("pid").and_then(|v| v.as_u64()).unwrap_or(0));
         Value::from_records(records)
     }
 }
 
 fn parse_proc_stat(stat: &str) -> (String, String) {
-    let Some(l) = stat.find('(') else {
+    let (Some(l), Some(r)) = (stat.find('('), stat.rfind(')')) else {
         return (String::new(), String::new());
     };
-    let Some(r) = stat.rfind(')') else {
-        return (String::new(), String::new());
-    };
-    let name = stat.get(l + 1..r).unwrap_or("").to_string();
-    let state = stat.get(r + 2..r + 3).unwrap_or("").to_string();
-    (name, state)
+    (
+        stat.get(l + 1..r).unwrap_or("").to_string(),
+        stat.get(r + 2..r + 3).unwrap_or("").to_string(),
+    )
 }

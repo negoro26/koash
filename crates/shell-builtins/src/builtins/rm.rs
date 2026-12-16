@@ -4,7 +4,7 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::{resolve_path, usage_error};
-use super::fs_ops::{describe, fail, protected_root, remove};
+use super::fs_ops::{fail, fail_io, protected_root, remove};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -74,11 +74,7 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
         Ok(meta) => meta,
         Err(_) if opts.force => return,
         Err(e) => {
-            fail(
-                session,
-                "E_RM",
-                format!("cannot remove '{operand}': {}", describe(&e)),
-            );
+            fail_io(session, "E_RM", format!("cannot remove '{operand}'"), &e);
             return;
         }
     };

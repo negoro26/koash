@@ -58,6 +58,14 @@ fn parse_window(
     }
 }
 
+fn read_fail(session: &mut Session, name: &str, label: &str, e: &io::Error) {
+    fail(
+        session,
+        "E_READ",
+        format!("{name}: error reading '{label}': {}", describe(e)),
+    );
+}
+
 pub(super) fn run(
     session: &mut Session,
     sig: &'static Signature,
@@ -66,14 +74,11 @@ pub(super) fn run(
     input: Value,
 ) -> Result<Value, StructuredDiagnostic> {
     let args = Args::parse(sig, raw_args)?;
-    let (unit, what) = match args.last_of(&["n", "c"]) {
-        Some("c") => (Unit::Bytes, "bytes"),
-        _ => (Unit::Lines, "lines"),
-    };
-    let key = if matches!(unit, Unit::Bytes) {
-        "c"
+    let key = args.last_of(&["n", "c"]).unwrap_or("n");
+    let (unit, what) = if key == "c" {
+        (Unit::Bytes, "bytes")
     } else {
-        "n"
+        (Unit::Lines, "lines")
     };
     let default = DEFAULT_LINES.to_string();
     let window = parse_window(sig, end, args.value(key).unwrap_or(&default), what)?;
@@ -102,11 +107,7 @@ pub(super) fn run(
         let (start, bytes) = match source.select(unit, window) {
             Ok(selected) => selected,
             Err(e) => {
-                fail(
-                    session,
-                    "E_READ",
-                    format!("{}: error reading '{label}': {}", sig.name, describe(&e)),
-                );
+                read_fail(session, sig.name, label, &e);
                 continue;
             }
         };
@@ -125,11 +126,7 @@ pub(super) fn run(
                 Window::Last(_) => match source.newlines_before(start) {
                     Ok(count) => count + 1,
                     Err(e) => {
-                        fail(
-                            session,
-                            "E_READ",
-                            format!("{}: error reading '{label}': {}", sig.name, describe(&e)),
-                        );
+                        read_fail(session, sig.name, label, &e);
                         continue;
                     }
                 },
@@ -173,20 +170,23 @@ fn to_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
+fn cannot_open(session: &mut Session, name: &str, operand: &str, e: &io::Error) {
+    fail(
+        session,
+        "E_READ",
+        format!(
+            "{name}: cannot open '{operand}' for reading: {}",
+            describe(e)
+        ),
+    );
+}
+
 fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source> {
     let path = resolve_path(session, operand);
     let meta = match fs::metadata(&path) {
         Ok(meta) => meta,
         Err(e) => {
-            fail(
-                session,
-                "E_READ",
-                format!(
-                    "{}: cannot open '{operand}' for reading: {}",
-                    sig.name,
-                    describe(&e)
-                ),
-            );
+            cannot_open(session, sig.name, operand, &e);
             return None;
         }
     };
@@ -198,7 +198,7 @@ fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source>
         );
         return None;
     }
-    let opened = File::open(&path).and_then(|mut file| {
+    match File::open(&path).and_then(|mut file| {
         if meta.is_file() {
             Ok(Source::Seekable(file, meta.len()))
         } else {
@@ -206,19 +206,10 @@ fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source>
             file.read_to_end(&mut bytes)?;
             Ok(Source::Memory(Cursor::new(bytes)))
         }
-    });
-    match opened {
+    }) {
         Ok(source) => Some(source),
         Err(e) => {
-            fail(
-                session,
-                "E_READ",
-                format!(
-                    "{}: cannot open '{operand}' for reading: {}",
-                    sig.name,
-                    describe(&e)
-                ),
-            );
+            cannot_open(session, sig.name, operand, &e);
             None
         }
     }
@@ -230,18 +221,14 @@ enum Source {
 }
 
 impl Source {
-    fn len(&self) -> u64 {
-        match self {
-            Source::Seekable(_, len) => *len,
-            Source::Memory(cursor) => cursor.get_ref().len() as u64,
-        }
-    }
-
     fn with<T>(
         &mut self,
         f: impl FnOnce(&mut dyn ReadSeek, u64) -> io::Result<T>,
     ) -> io::Result<T> {
-        let len = self.len();
+        let len = match self {
+            Source::Seekable(_, len) => *len,
+            Source::Memory(cursor) => cursor.get_ref().len() as u64,
+        };
         match self {
             Source::Seekable(file, _) => f(file, len),
             Source::Memory(cursor) => f(cursor, len),

@@ -4,8 +4,7 @@ use std::path::Path;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::sinks::UTF8;
-use grep_searcher::{Searcher, SearcherBuilder};
+use grep_searcher::{Searcher, SearcherBuilder, sinks::UTF8};
 use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
@@ -179,7 +178,6 @@ impl Builtin for Grep {
         input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         let opts = parse_grep_opts(args)?;
-
         let Some(pattern) = opts.positional.first() else {
             return Err(StructuredDiagnostic::new(
                 "E_ARGS",
@@ -188,14 +186,12 @@ impl Builtin for Grep {
                 Some("usage: grep [-irnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
             ));
         };
-
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(opts.case_insensitive)
             .fixed_strings(opts.fixed_strings)
             .word(opts.word_match)
             .build(pattern)
             .map_err(|e| StructuredDiagnostic::new("E_REGEX", e.to_string(), None, None))?;
-
         let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
         if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
             if let Value::Batch(batch) = input {
@@ -212,15 +208,13 @@ impl Builtin for Grep {
             );
             return Ok(Value::from_batch(found.finish()?));
         }
-
-        let search_paths: Vec<&str> = if opts.positional.len() > 1 {
-            opts.positional[1..].iter().map(|s| s.as_str()).collect()
+        let paths: Vec<&str> = if opts.positional.len() > 1 {
+            opts.positional[1..].iter().map(String::as_str).collect()
         } else {
             vec!["."]
         };
-
         let mut found = Found::new(&opts);
-        for path_arg in search_paths {
+        for path_arg in paths {
             let target = resolve_path(session, path_arg);
             let unusable = match std::fs::metadata(&target) {
                 Err(e) => Some(describe(&e)),
@@ -233,16 +227,14 @@ impl Builtin for Grep {
                 }
                 continue;
             }
-            let walker = WalkBuilder::new(&target).build();
-            for entry_res in walker {
+            for entry_res in WalkBuilder::new(&target).build() {
                 check_killed(session)?;
                 let Ok(entry) = entry_res else {
                     continue;
                 };
-                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    continue;
-                }
-                if !path_matches_filters(&opts, entry.path()) {
+                if !entry.file_type().is_some_and(|ft| ft.is_file())
+                    || !path_matches_filters(&opts, entry.path())
+                {
                     continue;
                 }
                 let path = entry.path();
@@ -256,7 +248,6 @@ impl Builtin for Grep {
                 );
             }
         }
-
         Ok(Value::from_batch(found.finish()?))
     }
 }
@@ -280,21 +271,18 @@ fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, StructuredDiagn
     if patterns.is_empty() {
         return Ok(None);
     }
+    let glob_error =
+        |e: globset::Error| StructuredDiagnostic::new("E_GLOB", e.to_string(), None, None);
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = Glob::new(pat)
-            .map_err(|e| StructuredDiagnostic::new("E_GLOB", e.to_string(), None, None))?;
-        builder.add(glob);
+        builder.add(Glob::new(pat).map_err(glob_error)?);
     }
-    let set = builder
-        .build()
-        .map_err(|e| StructuredDiagnostic::new("E_GLOB", e.to_string(), None, None))?;
-    Ok(Some(set))
+    Ok(Some(builder.build().map_err(glob_error)?))
 }
 
 fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     let args = Args::parse(&SIGNATURE, args)?;
-    let patterns = |key: &str| args.values(key).map(str::to_string).collect::<Vec<_>>();
+    let globs = |key: &str| args.values(key).map(str::to_string).collect::<Vec<_>>();
     Ok(GrepOpts {
         case_insensitive: args.has("ignore-case"),
         fixed_strings: args.has("fixed-strings"),
@@ -305,9 +293,9 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
         line_numbers: args.has("line-number"),
         recursive: args.has("recursive") || args.has("R"),
         no_messages: args.has("no-messages"),
-        includes: build_globset(&patterns("include"))?,
-        excludes: build_globset(&patterns("exclude"))?,
-        positional: args.operands.iter().map(|s| (*s).to_string()).collect(),
+        includes: build_globset(&globs("include"))?,
+        excludes: build_globset(&globs("exclude"))?,
+        positional: args.operands.iter().map(|&s| s.to_string()).collect(),
     })
 }
 
@@ -357,7 +345,6 @@ fn grep_table(
         }
         kept
     });
-
     if opts.count_only {
         let mut counts = Rows::<CountRow<'static>>::new();
         counts.push(&CountRow {

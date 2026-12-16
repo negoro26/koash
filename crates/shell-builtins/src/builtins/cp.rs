@@ -43,10 +43,11 @@ impl Builtin for Cp {
         let transfers = plan_transfers(session, "cp", "E_CP", &args.operands)?;
         let recursive = args.has("r") || args.has("R");
         let deref = args.last_of(&["L", "P"]);
+        let nf = args.last_of(&["n", "f"]);
         let opts = CopyOpts {
             recursive,
-            no_clobber: args.last_of(&["n", "f"]) == Some("n"),
-            force: args.last_of(&["n", "f"]) == Some("f"),
+            no_clobber: nf == Some("n"),
+            force: nf == Some("f"),
             preserve: args.has("p"),
             dereference: deref == Some("L"),
             follow_operands: deref == Some("L") || (deref.is_none() && !recursive),

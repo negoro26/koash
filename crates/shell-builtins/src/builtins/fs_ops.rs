@@ -10,10 +10,8 @@ use super::common::resolve_path;
 
 pub(super) fn describe(err: &io::Error) -> String {
     let text = err.to_string();
-    match text.find(" (os error ") {
-        Some(at) => text[..at].to_string(),
-        None => text,
-    }
+    let at = text.find(" (os error ").unwrap_or(text.len());
+    text[..at].to_string()
 }
 
 pub(super) fn fail(session: &mut Session, code: &'static str, message: String) -> bool {
@@ -21,7 +19,12 @@ pub(super) fn fail(session: &mut Session, code: &'static str, message: String) -
     false
 }
 
-fn fail_io(session: &mut Session, code: &'static str, message: String, err: &io::Error) -> bool {
+pub(super) fn fail_io(
+    session: &mut Session,
+    code: &'static str,
+    message: String,
+    err: &io::Error,
+) -> bool {
     fail(session, code, format!("{message}: {}", describe(err)))
 }
 

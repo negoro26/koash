@@ -5,7 +5,7 @@ use super::common::{
     HASHLINE_COLUMNS, HashlineRows, operands_read_stdin, push_hashline_rows, resolve_path,
     text_lines,
 };
-use super::fs_ops::{describe, fail};
+use super::fs_ops::fail_io;
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -60,7 +60,6 @@ impl Builtin for Cat {
         } else {
             &args.operands
         };
-
         let mut stdin = Some(input);
         let mut out = Vec::new();
         let mut sources: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -73,11 +72,7 @@ impl Builtin for Cat {
                 match std::fs::read(resolve_path(session, operand)) {
                     Ok(bytes) => (*operand, bytes),
                     Err(e) => {
-                        fail(
-                            session,
-                            "E_CAT",
-                            format!("cat: {operand}: {}", describe(&e)),
-                        );
+                        fail_io(session, "E_CAT", format!("cat: {operand}"), &e);
                         continue;
                     }
                 }

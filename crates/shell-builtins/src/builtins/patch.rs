@@ -33,6 +33,8 @@ impl Builtin for Patch {
         args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
+        let anchor_error =
+            |message: String| StructuredDiagnostic::new("E_INVALID_ANCHOR", message, None, None);
         if args.len() < 2 {
             return Err(StructuredDiagnostic::new(
                 "E_ARGS",
@@ -41,53 +43,35 @@ impl Builtin for Patch {
                 Some("example: patch src/main.rs 42:a9f \"let x = 1;\"".to_string()),
             ));
         }
-
         let file_arg = &args[0];
         let anchor = &args[1];
         let Some((line_str, expected_hash)) = anchor.split_once(':') else {
-            return Err(StructuredDiagnostic::new(
-                "E_INVALID_ANCHOR",
-                format!("invalid anchor `{anchor}`, expected `line:hash`"),
-                None,
-                None,
-            ));
+            return Err(anchor_error(format!(
+                "invalid anchor `{anchor}`, expected `line:hash`"
+            )));
         };
-        let line_num = line_str.parse::<usize>().map_err(|_| {
-            StructuredDiagnostic::new(
-                "E_INVALID_ANCHOR",
-                "line number must be positive integer",
-                None,
-                None,
-            )
-        })?;
+        let line_num = line_str
+            .parse::<usize>()
+            .map_err(|_| anchor_error("line number must be positive integer".to_string()))?;
         if line_num == 0 {
-            return Err(StructuredDiagnostic::new(
-                "E_INVALID_ANCHOR",
-                "line numbers are 1-indexed",
-                None,
-                None,
-            ));
+            return Err(anchor_error("line numbers are 1-indexed".to_string()));
         }
-
-        let is_delete = args.get(2).is_some_and(|a| a == "--delete");
-        let new_text = if is_delete {
-            String::new()
-        } else if let Some(t) = args.get(2) {
-            t.clone()
-        } else {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "patch requires replacement text or --delete",
-                None,
-                None,
-            ));
+        let (is_delete, new_text) = match args.get(2) {
+            Some(t) if t == "--delete" => (true, String::new()),
+            Some(t) => (false, t.clone()),
+            None => {
+                return Err(StructuredDiagnostic::new(
+                    "E_ARGS",
+                    "patch requires replacement text or --delete",
+                    None,
+                    None,
+                ));
+            }
         };
-
         let path = resolve_path(session, file_arg);
         let content = std::fs::read_to_string(&path)
             .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_READ", &e, None))?;
         let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-
         if line_num > lines.len() {
             return Err(StructuredDiagnostic::new(
                 "E_HASH_MISMATCH",
@@ -99,9 +83,7 @@ impl Builtin for Patch {
                 Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
             ));
         }
-
-        let current_line = &lines[line_num - 1];
-        let actual_hash = hashline_tag(current_line);
+        let actual_hash = hashline_tag(&lines[line_num - 1]);
         if actual_hash != expected_hash {
             return Err(StructuredDiagnostic::new(
                 "E_HASH_MISMATCH",
@@ -112,7 +94,6 @@ impl Builtin for Patch {
                 Some("file changed since last read; re-read with `cat` or `grep`".to_string()),
             ));
         }
-
         let new_hash = if is_delete {
             lines.remove(line_num - 1);
             String::new()
@@ -121,7 +102,6 @@ impl Builtin for Patch {
             lines[line_num - 1] = new_text;
             h
         };
-
         let mut updated = lines.join("\n");
         if content.ends_with('\n') && !updated.is_empty() {
             updated.push('\n');
@@ -130,7 +110,6 @@ impl Builtin for Patch {
         std::fs::write(&path, updated)
             .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_WRITE", &e, None))?;
         session.record_mutation(path.to_string_lossy().to_string());
-
         let mut rec = StructuredRecord::new();
         rec.insert("file".to_string(), JsonVal::String(file_arg.clone()));
         rec.insert("line".to_string(), json!(line_num));

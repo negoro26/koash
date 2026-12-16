@@ -4,7 +4,7 @@ use shell_kernel::Session;
 use shell_value::{FileMode, OrBlank, Rows, StructuredDiagnostic, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path, usage_error};
-use super::fs_ops::{describe, fail};
+use super::fs_ops::fail_io;
 use crate::args::Args;
 use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
 
@@ -51,18 +51,13 @@ impl Builtin for Stat {
                 "stat <path>...",
             ));
         }
-
         let mut rows = Rows::<StatRow<'static>>::new();
         for arg in &args.operands {
             let p = resolve_path(session, arg);
             let meta = match std::fs::symlink_metadata(&p) {
                 Ok(meta) => meta,
                 Err(e) => {
-                    fail(
-                        session,
-                        "E_STAT",
-                        format!("cannot stat '{arg}': {}", describe(&e)),
-                    );
+                    fail_io(session, "E_STAT", format!("cannot stat '{arg}'"), &e);
                     continue;
                 }
             };

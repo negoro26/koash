@@ -9,7 +9,7 @@ use shell_value::{
 };
 
 use super::common::{kind_of, resolve_path};
-use super::fs_ops::{describe, fail};
+use super::fs_ops::fail_io;
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -51,6 +51,7 @@ fn extension(name: &[u8]) -> &str {
         Some(at) => std::str::from_utf8(&name[at + 1..]).unwrap_or(""),
     }
 }
+
 struct Listing {
     rows: Rows<LsRow<'static>>,
     keys: Vec<i128>,
@@ -126,7 +127,6 @@ impl Builtin for Ls {
         } else {
             args.operands.clone()
         };
-
         let sort = match args.last_of(&["t", "S"]) {
             Some("t") => SortBy::Time,
             Some("S") => SortBy::Size,
@@ -146,15 +146,10 @@ impl Builtin for Ls {
             match std::fs::symlink_metadata(&resolved) {
                 Ok(meta) => listing.push(target, &resolved, &meta),
                 Err(e) => {
-                    fail(
-                        session,
-                        "E_LS",
-                        format!("cannot access '{target}': {}", describe(&e)),
-                    );
+                    fail_io(session, "E_LS", format!("cannot access '{target}'"), &e);
                 }
             }
         }
-
         let Listing { rows, keys, sort } = listing;
         let mut batch = rows.finish_or_empty()?;
         let mut order = match sort {
@@ -173,10 +168,11 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            fail(
+            fail_io(
                 session,
                 "E_LS",
-                format!("cannot open directory '{label}': {}", describe(&e)),
+                format!("cannot open directory '{label}'"),
+                &e,
             );
             return;
         }
@@ -185,10 +181,11 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                fail(
+                fail_io(
                     session,
                     "E_LS",
-                    format!("cannot read directory '{label}': {}", describe(&e)),
+                    format!("cannot read directory '{label}'"),
+                    &e,
                 );
                 continue;
             }
@@ -201,10 +198,11 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
         match entry.metadata() {
             Ok(meta) => listing.push(&name, Path::new(&file_name), &meta),
             Err(e) => {
-                fail(
+                fail_io(
                     session,
                     "E_LS",
-                    format!("cannot access '{label}/{name}': {}", describe(&e)),
+                    format!("cannot access '{label}/{name}'"),
+                    &e,
                 );
             }
         }

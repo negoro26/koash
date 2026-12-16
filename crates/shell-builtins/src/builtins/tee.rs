@@ -5,7 +5,7 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::resolve_path;
-use super::fs_ops::{describe, fail};
+use super::fs_ops::fail_io;
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
@@ -48,7 +48,6 @@ impl Builtin for Tee {
         if parsed.operands.is_empty() {
             return Ok(input);
         }
-
         let bytes = match &input {
             Value::Empty => Vec::new(),
             Value::Bytes(b) => b.clone(),
@@ -58,7 +57,6 @@ impl Builtin for Tee {
                 buf
             }
         };
-
         for raw in parsed.operands {
             let path = resolve_path(session, raw);
             session.record_output_target(&path);
@@ -71,11 +69,10 @@ impl Builtin for Tee {
             match file.and_then(|mut f| f.write_all(&bytes)) {
                 Ok(()) => session.record_mutation(path.to_string_lossy().to_string()),
                 Err(e) => {
-                    fail(session, "E_TEE", format!("tee: {raw}: {}", describe(&e)));
+                    fail_io(session, "E_TEE", format!("tee: {raw}"), &e);
                 }
-            }
+            };
         }
-
         Ok(input)
     }
 }

@@ -37,12 +37,6 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Dir,
-    File,
-}
-
 impl Builtin for Find {
     fn signature(&self) -> &'static Signature {
         &SIGNATURE
@@ -67,30 +61,25 @@ impl Builtin for Find {
             }
         };
         let root = root_label.map_or_else(|| session.cwd.clone(), |l| resolve_path(session, l));
-        let want_kind = match args.value("type") {
+        let want_dir = match args.value("type") {
             None => None,
-            Some("d" | "dir") => Some(Kind::Dir),
-            Some("f" | "file") => Some(Kind::File),
+            Some("d" | "dir") => Some(true),
+            Some("f" | "file") => Some(false),
             Some(other) => {
                 return Err(usage_error(format!("find: unknown type '{other}'"), usage));
             }
         };
         let max_depth = args.number::<usize>(&SIGNATURE, "maxdepth")?;
-        let name_matcher = match (args.value("iname"), args.value("name")) {
-            (None, None) => None,
-            (iname, name) => {
-                let (pattern, case_insensitive) = match iname {
-                    Some(p) => (p, true),
-                    None => (name.unwrap_or_default(), false),
-                };
+        let name_matcher = match args.value("iname").or(args.value("name")) {
+            None => None,
+            Some(pattern) => {
                 let glob = GlobBuilder::new(pattern)
-                    .case_insensitive(case_insensitive)
+                    .case_insensitive(args.value("iname").is_some())
                     .build()
                     .map_err(|e| StructuredDiagnostic::new("E_GLOB", e.to_string(), None, None))?;
                 Some(glob.compile_matcher())
             }
         };
-
         if let Err(e) = std::fs::metadata(&root) {
             let label = root_label.unwrap_or(".");
             fail(
@@ -102,7 +91,6 @@ impl Builtin for Find {
                 Rows::<FindRow<'static>>::new().finish_or_empty()?,
             ));
         }
-
         let mut builder = WalkBuilder::new(&root);
         builder.hidden(!args.has("hidden"));
         if let Some(d) = max_depth {
@@ -118,8 +106,7 @@ impl Builtin for Find {
                 continue;
             }
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            let kind = if is_dir { Kind::Dir } else { Kind::File };
-            if want_kind.is_some_and(|want| want != kind) {
+            if want_dir.is_some_and(|want| want != is_dir) {
                 continue;
             }
             if let Some(matcher) = &name_matcher
@@ -140,19 +127,17 @@ impl Builtin for Find {
                 Some(label) if label != "." => format!("{}/{rel}", label.trim_end_matches('/')),
                 _ => rel,
             };
-            let ext = entry
-                .path()
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("");
             rows.push(&FindRow {
-                ext,
+                ext: entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(""),
                 kind: if is_dir { "dir" } else { "file" },
                 path: &display_path,
                 size: meta.len(),
             });
         }
-
         Ok(Value::from_batch(rows.finish_or_empty()?))
     }
 }
