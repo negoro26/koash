@@ -55,57 +55,44 @@ fn parse_json(bytes: &[u8]) -> Result<Value, StructuredDiagnostic> {
     if trimmed.is_empty() {
         return Ok(Value::from_batch(RecordBatch::empty()));
     }
-    if let Ok(val) = serde_json::from_str::<JsonVal>(trimmed) {
-        match val {
-            JsonVal::Array(arr) => {
-                let mut objs = Vec::with_capacity(arr.len());
-                for v in arr {
-                    if let JsonVal::Object(m) = v {
-                        objs.push(m);
-                    }
-                }
-                return Ok(Value::from_batch(batch_from_json_objects(objs)?));
-            }
-            JsonVal::Object(map) => {
-                return Ok(Value::from_batch(batch_from_json_objects(vec![map])?));
-            }
-            _ => {}
-        }
-    }
-    let mut objs = Vec::new();
-    for line in trimmed.lines() {
-        if let Ok(JsonVal::Object(map)) = serde_json::from_str::<JsonVal>(line) {
-            objs.push(map);
-        }
-    }
+    let objs = if let Ok(JsonVal::Array(arr)) = serde_json::from_str::<JsonVal>(trimmed) {
+        arr.into_iter().filter_map(object_of).collect()
+    } else if let Ok(JsonVal::Object(map)) = serde_json::from_str::<JsonVal>(trimmed) {
+        vec![map]
+    } else {
+        trimmed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<JsonVal>(line).ok())
+            .filter_map(object_of)
+            .collect()
+    };
     Ok(Value::from_batch(batch_from_json_objects(objs)?))
+}
+
+fn object_of(value: JsonVal) -> Option<serde_json::Map<String, JsonVal>> {
+    match value {
+        JsonVal::Object(map) => Some(map),
+        _ => None,
+    }
 }
 
 fn parse_lines(bytes: &[u8]) -> Result<Value, StructuredDiagnostic> {
     static COLS: &[Column] = &[Column::new("line").text()];
     let mut rows = DynRows::new(Schema::of(COLS));
-    let mut any = false;
     for line in text_lines(bytes) {
-        any = true;
         let text = String::from_utf8_lossy(line);
         rows.push_with(|sink| sink.put_str(&text));
     }
-    if !any {
-        return Ok(Value::from_batch(RecordBatch::empty()));
-    }
-    Ok(Value::from_batch(rows.finish()?))
+    Ok(Value::from_batch(rows.finish_or_empty()?))
 }
 
 fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnostic> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let records = split_delimited_records(text, delim);
-    let Some((header, data)) = records.split_first() else {
+    let Some((header, data)) = records.split_first().filter(|(head, _)| !head.is_empty()) else {
         return Ok(Value::from_batch(RecordBatch::empty()));
     };
-    if header.is_empty() {
-        return Ok(Value::from_batch(RecordBatch::empty()));
-    }
     let schema = Schema::named(header.iter().map(String::as_str));
     let mut rows = DynRows::new(schema);
     let ncols = header.len();
@@ -123,9 +110,7 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnos
 }
 
 fn put_inferred(sink: &mut shell_value::RowSink<'_>, raw: &str) {
-    if raw.is_empty() {
-        sink.put_str("");
-    } else if raw == "true" {
+    if raw == "true" {
         sink.put(Datum::Bool(true));
     } else if raw == "false" {
         sink.put(Datum::Bool(false));
@@ -198,9 +183,9 @@ fn split_delimited_records(input: &str, delim: char) -> Vec<Vec<String>> {
 fn batch_from_json_objects(
     objs: Vec<serde_json::Map<String, JsonVal>>,
 ) -> Result<RecordBatch, StructuredDiagnostic> {
-    let records = objs
+    let records: Vec<StructuredRecord> = objs
         .into_iter()
-        .map(|map| map.into_iter().collect::<StructuredRecord>())
+        .map(|map| map.into_iter().collect())
         .collect();
     RecordBatch::from_maps(records)
 }

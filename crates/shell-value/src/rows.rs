@@ -272,6 +272,10 @@ impl DynRows {
         self.builder.finish()
     }
 
+    pub fn finish_or_empty(self) -> Result<RecordBatch, StructuredDiagnostic> {
+        self.builder.finish_or_empty()
+    }
+
     pub(crate) fn into_batch(self) -> RecordBatch {
         self.builder.into_batch()
     }
