@@ -33,7 +33,7 @@ impl<'a> Row<'a> {
 
     pub fn write_line(&self, cols: Range<usize>, out: &mut Vec<u8>, scratch: &mut String) {
         if cols.len() == 1 {
-            self.get(cols.start).write_text(out, scratch);
+            out.extend_from_slice(self.get(cols.start).text(scratch).as_bytes());
             return;
         }
         for col in cols.clone() {
