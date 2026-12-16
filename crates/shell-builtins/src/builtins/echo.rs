@@ -10,7 +10,11 @@ static SIGNATURE: Signature = Signature {
     name: "echo",
     aliases: &[],
     description: "Print arguments as raw text",
-    flags: &[Flag::short_switch('n', "do not print the trailing newline")],
+    flags: &[
+        Flag::short_switch('n', "do not print the trailing newline"),
+        Flag::short_switch('e', "interpret backslash escapes"),
+        Flag::short_switch('E', "disable backslash escape interpretation"),
+    ],
     columns: &[],
     input: InputMode::None,
     placement: Placement::Any,
@@ -30,8 +34,25 @@ impl Builtin for Echo {
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         let args = Args::parse_leading(&SIGNATURE, args)?;
-        let mut out = args.operands.join(" ").into_bytes();
-        if !args.has("n") {
+        let expand = args.has("e");
+        let mut out = Vec::new();
+        let mut stop = false;
+        for (i, arg) in args.operands.iter().enumerate() {
+            if i > 0 {
+                out.push(b' ');
+            }
+            if expand {
+                let (bytes, halted) = shell_kernel::printf::decode_escapes(arg, true);
+                out.extend_from_slice(&bytes);
+                if halted {
+                    stop = true;
+                    break;
+                }
+            } else {
+                out.extend_from_slice(arg.as_bytes());
+            }
+        }
+        if !args.has("n") && !stop {
             out.push(b'\n');
         }
         Ok(Value::from_bytes(out))
