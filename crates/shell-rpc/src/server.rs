@@ -46,11 +46,17 @@ struct Registry {
 }
 
 type Sessions = Arc<Registry>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Idle,
+    Armed,
+    Closed,
+}
+
 struct Out {
     sink: Box<dyn Write + Send>,
     buf: Vec<u8>,
-    armed: bool,
-    closed: bool,
+    wire: Wire,
 }
 
 struct Port {
@@ -197,30 +203,34 @@ fn lock_out(writer: &Writer) -> MutexGuard<'_, Out> {
 
 fn arm(writer: &Writer) {
     let mut out = lock_out(writer);
-    if !out.armed {
-        out.armed = true;
+    if out.wire == Wire::Idle {
+        out.wire = Wire::Armed;
         writer.armed.notify_one();
     }
 }
 
 fn close(writer: &Writer) {
-    lock_out(writer).closed = true;
+    lock_out(writer).wire = Wire::Closed;
     writer.armed.notify_one();
+}
+
+fn is_closed(writer: &Writer) -> bool {
+    lock_out(writer).wire == Wire::Closed
 }
 
 fn trickle(writer: &Writer) {
     let mut out = lock_out(writer);
     loop {
-        while !out.armed && !out.closed {
+        while out.wire == Wire::Idle {
             out = writer
                 .armed
                 .wait(out)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if out.closed {
+        if out.wire == Wire::Closed {
             return;
         }
-        out.armed = false;
+        out.wire = Wire::Idle;
         drop(out);
         thread::sleep(TRICKLE);
         out = lock_out(writer);
@@ -233,7 +243,10 @@ fn trickle(writer: &Writer) {
 fn drain(out: &mut Out) -> Result<(), StructuredDiagnostic> {
     let written = out.sink.write_all(&out.buf);
     out.buf.clear();
-    written.map_err(io_err(Code::RpcWrite))
+    written.map_err(|e| {
+        out.wire = Wire::Closed;
+        io_err(Code::RpcWrite)(e)
+    })
 }
 
 fn flush(writer: &Writer) -> Result<(), StructuredDiagnostic> {
@@ -246,6 +259,9 @@ fn flush(writer: &Writer) -> Result<(), StructuredDiagnostic> {
 
 fn send(writer: &Writer, msg: &impl serde::Serialize) -> Result<(), StructuredDiagnostic> {
     let mut out = lock_out(writer);
+    if out.wire == Wire::Closed {
+        return Err(diag(Code::RpcWrite, "connection closed"));
+    }
     let start = out.buf.len();
     if let Err(e) = serde_json::to_writer(&mut out.buf, msg) {
         out.buf.truncate(start);
@@ -414,8 +430,7 @@ impl RpcServer {
             out: Mutex::new(Out {
                 sink: Box::new(writer),
                 buf: Vec::with_capacity(FLUSH_AT + 4096),
-                armed: false,
-                closed: false,
+                wire: Wire::Idle,
             }),
             armed: Condvar::new(),
         });
@@ -435,14 +450,12 @@ impl RpcServer {
 
     fn dispatch(&self, rx: Receiver<Parsed>, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         let (tx, jobs) = mpsc::channel::<Job>();
-        let closed = Arc::new(AtomicBool::new(false));
         let worker = {
             let sessions = Arc::clone(&self.sessions);
             let writer = Arc::clone(writer);
-            let closed = Arc::clone(&closed);
             thread::Builder::new()
                 .stack_size(STACK)
-                .spawn(move || run_jobs(jobs, &sessions, &writer, &closed))
+                .spawn(move || run_jobs(jobs, &sessions, &writer))
                 .map_err(io_err(Code::RpcThread))?
         };
         let flusher = {
@@ -457,15 +470,15 @@ impl RpcServer {
                 return Err(io_err(Code::RpcThread)(e));
             }
         };
-        let served = rx
-            .iter()
-            .take_while(|_| !closed.load(Ordering::Relaxed))
-            .try_for_each(|parsed| match parsed {
-                Ok(Incoming::Exec(Ok(job))) => self.handle_exec(*job, writer, &tx),
-                Ok(Incoming::Exec(Err((id, diag)))) => respond(writer, id.as_ref(), Err(diag)),
-                Ok(Incoming::Other(req)) => self.handle_request(req, writer),
-                Err(diag) => respond(writer, None, Err(diag)),
-            });
+        let served =
+            rx.iter()
+                .take_while(|_| !is_closed(writer))
+                .try_for_each(|parsed| match parsed {
+                    Ok(Incoming::Exec(Ok(job))) => self.handle_exec(*job, writer, &tx),
+                    Ok(Incoming::Exec(Err((id, diag)))) => respond(writer, id.as_ref(), Err(diag)),
+                    Ok(Incoming::Other(req)) => self.handle_request(req, writer),
+                    Err(diag) => respond(writer, None, Err(diag)),
+                });
         drop(tx);
         let _ = worker.join();
         close(writer);
@@ -797,16 +810,16 @@ struct WatchFlags {
     abandoned: AtomicBool,
 }
 
-fn run_jobs(rx: Receiver<Job>, sessions: &Sessions, writer: &Writer, closed: &AtomicBool) {
+fn run_jobs(rx: Receiver<Job>, sessions: &Sessions, writer: &Writer) {
     let pid = std::process::id();
     for job in rx {
-        if closed.load(Ordering::Relaxed) {
+        if is_closed(writer) {
             unqueue(sessions);
         } else if run_job(job, sessions, writer, pid).is_err() {
-            closed.store(true, Ordering::Relaxed);
+            close(writer);
         }
-        if sessions.queued.load(Ordering::SeqCst) == 0 && flush(writer).is_err() {
-            closed.store(true, Ordering::Relaxed);
+        if sessions.queued.load(Ordering::SeqCst) == 0 {
+            let _ = flush(writer);
         }
     }
 }
