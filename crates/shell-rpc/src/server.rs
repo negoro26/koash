@@ -3,8 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,12 +35,36 @@ const REAPER_INTERVAL: Duration = Duration::from_secs(30);
 
 enum Slot {
     Ready(Box<Session>),
-    Busy(Arc<WatchFlags>),
+    Running(Run),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Running,
+    Killing,
+    Abandoned,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    number: u64,
+    phase: Phase,
 }
 
 struct Entry {
     slot: Slot,
     pending: u32,
+    runs: u64,
+}
+
+impl Entry {
+    fn ready(session: Session) -> Self {
+        Self {
+            slot: Slot::Ready(Box::new(session)),
+            pending: 0,
+            runs: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,7 +209,7 @@ fn ready<'a>(table: &'a mut Table, id: &str) -> Result<&'a mut Session, Structur
     }
 }
 
-fn lock(sessions: &Sessions) -> MutexGuard<'_, Table> {
+fn lock(sessions: &Registry) -> MutexGuard<'_, Table> {
     sessions
         .slots
         .lock()
@@ -196,7 +220,7 @@ fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, Table> {
     let mut table = lock(sessions);
     while table.entries.get(key).is_some_and(|entry| {
         entry.pending > 0
-            || matches!(&entry.slot, Slot::Busy(watch) if !watch.abandoned.load(Ordering::Relaxed))
+            || matches!(&entry.slot, Slot::Running(run) if run.phase != Phase::Abandoned)
     }) {
         table.waiting += 1;
         table = sessions
@@ -322,13 +346,46 @@ fn respond(
     send_now(writer, &response)
 }
 
-fn restore(sessions: &Sessions, key: &str, mut session: Box<Session>) {
-    session.sandbox = SandboxPolicy::default();
-    let mut table = lock(sessions);
-    if let Some(entry) = table.entries.get_mut(key) {
-        entry.slot = Slot::Ready(session);
+#[derive(Clone)]
+struct Lease {
+    sessions: Sessions,
+    key: String,
+    run: u64,
+}
+
+impl Lease {
+    fn advance(&self, from: Phase, to: Phase, effect: impl FnOnce()) -> bool {
+        let mut table = lock(&self.sessions);
+        let moved = match table.entries.get_mut(&self.key) {
+            Some(Entry {
+                slot: Slot::Running(run),
+                ..
+            }) if run.number == self.run && run.phase == from => {
+                run.phase = to;
+                true
+            }
+            _ => false,
+        };
+        if moved {
+            effect();
+            self.sessions.wake(&table);
+        }
+        moved
     }
-    sessions.wake(&table);
+
+    fn finish(&self, mut session: Box<Session>) -> Phase {
+        session.sandbox = SandboxPolicy::default();
+        let mut table = lock(&self.sessions);
+        let Some(entry) = table.entries.get_mut(&self.key) else {
+            return Phase::Abandoned;
+        };
+        let phase = match std::mem::replace(&mut entry.slot, Slot::Ready(session)) {
+            Slot::Running(run) => run.phase,
+            Slot::Ready(_) => Phase::Running,
+        };
+        self.sessions.wake(&table);
+        phase
+    }
 }
 
 #[derive(Default)]
@@ -548,13 +605,9 @@ impl RpcServer {
 
     fn register(&self, session: Session) -> serde_json::Value {
         let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        lock(&self.sessions).entries.insert(
-            sid.clone(),
-            Entry {
-                slot: Slot::Ready(Box::new(session)),
-                pending: 0,
-            },
-        );
+        lock(&self.sessions)
+            .entries
+            .insert(sid.clone(), Entry::ready(session));
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
@@ -616,15 +669,12 @@ impl RpcServer {
             btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
             btree_map::Entry::Vacant(vacant) if params.auto_create => {
                 let session = new_session(params.initial_cwd.as_deref())?;
-                vacant.insert(Entry {
-                    slot: Slot::Ready(Box::new(session)),
-                    pending: 0,
-                })
+                vacant.insert(Entry::ready(session))
             }
             btree_map::Entry::Vacant(_) => return Err(not_found(key)),
         };
         if entry.pending == 0
-            && matches!(&entry.slot, Slot::Busy(watch) if watch.abandoned.load(Ordering::Relaxed))
+            && matches!(&entry.slot, Slot::Running(run) if run.phase == Phase::Abandoned)
         {
             return Err(busy(key));
         }
@@ -667,7 +717,12 @@ impl RpcServer {
 }
 
 enum Admission {
-    Run(Box<Session>, Program, KillSwitch),
+    Run {
+        session: Box<Session>,
+        program: Program,
+        kill: KillSwitch,
+        lease: Lease,
+    },
     Reject(StructuredDiagnostic),
     Blocked(String),
 }
@@ -721,7 +776,6 @@ fn admit(
     sessions: &Sessions,
     params: &ExecParams,
     parsed: Result<Program, SyntaxError>,
-    watch: &Arc<WatchFlags>,
 ) -> Admission {
     let key = &params.session_id;
     let mut table = lock(sessions);
@@ -763,9 +817,23 @@ fn admit(
     }
     session.sandbox = sandbox;
     let kill = session.kill.clone();
-    match std::mem::replace(&mut entry.slot, Slot::Busy(Arc::clone(watch))) {
-        Slot::Ready(session) => Admission::Run(session, program, kill),
-        Slot::Busy(_) => Admission::Reject(busy(key)),
+    entry.runs += 1;
+    let run = Run {
+        number: entry.runs,
+        phase: Phase::Running,
+    };
+    match std::mem::replace(&mut entry.slot, Slot::Running(run)) {
+        Slot::Ready(session) => Admission::Run {
+            session,
+            program,
+            kill,
+            lease: Lease {
+                sessions: Arc::clone(sessions),
+                key: key.clone(),
+                run: run.number,
+            },
+        },
+        Slot::Running(_) => Admission::Reject(busy(key)),
     }
 }
 
@@ -790,52 +858,38 @@ fn blocked(
     ))
 }
 
+fn watch(lease: &Lease, ms: u64, done: &Receiver<()>, kill: impl FnOnce()) -> bool {
+    let expired = |wait| matches!(done.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
+    expired(Duration::from_millis(ms))
+        && lease.advance(Phase::Running, Phase::Killing, kill)
+        && expired(KILL_GRACE)
+        && lease.advance(Phase::Killing, Phase::Abandoned, || ())
+}
+
 fn spawn_watchdog(
     writer: Writer,
-    sessions: Sessions,
+    lease: Lease,
     id: Option<serde_json::Value>,
     ms: u64,
     started: Instant,
     kill: KillSwitch,
-    watch: Arc<WatchFlags>,
 ) -> Result<Sender<()>, std::io::Error> {
     let (done_tx, done_rx) = mpsc::channel();
     thread::Builder::new()
         .spawn(move || {
-            if done_rx.recv_timeout(Duration::from_millis(ms)).is_ok() {
-                return;
+            if watch(&lease, ms, &done_rx, || kill.kill()) {
+                let event = completed_event(
+                    id.as_ref(),
+                    Status::KILLED,
+                    started,
+                    Touched::default(),
+                    false,
+                    None,
+                );
+                let _ = send_now(&writer, &event);
             }
-            kill.kill();
-            watch.killed.store(true, Ordering::Relaxed);
-            if done_rx.recv_timeout(KILL_GRACE).is_ok() {
-                return;
-            }
-            if watch.claimed.swap(true, Ordering::Relaxed) {
-                return;
-            }
-            {
-                let _slots = lock(&sessions);
-                watch.abandoned.store(true, Ordering::Relaxed);
-            }
-            sessions.freed.notify_all();
-            let event = completed_event(
-                id.as_ref(),
-                Status::KILLED,
-                started,
-                Touched::default(),
-                false,
-                None,
-            );
-            let _ = send_now(&writer, &event);
         })
         .map(|_| done_tx)
-}
-
-#[derive(Default)]
-struct WatchFlags {
-    killed: AtomicBool,
-    claimed: AtomicBool,
-    abandoned: AtomicBool,
 }
 
 fn run_jobs(rx: Receiver<Queued>, sessions: &Sessions, writer: &Writer) {
@@ -870,16 +924,20 @@ fn run_job(
         },
         ticket,
     } = queued;
-    let watch = Arc::new(WatchFlags::default());
-    let admission = admit(sessions, &params, program, &watch);
+    let admission = admit(sessions, &params, program);
     drop(ticket);
     let started = Instant::now();
     let call = Call {
         writer,
         id: id.as_ref(),
     };
-    let (mut session, program, kill) = match admission {
-        Admission::Run(session, program, kill) => (session, program, kill),
+    let (mut session, program, kill, lease) = match admission {
+        Admission::Run {
+            session,
+            program,
+            kill,
+            lease,
+        } => (session, program, kill, lease),
         Admission::Reject(diag) => return respond(writer, id.as_ref(), Err(diag)),
         Admission::Blocked(reason) => return blocked(call, &params, started, reason),
     };
@@ -888,19 +946,18 @@ fn run_job(
         .map(|ms| {
             spawn_watchdog(
                 Arc::clone(writer),
-                Arc::clone(sessions),
+                lease.clone(),
                 id.clone(),
                 ms,
                 started,
                 kill,
-                Arc::clone(&watch),
             )
         })
         .transpose()
     {
         Ok(done) => done,
         Err(e) => {
-            restore(sessions, &params.session_id, session);
+            lease.finish(session);
             return Err(io_err(Code::RpcThread)(e));
         }
     };
@@ -911,20 +968,18 @@ fn run_job(
     let (code, out) = match ran {
         Ok(ran) => ran,
         Err(err) => {
-            restore(sessions, &params.session_id, session);
+            lease.finish(session);
             return Err(err);
         }
     };
-    if watch.claimed.swap(true, Ordering::Relaxed) {
-        restore(sessions, &params.session_id, session);
-        return Ok(());
-    }
-    let timed_out = watch.killed.load(Ordering::Relaxed);
     let touched = Touched::take(&mut session);
     let redact_env =
         (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
-    restore(sessions, &params.session_id, session);
-    let exit_code = if timed_out { Status::KILLED } else { code };
+    let exit_code = match lease.finish(session) {
+        Phase::Abandoned => return Ok(()),
+        Phase::Killing => Status::KILLED,
+        Phase::Running => code,
+    };
     let summary = send_output(call, &params, out, redact_env.as_ref(), exit_code)?;
     call.send(&completed_event(
         call.id,
@@ -1233,5 +1288,54 @@ mod tests {
             &other,
             Duration::from_secs(5)
         ));
+    }
+
+    fn admit_run(server: &RpcServer, sid: &str) -> (Box<Session>, Lease) {
+        let params = exec_params(sid);
+        let admission = admit(&server.sessions, &params, shell_syntax::parse("true"));
+        match admission {
+            Admission::Run { session, lease, .. } => (session, lease),
+            _ => panic!("the session was not admitted"),
+        }
+    }
+
+    #[test]
+    fn a_watchdog_that_wakes_after_its_run_ended_cannot_kill_the_next_run() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (first, stale) = admit_run(&server, &sid);
+        assert_eq!(stale.finish(first), Phase::Running);
+        let (_second, next) = admit_run(&server, &sid);
+        let (_done_tx, done_rx) = mpsc::channel();
+        let mut killed = false;
+        assert!(!watch(&stale, 0, &done_rx, || killed = true));
+        assert!(!killed);
+        assert!(!next.advance(Phase::Killing, Phase::Abandoned, || ()));
+        assert!(next.advance(Phase::Running, Phase::Killing, || ()));
+    }
+
+    #[test]
+    fn a_run_that_ends_in_the_grace_period_finishes_as_killed_and_is_not_abandoned() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (session, lease) = admit_run(&server, &sid);
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(!watch(&lease, 0, &done_rx, || done_tx.send(()).unwrap()));
+        assert_eq!(lease.finish(session), Phase::Killing);
+    }
+
+    #[test]
+    fn a_run_that_outlives_the_grace_period_is_abandoned_and_its_session_reusable() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (session, lease) = admit_run(&server, &sid);
+        let (_done_tx, done_rx) = mpsc::channel();
+        assert!(watch(&lease, 0, &done_rx, || ()));
+        assert!(matches!(
+            server.reserve(&exec_params(&sid)),
+            Err(diag) if diag.code == Code::SessionBusy
+        ));
+        assert_eq!(lease.finish(session), Phase::Abandoned);
+        assert!(reaches_ready_within(&server, &sid, Duration::from_secs(5)));
     }
 }
