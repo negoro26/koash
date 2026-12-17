@@ -406,3 +406,63 @@ fn umask_belongs_to_one_session_and_never_leaks_into_another() -> Test {
     }
     Ok(())
 }
+
+fn exec_with_policy(
+    rpc: &mut RpcClient,
+    sid: &str,
+    command: &str,
+    policy: Value,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    rpc.request(
+        "exec",
+        json!({"session_id": sid, "command": command, "policy": policy}),
+    )
+}
+
+#[test]
+fn cd_inside_a_session_never_widens_a_relative_writable_root() -> Test {
+    let home = Scratch::new("rpc-root-home")?;
+    let outside = Scratch::new("rpc-root-outside")?;
+    let (mut rpc, sid) = RpcClient::session(&home)?;
+    let policy = json!({"writable_paths": ["."]});
+    exec_with_policy(&mut rpc, &sid, "cd /", policy.clone())?;
+    let target = outside.join("escaped");
+    let events = exec_with_policy(
+        &mut rpc,
+        &sid,
+        &format!("echo x > {}", target.display()),
+        policy.clone(),
+    )?;
+    assert!(mentions(&events, "policy_blocked"), "{events:?}");
+    assert!(!target.exists(), "the write left the session root");
+    let moved = exec_with_policy(
+        &mut rpc,
+        &sid,
+        &format!("/usr/bin/touch {}", target.display()),
+        policy,
+    )?;
+    assert_ne!(completed(&moved)?["exit_code"], 0, "{moved:?}");
+    assert!(!target.exists(), "an external child left the session root");
+    Ok(())
+}
+
+#[test]
+fn a_relative_writable_root_stays_the_creation_directory_after_cd_into_it() -> Test {
+    let home = Scratch::new("rpc-root-inside")?;
+    std::fs::create_dir(home.join("sub"))?;
+    let (mut rpc, sid) = RpcClient::session(&home)?;
+    let policy = json!({"writable_paths": ["."]});
+    exec_with_policy(&mut rpc, &sid, "cd sub", policy.clone())?;
+    let events = exec_with_policy(
+        &mut rpc,
+        &sid,
+        "echo x > inner; /usr/bin/touch inner2",
+        policy.clone(),
+    )?;
+    assert!(!mentions(&events, "policy_blocked"), "{events:?}");
+    assert!(home.join("sub/inner").exists() && home.join("sub/inner2").exists());
+    let up = exec_with_policy(&mut rpc, &sid, "echo x > ../top", policy)?;
+    assert!(!mentions(&up, "policy_blocked"), "{up:?}");
+    assert!(home.join("top").exists());
+    Ok(())
+}

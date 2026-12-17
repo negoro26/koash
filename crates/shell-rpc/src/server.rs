@@ -645,7 +645,7 @@ fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
         let _ = session.vars.unset(&name);
     }
     if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
-        session.set_cwd(dir);
+        session.start_in(dir);
     }
     Ok(session)
 }
@@ -693,7 +693,10 @@ fn admit(
             .policy
             .writable_paths
             .iter()
-            .map(|path| session.cwd.join(path))
+            .map(|path| {
+                let root = session.origin().join(path);
+                root.canonicalize().unwrap_or(root)
+            })
             .collect(),
         ..params.policy.clone()
     };

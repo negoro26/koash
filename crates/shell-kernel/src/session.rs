@@ -284,6 +284,7 @@ struct RedoRecord {
 
 pub struct Session {
     pub cwd: PathBuf,
+    origin: PathBuf,
     pub vars: Vars,
     pub fds: Fds,
     pub procsubst: Vec<u32>,
@@ -335,6 +336,7 @@ impl Session {
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
         Self {
             undo_store: UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id())),
+            origin: cwd.clone(),
             cwd,
             vars,
             fds: Fds::default(),
@@ -384,6 +386,15 @@ impl Session {
     pub fn set_cwd(&mut self, dir: PathBuf) {
         self.cwd = dir;
         self.publish_pwd();
+    }
+
+    pub fn start_in(&mut self, dir: PathBuf) {
+        self.origin.clone_from(&dir);
+        self.set_cwd(dir);
+    }
+
+    pub fn origin(&self) -> &Path {
+        &self.origin
     }
 
     fn publish_pwd(&mut self) {
@@ -596,6 +607,7 @@ impl Session {
             next_tx_id: self.next_tx_id,
             taint: self.taint,
             sandbox: self.sandbox.clone(),
+            origin: self.origin.clone(),
             idle_ttl: Duration::from_secs(300),
             ..Self::blank(self.cwd.clone(), self.vars.clone())
         };
