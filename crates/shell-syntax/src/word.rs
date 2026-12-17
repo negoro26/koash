@@ -75,6 +75,12 @@ const ANSI_BYTES: [u8; 13] = [10, 9, 7, 8, 27, 27, 12, 13, 11, 92, 39, 34, 63];
 const NEW: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slash {
+    No,
+    Pattern,
+    Replacement,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Command,
     Regex,
@@ -82,7 +88,7 @@ pub(crate) enum Mode {
     Subscript,
     AssignSubscript,
     Arith,
-    Operand { dq: bool, slash: bool },
+    Operand { dq: bool, slash: Slash },
     Dq,
     Heredoc,
 }
@@ -103,6 +109,10 @@ impl Mode {
         match self {
             Mode::Dq => "$`\"\\",
             Mode::Heredoc => "$`\\",
+            Mode::Operand {
+                slash: Slash::Pattern | Slash::Replacement,
+                ..
+            } => "$`\"\\}/",
             _ => "$`\"\\}",
         }
         .contains(ch)
@@ -116,7 +126,10 @@ impl Mode {
             Mode::Subscript => const { mask(b"]") },
             Mode::AssignSubscript | Mode::Heredoc => 0,
             Mode::Arith => const { mask(b" \t\r\n+-*/%<>=!&|^~?:,)}") },
-            Mode::Operand { slash: true, .. } => const { mask(b"}/") },
+            Mode::Operand {
+                slash: Slash::Pattern,
+                ..
+            } => const { mask(b"}/") },
             Mode::Operand { .. } => const { mask(b"}") },
             Mode::Dq => const { mask(b"\"") },
         };
@@ -796,7 +809,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn operand(&mut self, start: usize, in_dq: bool, slash: bool, close: bool) -> PResult<Word> {
+    fn operand(&mut self, start: usize, in_dq: bool, slash: Slash, close: bool) -> PResult<Word> {
         let word = self.word(Mode::Operand { dq: in_dq, slash })?;
         if self.byte().is_none() {
             return Err(self.unclosed_brace(start));
@@ -820,7 +833,7 @@ impl<'a> Parser<'a> {
             (b'}', _) => ParamOp::Get,
             (b':', Some(c @ (b'-' | b'=' | b'?' | b'+'))) => {
                 self.pos += 1;
-                let word = self.operand(start, in_dq, false, true)?;
+                let word = self.operand(start, in_dq, Slash::No, true)?;
                 ParamOp::Default {
                     kind: default(c),
                     null_too: true,
@@ -840,7 +853,7 @@ impl<'a> Parser<'a> {
                 ParamOp::Slice { offset, length }
             }
             (b'-' | b'=' | b'?' | b'+', _) => {
-                let word = self.operand(start, in_dq, false, true)?;
+                let word = self.operand(start, in_dq, Slash::No, true)?;
                 ParamOp::Default {
                     kind: default(b),
                     null_too: false,
@@ -849,7 +862,7 @@ impl<'a> Parser<'a> {
             }
             (b'#' | b'%', _) => {
                 let longest = self.eat(&[b]);
-                let pattern = self.operand(start, in_dq, false, true)?;
+                let pattern = self.operand(start, in_dq, Slash::No, true)?;
                 if b == b'#' {
                     ParamOp::TrimPrefix { longest, pattern }
                 } else {
@@ -864,10 +877,10 @@ impl<'a> Parser<'a> {
                     _ => ReplaceMode::First,
                 };
                 self.pos += usize::from(mode != ReplaceMode::First);
-                let pattern = self.operand(start, in_dq, true, false)?;
+                let pattern = self.operand(start, in_dq, Slash::Pattern, false)?;
                 let slash = self.eat(b"/");
                 let replacement = if slash {
-                    self.operand(start, in_dq, false, true)?
+                    self.operand(start, in_dq, Slash::Replacement, true)?
                 } else {
                     self.pos += 1;
                     Word {
@@ -886,7 +899,7 @@ impl<'a> Parser<'a> {
                 let pattern = if self.eat(b"}") {
                     None
                 } else {
-                    Some(self.operand(start, in_dq, false, true)?)
+                    Some(self.operand(start, in_dq, Slash::No, true)?)
                 };
                 ParamOp::Case {
                     upper: b == b'^',

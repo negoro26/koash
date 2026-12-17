@@ -56,11 +56,11 @@ fn state_file(session: &Session) -> Result<OwnedFd, StructuredDiagnostic> {
     Ok(file.into())
 }
 
-pub(crate) fn stage<'a>(
+pub(crate) fn handoff(
     session: &Session,
     ctx: &Ctx<'_>,
     text: String,
-) -> Result<Stage<'a>, StructuredDiagnostic> {
+) -> Result<(Vec<String>, OwnedFd), StructuredDiagnostic> {
     let exe = std::env::current_exe().map_err(|e| handoff_error("current_exe", &e))?;
     let mut argv = vec![exe.to_string_lossy().into_owned()];
     if ctx.mode == SurfaceMode::TernSurfaceProtocol {
@@ -70,5 +70,14 @@ pub(crate) fn stage<'a>(
     argv.push(STATE_FD.to_string());
     argv.push("-c".to_string());
     argv.push(text);
-    Ok(Stage::new(Kind::Detached(state_file(session)?), argv))
+    Ok((argv, state_file(session)?))
+}
+
+pub(crate) fn stage<'a>(
+    session: &Session,
+    ctx: &Ctx<'_>,
+    text: String,
+) -> Result<Stage<'a>, StructuredDiagnostic> {
+    let (argv, state) = handoff(session, ctx, text)?;
+    Ok(Stage::new(Kind::Detached(state), argv))
 }

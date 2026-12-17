@@ -9,6 +9,7 @@ pub mod diagnostics;
 mod expand;
 mod fuse;
 pub mod pipeline;
+mod procsubst;
 mod redirect;
 pub mod sink;
 mod traps;

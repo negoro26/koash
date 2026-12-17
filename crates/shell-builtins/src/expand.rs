@@ -6,8 +6,8 @@ use shell_kernel::pattern::Pattern;
 use shell_kernel::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue, brace};
 use shell_syntax::Span;
 use shell_syntax::ast::{
-    AssignValue, Assignment, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp,
-    ReplaceMode, Special, Subscript, Word, WordPart,
+    AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp,
+    RedirectKind, ReplaceMode, Special, Subscript, Word, WordPart,
 };
 use shell_value::StructuredDiagnostic;
 
@@ -61,6 +61,10 @@ fn unsupported(what: &str) -> ExpandError {
 }
 
 fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str) -> String {
+    let mode = match mode {
+        ReplaceMode::All if value.is_empty() => ReplaceMode::First,
+        mode => mode,
+    };
     match mode {
         ReplaceMode::Prefix => match pat.match_prefix(value, true) {
             Some(end) => format!("{with}{}", &value[end..]),
@@ -454,6 +458,16 @@ impl<'a> Expander<'a> {
 
     fn parts(&mut self, parts: &[WordPart], quoted: bool, out: &mut dyn Out) -> Expanded<()> {
         let literal = if quoted { Kind::Quoted } else { Kind::Raw };
+        self.parts_as(parts, quoted, literal, out)
+    }
+
+    fn parts_as(
+        &mut self,
+        parts: &[WordPart],
+        quoted: bool,
+        literal: Kind,
+        out: &mut dyn Out,
+    ) -> Expanded<()> {
         let value = if quoted { Kind::Quoted } else { Kind::Value };
         for part in parts {
             match part {
@@ -482,7 +496,14 @@ impl<'a> Expander<'a> {
                     let n = self.arith(expr)?;
                     out.text(decimal(n, &mut [0; 20]), value);
                 }
-                WordPart::ProcessSubst { .. } => return Err(unsupported("process substitution")),
+                WordPart::ProcessSubst { output, span, .. } => {
+                    let name = if self.run {
+                        crate::procsubst::spawn(self.session, self.ctx, *output, *span)?
+                    } else {
+                        "/dev/null".to_string()
+                    };
+                    out.text(&name, Kind::Quoted);
+                }
                 WordPart::Array { .. } => {
                     return Err(unsupported("an array literal outside an assignment"));
                 }
@@ -512,28 +533,66 @@ impl<'a> Expander<'a> {
         if !self.run {
             return Ok(String::new());
         }
-        let (endpoint, buffer) = Endpoint::buffer();
-        let ctx = self.ctx;
-        let before = self.session.last_status;
-        let status = self.session.scoped(|s| {
-            s.options.errexit = false;
-            s.fds.set(1, endpoint);
-            run_list(s, body, ctx);
-            s.last_status
-        });
-        self.session.last_status = before;
+        let (status, bytes) = match self.file_shorthand(body)? {
+            Some(read) => read,
+            None => {
+                let (endpoint, buffer) = Endpoint::buffer();
+                let ctx = self.ctx;
+                let status = self.session.scoped(|s| {
+                    s.options.errexit = false;
+                    s.fds.set(1, endpoint);
+                    run_list(s, body, ctx);
+                    s.last_status
+                });
+                let bytes = std::mem::take(
+                    &mut *buffer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+                (status, bytes)
+            }
+        };
+        self.session.last_status = status;
         self.subst_status = Some(status);
-        let bytes = std::mem::take(
-            &mut *buffer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
         let mut text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(bad) => String::from_utf8_lossy(bad.as_bytes()).into_owned(),
         };
         text.truncate(text.trim_end_matches('\n').len());
         Ok(text)
+    }
+
+    fn file_shorthand(&mut self, body: &[ListItem]) -> Expanded<Option<(i32, Vec<u8>)>> {
+        let [item] = body else {
+            return Ok(None);
+        };
+        let [Command::Simple(simple)] = item.pipeline.commands.as_slice() else {
+            return Ok(None);
+        };
+        let ([], [], [redir]) = (
+            simple.assignments.as_slice(),
+            simple.words.as_slice(),
+            simple.redirections.as_slice(),
+        ) else {
+            return Ok(None);
+        };
+        if redir.kind != RedirectKind::Read || redir.fd.is_some_and(|fd| fd != 0) {
+            return Ok(None);
+        }
+        let name = self.string(&redir.target)?;
+        Ok(Some(match std::fs::read(self.session.cwd.join(&name)) {
+            Ok(bytes) => (0, bytes),
+            Err(e) => {
+                let diag = StructuredDiagnostic::new(
+                    "E_REDIR",
+                    format!("{name}: {e}"),
+                    Some(redir.span),
+                    None,
+                );
+                crate::pipeline::report(self.session, self.ctx, &diag);
+                (1, Vec::new())
+            }
+        }))
     }
 
     fn lookup(&mut self, param: &Param) -> Expanded<Val> {
@@ -662,10 +721,11 @@ impl<'a> Expander<'a> {
             return Ok(());
         }
         let val = match (&p.op, &p.param) {
-            (ParamOp::Keys, Param::Element { name, .. }) => {
+            (ParamOp::Keys, Param::Element { name, index }) => {
                 let keys = self.session.vars.get(name.as_str());
                 let keys = keys.map(|v| v.value.keys()).unwrap_or_default();
-                return self.emit(Val::Many(keys, false), quoted, out);
+                let joined = matches!(index, Subscript::Joined);
+                return self.emit(Val::Many(keys, joined), quoted, out);
             }
             (ParamOp::Prefixed { joined }, Param::Named(prefix)) => {
                 let names = self.session.vars.snapshot().vars;
@@ -720,7 +780,8 @@ impl<'a> Expander<'a> {
                 };
                 match (kind, missing) {
                     (DefaultKind::Use, true) | (DefaultKind::Alternative, false) => {
-                        return self.parts(&word.parts, quoted, out);
+                        let literal = if quoted { Kind::Quoted } else { Kind::Value };
+                        return self.parts_as(&word.parts, quoted, literal, out);
                     }
                     (DefaultKind::Alternative, true) => return Ok(()),
                     (DefaultKind::Assign, true) => {
@@ -772,7 +833,7 @@ impl<'a> Expander<'a> {
                 let replacement = self.string(replacement)?;
                 let (text, pat) = self.compile(pattern)?;
                 val.map(|v| {
-                    if text.is_empty() {
+                    if text.is_empty() && matches!(mode, ReplaceMode::First | ReplaceMode::All) {
                         v
                     } else {
                         replace(&pat, &v, *mode, &replacement)

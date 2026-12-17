@@ -251,7 +251,11 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
         if guarded {
             session.begin_condition();
         }
+        let opened = session.procsubst.len();
         let end = run_pipeline(session, &item.pipeline, background, ctx);
+        for fd in session.procsubst.drain(opened..) {
+            session.fds.close(fd);
+        }
         if guarded {
             session.end_condition();
         }
