@@ -75,3 +75,58 @@ pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
     cat.grep = Some(plan);
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::lookup;
+
+    fn stage(words: &[&str]) -> Option<Stage<'static>> {
+        let argv: Vec<String> = words.iter().map(|w| (*w).to_string()).collect();
+        Some(Stage::new(Kind::Builtin(lookup(words[0])?), argv))
+    }
+
+    fn fuses(grep: &[&str]) -> Option<bool> {
+        let mut stages = [stage(&["cat", "a"])?, stage(grep)?];
+        Some(apply(&mut stages) && stages[0].grep.is_some())
+    }
+
+    #[test]
+    fn only_row_preserving_greps_fuse() {
+        assert_eq!(fuses(&["grep", "x"]), Some(true));
+        assert_eq!(fuses(&["grep", "-ivwFc", "x"]), Some(true));
+        assert_eq!(
+            fuses(&["grep", "--count", "--invert-match", "x"]),
+            Some(true)
+        );
+        for shape in [
+            &["grep", "-q", "x"][..],
+            &["grep", "-l", "x"],
+            &["grep", "-r", "x"],
+            &["grep", "--include", "*.c", "x"],
+            &["grep", "x", "b"],
+            &["grep", "-"],
+            &["grep", "--", "-x"],
+            &["grep", "-i"],
+            &["grep", "("],
+        ] {
+            assert_eq!(fuses(shape), Some(false), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_window_folds_into_the_plan_unless_counting() {
+        let window = |words: &[&str]| {
+            let mut stages = [
+                stage(&["cat", "a"])?,
+                stage(&["grep", words[0]])?,
+                stage(&words[1..])?,
+            ];
+            apply(&mut stages);
+            stages[0].grep.as_ref().map(|plan| plan.window)
+        };
+        assert_eq!(window(&["x", "first", "3"]), Some(Window::First(3)));
+        assert_eq!(window(&["x", "skip", "2"]), Some(Window::From(3)));
+        assert_eq!(window(&["x", "sort-by", "file"]), Some(Window::From(1)));
+    }
+}

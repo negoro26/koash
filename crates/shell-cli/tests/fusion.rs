@@ -485,3 +485,141 @@ fn late_materialized_ls_reports_stat_failures_like_the_unfused_path() -> Check {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
     outcome
 }
+
+fn grep_fixtures(dir: &Path) -> io::Result<()> {
+    let mut big = numbered(4000, "\n", 30);
+    big.extend_from_slice(b"needle 99999\nZ\n");
+    let files: [(&str, Vec<u8>); 10] = [
+        ("empty", Vec::new()),
+        (
+            "plain",
+            b"foo bar\nFoo\n\nbar foo\nfoobar\nxa\na\nb\n".to_vec(),
+        ),
+        ("nonl", b"foo\nbar a".to_vec()),
+        ("crlf", b"a\r\nfoo\r\n\r\nb a\r\nlast".to_vec()),
+        ("lone", b"a\rb\nfoo\rbar\nend\r".to_vec()),
+        ("bad", b"foo \xff\xfe\nok foo\nend\xc3".to_vec()),
+        ("bom", b"\xef\xbb\xbffoo\nfoo\n".to_vec()),
+        ("nul", b"fo\0o\nfoo\0\nfoo\n".to_vec()),
+        ("blank", b"\n\n\n".to_vec()),
+        ("big", big),
+    ];
+    for (name, bytes) in files {
+        fs::write(dir.join(name), bytes)?;
+    }
+    fs::create_dir(dir.join("dir"))
+}
+
+const GREP_FILE_SETS: [&str; 12] = [
+    "huge",
+    "longline plain",
+    "plain",
+    "nonl plain",
+    "crlf",
+    "lone plain",
+    "bad bom nul",
+    "empty blank empty",
+    "big plain",
+    "missing plain dir",
+    "plain plain",
+    "dir",
+];
+
+const GREP_PATTERNS: [&str; 12] = [
+    "foo",
+    "^foo",
+    "foo$",
+    "a$",
+    "^$",
+    "",
+    "[^a]",
+    "\\s",
+    "\\bfoo",
+    "(?-m)foo$",
+    "99999",
+    "(",
+];
+
+const GREP_FLAGS: [&str; 5] = ["", "-iv", "-w", "-c", "-vc"];
+
+const GREP_TAILS: [&str; 4] = ["", "| first 2", "| last 2 | to json", "| skip 1"];
+
+fn grep_script(files: &str, tail: &str, twin: bool) -> String {
+    let middle = if twin { "| cat " } else { "" };
+    GREP_PATTERNS
+        .iter()
+        .flat_map(|pattern| GREP_FLAGS.iter().map(move |flags| (pattern, flags)))
+        .map(|(pattern, flags)| {
+            format!(
+                "cat {files} {middle}| grep {flags} '{pattern}' {tail}; echo \"status=$? ${{PIPESTATUS[0]}} ${{PIPESTATUS[-1]}}\"\n"
+            )
+        })
+        .collect()
+}
+
+fn assert_grep_same(dir: &Path, files: &str, tail: &str) -> io::Result<()> {
+    let fused = koa(dir, &grep_script(files, tail, false))?;
+    let plain = koa(dir, &grep_script(files, tail, true))?;
+    let lines = |out: &[u8]| {
+        String::from_utf8_lossy(out)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(&fused.stdout),
+        lines(&plain.stdout),
+        "stdout differs for `cat {files} | grep ... {tail}`"
+    );
+    assert_eq!(
+        lines(&fused.stderr),
+        lines(&plain.stderr),
+        "stderr differs for `cat {files} | grep ... {tail}`"
+    );
+    assert_eq!(fused.status.code(), plain.status.code());
+    Ok(())
+}
+
+#[test]
+fn fused_grep_matches_unfused_pipelines() -> Check {
+    let dir = scratch("grep")?;
+    grep_fixtures(&dir)?;
+    for files in GREP_FILE_SETS {
+        for tail in GREP_TAILS {
+            assert_grep_same(&dir, files, tail)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_grep_keeps_hashes_and_line_numbers() -> Check {
+    let dir = scratch("grep-rows")?;
+    fs::write(dir.join("a"), "x1\nhit a\nx2\n")?;
+    fs::write(dir.join("b"), "hit b\r\nx3\r\nhit c")?;
+    let rows = |script: &str| -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_slice(&koa(&dir, script)?.stdout)?)
+    };
+    let fused = rows("cat a b | grep hit | to json")?;
+    let plain = rows("cat a b | cat | grep hit | to json")?;
+    assert_eq!(fused, plain);
+    let lines: Vec<(&str, u64, &str)> = fused
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row["file"].as_str()?,
+                row["line"].as_u64()?,
+                row["text"].as_str()?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [("a", 2, "hit a"), ("b", 1, "hit b"), ("b", 3, "hit c")]
+    );
+    assert_eq!(
+        rows("cat a b | grep hit | last 1 | to json")?,
+        rows("cat a b | cat | grep hit | last 1 | to json")?
+    );
+    Ok(())
+}
