@@ -1,17 +1,20 @@
-use std::fs::Metadata;
+use std::fs::{DirEntry, FileType, Metadata};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use globset::{Glob, GlobMatcher};
 use shell_kernel::Session;
 use shell_value::{
-    FileMode, OrBlank, Record, Rows, StructuredDiagnostic, UnixTime, Value, column_index, record,
+    Code, Datum, FileMode, OrBlank, RecordBatch, RowOrder, Rows, StructuredDiagnostic, UnixTime,
+    Value, record,
 };
 
 use super::common::{kind_of, resolve_path, usage_error};
-use super::fs_ops::{describe, fail};
+use super::fs_ops::fail_io;
+use super::{sort_by, where_};
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Builtin, Flag, Run, Signature, builtin};
 
 record! {
     struct LsRow<'a> {
@@ -24,7 +27,14 @@ record! {
     }
 }
 
-const NAME: usize = column_index(<LsRow<'static> as Record>::COLUMNS, "name");
+record! {
+    struct BaseRow<'a> {
+        ext: &'a str,
+        kind: &'a str,
+        #[text] name: &'a str,
+        entry: u64,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum SortBy {
@@ -45,6 +55,13 @@ impl SortBy {
     }
 }
 
+fn extension(name: &[u8]) -> &str {
+    match name.iter().rposition(|b| *b == b'.') {
+        None | Some(0) => "",
+        Some(at) => std::str::from_utf8(&name[at + 1..]).unwrap_or(""),
+    }
+}
+
 struct Options {
     show_all: bool,
     recurse: bool,
@@ -55,24 +72,46 @@ struct Options {
 }
 
 impl Options {
+    fn parse(args: &Args<'_>) -> Result<Self, StructuredDiagnostic> {
+        let usage = "ls [-aARl1tSrh] [--force] [--recurse] [--depth N] [--file] [--dir] [--filter GLOB] [--name] [PATH]...";
+        let max_depth = args
+            .value("depth")
+            .map(|raw| {
+                raw.parse::<usize>()
+                    .map_err(|_| usage_error(format!("ls: invalid depth: '{raw}'"), usage))
+            })
+            .transpose()?;
+        let filter = args
+            .value("filter")
+            .map(|raw| {
+                Glob::new(raw)
+                    .map(|glob| glob.compile_matcher())
+                    .map_err(|e| usage_error(format!("ls: invalid filter '{raw}': {e}"), usage))
+            })
+            .transpose()?;
+        Ok(Self {
+            show_all: shows_hidden(args),
+            recurse: args.has("recurse") || max_depth.is_some(),
+            max_depth,
+            only_files: args.has("file"),
+            only_dirs: args.has("dir"),
+            filter,
+        })
+    }
+
     fn accepts(&self, base_name: &str, meta: &Metadata) -> bool {
-        if self.only_files && meta.is_dir() {
-            return false;
-        }
-        if self.only_dirs && !meta.is_dir() {
-            return false;
-        }
-        if let Some(matcher) = &self.filter
-            && !matcher.is_match(base_name)
-        {
-            return false;
-        }
-        true
+        (!self.only_files || !meta.is_dir())
+            && (!self.only_dirs || meta.is_dir())
+            && self.filter.as_ref().is_none_or(|m| m.is_match(base_name))
     }
 }
 
+fn shows_hidden(args: &Args<'_>) -> bool {
+    args.has("all") || args.has("almost-all") || args.has("force")
+}
+
 struct Listing {
-    rows: Rows<LsRow<'static>>,
+    rows: Rows,
     keys: Vec<i128>,
     sort: SortBy,
 }
@@ -81,7 +120,10 @@ impl Listing {
     fn push(&mut self, name: &str, path: &Path, meta: &Metadata) {
         self.keys.push(self.sort.key(meta));
         self.rows.push(&LsRow {
-            ext: path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+            ext: path
+                .file_name()
+                .map(|n| extension(n.as_bytes()))
+                .unwrap_or(""),
             kind: kind_of(meta),
             modified: OrBlank(UnixTime::from_system(meta.modified())),
             name,
@@ -90,8 +132,6 @@ impl Listing {
         });
     }
 }
-
-pub(super) struct Ls;
 
 static SIGNATURE: Signature = Signature {
     name: "ls",
@@ -122,121 +162,82 @@ static SIGNATURE: Signature = Signature {
         Flag::switch(
             'h',
             "human-readable",
-            "accepted; size stays bytes in data and formats human-readably on TTY",
+            "accepted; size stays bytes in data and formats human-readably in tables",
         ),
     ],
     columns: crate::builtin::columns!["name", "ext", "kind", "size", "modified", "permissions"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
-impl Builtin for Ls {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Ls, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let show_all = args.has("all") || args.has("almost-all") || args.has("force");
-        let max_depth = match args.value("depth") {
-            Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
-                usage_error(
-                    format!("ls: invalid depth: '{raw}'"),
-                    "ls [-aARl1tSrh] [--force] [--recurse] [--depth N] [--file] [--dir] [--filter GLOB] [--name] [PATH]...",
-                )
-            })?),
-            None => None,
-        };
-        let filter = match args.value("filter") {
-            Some(raw) => Some(Glob::new(raw).map(|g| g.compile_matcher()).map_err(|e| {
-                usage_error(
-                    format!("ls: invalid filter '{raw}': {e}"),
-                    "ls [--filter GLOB] [PATH]...",
-                )
-            })?),
-            None => None,
-        };
-        let opts = Options {
-            show_all,
-            recurse: args.has("recurse") || max_depth.is_some(),
-            max_depth,
-            only_files: args.has("file"),
-            only_dirs: args.has("dir"),
-            filter,
-        };
-        let targets: Vec<&str> = if args.operands.is_empty() {
-            vec!["."]
-        } else {
-            args.operands.clone()
-        };
-
-        let sort = match args.last_of(&["t", "S"]) {
-            Some("t") => SortBy::Time,
-            Some("S") => SortBy::Size,
-            _ => SortBy::Name,
-        };
-        let mut listing = Listing {
-            rows: Rows::new(),
-            keys: Vec::new(),
-            sort,
-        };
-        for target in targets {
-            let resolved = resolve_path(session, target);
-            if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let opts = Options::parse(&args)?;
+    let targets: Vec<&str> = if args.operands.is_empty() {
+        vec!["."]
+    } else {
+        args.operands.clone()
+    };
+    let sort = match args.last_of(&["t", "S"]) {
+        Some("t") => SortBy::Time,
+        Some("S") => SortBy::Size,
+        _ => SortBy::Name,
+    };
+    let mut listing = Listing {
+        rows: Rows::of::<LsRow>(0),
+        keys: Vec::new(),
+        sort,
+    };
+    for target in targets {
+        let resolved = resolve_path(session, target);
+        if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+            session.record_read(&resolved);
+            list_dir(session, &resolved, (target, ""), 0, &opts, &mut listing);
+            continue;
+        }
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) => {
                 session.record_read(&resolved);
-                list_dir(session, &resolved, target, "", 0, &opts, &mut listing);
-                continue;
-            }
-            match std::fs::symlink_metadata(&resolved) {
-                Ok(meta) => {
-                    session.record_read(&resolved);
-                    let base = resolved
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(target);
-                    if opts.accepts(base, &meta) {
-                        listing.push(target, &resolved, &meta);
-                    }
-                }
-                Err(e) => {
-                    fail(
-                        session,
-                        "E_LS",
-                        format!("cannot access '{target}': {}", describe(&e)),
-                    );
+                let base = resolved.file_name().and_then(|n| n.to_str());
+                if opts.accepts(base.unwrap_or(target), &meta) {
+                    listing.push(target, &resolved, &meta);
                 }
             }
+            Err(e) => {
+                fail_io(session, Code::Ls, format!("cannot access '{target}'"), &e);
+            }
         }
-
-        let Listing { rows, keys, .. } = listing;
-        let mut batch = rows.finish_or_empty()?;
-        let mut order =
-            batch.order_by_index(|i, row| (keys[i], row.get(NAME).as_str().unwrap_or("")));
-        if args.has("reverse") {
-            order = order.reverse();
-        }
-        batch.take_rows(order);
-        if args.has("name") {
-            let mut out = Vec::new();
-            batch.write_lines(&mut out);
-            return Ok(Value::from_bytes(out));
-        }
-        Ok(Value::from_batch(batch))
     }
+    let Listing { rows, keys, sort } = listing;
+    let mut batch = rows.finish_or_empty();
+    let name = batch.col_index("name").unwrap_or_default();
+    let mut order = match sort {
+        SortBy::Name => name_order(&batch),
+        _ => batch.order_by_index(|i, row| (keys[i], row.get(name).as_str().unwrap_or(""))),
+    };
+    if args.has("reverse") {
+        order = order.reverse();
+    }
+    batch.take_rows(order);
+    if args.has("name") {
+        let mut lines = Vec::new();
+        batch.write_lines(&mut lines);
+        return Ok(Value::from_bytes(lines));
+    }
+    Ok(Value::from_batch(batch))
+}
+
+fn name_order(batch: &RecordBatch) -> RowOrder {
+    let name = batch.col_index("name").unwrap_or_default();
+    batch.order_by_index(|_, row| row.get(name).as_str().unwrap_or(""))
 }
 
 fn list_dir(
     session: &mut Session,
     dir: &Path,
-    label: &str,
-    prefix: &str,
+    (label, prefix): (&str, &str),
     depth: usize,
     opts: &Options,
     listing: &mut Listing,
@@ -244,10 +245,11 @@ fn list_dir(
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            fail(
+            fail_io(
                 session,
-                "E_LS",
-                format!("cannot open directory '{label}': {}", describe(&e)),
+                Code::Ls,
+                format!("cannot open directory '{label}'"),
+                &e,
             );
             return;
         }
@@ -256,10 +258,11 @@ fn list_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                fail(
+                fail_io(
                     session,
-                    "E_LS",
-                    format!("cannot read directory '{label}': {}", describe(&e)),
+                    Code::Ls,
+                    format!("cannot read directory '{label}'"),
+                    &e,
                 );
                 continue;
             }
@@ -270,40 +273,171 @@ fn list_dir(
             continue;
         }
         let shown = if prefix.is_empty() {
-            base.into_owned()
+            base.to_string()
         } else {
             format!("{prefix}/{base}")
         };
         match entry.metadata() {
             Ok(meta) => {
-                let base_str = file_name.to_string_lossy();
-                if opts.accepts(&base_str, &meta) {
+                if opts.accepts(&base, &meta) {
                     listing.push(&shown, Path::new(&file_name), &meta);
                 }
-                let can_descend = opts.recurse
-                    && meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                    && opts.max_depth.is_none_or(|limit| depth < limit);
-                if can_descend {
-                    let sub_label = format!("{label}/{base_str}");
-                    list_dir(
-                        session,
-                        &entry.path(),
-                        &sub_label,
-                        &shown,
-                        depth + 1,
-                        opts,
-                        listing,
-                    );
+                if opts.recurse && meta.is_dir() && opts.max_depth.is_none_or(|limit| depth < limit)
+                {
+                    let sub_label = format!("{label}/{base}");
+                    let sub = (sub_label.as_str(), shown.as_str());
+                    list_dir(session, &entry.path(), sub, depth + 1, opts, listing);
                 }
             }
             Err(e) => {
-                fail(
+                fail_io(
                     session,
-                    "E_LS",
-                    format!("cannot access '{label}/{shown}': {}", describe(&e)),
+                    Code::Ls,
+                    format!("cannot access '{label}/{shown}'"),
+                    &e,
                 );
             }
         }
     }
+}
+
+const BASE_COLUMNS: [&str; 3] = ["name", "ext", "kind"];
+
+fn kind_name(file_type: FileType) -> &'static str {
+    if file_type.is_dir() {
+        "dir"
+    } else if file_type.is_symlink() {
+        "symlink"
+    } else {
+        "file"
+    }
+}
+
+pub(crate) fn fuses_args(args: &[String]) -> bool {
+    const PLAIN_LISTING: [&str; 6] = ["recurse", "depth", "file", "dir", "filter", "name"];
+    Args::parse(&SIGNATURE, args).is_ok_and(|a| {
+        a.operands.len() <= 1
+            && a.last_of(&["t", "S"]).is_none()
+            && !PLAIN_LISTING.iter().any(|flag| a.has(flag))
+    })
+}
+
+fn digits(args: &[String]) -> bool {
+    match args {
+        [] => true,
+        [n] => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok(),
+        _ => false,
+    }
+}
+
+pub(crate) fn fuses_stage(name: &str, args: &[String]) -> bool {
+    match name {
+        "where" => where_::reads_only(args, &BASE_COLUMNS),
+        "sort-by" => sort_by::sorts_only(args, &BASE_COLUMNS),
+        "first" | "last" | "skip" => digits(args),
+        _ => false,
+    }
+}
+
+pub(crate) fn narrows(name: &str) -> bool {
+    matches!(name, "where" | "first" | "last" | "skip")
+}
+
+pub(crate) struct LsPlan {
+    pub chain: Vec<(&'static dyn Builtin, Vec<String>)>,
+}
+
+struct Catalog {
+    entries: Vec<DirEntry>,
+    base: RecordBatch,
+}
+
+fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
+    let args = Args::parse(&SIGNATURE, args).ok()?;
+    let show_all = shows_hidden(&args);
+    let dir = resolve_path(session, args.operands.first().copied().unwrap_or("."));
+    if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    session.record_read(&dir);
+    let mut entries = Vec::new();
+    let mut rows = Rows::of::<BaseRow>(0);
+    for entry in std::fs::read_dir(&dir).ok()? {
+        let entry = entry.ok()?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if !show_all && name.starts_with('.') {
+            continue;
+        }
+        rows.push(&BaseRow {
+            ext: extension(file_name.as_bytes()),
+            kind: kind_name(entry.file_type().ok()?),
+            name: &name,
+            entry: entries.len() as u64,
+        });
+        entries.push(entry);
+    }
+    let mut base = rows.finish_or_empty();
+    let mut order = name_order(&base);
+    if args.has("reverse") {
+        order = order.reverse();
+    }
+    base.take_rows(order);
+    Some(Catalog { entries, base })
+}
+
+fn narrow(session: &mut Session, base: RecordBatch, plan: &LsPlan) -> Option<RecordBatch> {
+    let mut value = Value::from_batch(base);
+    for (builtin, args) in &plan.chain {
+        value = builtin.run(session, args, value).ok()?;
+    }
+    Some(value.into_batch())
+}
+
+fn materialize(entries: &[DirEntry], survivors: &RecordBatch) -> Option<Value> {
+    let entry = survivors.col_index("entry")?;
+    let mut listing = Listing {
+        rows: Rows::of::<LsRow>(survivors.nrows()),
+        keys: Vec::new(),
+        sort: SortBy::Name,
+    };
+    for row in survivors.rows() {
+        let Datum::UInt(at) = row.get(entry) else {
+            return None;
+        };
+        let source = entries.get(usize::try_from(at).ok()?)?;
+        let file_name = source.file_name();
+        listing.push(
+            &file_name.to_string_lossy(),
+            Path::new(&file_name),
+            &source.metadata().ok()?,
+        );
+    }
+    Some(Value::from_batch(listing.rows.finish()))
+}
+
+fn stat_survivors_only(session: &mut Session, args: &[String], plan: &LsPlan) -> Option<Value> {
+    let Catalog { entries, base } = catalog(session, args)?;
+    if base.is_empty() {
+        return Some(Value::from_batch(base));
+    }
+    entries.first()?.metadata().ok()?;
+    let survivors = narrow(session, base, plan)?;
+    materialize(&entries, &survivors)
+}
+
+pub(crate) fn run_fused(
+    session: &mut Session,
+    args: &[String],
+    plan: &LsPlan,
+    input: Value,
+) -> Run {
+    if let Some(value) = stat_survivors_only(session, args, plan) {
+        return Ok(value);
+    }
+    let mut value = run(session, args, input)?;
+    for (builtin, stage_args) in &plan.chain {
+        value = builtin.run(session, stage_args, value)?;
+    }
+    Ok(value)
 }

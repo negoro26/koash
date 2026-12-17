@@ -1,0 +1,140 @@
+use super::{Fused, absorb, is_plain_cat};
+use crate::builtins::common::{GrepPlan, Window};
+use crate::pipeline::{Kind, Stage};
+
+fn is_plain_grep(stage: &Stage<'_>) -> bool {
+    matches!(&stage.kind, Kind::Builtin(b) if b.signature().name == "grep")
+        && stage.redirs.is_empty()
+        && stage.env.is_empty()
+        && stage.assigns.is_empty()
+        && stage.arrays.is_empty()
+}
+
+fn plan(args: &[String]) -> Option<GrepPlan> {
+    let (pattern, flags) = args.split_last()?;
+    if pattern.starts_with('-') {
+        return None;
+    }
+    let mut plan = GrepPlan {
+        pattern: pattern.clone(),
+        ignore_case: false,
+        fixed: false,
+        extended: false,
+        word: false,
+        invert: false,
+        count: false,
+        window: Window::From(1),
+    };
+    for flag in flags {
+        match flag.strip_prefix("--") {
+            Some("ignore-case") => plan.ignore_case = true,
+            Some("fixed-strings") => plan.fixed = true,
+            Some("word-regexp") => plan.word = true,
+            Some("count") => plan.count = true,
+            Some("invert-match") => plan.invert = true,
+            Some("extended-regexp" | "perl-regexp") => plan.extended = true,
+            Some("basic-regexp") => plan.extended = false,
+            Some("line-number" | "with-filename") => {}
+            Some(_) => return None,
+            None => {
+                let shorts = flag.strip_prefix('-').filter(|s| !s.is_empty())?;
+                for short in shorts.chars() {
+                    match short {
+                        'i' => plan.ignore_case = true,
+                        'F' => plan.fixed = true,
+                        'w' => plan.word = true,
+                        'c' => plan.count = true,
+                        'v' => plan.invert = true,
+                        'E' | 'P' => plan.extended = true,
+                        'G' => plan.extended = false,
+                        'n' | 'H' => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+    Some(plan)
+}
+
+pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
+    let [cat, grep, rest @ ..] = stages else {
+        return false;
+    };
+    if !is_plain_cat(cat) || !is_plain_grep(grep) {
+        return false;
+    }
+    let (Some(mut plan), Kind::Builtin(identity)) = (plan(&grep.argv[1..]), &cat.kind) else {
+        return false;
+    };
+    if plan.matcher().is_err() {
+        return false;
+    }
+    if !plan.count
+        && let Some(window) = rest.first_mut().and_then(absorb)
+    {
+        plan.window = window;
+    }
+    grep.kind = Kind::Builtin(*identity);
+    grep.argv = vec![cat.argv[0].clone()];
+    cat.fused = Some(Fused::Grep(plan));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::lookup;
+
+    fn stage(words: &[&str]) -> Option<Stage<'static>> {
+        let argv: Vec<String> = words.iter().map(|w| (*w).to_string()).collect();
+        Some(Stage::new(Kind::Builtin(lookup(words[0])?), argv))
+    }
+
+    fn fuses(grep: &[&str]) -> Option<bool> {
+        let mut stages = [stage(&["cat", "a"])?, stage(grep)?];
+        Some(apply(&mut stages) && matches!(stages[0].fused, Some(Fused::Grep(_))))
+    }
+
+    #[test]
+    fn only_row_preserving_greps_fuse() {
+        assert_eq!(fuses(&["grep", "x"]), Some(true));
+        assert_eq!(fuses(&["grep", "-ivwFc", "x"]), Some(true));
+        assert_eq!(
+            fuses(&["grep", "--count", "--invert-match", "x"]),
+            Some(true)
+        );
+        for shape in [
+            &["grep", "-q", "x"][..],
+            &["grep", "-l", "x"],
+            &["grep", "-r", "x"],
+            &["grep", "--include", "*.c", "x"],
+            &["grep", "x", "b"],
+            &["grep", "-"],
+            &["grep", "--", "-x"],
+            &["grep", "-i"],
+            &["grep", "\\("],
+        ] {
+            assert_eq!(fuses(shape), Some(false), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_window_folds_into_the_plan_unless_counting() {
+        let window = |words: &[&str]| {
+            let mut stages = [
+                stage(&["cat", "a"])?,
+                stage(&["grep", words[0]])?,
+                stage(&words[1..])?,
+            ];
+            apply(&mut stages);
+            match stages[0].fused.as_ref()? {
+                Fused::Grep(plan) => Some(plan.window),
+                _ => None,
+            }
+        };
+        assert_eq!(window(&["x", "first", "3"]), Some(Window::First(3)));
+        assert_eq!(window(&["x", "skip", "2"]), Some(Window::From(3)));
+        assert_eq!(window(&["x", "sort-by", "file"]), Some(Window::From(1)));
+    }
+}

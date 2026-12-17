@@ -3,26 +3,26 @@ use std::slice;
 
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
-use crate::{Column, Datum, RecordBatch, Row, RowSink, StructuredDiagnostic};
+use crate::{Column, Datum, RecordBatch, Row, RowSink};
 
 pub type StructuredRecord = BTreeMap<String, serde_json::Value>;
 
-pub(crate) fn batch_from_raw_bytes(bytes: &[u8]) -> Result<RecordBatch, StructuredDiagnostic> {
+pub(crate) fn batch_from_raw_bytes(bytes: &[u8]) -> RecordBatch {
     let text = String::from_utf8_lossy(bytes);
     let mut records = Vec::new();
     for line in text.lines() {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(line)
-        {
-            let rec: StructuredRecord = map.into_iter().collect();
-            records.push(rec);
-        } else {
-            let mut rec = StructuredRecord::new();
-            rec.insert(
-                "line".to_string(),
-                serde_json::Value::String(line.to_string()),
-            );
-            records.push(rec);
-        }
+        let rec: StructuredRecord = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(serde_json::Value::Object(map)) => map.into_iter().collect(),
+            _ => {
+                let mut rec = StructuredRecord::new();
+                rec.insert(
+                    "line".to_string(),
+                    serde_json::Value::String(line.to_string()),
+                );
+                rec
+            }
+        };
+        records.push(rec);
     }
     RecordBatch::from_maps(records)
 }
@@ -56,9 +56,8 @@ impl Serialize for Datum<'_> {
                 Ok(value) => value.serialize(s),
                 Err(_) => s.serialize_unit(),
             },
-            Datum::Time(_) | Datum::Mode(_) => {
-                s.serialize_str(self.short_text().unwrap_or_default().as_str())
-            }
+            Datum::Time(time) => s.collect_str(&time),
+            Datum::Mode(mode) => s.collect_str(&mode),
         }
     }
 }
@@ -66,7 +65,7 @@ impl Serialize for Datum<'_> {
 pub(crate) fn name_order(batch: &RecordBatch) -> Vec<usize> {
     let columns = batch.schema().columns();
     let mut order: Vec<usize> = (0..columns.len()).collect();
-    order.sort_by(|&a, &b| columns[a].name().cmp(columns[b].name()));
+    order.sort_by_key(|&a| columns[a].name());
     order
 }
 
@@ -94,6 +93,16 @@ struct JsonRow<'a> {
     columns: &'a [Column],
     order: &'a [usize],
     row: Row<'a>,
+}
+
+impl<'a> JsonRow<'a> {
+    fn of(batch: &'a RecordBatch, order: &'a [usize], row: Row<'a>) -> Self {
+        Self {
+            columns: batch.schema().columns(),
+            order,
+            row,
+        }
+    }
 }
 
 impl Serialize for JsonRow<'_> {
@@ -145,11 +154,7 @@ impl<'a> Records<'a> {
             .flat_map(|batch| {
                 let order = name_order(batch);
                 batch.rows().map(move |row| {
-                    let json = JsonRow {
-                        columns: batch.schema().columns(),
-                        order: &order,
-                        row,
-                    };
+                    let json = JsonRow::of(batch, &order, row);
                     serde_json::to_string(&json).unwrap_or_default()
                 })
             })
@@ -164,11 +169,7 @@ impl Serialize for Records<'_> {
         for batch in self.batches {
             let order = name_order(batch);
             for row in batch.rows().take(left) {
-                seq.serialize_element(&JsonRow {
-                    columns: batch.schema().columns(),
-                    order: &order,
-                    row,
-                })?;
+                seq.serialize_element(&JsonRow::of(batch, &order, row))?;
                 left -= 1;
             }
         }
@@ -184,11 +185,7 @@ impl RecordBatch {
     pub fn write_ndjson(&self, out: &mut Vec<u8>) {
         let order = name_order(self);
         for row in self.rows() {
-            let json = JsonRow {
-                columns: self.schema().columns(),
-                order: &order,
-                row,
-            };
+            let json = JsonRow::of(self, &order, row);
             if serde_json::to_writer(&mut *out, &json).is_ok() {
                 out.push(b'\n');
             }

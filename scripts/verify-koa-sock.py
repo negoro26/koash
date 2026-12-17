@@ -55,7 +55,6 @@ try:
 
     env_sock = {"KOA_SOCK": sock, "KOA_META_LOG": meta_log}
 
-    # 1. Persistent env, alias, function, and cwd across separate `koa -c` calls.
     r = run_koa("export MY_VAR=persist42; alias hi='echo aliased'; greet() { echo \"hello $1\"; }; cd sub", root, env_sock)
     expect(r.returncode == 0, f"setup cmd failed: {r.returncode} {r.stderr!r}")
 
@@ -65,7 +64,6 @@ try:
     r = run_koa("echo $MY_VAR; hi; greet koa", root, env_sock)
     expect(r.returncode == 0 and r.stdout == "persist42\naliased\nhello koa\n", f"state did not persist: {r.stdout!r}")
 
-    # 2. Persistent CoW transactional undo across separate `koa -c` calls!
     r = run_koa("cd .. && rm a.txt", root, env_sock)
     expect(r.returncode == 0 and not os.path.exists(os.path.join(root, "a.txt")), f"rm failed: {r.stderr!r}")
 
@@ -73,7 +71,6 @@ try:
     expect(r.returncode == 0 and os.path.exists(os.path.join(root, "a.txt")), f"cross-call undo failed: {r.returncode} {r.stdout!r} {r.stderr!r}")
     expect(open(os.path.join(root, "a.txt")).read() == "alpha\nbeta\ngamma\n", "restored file content mismatch")
 
-    # 3. Hashline cat + patch across separate `koa -c` calls.
     r = run_koa("cat a.txt", root, env_sock)
     expect(r.returncode == 0 and "alpha" in r.stdout and "hash" in r.stdout, f"table text format failed: {r.stdout!r}")
     beta_hash = None
@@ -86,7 +83,6 @@ try:
         r = run_koa(f"patch a.txt 2:{beta_hash} BETA_NEW", root, env_sock)
         expect(r.returncode == 0 and "BETA_NEW" in open(os.path.join(root, "a.txt")).read(), f"patch failed: {r.stderr!r}")
 
-    # 4. Output formats: compact and json.
     r = run_koa("ls | where name == a.txt", root, {**env_sock, "KOA_FORMAT": "compact"})
     expect(r.returncode == 0 and r.stdout.startswith("@schema:") and "a.txt" in r.stdout, f"compact format failed: {r.stdout!r}")
 
@@ -94,7 +90,6 @@ try:
     recs = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
     expect(r.returncode == 0 and len(recs) == 1 and recs[0]["name"] == "a.txt", f"json format failed: {r.stdout!r}")
 
-    # 5. Policy + Landlock kernel enforcement over KOA_SOCK.
     escape_file = f"/tmp/koa_sock_escape_{os.getpid()}"
     if os.path.exists(escape_file):
         os.remove(escape_file)
@@ -105,7 +100,6 @@ try:
     )
     expect(r.returncode != 0 and not os.path.exists(escape_file), f"Landlock over KOA_SOCK failed: rc={r.returncode} err={r.stderr!r}")
 
-    # 6. Metadata log captured ShellBench read_files_manifest + landlock_status.
     meta_entries = [json.loads(l) for l in open(meta_log) if l.strip()]
     expect(
         any(any(p.endswith("/a.txt") for p in (m.get("read_files_manifest") or [])) for m in meta_entries),
@@ -116,25 +110,21 @@ try:
         f"meta log missing landlock_status=fully_enforced: {meta_entries}",
     )
 
-    # 7. Non-zero exit codes & syntax errors preserved faithfully.
     r = run_koa("false", root, env_sock)
     expect(r.returncode == 1, f"false should exit 1, got {r.returncode}")
 
     r = run_koa("echo 'unterminated", root, env_sock)
-    expect(r.returncode == 2 and "syntax error" in r.stderr, f"syntax error mismatch: rc={r.returncode} err={r.stderr!r}")
+    expect(r.returncode == 2 and "E_UNCLOSED_SINGLE_QUOTE" in r.stderr, f"syntax error mismatch: rc={r.returncode} err={r.stderr!r}")
 
-    # 8. Named KOA_SESSION isolation on the same daemon.
     r = run_koa("export ISO_VAR=sess_b; cd sub", root, {"KOA_SOCK": sock, "KOA_SESSION": "agent-b"})
     expect(r.returncode == 0, f"named session setup failed: {r.stderr!r}")
     r1 = run_koa("echo ${ISO_VAR:-none}", root, env_sock)
     r2 = run_koa("echo ${ISO_VAR:-none}", root, {"KOA_SOCK": sock, "KOA_SESSION": "agent-b"})
     expect(r1.stdout.strip() == "none" and r2.stdout.strip() == "sess_b", f"session isolation failed: {r1.stdout!r} vs {r2.stdout!r}")
 
-    # 9. Zero self-deadlock when a command inside the daemon runs nested `koa -c`.
     r = run_koa(f"{koa} -c 'echo nested-ok'", root, env_sock)
     expect(r.returncode == 0 and r.stdout.strip() == "nested-ok", f"nested koa -c failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
 
-    # 10. Clean fallback to standalone `koa -c` when KOA_SOCK is unreachable / dead.
     r = run_koa("echo fallback-ok", root, {"KOA_SOCK": os.path.join(root, "does-not-exist.sock")})
     expect(r.returncode == 0 and r.stdout.strip() == "fallback-ok", f"unreachable socket fallback failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
 

@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
-import os
-import pty
 import random
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
-import time
 
-koa = os.path.abspath(sys.argv[1])
+from verify_harness import *
+
 work = tempfile.mkdtemp()
-bad = []
 
 
 def running(tag):
@@ -35,10 +27,7 @@ def close_terminal(line):
     time.sleep(1.0)
     os.close(fd)
     time.sleep(1.0)
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    reap(pid, kill=False)
 
 
 def sigterm(line):
@@ -58,10 +47,7 @@ def leader_ctrl_c(line):
     os.write(fd, b"\x03")
     time.sleep(0.5)
     os.close(fd)
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    reap(pid, kill=False)
     time.sleep(0.5)
 
 
@@ -101,8 +87,5 @@ for label, run, line, t, f, keep in cases:
         want = "keep running, as bash -c" if keep else "be ended, as bash does"
         bad.append(f"{label}: {line!r}: the background job must {want}, left running: {left}")
 
-shutil.rmtree(work, ignore_errors=True)
-print(f"checked {len(cases)} hangup cases")
-for line in bad:
-    print(line)
-sys.exit(1 if bad else 0)
+dispose(work)
+finish(f"checked {len(cases)} hangup cases")

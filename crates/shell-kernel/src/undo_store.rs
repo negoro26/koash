@@ -2,7 +2,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::fs_util::{Lease, LeaseError, reflink, state_dir};
+use crate::fs_util::{Lease, reflink, state_dir};
 
 #[derive(Debug)]
 pub struct Snapshot {
@@ -35,12 +35,7 @@ pub(crate) struct UndoStore {
     root: PathBuf,
     session_id: String,
     next: u64,
-    open: Option<OpenStore>,
-}
-
-struct OpenStore {
-    dir: PathBuf,
-    _lease: Lease,
+    open: Option<(PathBuf, Lease)>,
 }
 
 impl UndoStore {
@@ -78,31 +73,26 @@ impl UndoStore {
     fn dir(&mut self) -> io::Result<&Path> {
         let open = match &mut self.open {
             Some(open) => open,
-            slot @ None => slot.insert(OpenStore::create(&self.root, &self.session_id)?),
+            slot @ None => slot.insert(create_dir(&self.root, &self.session_id)?),
         };
-        Ok(&open.dir)
+        Ok(&open.0)
     }
 }
 
-impl OpenStore {
-    fn create(root: &Path, session_id: &str) -> io::Result<Self> {
-        let dir = state_dir(root)?.join("undo").join(session_id);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        let lease = Lease::acquire(&dir).map_err(|e| match e {
-            LeaseError::Io(e) => e,
-            LeaseError::Held => io::Error::other("undo store is leased by another process"),
-        })?;
-        Ok(Self { dir, _lease: lease })
-    }
+fn create_dir(root: &Path, session_id: &str) -> io::Result<(PathBuf, Lease)> {
+    let dir = state_dir(root)?.join("undo").join(session_id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let lease = Lease::acquire(&dir)?;
+    Ok((dir, lease))
 }
 
 impl Drop for UndoStore {
     fn drop(&mut self) {
-        if let Some(open) = &self.open {
-            let _ = std::fs::remove_dir_all(&open.dir);
+        if let Some((dir, _)) = &self.open {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

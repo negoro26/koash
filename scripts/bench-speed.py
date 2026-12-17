@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import os
-import resource
 import shutil
 import statistics
 import subprocess
@@ -9,7 +8,9 @@ import sys
 import tempfile
 import time
 
-KOA = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else shutil.which("koa") or "/home/alex/.local/bin/koa"
+KOA = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else shutil.which("koa")
+if KOA is None:
+    sys.exit("usage: bench-speed.py <koa binary>")
 BASH = shutil.which("bash") or "/usr/bin/bash"
 FISH = shutil.which("fish")
 ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}
@@ -27,20 +28,6 @@ def time_cmd(argv, cwd, runs=25, warmup=3):
         assert r.returncode == 0, f"{argv} failed: {r.returncode} {r.stderr[:200]}"
         samples.append(dt)
     return statistics.median(samples), min(samples), r.stdout
-
-
-def measure_rss_kb(argv, cwd):
-    pid = os.fork()
-    if pid == 0:
-        os.chdir(cwd)
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
-        os.close(devnull)
-        os.execvpe(argv[0], argv, ENV)
-    _, status, rusage = os.wait4(pid, 0)
-    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"{argv} exit {status}"
-    return rusage.ru_maxrss
 
 
 class KoaRpc:
@@ -97,7 +84,6 @@ class KoaRpc:
 def main():
     root = tempfile.mkdtemp(prefix="koa-bench-")
     try:
-        # Build fixture directory: 200 files + 200k-line file + 64 MiB binary file.
         for i in range(200):
             with open(os.path.join(root, f"item_{i:03d}.txt"), "w") as fh:
                 fh.write("x" * ((i + 1) * 50))
@@ -117,7 +103,6 @@ def main():
         print(f"Landlock   : kernel ABI {rpc.abi}")
         print()
 
-        # 1. Cold & Warm Speed Shootout
         benchmarks = [
             ("Cold startup (`''`)", "", "", None),
             ("Cold `true`", "true", "true", "true"),
@@ -186,16 +171,6 @@ def main():
             results.append((label, b_med, k_med, r_med, cold_x, rpc_x))
 
         print()
-        # 2. Memory (wait4 peak RSS)
-        rss_yes_koa = measure_rss_kb([KOA, "-c", "yes | head -n 1 -r"], root)
-        rss_yes_bash = measure_rss_kb([BASH, "-c", "yes | head -n 1"], root)
-        rss_big_koa = measure_rss_kb([KOA, "-c", "cat big64m.txt | first 3"], root)
-        rss_big_bash = measure_rss_kb([BASH, "-c", "cat big64m.txt | head -n 3"], root)
-        print("Peak RSS (wait4 ru_maxrss):")
-        print(f"  yes | head -n 1       : koa = {rss_yes_koa / 1024:.2f} MiB | bash = {rss_yes_bash / 1024:.2f} MiB")
-        print(f"  64 MiB cat | first 3  : koa = {rss_big_koa / 1024:.2f} MiB | bash = {rss_big_bash / 1024:.2f} MiB")
-
-        # 3. Token & Safety Scorecard (Koa RPC vs Bash)
         print()
         print("Agent Capability & Safety Scorecard (empirical live check):")
         _, ev_prov = rpc.exec("cat item_001.txt | first 1")

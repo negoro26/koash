@@ -19,5 +19,5 @@ shell-builtins.workspace = true
 shell-rpc.workspace = true
 shell-surface.workspace = true
 shell-tui.workspace = true
-tokio.workspace = true
+shell-value.workspace = true
 serde_json.workspace = true

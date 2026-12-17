@@ -1,0 +1,676 @@
+#### rm refuses a directory without -r, with or without --force or --verbose
+## setup: mkdir d; echo keep > d/inner
+## stderr: Is a directory
+rm d; echo $?; rm --force d; echo $?; rm --verbose d; echo $?; cat --raw d/inner
+---
+1
+1
+1
+keep
+
+#### rm -r removes a tree and -d only an empty directory
+## setup: mkdir -p tree/a/b empty full; echo x > tree/a/b/f; echo x > full/f
+rm -r tree; rm -d empty; echo $?; rm -d full; echo $?
+for p in tree empty full; do [ -e $p ] && echo left:$p; done
+---
+0
+1
+left:full
+
+#### rm unlinks symlinks without touching their targets
+## setup: mkdir target; echo keep > target/f; ln -s target to_dir; ln -s nowhere dangling
+rm to_dir dangling; echo $?; cat --raw target/f; [ -L to_dir ] || [ -L dangling ] || echo unlinked
+---
+0
+keep
+unlinked
+
+#### rm -r does not follow symlinks out of the tree
+## setup: mkdir outside tree; echo keep > outside/f; ln -s ../outside tree/link
+rm -r tree; echo $?; cat --raw outside/f; [ -e tree ] || echo gone
+---
+0
+keep
+gone
+
+#### rm tries every operand and exits 1 when one fails
+## setup: echo x > a; echo x > b
+## stderr: missing
+rm a missing b; echo $?; [ -e a ] || [ -e b ] || echo both-gone
+---
+1
+both-gone
+
+#### rm -f ignores a missing operand silently
+rm -f missing; echo $?
+---
+0
+
+#### rm usage errors touch nothing
+## setup: mkdir empty; echo x > a
+## stderr: --frobnicate
+PATH=$PWD/empty; rm --frobnicate a; echo $?; rm -x a; echo $?; [ -e a ] && echo kept
+---
+2
+2
+kept
+
+#### rm -r refuses . and .. in every spelling
+## setup: mkdir -p work/sub; echo keep > work/sub/f; echo keep > work/f
+cd work; for o in . .. ./ sub/.. sub/.; do rm -r $o; echo $?; done; cat --raw sub/f f
+---
+1
+1
+1
+1
+1
+keep
+keep
+
+#### rm -r removes directories whose names start with dots
+## setup: mkdir -p work/.hidden work/..x; echo x > work/.hidden/f; echo x > work/..x/f; echo keep > work/keep
+cd work; rm -r .hidden ..x; echo $?; ls -a | select name | to compact
+---
+0
+@schema:name
+keep
+
+#### rm -v names each removed path
+## setup: echo x > a; echo x > b
+rm -v a b | count | to compact
+---
+@schema:count
+2
+
+#### cp copies every source into the target directory
+## setup: echo A > a; echo B > b; mkdir dst
+cp a b dst; echo $?; cat --raw dst/a dst/b a b
+---
+0
+A
+B
+A
+B
+
+#### cp and mv with many sources need a directory target
+## setup: echo A > a; echo B > b; echo C > c
+## stderr: not a directory
+cp a b c; echo $?; mv a b c; echo $?; cat --raw a b c
+---
+1
+1
+A
+B
+C
+
+#### cp -r into an existing directory nests the source, to a new name copies the tree
+## setup: mkdir -p src/a existing; echo F > src/a/f
+cp -r src existing; cp -R src copy; cp --recursive src copy2
+cat --raw existing/src/a/f copy/a/f copy2/a/f; [ -e existing/a ] || echo not-merged
+---
+F
+F
+F
+not-merged
+
+#### cp omits a directory without -r
+## setup: mkdir src; echo F > src/f
+## stderr: -r not specified
+cp src copy; echo $?; [ -e copy ] || echo none
+---
+1
+none
+
+#### cp -n keeps the target, plain cp replaces it, -f replaces a read-only one
+## setup: echo new > a; echo old > b; echo old > c; chmod 444 c; echo old > d
+cp -n a b; cp --no-clobber a b; cat --raw b; cp a d; cat --raw d; cp -f a c; cat --raw c
+---
+old
+new
+new
+
+#### cp -p keeps mode and mtime under a restrictive umask
+## setup: echo A > a; chmod 640 a; touch -d @1000000000 a
+/bin/sh -c 'umask 077; exec "$KOA" -c "cp -p a b"'; /usr/bin/stat -c '%a %Y' b
+---
+640 1000000000
+
+#### cp without -p applies the umask and stamps the current time
+## setup: : > m666; chmod 666 m666; : > m755; chmod 755 m755; : > m4755; chmod 4755 m4755; echo A > k; chmod 664 k; touch -d @1000000000 k
+/bin/sh -c 'umask 022; for m in 666 755 4755; do "$KOA" -c "cp m$m c$m"; done; umask 027; exec "$KOA" -c "cp k kc"'
+/usr/bin/stat -c '%n %a' c666 c755 c4755 kc
+[ "$(/usr/bin/stat -c %Y kc)" != 1000000000 ] && echo fresh
+---
+c666 644
+c755 755
+c4755 755
+kc 640
+fresh
+
+#### cp onto an existing file keeps its mode
+## setup: echo new > a; chmod 644 a; echo old > b; chmod 600 b
+/bin/sh -c 'umask 022; exec "$KOA" -c "cp a b"'; cat --raw b; /usr/bin/stat -c %a b
+---
+new
+600
+
+#### cp -r copies symlinks as symlinks and -L follows them
+## setup: mkdir src; echo R > src/real; ln -s real src/link
+cp -r src copy; /usr/bin/readlink copy/link; cp -rL src deref; [ -L deref/link ] || echo file; cat --raw deref/link
+---
+real
+file
+R
+
+#### cp and mv refuse to copy a directory into itself
+## setup: mkdir -p d/sub; echo F > d/f
+## stderr: into itself
+## stderr: subdirectory of itself
+cp -r d d/sub2; echo $?; [ -e d/sub2 ] || echo none; mv d d/sub; echo $?; cat --raw d/f
+---
+1
+none
+1
+F
+
+#### cp and mv onto the same file keep its content
+## setup: echo precious > a; ln -s a b
+## stderr: same file
+cp a a; echo $?; cp a b; echo $?; mv a a; echo $?; cat --raw a
+---
+1
+1
+1
+precious
+
+#### cp and mv continue past a missing source and exit 1
+## setup: echo A > a; echo A2 > a2; mkdir dst dst2
+## stderr: missing
+cp missing a dst; echo $?; mv missing a2 dst2; echo $?; cat --raw dst/a dst2/a2
+---
+1
+1
+A
+A2
+
+#### cp and mv need the right operand count
+## setup: echo A > a
+cp a; echo $?; cp; echo $?
+---
+2
+2
+
+#### undo restores every target a multi-source cp replaced
+## setup: echo A > a; echo B > b; mkdir dst; echo old-a > dst/a; echo old-b > dst/b
+cp a b dst; undo > /dev/null; echo $?; cat --raw dst/a dst/b
+---
+0
+old-a
+old-b
+
+#### mv moves every source into the target directory
+## setup: echo A > a; echo B > b; mkdir dst
+mv a b dst; echo $?; cat --raw dst/a dst/b; [ -e a ] || [ -e b ] || echo moved
+---
+0
+A
+B
+moved
+
+#### mv -n keeps both files, mv and mv -f replace
+## setup: echo new > a; echo old > b; echo newer > a2; echo new > a3
+mv -n a b; cat --raw a b; mv a2 b; cat --raw b; [ -e a2 ] || echo moved; mv -f a3 b; cat --raw b
+---
+new
+old
+newer
+moved
+new
+
+#### mv and cp let the last of -n and -f decide
+## setup: echo new > a; echo old > b; echo new > c; echo old > d
+mv -f -n a b; cat --raw b a; mv -n -f a b; cat --raw b; [ -e a ] || echo moved
+cp -f -n c d; cat --raw d; cp -n -f c d; cat --raw d
+---
+old
+new
+new
+moved
+old
+new
+
+#### mv into a directory replaces an entry of the same name
+## setup: echo new > a; mkdir dst; echo old > dst/a
+mv a dst; echo $?; cat --raw dst/a
+---
+0
+new
+
+#### mv across filesystems falls back to copy and remove
+## setup: [ "$(stat -c %d .)" != "$(stat -c %d /dev/shm)" ] || exit 77; rm -rf /dev/shm/koa-xdev; mkdir -p /dev/shm/koa-xdev tree/sub; echo F > tree/sub/f; echo X > file
+mv tree file /dev/shm/koa-xdev; echo $?
+cat --raw /dev/shm/koa-xdev/tree/sub/f /dev/shm/koa-xdev/file; [ -e tree ] || [ -e file ] || echo moved
+rm -r /dev/shm/koa-xdev
+---
+0
+F
+X
+moved
+
+#### undo restores every source and target of a multi-source mv
+## setup: echo A > a; echo B > b; mkdir dst; echo old-a > dst/a
+mv a b dst; undo > /dev/null; echo $?; cat --raw a b dst/a; [ -e dst/b ] || echo none
+---
+0
+A
+B
+old-a
+none
+
+#### mkdir creates the other operands when one fails
+## stderr: no
+mkdir no/parent c d; echo $?; [ -d c ] && [ -d d ] && echo made
+---
+1
+made
+
+#### mkdir -pv names each created directory
+mkdir -pv x/y | count | to compact; [ -d x/y ] && echo made
+---
+@schema:count
+2
+made
+
+#### cat - reads stdin once, between files
+## setup: echo A > a; echo B > b
+echo mid | cat --raw a - b; echo once | cat --raw - -
+---
+A
+mid
+B
+once
+
+#### cat - in hashline mode names the source <stdin>
+## setup: echo A > a
+echo from-stdin | cat a - | select file text | to compact
+---
+@schema:file|text
+a¦A
+<stdin>¦from-stdin
+
+#### cat --raw passes binary bytes through exactly
+## setup: printf '\377\376\r\n\000\200' > bin
+cat --raw bin | /usr/bin/od -An -tx1
+---
+ ff fe 0d 0a 00 80
+
+#### cat in hashline mode survives invalid utf-8
+## setup: printf 'ok line\n\377\376 broken\n' > bin
+cat bin | count | to compact; echo $?
+---
+@schema:count
+2
+0
+
+#### cat continues after a missing file and exits 1
+## setup: echo A > a; echo B > b
+## stderr: missing
+cat --raw a missing b; echo $?
+---
+A
+B
+1
+
+#### cat of a directory is an error
+## setup: mkdir d
+## stderr: Is a directory
+cat d; echo $?
+---
+1
+
+#### cat --raw -n numbers lines
+## setup: printf 'x\ny\n' > a
+cat --raw -n a
+---
+     1	x
+     2	y
+
+#### head and tail --raw are byte exact and count in lines or bytes
+## setup: printf 'one\r\ntwo\r\nthree' > f; printf abcdef > g
+head --raw -n 3 f | /usr/bin/od -An -c; tail --raw -n 2 f | /usr/bin/od -An -c
+head -c 3 g; echo; tail -c 2 g; echo
+---
+   o   n   e  \r  \n   t   w   o  \r  \n   t   h   r   e   e
+   t   w   o  \r  \n   t   h   r   e   e
+abc
+ef
+
+#### tail --raw counts lines by their terminators
+## setup: printf 'a\nb\nc\n' > f1; printf 'a\nb\nc' > f2; printf 'a\n\n\n' > f3; : > f4; printf 'a\nb\n' > f5; printf 'a\n' > f6; printf 'h\n1\n2\n' > f7
+for t in "f1 -n 2" "f2 -n 2" "f1 -n 10" "f3 -n 2" "f4 -n 3" "f5 -n 0" "f6 -n +9" "f7 -n +1" "f7 -n +2" "f1 -c +3"; do set -- $t; f=$1; shift; echo "[$(tail --raw $@ $f | /usr/bin/od -An -c | /usr/bin/tr -s ' ')]"; done
+---
+[ b \n c \n]
+[ b \n c]
+[ a \n b \n c \n]
+[ \n \n]
+[]
+[]
+[]
+[ h \n 1 \n 2 \n]
+[ 1 \n 2 \n]
+[ b \n c \n]
+
+#### head and tail let the last of -n and -c decide
+## setup: printf 'abc\ndef\n' > f
+head --raw -c 2 -n 1 f; head --raw -n 1 -c 2 f; echo; tail --raw -c 2 -n 1 f; tail --raw -n 1 -c 2 f
+---
+abc
+ab
+def
+f
+
+#### tail of a large file with invalid utf-8 returns the last lines
+## setup: printf '\377irst\n' > big; /usr/bin/head -c 200000 /dev/zero | /usr/bin/tr '\0' x >> big; printf '\nlast\n' >> big
+tail --raw -n 2 big | /usr/bin/wc -c; tail --raw -n 2 big | /usr/bin/tail -c 5
+---
+200006
+last
+
+#### tail hashline rows carry the line numbers of the file
+## setup: printf 'a\nb\nc\nd\n' > f
+tail -n 2 f | select line | to compact
+---
+@schema:line
+3
+4
+
+#### head and tail continue after a missing file
+## setup: echo A > a; echo B > b
+## stderr: missing
+for c in head tail; do $c --raw a missing b; echo $?; done
+---
+==> a <==
+A
+
+==> b <==
+B
+1
+==> a <==
+A
+
+==> b <==
+B
+1
+
+#### head and tail --raw label several files
+## setup: echo A > a; echo B > b
+head --raw a b; tail --raw -q a b
+---
+==> a <==
+A
+
+==> b <==
+B
+A
+B
+
+#### head and tail read a pipe and stdin
+printf 'x\r\ny\r\n' | head --raw -n 1 | /usr/bin/od -An -c; printf 'a\nb\nc' | tail -n 2; echo
+---
+   x  \r  \n
+b
+c
+
+#### ls hides dotfiles unless -a, --all, -A or --almost-all is given
+## setup: : > shown; : > .hidden
+ls . | select name | to compact; ls -a | select name | to compact; ls --all | count | to compact; ls -A | count | to compact; ls --almost-all | count | to compact
+---
+@schema:name
+shown
+@schema:name
+.hidden
+shown
+@schema:count
+2
+@schema:count
+2
+@schema:count
+2
+
+#### ls --author is a usage error that lists nothing
+## setup: mkdir empty; : > shown; : > .hidden
+## stderr: --author
+PATH=$PWD/empty; ls --author .; echo $?
+---
+2
+
+#### ls lists the directory a symlink operand points to
+## setup: mkdir real; : > real/inside; ln -s real link
+ls link | select name | to compact
+---
+@schema:name
+inside
+
+#### ls continues past a missing operand and exits 2
+## setup: mkdir d; : > d/inside
+## stderr: missing
+ls missing d | select name | to compact; ls missing d > /dev/null; echo $?
+---
+@schema:name
+inside
+2
+
+#### ls reports an unreadable directory
+## setup: [ "$(id -u)" != 0 ] || exit 77; mkdir locked; chmod 000 locked
+## stderr: Permission denied
+ls locked; echo $?; chmod 755 locked
+---
+2
+
+#### ls lists a broken symlink as a symlink
+## setup: mkdir d; ln -s nowhere d/dangling
+ls d | select name kind | to compact
+---
+@schema:name|kind
+dangling¦symlink
+
+#### stat reports every missing operand and keeps going
+## setup: echo x > a
+## stderr: missing
+stat missing a | select path | to compact; stat missing a > /dev/null; echo $?
+---
+@schema:path
+a
+1
+
+#### cd keeps the logical directory unless -P, and pwd -P resolves
+## setup: mkdir real; ln -s real link
+cd link; pwd; cd ..; cd -L link; pwd; cd ..; cd -P link; pwd; cd ..; cd -P -L link; pwd; cd ..; cd -L -P link; pwd; cd ..; cd link; pwd -P; pwd -L
+---
+$PWD/link
+$PWD/link
+$PWD/real
+$PWD/link
+$PWD/real
+$PWD/real
+$PWD/link
+
+#### cd .. after entering a symlink returns to the logical parent
+## setup: mkdir -p outer/real; ln -s outer/real link
+cd link; cd ..; pwd
+---
+$PWD
+
+#### cd - returns to the previous directory and prints it
+## setup: mkdir a b
+cd a; cd ../b; cd -; pwd; echo $PWD $OLDPWD
+---
+$PWD/a
+$PWD/a
+$PWD/a $PWD/b
+
+#### cd without a HOME is an error and stays put
+## stderr: HOME
+unset HOME; cd; echo $?; pwd
+---
+1
+$PWD
+
+#### cd without arguments goes home
+## setup: mkdir home
+export HOME=$PWD/home; cd; pwd
+---
+$PWD/home
+
+#### cd searches CDPATH and prints the directory it chose
+## setup: mkdir -p base/target elsewhere
+export CDPATH=$PWD/elsewhere:$PWD/base; cd target; pwd
+---
+$PWD/base/target
+$PWD/base/target
+
+#### cd prefers the current directory when CDPATH lists it first and ignores CDPATH for ./ paths
+## setup: mkdir -p here/target base/target
+cd here; export CDPATH=.:$OLDPWD/base; cd target; pwd; cd ..; export CDPATH=$OLDPWD/base; cd ./target; pwd
+---
+$PWD/here/target
+$PWD/here/target
+
+#### cd to a missing directory or a file fails and stays put
+## setup: echo x > file
+## stderr: missing
+## stderr: ot a directory
+cd missing; echo $?; cd file; echo $?; pwd
+---
+1
+1
+$PWD
+
+#### cd usage errors and the root
+## setup: mkdir a b
+cd a b; echo $?; cd -Z a; echo $?; cd /../..; pwd
+---
+2
+2
+/
+
+#### export keeps, assigns and validates
+## stderr: 1bad
+FOO=bar; export FOO; echo $FOO; B=two; export A=1 B; echo $A $B; export KOA_FS_EXPORT=seen; /bin/sh -c 'echo $KOA_FS_EXPORT'; export NOT_SET_ANYWHERE_KOA; echo $?; export 1bad=x; echo $?
+---
+bar
+1 two
+seen
+0
+1
+
+#### grep needs -r to enter a directory and accepts options after the pattern
+## setup: mkdir d; echo needle > d/inner.txt; echo Needle > f; echo hay >> f
+## stderr: Is a directory
+grep needle d | count | to compact; for flag in -r -R --recursive; do grep $flag needle d | count | to compact; done; grep needle -i f | count | to compact
+---
+@schema:count
+0
+@schema:count
+1
+@schema:count
+1
+@schema:count
+1
+@schema:count
+1
+
+#### find keeps its single-dash predicates
+## setup: mkdir src; : > src/main.rs; : > src/lib.txt
+find . -name '*.rs' -type f | select path | to compact; find . -t d | select path | to compact; find . -maxdepth x; echo $?
+---
+@schema:path
+./src/main.rs
+@schema:path
+.
+./src
+2
+
+#### kill rejects an unknown option without signalling
+## setup: mkdir empty
+## stderr: --bogus
+/bin/sleep 30 & pid=$!; PATH=$PWD/empty; kill --bogus $pid; echo $?; /bin/kill -0 $pid && echo alive; /bin/kill $pid
+---
+2
+alive
+
+#### help lists flags as their spellings
+help rm | select flags | to compact; help find | select flags | to compact
+---
+@schema:flags
+-r --recursive -R -f --force -d --dir -v --verbose --what-if
+@schema:flags
+-t -type -name -iname -maxdepth --hidden
+
+#### cat -L emits a 1-based inclusive line range of each file
+## setup: printf 'l1\nl2\nl3\nl4\nl5\n' > f
+cat -r -L 2:3 f; cat -r -n -L 4: f; cat -r --lines ,2 f; cat -L 3 f | to compact
+---
+l2
+l3
+     4	l4
+     5	l5
+l1
+l2
+@schema:file|line|hash|text
+f¦3¦b28¦l3
+
+#### cat -L rejects an empty or backwards range
+## stderr: invalid line range
+cat -L 4:2 f; echo st=$?
+---
+st=2
+
+#### patch replaces an anchored range with standard input
+## setup: printf 'a\nb\nc\nd\n' > f
+h2=$(cat -L 2:2 f | select hash | to compact | tail -n 1); h3=$(cat -L 3:3 f | select hash | to compact | tail -n 1); printf 'X\nY\nZ\n' | patch --stdin f 2:$h2..3:$h3 | select status | to compact; cat -r f
+---
+@schema:status
+patched
+a
+X
+Y
+Z
+d
+
+#### patch --what-if previews a range without writing
+## setup: printf 'a\nb\nc\n' > f
+h1=$(cat -L 1:1 f | select hash | to compact | tail -n 1); h2=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch --what-if f 1:$h1..2:$h2 --delete | select action detail | to compact; cat -r f
+---
+@schema:action|detail
+patch¦delete lines 1..2
+a
+b
+c
+
+#### where combines clauses with and, or
+## setup: echo xx > a; echo xxxxxxxxxxxx > b; echo x > c; mkdir d
+ls | where size > 5 and kind == file | select name | to compact; ls | where name == a or kind == dir | select name | to compact
+---
+@schema:name
+b
+@schema:name
+a
+d
+
+#### grep reads basic regular expressions unless -E or -P
+## setup: printf 'alpha\nbeta(1)\ngamma|x\nab+c\n' > f
+grep 'alpha\|gamma' f | count | to compact; grep -E 'alpha|gamma' f | count | to compact; grep 'gamma|x' f | count | to compact; grep 'beta(' f | count | to compact; grep 'ab+c' f | count | to compact; grep 'ab\+c' f | count | to compact
+---
+@schema:count
+2
+@schema:count
+2
+@schema:count
+1
+@schema:count
+1
+@schema:count
+1
+@schema:count
+0

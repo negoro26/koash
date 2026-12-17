@@ -1,5 +1,5 @@
-use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnixTime(pub u64);
@@ -10,39 +10,28 @@ impl UnixTime {
         Some(UnixTime(since.as_secs()))
     }
 
-    pub(crate) fn text(self) -> ShortText {
+    pub(crate) fn human_datetime(self) -> String {
         let (days, rem) = (self.0 / 86_400, self.0 % 86_400);
         let (year, month, day) = civil_from_days(days as i64);
-        let mut text = ShortText::default();
-        text.push_decimal(year as u64, 4);
-        text.push(b'-');
-        text.push_decimal(month as u64, 2);
-        text.push(b'-');
-        text.push_decimal(day as u64, 2);
-        text.push(b'T');
-        text.push_decimal(rem / 3600, 2);
-        text.push(b':');
-        text.push_decimal(rem % 3600 / 60, 2);
-        text.push(b':');
-        text.push_decimal(rem % 60, 2);
-        text.push(b'Z');
-        text
+        format!(
+            "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+            rem / 3600,
+            rem % 3600 / 60
+        )
     }
+}
 
-    pub(crate) fn human_datetime(self) -> ShortText {
+impl fmt::Display for UnixTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (days, rem) = (self.0 / 86_400, self.0 % 86_400);
         let (year, month, day) = civil_from_days(days as i64);
-        let mut text = ShortText::default();
-        text.push_decimal(year as u64, 4);
-        text.push(b'-');
-        text.push_decimal(month as u64, 2);
-        text.push(b'-');
-        text.push_decimal(day as u64, 2);
-        text.push(b' ');
-        text.push_decimal(rem / 3600, 2);
-        text.push(b':');
-        text.push_decimal(rem % 3600 / 60, 2);
-        text
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            rem / 3600,
+            rem % 3600 / 60,
+            rem % 60
+        )
     }
 }
 
@@ -50,106 +39,42 @@ impl UnixTime {
 pub struct FileMode(pub u32);
 
 impl FileMode {
-    pub(crate) fn text(self) -> ShortText {
-        let mut digits = [0u8; 11];
-        let mut at = digits.len();
-        let mut bits = self.0;
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (bits & 7) as u8;
-            bits >>= 3;
-            if bits == 0 {
-                break;
-            }
-        }
-        let mut text = ShortText::default();
-        digits[at..].iter().for_each(|&digit| text.push(digit));
+    pub(crate) fn unix_mode(self, kind: &str) -> String {
+        let bits = self.0;
+        let triplet = |shift: u32, special: u32, set: char| {
+            let has = |bit: u32| bits & (bit << shift) != 0;
+            [
+                if has(0o4) { 'r' } else { '-' },
+                if has(0o2) { 'w' } else { '-' },
+                match (has(0o1), bits & special != 0) {
+                    (true, true) => set,
+                    (false, true) => set.to_ascii_uppercase(),
+                    (true, false) => 'x',
+                    (false, false) => '-',
+                },
+            ]
+        };
+        let mut text = String::with_capacity(10);
+        text.push(match kind {
+            "dir" => 'd',
+            "symlink" => 'l',
+            _ => '-',
+        });
+        text.extend(triplet(6, 0o4000, 's'));
+        text.extend(triplet(3, 0o2000, 's'));
+        text.extend(triplet(0, 0o1000, 't'));
         text
     }
+}
 
-    pub(crate) fn unix_mode(self, kind: &str) -> ShortText {
-        let m = self.0;
-        let mut text = ShortText::default();
-        text.push(match kind {
-            "dir" => b'd',
-            "symlink" => b'l',
-            _ => b'-',
-        });
-        text.push(if m & 0o400 != 0 { b'r' } else { b'-' });
-        text.push(if m & 0o200 != 0 { b'w' } else { b'-' });
-        text.push(match (m & 0o100 != 0, m & 0o4000 != 0) {
-            (true, true) => b's',
-            (false, true) => b'S',
-            (true, false) => b'x',
-            (false, false) => b'-',
-        });
-        text.push(if m & 0o040 != 0 { b'r' } else { b'-' });
-        text.push(if m & 0o020 != 0 { b'w' } else { b'-' });
-        text.push(match (m & 0o010 != 0, m & 0o2000 != 0) {
-            (true, true) => b's',
-            (false, true) => b'S',
-            (true, false) => b'x',
-            (false, false) => b'-',
-        });
-        text.push(if m & 0o004 != 0 { b'r' } else { b'-' });
-        text.push(if m & 0o002 != 0 { b'w' } else { b'-' });
-        text.push(match (m & 0o001 != 0, m & 0o1000 != 0) {
-            (true, true) => b't',
-            (false, true) => b'T',
-            (true, false) => b'x',
-            (false, false) => b'-',
-        });
-        text
+impl fmt::Display for FileMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:o}", self.0)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrBlank<T>(pub Option<T>);
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ShortText {
-    len: u8,
-    buf: [u8; 31],
-}
-
-impl ShortText {
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len()]).unwrap_or("")
-    }
-
-    pub fn len(&self) -> usize {
-        usize::from(self.len)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn push(&mut self, byte: u8) {
-        let at = self.len();
-        if let Some(slot) = self.buf.get_mut(at) {
-            *slot = byte;
-            self.len += 1;
-        }
-    }
-
-    fn push_decimal(&mut self, mut n: u64, width: usize) {
-        let mut digits = [0u8; 20];
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        for _ in digits.len() - at..width {
-            self.push(b'0');
-        }
-        digits[at..].iter().for_each(|&digit| self.push(digit));
-    }
-}
 
 // Howard Hinnant's civil_from_days: https://howardhinnant.github.io/date_algorithms.html#civil_from_days
 fn civil_from_days(z: i64) -> (i64, i64, i64) {

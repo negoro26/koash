@@ -1,53 +1,39 @@
-use serde_json::Value as JsonVal;
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{Rows, Value, record};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Which;
+use crate::builtin::{Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "which",
-    aliases: &[],
-    description: "Locate executable in PATH",
-    flags: &[],
+    description: "Locate a shell function or an executable in PATH",
     columns: crate::builtin::columns!["name", "path"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
-impl Builtin for Which {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+record! { struct WhichRow<'a> { name: &'a str, path: &'a str } }
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let path_var = session.env.get("PATH").unwrap_or_default();
+simple!(Which, &SIGNATURE, run_which);
 
-        let mut records = Vec::new();
-        for cmd in args {
-            let mut found = None;
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join(cmd);
-                if candidate.is_file() {
-                    found = Some(candidate.to_string_lossy().to_string());
-                    break;
-                }
-            }
-            if let Some(p) = found {
-                let mut rec = StructuredRecord::new();
-                rec.insert("name".to_string(), JsonVal::String(cmd.clone()));
-                rec.insert("path".to_string(), JsonVal::String(p));
-                records.push(rec);
-            }
+fn run_which(session: &mut Session, args: &[String]) -> Run {
+    let path_var = session
+        .vars
+        .get_scalar("PATH")
+        .unwrap_or_default()
+        .to_string();
+
+    let mut rows = Rows::of::<WhichRow>(0);
+    for name in args {
+        let found = if session.function(name).is_some() {
+            Some("function".to_string())
+        } else {
+            std::env::split_paths(&path_var)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+                .map(|candidate| candidate.to_string_lossy().into_owned())
+        };
+        if let Some(path) = found {
+            rows.push(&WhichRow { name, path: &path });
         }
-        Value::from_records(records)
     }
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }

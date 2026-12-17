@@ -1,173 +1,85 @@
 # Architecture
 
-This document maps the code. Read it before changing the executor or adding a command.
-`README.md` covers usage.
+This document maps the code and records the decisions behind it. Read it before changing the executor or adding a command. `README.md` covers usage.
 
 ## Crates
 
-`shell-builtins` builds on `shell-syntax`, `shell-value`, `shell-kernel`, and `shell-surface`.
-`shell-rpc`, `shell-tui`, and `shell-cli` build on `shell-builtins`.
+A crate depends only on crates listed before it.
 
-- `shell-syntax` parses a script into a `Program`: list items, pipelines, simple commands, redirections.
-  It does not expand words or know any command names.
-- `shell-value` defines `Value` (`Empty`, `Bytes`, `Batch`), `RecordBatch`, `StructuredDiagnostic`, Hashline tags, and taint levels.
-  A batch is a `Schema`, a vector of 16-byte `Cell`s, and one text arena. A consumer reads it through `Row` and `Datum`, and reshapes it with `retain_rows`, `order_by` and `take_rows`, and `select_columns`.
-  A builtin writes rows with `Rows` over a `record!` struct, which fixes the columns and their order, or with `DynRows` when the columns are only known at run time.
-  `Records` is the one JSON encoder: `to json`, ACP, TSP and RPC records all use it, with sorted keys and no null cells.
-  An external stage gets `RecordBatch::write_lines` instead: the column a `record!` field marks `#[text]` (`text` for Hashline rows, `name` for `ls`, `path` for `find`), else a lone column, else tab-separated cells with `\t`, `\n`, `\r` and `\\` escaped. `select` clears the mark, so picked columns arrive as picked. A `>` redirect still writes JSON lines.
-  The builtin `grep` matches a table row against that same text (`Row::write_line`), with a column named `text` standing in when none is marked, and keeps whole matching rows.
-- `shell-kernel` owns `Session`: cwd, environment, jobs, the kill switch, the tx ledger, and the copy-on-write overlay.
-  It also spawns and waits for process groups, and owns `History`, the `~/.koa_history` file the line editor appends to and the `history` builtin lists.
-- `shell-builtins` is the executor and every builtin command.
-- `shell-surface` renders a `Value` for a terminal, for TSP frames, and in the compact sigil format.
-  The width is the last stage's own `COLUMNS` assignment, else the session's `COLUMNS`, else the size of stdout's terminal (80 when that reports 0 columns), and `None` unless stdout is a terminal.
-- `shell-rpc` serves NDJSON-RPC and ACP over stdio or a socket. It runs the same executor with a capturing `Sink`.
-- `shell-tui` is the line editor, highlighter, and completer.
-- `shell-cli` is the `koa` binary. It picks a mode and calls into the crates above.
+- `shell-syntax`: lexer, parser, alias pass, the AST, and the typed `Code` (diagnostic codes) and `Status` (exit statuses). `ast.rs` is the contract with the interpreter. The parser knows no command names and expands no words. Arithmetic is parsed here, once.
+- `shell-value`: `Value` and its columnar `RecordBatch` (a schema, 16-byte cells and one text arena), `StructuredDiagnostic`, the JSON encoder `Records`, and the Hashline tags.
+- `shell-kernel`: `Session` and everything it owns: variables, scopes, file descriptors, jobs, the kill switch and the tx ledger. It also holds the engines that need no executor: pattern matching, brace and pathname expansion, `printf`, `test`, and process spawning.
+- `shell-surface` renders a `Value` for a terminal, for Tern Surface Protocol frames and in the compact format.
+- `shell-builtins`: the executor and every builtin command.
+- `shell-rpc`: NDJSON-RPC over stdio or a socket. It runs the same executor with a capturing `Sink`.
+- `shell-tui`: line editor, highlighter, completer. `shell-cli`: the `koa` binary, which picks a mode.
 
-## Executor flow
+## Parse, then run
 
-`Session::parse` first expands aliases, then calls `shell_syntax::parse`; the CLI and both RPC servers use it, so a session's aliases apply in every mode.
-`expand_aliases` in `shell-syntax` is a textual pass over the lexer's tokens, as in bash: a word in command position (the start of the line, after `|`, `&&`, `||`, `;`, `&`, a newline, `(`, a keyword such as `then`, an `X=1` prefix or a leading redirect target) that is a bare, unquoted alias name is replaced by its value.
-The value is scanned the same way with that name marked active, which stops recursion, and a value that ends in a blank makes the next word eligible too.
-It stops at the first token the lexer rejects (`$(`, `${x:-y}`) or at a here-document, and leaves the rest of the line as written.
-`Session` holds the table (`aliases`), so a forked session starts with its parent's aliases and each RPC session has its own.
-Then `parse` turns the script into a `Program`.
-`run_program` walks the list items and applies `&&`, `||`, and `;` against the last status.
-`run_pipeline` handles one item.
-If the item is a single foreground simple command whose name has `Placement::SoleStage`, it runs through `Builtin::run_alone` and returns.
-Otherwise `run_pipeline` opens a tx ledger entry, builds one `Stage` per command, runs the stages, and closes the entry.
+`Session::parse` expands aliases, then calls `shell_syntax::parse`. The alias pass is textual, over the lexer's tokens, as in bash. It stops at the first token the lexer rejects and leaves the rest of the text as written. `-c` and a script file parse the whole text and run nothing if it fails. Stdin, the startup file and the interactive loop parse one chunk at a time. Stdin appends lines until the error code says the input is incomplete (`is_incomplete` in `shell-cli/src/run.rs`).
 
-`build_stages` expands each word and classifies the stage.
+`run_program` installs the sink's endpoints as the base file descriptors and walks the list items. `run_list` applies `&&`, `||`, `;` and `&` against `last_status`. A depth counter on the session marks conditions, so `errexit` can skip them. `run_pipeline` calls `build_stages`, which expands each command's words and gives each a `Kind`. A function, compound command or `SoleStage` builtin is inline.
 
-- An assignment-only command sets session variables.
-- A name found in the registry with `Placement::Any` is a builtin stage.
-- Everything else, including a `SoleStage` name that is not alone, is an external process.
+A single foreground inline stage runs in the shell and opens no tx entry. `Flow` carries `break`, `continue`, `return` and `exit` up the walk. `Flow::Abort` skips the rest of the source line after an expansion error. The interpreter polls the kill switch before every command and loop iteration and returns status 124 from any depth.
 
-A line the parser cannot read, or one that starts with a POSIX keyword, `source`, `.` or `eval`, is one `PosixFallback` stage: `bash -c`, or `sh -c` without bash.
-When it is the whole foreground pipeline, `env_capture` prepends an `EXIT` trap to the same line, so the user's text keeps its line numbers. The trap appends the shell's `pwd`, `command -p env -0` and an end marker to a 0600 file koa created with `O_EXCL`, under `umask 077`, and only while that file still exists. `run_pipeline` applies the difference to `session.env` and `session.cwd` after the stage ends, and deletes the file.
-A file without the end marker changes nothing: a killed or `exec`ed shell, or an `env` that failed. `command -p` finds `env` on the default path, so a line that changes `PATH` still reports its environment, and `pwd` ignores a `PWD` that does not name the current directory.
-A fallback stage's `display` is `bash -c <line>`, which `jobs` shows instead of the wrapper.
+`( )` and `$( )` run in `Session::scoped`. It saves and restores variables, positional parameters, functions, cwd, directory stack, options, traps, aliases and file descriptors. Jobs, the kill switch and the tx ledger stay shared because their effects are real.
 
-`run_stages` runs the stages in order.
-A builtin stage receives the previous value as `Value`, or reads its input first: a stdin redirect, the shell's own stdin when `reads_input` says so, or the bytes of a pipe from an external process.
-A builtin produces a `Value` for the next stage.
-The last stage hands its value to the `Sink`.
-External stages are launched in one process group and joined to their neighbours with pipes.
-Output goes to the `Sink`, either the terminal or an RPC channel.
-A background pipeline with a builtin stage does not run in the shell. `run_pipeline` replaces its stages with one external stage, `koa -c '<pipeline source>'`, built by `detached_stage` from `Program::source`. That stage runs through `launch_external` like any other background process: its own process group (every background job has one, also under `koa -c`, so jobs never collect each other's exit status), a job in `session.jobs`, and an opaque tx. `detached_stage` passes `--last-status` and `--last-bg` so `$?` and `$!` in the line keep the parent's values.
-The child sees the session's cwd and environment. Its variable and cwd changes do not come back.
-`wait`, `fg`, `bg`, `jobs` and `kill %N` work on `session.jobs`. `reap_background_jobs` keeps the id, pid and status of finished jobs in `session.finished_jobs`, so `wait` still finds a job the prompt already reported. `$!` is the last background pid, kept in `SessionEnv`. A job remembers its last stage's pid and exit status, wherever that stage ended: in `reap_background_jobs`, in `wait`, or in the foreground before a Ctrl-Z. `wait` polls with `WNOHANG` so an RPC timeout, which trips the kill switch, ends only the wait and not the job.
-Errors are `StructuredDiagnostic`s. The sink prints them, and `diag_status` maps them to an exit code.
-On a terminal the table renderer gets that width (`shell-value`'s `fit.rs`) and measures cells in display width, not bytes.
-A table that does not fit first drops its `#[detail]` columns (`help` marks `flags`), then cuts the widest columns with `…`.
-A single row that does not fit prints one `name  value` line per column, wrapped.
-Without a width the renderer is the old byte-width one, so pipes and files see the same bytes as before.
-A builtin can also report failures that did not stop it; see Operand failures.
+## Stages and pipes
 
-## Startup file
+`run_stages` links stages with a `Link`: nothing, a `Value`, or a pipe. A builtin takes the previous value whole and returns a `Value`, so pipelines of builtins do not stream. External stages start in one process group, joined by pipes, and run at the same time. A value going into an external stage becomes text. Text coming out of an external stage into a builtin is read in full first.
 
-`shell-cli` runs the startup file only in the interactive branch of the REPL, before the first prompt (`rc.rs`).
-`$KOA_RC` names the file (empty means none), else it is `~/.koarc`; `--norc` skips it. A missing default file is silent, a missing `$KOA_RC` file prints one line.
-Each line, with `\`-continuations joined, goes through `Session::parse` and `run_program` like a typed line, so an `alias` line affects the lines after it and a bash-construct line goes through env capture. A syntax error prints with its file and line number and the next line still runs.
-`koa -c`, the RPC servers and a script piped into `koa` never read it.
+A builtin hands the stage to a real program in three cases. An option outside `Signature::flags` on a `strict_options` builtin runs the program found on `PATH`, with one notice per command. `head -N` on a live pipe runs the real `head`, because buffering `yes | head -3` never ends. A builtin with a `text_writes` hook (`tee`, `uniq`) runs the real program when its input is text, and its output files are recorded in the tx ledger first. `fuse::apply` rewrites `cat FILE... | first|last|skip N`, `head -n N`, `tail -n N` and `tail -n +N` when `cat` has file operands and no options or redirections. The `cat` stage carries a `Window` and reads only the lines it keeps: `last` scans each file backwards from its end, and `first` stops after N lines.
 
-## Registry
+A command that fails on one operand reports it with `Session::report` and carries on. The executor prints the reports and sets status 1. A usage error is returned as `Err` before any operand is touched, and exits 2.
 
-Every builtin is a unit struct that implements `Builtin`.
-Its `Signature` is the single description of the command: name, aliases, description, flags, output columns, `InputMode`, `Placement`, `TxPolicy`, and `strict_options`.
-`REGISTRY` in `builtins/mod.rs` lists all commands. `lookup` finds one by name or alias.
+### Child koa stages
 
-Everything else is derived from the signature.
+A compound command or function in a multi-stage pipeline, a background compound command or function, a background pipeline with a builtin stage, a `SoleStage` builtin that is not alone, and a process substitution each run as `koa --state-fd 63 -c 'TEXT'`. `detach::stage` writes a `SessionSnapshot` as JSON into a memfd: variables including unexported ones, functions as source text, options, cwd and aliases. The child reads it at startup, which gives bash's rule that every stage of a pipeline is a subshell. It streams, it is killable by process group, and its changes never come back. It marks the tx ledger opaque like any external program. `procsubst::spawn` gives the child one end of a pipe and keeps the other in the session's `Fds` at a free number above 2. The word expands to `/dev/fd/N`, and the list item closes the number when it ends.
 
-- The executor classifies stages with `lookup` and reads `placement`, `tx`, `strict_options`, and `reads_input`.
-- `help`, `discover`, and the RPC `session.schemas` method iterate `catalog()`.
-  The catalog is the registry without `SoleStage` commands, which are shell control rather than tools.
-- Completion and highlighting use `lookup` and the signature's flag spellings and columns.
+## IO frames
 
-Invariants:
+File descriptors belong to the session, never to the process, because RPC runs many sessions in one process. `Fds` maps a descriptor number to an `Endpoint`. Each stage clones `Fds`, and `redirect::apply` edits the clone. `Sink` is the view of descriptors 0 to 2 that output goes through. On a terminal it renders tables. On an RPC channel it sends the batch itself. Elsewhere it writes the text form.
 
-- A name or alias appears in exactly one signature.
-- `catalog()` order is the order of `REGISTRY`. `discover` breaks score ties by that order.
-- A `SoleStage` command implements `run_alone` and never runs as a pipeline stage.
-- Builtins take `&mut Session`. They do no terminal I/O except through the `Value` they return, apart from `SoleStage` commands, which get the `Sink`.
-- A builtin with `strict_options` owns exactly the options in its `flags`. When a stage uses another option and the session's `PATH` has an executable of that name, `build_stages` makes it an ordinary external stage with the original argv: text output, an opaque tx, policy and job control as for any external command. The first fallback of each command in a session prints one `koa: <cmd>: '<option>' is not built in, running <path>` line to stderr. A known option with a bad value stays `E_ARGS`, and a `SoleStage` command never falls back.
+A background child never gets the terminal's stdin, and its RPC output is dropped.
 
-## Arguments
+## Variables
 
-`Signature::flags` is a list of `Flag`s: a short name, a long name, whether it takes a value, and a help line.
-`args::Args::parse` is the only parser. It follows POSIX utility syntax plus GNU long options:
-short clusters (`-rf`), `-n5` and `-n 5`, exact long names (`--force`, never a prefix or a substring), `--long=value`, `--` to end options, and a lone `-` as an operand.
-An unknown option or a missing value is `E_ARGS`, which `diag_status` maps to exit status 2, before the command touches anything.
-`Args::unknown_option` runs the same parser and reports the first undeclared option, so the executor can tell it from a bad value and hand the stage to the real program (see Registry).
-`Flag::predicate` declares a single-dash long option (`find -name`) and `Flag::numeric` lets `-5` stand for the flag's value (`head -5`, `kill -9`).
-`Args::parse_leading` is the `echo` variant: options only before the first operand, and a dash word it does not know is text.
-`help`, `discover`, the RPC `session.schemas` method, and Tab completion render the same list with `flag_spellings`.
+`Vars` holds scalar, indexed and associative values with exported, readonly and integer flags. The process environment is imported once at startup. Scopes are dynamic, as in bash: a frame saves the previous value of a name the first time the frame writes it, and popping restores it. A `Function` frame backs `local`. An `Isolated` frame backs subshells and restores every name it touched.
+
+`umask` is a `Session` field, not a variable. Builtins create files through `creation_mode`, which applies the session's mask. The process mask only loses bits, so it never masks more than any session's does, and a spawned program gets its session's mask in `pre_exec` when the two differ.
 
 ## Word expansion
 
-`word_expand::expand_words` turns a command's words into its argv, in bash's order: brace expansion, then variables and `~`, then pathname expansion.
-`Field` holds one expanded word as text plus runs that record which bytes came from literal text, from an unquoted variable, or from a quote, a backslash escape or `~`.
-Only the first kind opens a brace group, and quoted bytes never act as a pattern.
-A word with no `{`, `*`, `?` or `[` outside quotes skips all of this and costs one string.
+`Expander` turns a command's words into its argv in bash's order: braces, then variables and `~`, then pathname expansion. A `Field` is the expanded text plus a run for each byte: literal, unquoted variable, or quoted. Only literal bytes open a brace group, and quoted bytes never act as a pattern. `shell-kernel/src/pattern.rs` is the one matcher behind pathname expansion, `case`, `[[ ]]` and `${x#pat}`. Pathname expansion sorts bytewise within a directory and leaves a pattern with no match as typed. Assignment values and redirection targets expand without brace and pathname steps. `expand_words_without_effects` expands words for the RPC policy without running substitutions.
 
-`brace` expands `{a,b}`, nested groups, and `{1..5}`, `{05..8}`, `{a..e}`, `{1..10..3}` sequences. A group that is not valid, such as `{a}` or `{`, stays literal.
-`pathname` matches one path segment at a time against a `glob::Pattern` and reads each directory once.
-Names are sorted bytewise within each directory, which is C-locale order, and a name that starts with `.` matches only a segment that starts with a literal `.`.
-`.` and `..` never match. A pattern that matches nothing, or fails to compile, stays as the literal word. A trailing `/` keeps only directories.
-`[` reads `[!x]` and `[^x]` as negation. `?` and a bracket match one Unicode scalar. POSIX classes such as `[[:alpha:]]` are not supported.
-A non-UTF-8 file name is never matched.
+## Registry
 
-The expansion applies to command words only. Assignment values and redirection targets go through `expand_word`, which does neither.
-`command_word` reads the first word without touching the file system, for the ledger summary.
+Every builtin is a unit struct implementing `Builtin`, built with the `builtin!`, `simple!` or `alone!` macro. Its `Signature` is the one description of the command: name, flags, output columns, `InputMode`, `Placement`, `TxPolicy` and `strict_options`. `REGISTRY` in `builtins/mod.rs` lists them all. The executor, `help`, `session.schemas`, completion and highlighting all read the signature. `Args::parse` is the only option parser: POSIX clusters plus exact GNU long names. A table's text form comes from the schema. A `record!` field marked `#[text]` is the column written to a pipe or a file, and `#[detail]` marks a column the terminal drops first when the table is too wide.
 
-## Operand failures
+### Adding a command
 
-A command that takes many operands (`rm`, `cp`, `mv`, `mkdir`, `cat`, `head`, `tail`, `stat`, `ls`, `grep`, `kill`) does not stop at the first failure.
-It calls `Session::report` for each operand that failed and carries on.
-After the command returns, the executor prints every report to the sink's stderr and turns the stage status into 1.
-A usage error is different: it is returned as `Err`, so it is fatal and exits 2 before any operand is processed.
+Add `crates/shell-builtins/src/builtins/<name>.rs` with a `static SIGNATURE` and one of the macros, then add `mod <name>;` and `&<name>::<Struct>` to `REGISTRY`. Declare every option as a `Flag` and read it with `Args::parse`. Override `reads_input` when the command reads stdin only without file operands. Write rows with `Rows`: `Rows::of::<R>` over a `record!` struct, or `Rows::new` with a `Schema` built at run time. A command that changes files calls `record_preimage` or `record_tree` before the change.
 
 ## Tx ledger
 
-`Session` keeps a bounded list of `TxRecord`s.
-`run_pipeline` calls `begin_tx` before the stages and `finish_tx` after them.
-A command that changes files calls `record_preimage` or `record_tree` before touching a path and `record_mutation` after.
-`finish_tx` drops entries that captured nothing.
-`undo` and `rollback <id>` restore preimages newest first.
-Commands with `TxPolicy::Skip` (`undo`, `redo`, `rollback`, `tx-log`) do not open an entry, so they do not appear in the ledger they read.
-An external process or a sub-kernel command (`@py`, `@js`) can change files the ledger cannot see.
-It marks the newest entry `opaque_after`. `undo` then refuses, and `rollback <id>` still works.
-With an empty ledger there is no entry to mark, so the session keeps the marker itself until the next transaction captures a path. `undo` refuses with `E_TX_OPAQUE` meanwhile.
+`run_pipeline` opens an entry with `begin_tx` and closes it with `finish_tx`, which drops an entry that captured nothing. `Skip` commands (`undo`, `redo`, `rollback`, `tx-log`) open no entry, so they are not in the ledger they read. An external or child koa stage can change files the ledger cannot see, so it sets `opaque_after` on the newest entry. `undo` then refuses with `E_TX_OPAQUE`, and `rollback ID` still works. An entry is also opaque when capture fails or goes over the limits, because a partial restore is worse than a refusal.
 
-### Snapshots
+A preimage is a snapshot file in `.koa/undo/<pid>-<session>/`, never bytes in memory. `UndoStore` clones with a reflink where it can. Dropping a `Snapshot` deletes its file, so evicting an entry from the ledger of 50 frees its snapshots. `sweep_orphans` removes the stores of dead processes.
 
-A preimage of a file is a snapshot file on disk, never bytes in memory.
-The store is `<start cwd>/.koa/undo/<pid>-<session uid>/`, created on the first snapshot, in the directory that the CoW workspaces already use.
-`undo_store::UndoStore` makes each snapshot with a reflink (`FICLONE`), which shares blocks and costs the same for a 1 MB file and a 10 GB file. Where the filesystem cannot clone (tmpfs, another mount), it copies instead.
-Only copied bytes count against the 64 MiB per-record limit, and a record holds at most 10,000 paths. Over either limit the record is marked `opaque_after`, so `undo` refuses instead of restoring less than it should.
-A `Snapshot` deletes its file when dropped, so evicting a record from the 50-entry ledger frees its snapshots.
-The store holds an exclusive `flock` for the life of the session and is removed when the `Session` drops.
-`CowWorkspace::sweep_orphans` removes the stores and CoW directories of dead processes. The CLI and the RPC servers call it at startup.
-If the store cannot be created, the record is marked `opaque_after`; capture is never skipped silently.
+`undo` and `rollback` first save what they overwrite, then restore. The removed entries and the saved state become a `RedoRecord`, which `redo` restores. Any new capture or `mark_opaque` clears the redo stack, because the saved state would no longer match the disk.
 
-### Redo
+## Verification
 
-`rollback_tx` (and so `undo`) first saves what it is about to overwrite, then restores the preimages.
-It keeps the removed records and that saved state as a `RedoRecord` on `Session`'s redo stack.
-`redo` restores the saved state and puts the records back on the ledger, oldest first.
-A new capture or `mark_opaque` clears the stack, because the saved state would no longer match the disk.
-If the saved state does not fit the capture limits, the rollback still happens and `redo` has nothing to re-apply.
-`tx-log` reports the number of pending redo records in its `redo` column.
-When the ledger is empty but a redo is pending, it prints one row with null `tx_id` and `command`, so the pending redo is still visible.
+`scripts/check.sh` runs every layer except `parse-corpus.py`, the fuzzer and the proofs.
 
-## Adding a command
+- `cargo nextest run`: unit tests, parser property tests, the undo ledger exhaustive test (`scripts/verify-undo.sh`), and `crates/shell-cli/tests`, which drive the built binary and the RPC server. Cases for koa's own commands are `crates/shell-cli/tests/cases/*.txt`.
+- The bash-oracle corpus, `scripts/posix-cases/*.sh`. `scripts/verify-posix.py` runs every case under bash and koa and compares stdout and exit status. A deliberate difference needs a `## koa-divergence:` line with the reason, and the runner fails once koa stops differing.
+- `scripts/verify-*.py` run the real binary. They compare builtin options with GNU coreutils and drive the terminal through a pty.
+- `scripts/parse-corpus.py` parses real bash scripts and groups the failures by error code.
+- `scripts/fuzz-posix.py KOA` runs seeded snippets under bash and koa, compares stdout and exit status, and shrinks a failing snippet by delta debugging. A divergence it finds becomes a case in `scripts/posix-cases/`.
+- `proofs/fusion` is a Lean 4 model of `cat FILE... | first|last|skip N`. Its proofs, which use only the standard axioms, show that for any byte-cut function that meets the stated cut conditions the fused window equals `cat` followed by the window. The Rust code that finds the cuts is not proven. `proofs/fusion/differential.py KOA [CASES [SEED]]` compares it with `fusion-ref` (`lake build fusion-ref`), built from the Lean spec, on random files. The model takes the hash as a parameter, so neither layer checks hash values.
+- `proofs/glob` is a Lean 4 model of `shell_kernel::pattern`: greedy `matches` equals the match relation, and the position-set NFA behind `match_prefix`, `match_suffix` and `find` equals the boundary-testing definitions (standard axioms only). The Rust NFA mirrors the model and is differential-tested against the old boundary-testing code (`crates/shell-kernel/src/pattern/equiv.rs`, 100k pairs, `KOA_PAIRS` for more) and against `globref` built from the Lean model (`KOA_LEAN_REF`).
 
-1. Add `crates/shell-builtins/src/builtins/<name>.rs` with a unit struct, a `static SIGNATURE`, and `impl Builtin`.
-2. Add `mod <name>;` and `&<name>::<Struct>` to `REGISTRY` in `builtins/mod.rs`.
+## Release build
 
-Nothing else changes.
-Help, discovery, schemas, completion, highlighting, tx handling, and stdin handling follow from the signature.
-Put code shared by several commands in `builtins/common.rs`, or in a module of its own when it serves a few of them (`fs_ops.rs` for `rm`, `cp`, `mv`; `slice.rs` for `head`, `tail`).
-Declare every option as a `Flag` in the signature and read it through `Args::parse`. Do not write a flag loop.
-Override `Builtin::reads_input` when the command reads stdin only without file operands.
+`scripts/pgo.sh` builds the release binary from an instrumented build, a training run (shell, RPC and `verify-posix.py` workloads), and an optimized build from the profiles. On `*-linux-gnu` the optimized build links statically with no PIE. The instrumented build stays dynamic because the profiling runtime does not link against static glibc.

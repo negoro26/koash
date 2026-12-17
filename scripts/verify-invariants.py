@@ -194,7 +194,7 @@ def test_p7_cat_fusion_and_pipestatus():
                     r_fused.returncode == 0 and r_fused.stdout == r_unfused.stdout,
                     f"fused={r_fused.stdout!r} unfused={r_unfused.stdout!r}",
                 )
-        rps = run_koa("false | true | false; echo $PIPESTATUS")
+        rps = run_koa("false | true | false; echo ${PIPESTATUS[@]}")
         check("P7 PIPESTATUS arity", rps.stdout.strip() == "1 0 1", repr(rps.stdout))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

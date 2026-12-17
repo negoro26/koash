@@ -1,66 +1,72 @@
 pub(crate) mod common;
 mod fs_ops;
 mod slice;
-pub(crate) mod source;
-pub(crate) mod test_cmd;
+mod source;
 
 mod alias;
-mod ast;
 mod bg;
-mod cat;
+mod builtin;
+pub(crate) mod cat;
 mod cd;
-mod control;
+mod command;
 mod count;
 mod cp;
-mod diag;
+mod declare;
 mod dirstack;
-mod discover;
 mod echo;
 mod env;
+mod eval;
 mod exit;
-mod export;
 mod fg;
 mod find;
 mod first;
+mod flow;
 mod from;
+mod getopts;
 mod grep;
 mod group_by;
+mod hash;
 mod head;
 mod help;
 mod history;
 mod jobs;
-mod js;
 mod kill;
 mod last;
-mod ls;
+mod let_;
+pub(crate) mod ls;
+mod mapfile;
 mod mkdir;
 mod mv;
 mod patch;
-mod prewalk;
+mod printf;
 mod ps;
 mod pwd;
-mod py;
+mod read;
 mod redo;
-mod refs;
 mod reject;
-mod rename;
 mod reverse;
 mod rm;
 mod rollback;
 mod schema;
 mod select;
 mod set;
+mod shift;
+mod shopt;
 mod skip;
 mod sort_by;
-mod sql;
 mod stat;
 mod stats;
 mod tail;
 mod tee;
+mod test;
+mod times;
 mod to;
+mod trap;
 mod truth;
 mod tx_log;
 mod type_;
+mod ulimit;
+mod umask;
 mod unalias;
 mod undo;
 mod uniq;
@@ -68,6 +74,10 @@ mod unset;
 mod wait;
 mod where_;
 mod which;
+
+use std::sync::LazyLock;
+
+use rustc_hash::FxHashMap;
 
 use crate::builtin::{Builtin, Placement, Signature};
 
@@ -77,30 +87,21 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &dirstack::Popd,
     &dirstack::Dirs,
     &pwd::Pwd,
-    &export::Export,
+    &declare::EXPORT,
+    &declare::DECLARE,
+    &declare::LOCAL,
+    &declare::READONLY,
     &env::Env,
+    &hash::Hash,
     &ls::Ls,
     &stat::Stat,
     &cat::Cat,
     &echo::Echo,
-    &truth::True,
-    &truth::False,
-    &test_cmd::TestCmd,
-    &test_cmd::BracketCmd,
-    &control::Break,
-    &control::Continue,
-    &control::Return,
-    &control::Local,
-    &control::Shift,
-    &control::Read,
-    &source::Source,
     &head::Head,
     &tail::Tail,
     &find::Find,
     &grep::Grep,
     &patch::Patch,
-    &prewalk::Prewalk,
-    &ast::Ast,
     &ps::Ps,
     &kill::Kill,
     &which::Which,
@@ -126,20 +127,22 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &from::FromFormat,
     &to::ToFormat,
     &set::Set,
-    &discover::Discover,
     &undo::Undo,
     &redo::Redo,
     &rollback::Rollback,
     &tx_log::TxLog,
-    &diag::Diag,
-    &refs::Refs,
-    &rename::Rename,
-    &py::Py,
-    &js::Js,
-    &sql::Sql,
     &help::Help,
     &unset::Unset,
     &exit::Exit,
+    &shopt::Shopt,
+    &flow::Return,
+    &flow::Break,
+    &flow::Continue,
+    &eval::Eval,
+    &source::Source,
+    &trap::Trap,
+    &command::Command,
+    &builtin::BuiltinCmd,
     &jobs::Jobs,
     &fg::Fg,
     &bg::Bg,
@@ -147,13 +150,35 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &alias::Alias,
     &unalias::Unalias,
     &history::HistoryList,
+    &truth::TRUE,
+    &truth::FALSE,
+    &truth::COLON,
+    &test::TEST,
+    &test::BRACKET,
+    &printf::Printf,
+    &let_::Let,
+    &getopts::Getopts,
+    &mapfile::Mapfile,
+    &read::Read,
+    &shift::Shift,
+    &times::Times,
+    &umask::Umask,
+    &ulimit::Ulimit,
 ];
 
+static INDEX: LazyLock<FxHashMap<&'static str, &'static dyn Builtin>> = LazyLock::new(|| {
+    let mut index = FxHashMap::with_capacity_and_hasher(REGISTRY.len() * 2, Default::default());
+    for &builtin in REGISTRY {
+        let sig = builtin.signature();
+        for key in std::iter::once(sig.name).chain(sig.aliases.iter().copied()) {
+            index.insert(key, builtin);
+        }
+    }
+    index
+});
+
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
-    REGISTRY.iter().copied().find(|b| {
-        let sig = b.signature();
-        sig.name == name || sig.aliases.contains(&name)
-    })
+    INDEX.get(name).copied()
 }
 
 pub fn catalog() -> impl Iterator<Item = &'static Signature> {

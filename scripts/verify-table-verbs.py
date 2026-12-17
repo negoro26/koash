@@ -1,44 +1,18 @@
 #!/usr/bin/env python3
-import json
-import os
 import random
-import shutil
-import subprocess
-import sys
-import tempfile
 from collections import Counter
 
-koa = os.path.abspath(sys.argv[1])
-gnu = subprocess.run(["ls", "--version"], capture_output=True, text=True).stdout
-if "GNU coreutils" not in gnu:
-    sys.exit(f"verify-table-verbs.py compares koa with GNU coreutils, but ls is: {gnu.splitlines()[:1]}")
+from verify_harness import *
 
-bad = []
-checked = 0
-
-
-def expect(ok, message):
-    global checked
-    checked += 1
-    if not ok:
-        bad.append(message)
-
-
-def run_koa(script, cwd):
-    return subprocess.run([koa, "-c", script], cwd=cwd, capture_output=True, text=True, timeout=30)
+require_gnu("verify-table-verbs.py")
 
 
 def rows(script, cwd):
-    out = run_koa(script, cwd)
-    if out.returncode != 0:
-        bad.append(f"koa -c {script!r} exited {out.returncode}: {out.stderr.strip()}")
-        return []
-    return json.loads(out.stdout)
+    return koa_json(script, cwd) or []
 
 
 def gnu_lines(script, cwd):
-    out = subprocess.run(["bash", "-c", script], cwd=cwd, capture_output=True, text=True, timeout=30)
-    return out.stdout.splitlines()
+    return sh(script, cwd).stdout.splitlines()
 
 
 def texts(script, cwd):
@@ -299,8 +273,5 @@ expect(sorted(r["name"] for r in got) == ls_names, f"ls | uniq name: koa {got}, 
 got = rows(f"{FROM} | tee kept | count | to json", root)
 expect(got and got[0]["count"] == len(DATA), f"tee on a table does not pass it through: {got}")
 
-shutil.rmtree(root)
-print(f"checked {checked} table verb results against GNU tools and computed expectations")
-for line in bad:
-    print(line)
-sys.exit(1 if bad else 0)
+dispose(root)
+finish("checked {checked} table verb results against GNU tools and computed expectations")

@@ -1,0 +1,218 @@
+#### undo after a builtin rm restores the file and keeps earlier work
+## setup: echo original > pre.txt
+echo keep > keep.txt; rm pre.txt; undo > /dev/null; cat --raw pre.txt keep.txt
+---
+original
+keep
+
+#### undo after rm -r restores the tree
+## setup: mkdir -p d/sub; echo deep > d/sub/nested.txt
+rm -r d; undo > /dev/null; cat --raw d/sub/nested.txt
+---
+deep
+
+#### undo refuses when an external changed a file the record touched
+## setup: echo original > keep.txt
+## stderr: E_TX_OPAQUE
+echo edited > keep.txt; /bin/sh -c 'echo external > keep.txt'; undo; echo st=$?; cat --raw keep.txt
+---
+st=1
+external
+
+#### undo --force reverts over an external change
+## setup: echo original > keep.txt
+echo edited > keep.txt; /bin/sh -c 'echo external > keep.txt'; undo --force > /dev/null; cat --raw keep.txt
+---
+original
+
+#### undo is verified safe after an external that left the record's files alone
+## setup: echo before > a.txt
+echo after > a.txt; /bin/sh -c 'echo cache > unrelated.txt'; undo > /dev/null; cat --raw a.txt unrelated.txt
+---
+before
+cache
+
+#### undo refuses to delete a new directory an external populated
+## stderr: E_TX_OPAQUE
+mkdir newdir; /bin/sh -c 'echo hi > newdir/extra.txt'; undo; echo st=$?; cat --raw newdir/extra.txt
+---
+st=1
+hi
+
+#### undo skips the empty record left by a failed builtin
+echo keep > k.txt; rm nonexistent.txt; undo | /usr/bin/cut -f2; [ -e k.txt ] || echo reverted
+---
+tx_001
+reverted
+
+#### ids stay contiguous over commands that capture nothing
+echo a > f; echo x; ls > /dev/null; /bin/true; echo b > f; undo | /usr/bin/cut -f2
+---
+x
+tx_002
+
+#### undo restores permission bits
+## setup: printf '#!/bin/sh\n' > script.sh; echo secret > private; mkdir tree; echo x > tree/inner; chmod 755 script.sh; chmod 600 private; chmod 640 tree/inner; chmod 750 tree
+rm script.sh; rm private; rm -r tree; undo > /dev/null; undo > /dev/null; undo > /dev/null; /usr/bin/stat -c '%n %a' script.sh private tree tree/inner
+---
+script.sh 755
+private 600
+tree 750
+tree/inner 640
+
+#### writing to /dev/null does not block undo
+## setup: echo orig > f1
+echo a > f1; ls > /dev/null; undo > /dev/null; echo st=$?; cat --raw f1
+---
+st=0
+orig
+
+#### rollback keeps guarding against an earlier external mutation
+## setup: echo orig > f1
+## stderr: E_TX_OPAQUE
+echo a > f1; echo b > f2; /bin/sh -c 'echo EXTERNAL > f1'; undo > /dev/null; rollback tx_002 > /dev/null; undo; echo st=$?; cat --raw f1
+---
+st=1
+EXTERNAL
+
+#### a failed spawn does not block undo
+echo a > f1; definitely-not-a-cmd; undo > /dev/null; echo st=$?; [ -e f1 ] || echo reverted
+---
+st=0
+reverted
+
+#### removing a fifo still makes undo refuse
+## setup: mkfifo p
+## stderr: E_TX_OPAQUE
+echo a > f; rm p; undo; echo st=$?
+---
+st=1
+
+#### redo restores the post-edit content
+echo first > f; echo second > f; undo > /dev/null; cat --raw f; redo > /dev/null; cat --raw f
+---
+first
+second
+
+#### a new edit after undo clears redo
+echo a > f; echo b > f; undo > /dev/null; echo c > f; redo > /dev/null; echo st=$?; cat --raw f
+---
+st=0
+c
+
+#### redo after an external write never overwrites it
+echo a > f; echo b > f; undo > /dev/null; /bin/sh -c 'echo ext > f'; redo > /dev/null; cat --raw f
+---
+ext
+
+#### redo reapplies a rollback and the ledger is whole again
+echo 1 > f; echo 2 > f; echo 3 > f; rollback tx_002 > /dev/null; redo > /dev/null; undo > /dev/null; cat --raw f
+---
+2
+
+#### redo brings back a tree that rollback deleted even when an earlier record names its root
+## setup: mkdir d; echo child > d/c
+rm -r d; mkdir d; /bin/sh -c 'echo ext > d/x'; rollback tx_001 > /dev/null; redo > /dev/null; cat --raw d/x; [ -e d/c ] || echo no-c
+---
+ext
+no-c
+
+#### tx-log reports a pending redo, also when the ledger is empty
+echo a > f; echo b > f; undo > /dev/null; tx-log | select redo | to compact
+---
+@schema:redo
+1
+
+#### tx-log reports a pending redo after undoing the only record
+echo a > f; undo > /dev/null; tx-log | select redo | to compact
+---
+@schema:redo
+1
+
+#### undo of a large file restores it byte for byte
+## setup: /usr/bin/head -c 52428800 /dev/urandom > big; /usr/bin/sha256sum big > sum
+rm big; undo > /dev/null; /usr/bin/sha256sum -c sum
+---
+big: OK
+
+#### undo snapshots exist while the session runs
+## setup: echo original > f
+echo changed > f; ls .koa/undo | count | select count | to compact
+---
+@schema:count
+1
+
+#### evicting a ledger entry deletes its snapshot
+## setup: echo original > f
+eval "$(printf 'echo %s > f\n' $(seq 1 60))"
+find .koa/undo -type f | where path =~ snap- | count | to compact; undo > /dev/null; cat --raw f
+---
+@schema:count
+50
+59
+
+#### a loop is one transaction
+## setup: echo original > f
+for i in 1 2 3; do echo $i > f; done; undo | /usr/bin/cut -f2; cat --raw f
+---
+tx_001
+original
+
+#### undo refuses after an external ran with nothing recorded before it
+## setup: echo original > f
+## stderr: E_TX_OPAQUE
+## stderr: /bin/cp
+/bin/cp f g; undo; echo st=$?; [ -e g ] && echo g-kept
+---
+st=1
+g-kept
+
+#### a capturing command clears the refusal left by an earlier external
+## setup: echo original > f
+## stderr: !E_TX_OPAQUE
+/bin/cp f g; echo new > f; undo > /dev/null; echo st=$?; cat --raw f; undo; echo st2=$?
+---
+st=0
+original
+st2=0
+
+#### the startup sweep never follows a symlinked undo dir
+## setup: mkdir -p victim/old_work .koa; echo 'user data' > victim/old_work/keep.txt; touch -d '2 hours ago' victim/old_work; ln -s ../victim .koa/undo
+echo hi; cat --raw victim/old_work/keep.txt
+---
+hi
+user data
+
+#### undo snapshots are invisible to git
+## setup: git init -q || exit 77; echo secret > f
+echo changed > f; /usr/bin/git status --porcelain --untracked-files=all
+---
+?? f
+
+#### undo and redo reject any argument and change nothing
+## stderr: E_ARGS
+echo a > f; echo b > f; undo extra; echo st=$?; undo -x; echo st=$?; cat --raw f
+echo a > g; echo b > g; undo > /dev/null; redo extra; echo st=$?; cat --raw g; redo > /dev/null; cat --raw g
+---
+st=2
+st=2
+b
+st=2
+a
+b
+
+#### tx-log rejects any argument
+## stderr: E_ARGS
+tx-log extra; echo st=$?; tx-log | first 0; echo st=$?
+---
+st=2
+st=0
+
+#### rollback takes exactly one transaction id
+## stderr: E_ARGS
+echo a > f; echo b > f; rollback; echo st=$?; rollback tx_002 extra; echo st=$?; cat --raw f; rollback tx_002 > /dev/null; cat --raw f
+---
+st=2
+st=2
+b
+a

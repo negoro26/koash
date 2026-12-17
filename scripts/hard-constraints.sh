@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+printf '\n== hard constraints\n'
+bad=0
+fail() { printf 'FAIL %s\n' "$*" >&2; bad=1; }
+exec_allow=(
+  "crates/shell-kernel/src/test_eval.rs:#!/bin/sh"
+)
+while IFS= read -r hit; do
+  file=${hit%%:*}
+  text=${hit#*:*:}
+  allowed=0
+  for a in "${exec_allow[@]}"; do
+    if [[ "$file" == "${a%%:*}" && "$text" == *"${a#*:}"* ]]; then
+      allowed=1
+      break
+    fi
+  done
+  if ((allowed)); then
+    continue
+  fi
+  fail "implicit shell exec at $hit; spawn the program directly instead of forking a shell, or allowlist the exact file:pattern in exec_allow when it is user-facing hint text"
+done < <(grep -rn -F -e /bin/bash -e /bin/sh -e '"bash"' -e '"sh"' crates/*/src || true)
+
+while IFS= read -r hit; do
+  fail "lint suppression at $hit; delete the attribute and restructure the code so the lint cannot fire - this repo bans #[allow]/#[expect] outright"
+done < <(grep -rnE '#!?\[(allow|expect)\(' crates --include='*.rs' || true)
+
+unsafe_allow=(
+  crates/shell-builtins/src/builtins/wait.rs
+  crates/shell-kernel/src/exec.rs
+  crates/shell-kernel/src/fs_util.rs
+  crates/shell-kernel/src/job_signals.rs
+  crates/shell-kernel/src/landlock.rs
+  crates/shell-kernel/src/session.rs
+  crates/shell-surface/src/lib.rs
+)
+while IFS= read -r f; do
+  listed=0
+  for a in "${unsafe_allow[@]}"; do
+    if [[ "$a" == "$f" ]]; then
+      listed=1
+      break
+    fi
+  done
+  if ((listed)); then
+    continue
+  fi
+  fail "new unsafe in $f; unsafe is frozen to the allowlist in scripts/hard-constraints.sh - move the raw call into an allowlisted file or remove it"
+done < <(grep -rlw unsafe crates --include='*.rs' || true)
+
+while IFS= read -r hit; do
+  fail "banned dependency in Cargo.lock: $hit; tokio/rusqlite/tree-sitter/thiserror were removed on purpose - drop it from the Cargo.toml that needs it and run cargo check to refresh the lock"
+done < <(grep -E '^name = "(tokio|rusqlite|tree-sitter|thiserror)' Cargo.lock || true)
+
+metadata=$(cargo metadata --no-deps --format-version 1 --offline)
+dep_check() {
+  local pkg=$1 want got
+  want=$(printf '%s\n' "${@:2}" | sort)
+  got=$(jq -r --arg p "$pkg" '.packages[] | select(.name == $p) | .dependencies[] | select(.kind == null) | .name' <<<"$metadata" | sort -u)
+  if [[ "$got" != "$want" ]]; then
+    fail "$pkg direct deps drifted: want [${want//$'\n'/ }] got [${got//$'\n'/ }]; core crates stay lean - drop the added dependency or move it to a non-core crate"
+  fi
+}
+dep_check shell-syntax serde
+dep_check shell-kernel nix rustc-hash serde serde_json shell-syntax shell-value
+dep_check shell-value serde serde_json shell-syntax unicode-width
+
+if ((bad)); then
+  exit 1
+fi
+printf 'ok\n'

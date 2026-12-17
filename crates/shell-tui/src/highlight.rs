@@ -4,12 +4,7 @@ use std::path::Path;
 use shell_builtins::lookup;
 use shell_syntax::{TokenKind, WordPart, tokenize};
 
-pub fn highlight_line(input: &str) -> String {
-    let empty = BTreeMap::new();
-    highlight_line_with_aliases(input, &empty)
-}
-
-pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, String>) -> String {
+pub fn highlight_line(input: &str, aliases: &BTreeMap<String, String>) -> String {
     let Ok(tokens) = tokenize(input) else {
         return input.to_string();
     };
@@ -30,23 +25,18 @@ pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, Strin
         let slice = tok.span.slice(input);
         match &tok.kind {
             TokenKind::Pipe
-            | TokenKind::PipeBoth
+            | TokenKind::PipeAmp
             | TokenKind::AndIf
             | TokenKind::OrIf
             | TokenKind::Semi
-            | TokenKind::Amp => {
+            | TokenKind::Amp
+            | TokenKind::LParen => {
                 out.push_str("\x1b[35m");
                 out.push_str(slice);
                 out.push_str("\x1b[0m");
                 expect_cmd = true;
             }
-            TokenKind::RedirectIn
-            | TokenKind::RedirectOut
-            | TokenKind::RedirectAppend
-            | TokenKind::RedirectErrOut
-            | TokenKind::RedirectErrAppend
-            | TokenKind::RedirectErrToOut
-            | TokenKind::RedirectBothOut => {
+            TokenKind::Redirect { .. } => {
                 out.push_str("\x1b[35m");
                 out.push_str(slice);
                 out.push_str("\x1b[0m");
@@ -60,10 +50,7 @@ pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, Strin
                 });
 
                 if expect_cmd {
-                    expect_cmd = matches!(
-                        slice,
-                        "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "!"
-                    );
+                    expect_cmd = false;
                     if aliases.contains_key(slice) || command_exists(slice) {
                         out.push_str("\x1b[32m");
                     } else {
@@ -100,37 +87,7 @@ pub fn highlight_line_with_aliases(input: &str, aliases: &BTreeMap<String, Strin
 }
 
 fn command_exists(name: &str) -> bool {
-    if matches!(
-        name,
-        "if" | "then"
-            | "elif"
-            | "else"
-            | "fi"
-            | "for"
-            | "in"
-            | "do"
-            | "done"
-            | "while"
-            | "until"
-            | "function"
-            | "{"
-            | "}"
-            | "[["
-            | "]]"
-            | "!"
-    ) || lookup(name).is_some()
-    {
-        return true;
-    }
-    if name.contains('/') {
-        return Path::new(name).is_file();
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    lookup(name).is_some()
+        || (name.contains('/') && Path::new(name).is_file())
+        || crate::complete::has_in_path(name)
 }

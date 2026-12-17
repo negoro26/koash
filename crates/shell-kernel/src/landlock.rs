@@ -2,65 +2,43 @@ use std::collections::VecDeque;
 use std::ffi::{CString, OsString};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use nix::libc;
 use serde::{Deserialize, Serialize};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
-const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
-const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const CREATE_RULESET_VERSION: u32 = 1;
+const RULE_PATH_BENEATH: u32 = 1;
 
 const FS_EXECUTE: u64 = 1 << 0;
 const FS_WRITE_FILE: u64 = 1 << 1;
 const FS_READ_FILE: u64 = 1 << 2;
 const FS_READ_DIR: u64 = 1 << 3;
-const FS_REMOVE_DIR: u64 = 1 << 4;
-const FS_REMOVE_FILE: u64 = 1 << 5;
-const FS_MAKE_CHAR: u64 = 1 << 6;
-const FS_MAKE_DIR: u64 = 1 << 7;
-const FS_MAKE_REG: u64 = 1 << 8;
-const FS_MAKE_SOCK: u64 = 1 << 9;
-const FS_MAKE_FIFO: u64 = 1 << 10;
-const FS_MAKE_BLOCK: u64 = 1 << 11;
-const FS_MAKE_SYM: u64 = 1 << 12;
 const FS_REFER: u64 = 1 << 13;
 const FS_TRUNCATE: u64 = 1 << 14;
+const FS_V1: u64 = (1 << 13) - 1;
 
 const NET_BIND_TCP: u64 = 1 << 0;
 const NET_CONNECT_TCP: u64 = 1 << 1;
 
-const FS_ALL_V1: u64 = FS_EXECUTE
-    | FS_WRITE_FILE
-    | FS_READ_FILE
-    | FS_READ_DIR
-    | FS_REMOVE_DIR
-    | FS_REMOVE_FILE
-    | FS_MAKE_CHAR
-    | FS_MAKE_DIR
-    | FS_MAKE_REG
-    | FS_MAKE_SOCK
-    | FS_MAKE_FIFO
-    | FS_MAKE_BLOCK
-    | FS_MAKE_SYM;
-
-const FS_READ_EXEC_DIR: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
-const FS_READ_EXEC_FILE: u64 = FS_EXECUTE | FS_READ_FILE;
-const FS_WRITE_FILE_ONLY: u64 = FS_WRITE_FILE | FS_TRUNCATE;
+const READ_EXEC: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
+const WRITE_ONLY: u64 = FS_WRITE_FILE | FS_TRUNCATE;
+const MAX_SYMLINKS: usize = 40;
 
 #[repr(C)]
-struct LandlockRulesetAttr {
+struct RulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
 }
 
 #[repr(C, packed)]
-struct LandlockPathBeneathAttr {
+struct PathBeneathAttr {
     allowed_access: u64,
     parent_fd: libc::c_int,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LandlockStatus {
     #[default]
@@ -70,184 +48,126 @@ pub enum LandlockStatus {
     NotEnforced,
 }
 
-impl LandlockStatus {
-    pub fn to_u8(self) -> u8 {
-        match self {
-            Self::NotRequested => 0,
-            Self::FullyEnforced => 1,
-            Self::PartiallyEnforced => 2,
-            Self::NotEnforced => 3,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::FullyEnforced,
-            2 => Self::PartiallyEnforced,
-            3 => Self::NotEnforced,
-            _ => Self::NotRequested,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SandboxPolicy {
-    pub enabled: bool,
-    pub writable_paths: Vec<PathBuf>,
+    #[serde(default = "allow")]
     pub allow_network: bool,
+    #[serde(default)]
+    pub writable_paths: Vec<PathBuf>,
+    #[serde(default)]
     pub dry_run: bool,
 }
 
+fn allow() -> bool {
+    true
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            allow_network: true,
+            writable_paths: Vec::new(),
+            dry_run: false,
+        }
+    }
+}
+
 pub fn probe_landlock_abi() -> Option<i32> {
-    let ver = unsafe {
+    // SAFETY: the version query takes no pointers.
+    let version = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             0usize,
             0usize,
-            LANDLOCK_CREATE_RULESET_VERSION,
+            CREATE_RULESET_VERSION,
         )
     };
-    (ver >= 1).then_some(ver as i32)
+    (version >= 1).then_some(version as i32)
 }
 
-const MAX_SYMLINKS: usize = 40;
-
-fn enqueue_components(path: &Path, pending: &mut VecDeque<OsString>, prepend: bool) {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => parts.push(OsString::from("/")),
-            Component::CurDir => parts.push(OsString::from(".")),
-            Component::ParentDir => parts.push(OsString::from("..")),
-            Component::Normal(s) => parts.push(s.to_os_string()),
-            Component::Prefix(p) => parts.push(p.as_os_str().to_os_string()),
-        }
-    }
-    if prepend {
-        for part in parts.into_iter().rev() {
-            pending.push_front(part);
-        }
-    } else {
-        for part in parts {
-            pending.push_back(part);
-        }
-    }
+fn own(raw: libc::c_long) -> Option<OwnedFd> {
+    // SAFETY: a non-negative return from these calls is a fresh descriptor that nothing else owns.
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) })
 }
 
-fn resolve_path_impl(path: &Path) -> (PathBuf, bool) {
-    if path.as_os_str().is_empty() {
-        return (PathBuf::new(), false);
-    }
-    let mut pending = VecDeque::new();
-    let mut cur = PathBuf::new();
-    if path.is_absolute() {
-        enqueue_components(path, &mut pending, false);
-    } else if let Ok(cwd) = std::env::current_dir() {
-        enqueue_components(&cwd, &mut pending, false);
-        enqueue_components(path, &mut pending, false);
-    } else {
-        enqueue_components(path, &mut pending, false);
-    }
-    let mut symlinks = 0usize;
-    let mut loop_detected = false;
-    while let Some(raw) = pending.pop_front() {
-        if raw == "/" {
-            cur.clear();
-            cur.push("/");
-            continue;
-        }
-        if raw == "." {
-            continue;
-        }
-        if raw == ".." {
-            cur.pop();
-            continue;
-        }
-        cur.push(&raw);
-        if !loop_detected
-            && let Ok(meta) = std::fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            if symlinks >= MAX_SYMLINKS {
-                loop_detected = true;
+fn components_of(path: &Path) -> impl DoubleEndedIterator<Item = OsString> {
+    path.components().map(|c| c.as_os_str().to_os_string())
+}
+
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut pending: VecDeque<OsString> = components_of(path).collect();
+    let mut current = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == "/" {
+            current.clear();
+            current.push("/");
+        } else if part == ".." {
+            current.pop();
+        } else if part != "." {
+            current.push(&part);
+            let Ok(target) = std::fs::read_link(&current) else {
                 continue;
+            };
+            links += 1;
+            if links > MAX_SYMLINKS {
+                return None;
             }
-            if let Ok(target) = std::fs::read_link(&cur) {
-                symlinks += 1;
-                if target.is_absolute() {
-                    cur.clear();
-                    cur.push("/");
-                } else {
-                    cur.pop();
-                }
-                enqueue_components(&target, &mut pending, true);
+            if target.is_absolute() {
+                current.clear();
+                current.push("/");
+            } else {
+                current.pop();
+            }
+            for part in components_of(&target).rev() {
+                pending.push_front(part);
             }
         }
     }
-    (cur, loop_detected)
-}
-
-pub fn normalize_path_checked(path: &Path) -> Option<PathBuf> {
-    let (resolved, looped) = resolve_path_impl(path);
-    (!looped).then_some(resolved)
-}
-
-pub fn normalize_path(path: &Path) -> PathBuf {
-    resolve_path_impl(path).0
+    Some(current)
 }
 
 impl SandboxPolicy {
-    pub fn check_write(&self, target: &Path) -> Result<(), StructuredDiagnostic> {
-        if !self.enabled {
-            return Ok(());
-        }
+    pub fn restricted(&self) -> bool {
+        self.dry_run || !self.allow_network || !self.writable_paths.is_empty()
+    }
+
+    pub fn permits_write(&self, target: &Path) -> bool {
         if self.dry_run {
-            return Err(StructuredDiagnostic::new(
-                "E_POLICY",
-                format!("write to `{}` blocked in dry_run mode", target.display()),
-                None,
-                None,
-            ));
+            return false;
         }
         if self.writable_paths.is_empty() {
+            return true;
+        }
+        let Some(target) = resolved(target) else {
+            return false;
+        };
+        self.writable_paths
+            .iter()
+            .filter_map(|root| resolved(root))
+            .any(|root| target.starts_with(root))
+    }
+
+    pub fn check_write(&self, target: &Path) -> Result<(), StructuredDiagnostic> {
+        if self.permits_write(target) {
             return Ok(());
         }
-        let Some(norm_target) = normalize_path_checked(target) else {
-            return Err(StructuredDiagnostic::new(
-                "E_POLICY",
-                format!("symlink loop while resolving `{}`", target.display()),
-                None,
-                None,
-            ));
-        };
-        let allowed = self
-            .writable_paths
-            .iter()
-            .filter_map(|p| normalize_path_checked(p))
-            .any(|p| norm_target.starts_with(p));
-        if allowed {
-            Ok(())
+        let message = if self.dry_run {
+            format!("write to `{}` blocked in dry_run mode", target.display())
         } else {
-            Err(StructuredDiagnostic::new(
-                "E_POLICY",
-                format!(
-                    "write to `{}` outside writable_paths",
-                    norm_target.display()
-                ),
-                None,
-                None,
-            ))
-        }
+            format!("write to `{}` outside writable_paths", target.display())
+        };
+        Err(StructuredDiagnostic::new(Code::Policy, message, None, None))
     }
 
     pub fn build_ruleset(&self) -> (Option<OwnedFd>, LandlockStatus) {
-        if !self.enabled {
+        if !self.restricted() {
             return (None, LandlockStatus::NotRequested);
         }
         let Some(abi) = probe_landlock_abi() else {
             return (None, LandlockStatus::NotEnforced);
         };
-        let mut handled_fs = FS_ALL_V1;
+        let mut handled_fs = FS_V1;
         if abi >= 2 {
             handled_fs |= FS_REFER;
         }
@@ -255,57 +175,51 @@ impl SandboxPolicy {
             handled_fs |= FS_TRUNCATE;
         }
         let restrict_net = !self.allow_network && abi >= 4;
-        let handled_net = if restrict_net {
-            NET_BIND_TCP | NET_CONNECT_TCP
-        } else {
-            0
-        };
-        let attr = LandlockRulesetAttr {
+        let attr = RulesetAttr {
             handled_access_fs: handled_fs,
-            handled_access_net: handled_net,
+            handled_access_net: if restrict_net {
+                NET_BIND_TCP | NET_CONNECT_TCP
+            } else {
+                0
+            },
         };
         let attr_size = if abi >= 4 {
-            size_of::<LandlockRulesetAttr>()
+            size_of::<RulesetAttr>()
         } else {
             size_of::<u64>()
         };
+        // SAFETY: attr outlives the call and attr_size does not exceed its size.
         let raw_fd = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
-                &attr as *const LandlockRulesetAttr,
+                &raw const attr,
                 attr_size,
                 0u32,
             )
         };
-        if raw_fd < 0 {
+        let Some(ruleset) = own(raw_fd) else {
             return (None, LandlockStatus::NotEnforced);
-        }
-        let ruleset = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
-        let restrict_writes = self.dry_run || !self.writable_paths.is_empty();
-        let root_access = if restrict_writes {
-            FS_READ_EXEC_DIR & handled_fs
-        } else {
-            handled_fs
         };
-        if !add_path_rule(
-            raw_fd as libc::c_int,
-            Path::new("/"),
-            root_access,
-            handled_fs,
-        ) {
-            return (None, LandlockStatus::NotEnforced);
-        }
-        if restrict_writes {
-            let _ = add_path_rule(
-                raw_fd as libc::c_int,
-                Path::new("/dev/null"),
-                (FS_READ_EXEC_FILE | FS_WRITE_FILE_ONLY) & handled_fs,
-                handled_fs,
-            );
+        let confine_writes = self.dry_run || !self.writable_paths.is_empty();
+        let rules: Vec<(&Path, u64)> = if confine_writes {
+            let mut rules = vec![
+                (Path::new("/"), READ_EXEC),
+                (Path::new("/dev/null"), READ_EXEC | WRITE_ONLY),
+            ];
             if !self.dry_run {
-                for path in &self.writable_paths {
-                    let _ = add_path_rule(raw_fd as libc::c_int, path, handled_fs, handled_fs);
-                }
+                rules.extend(
+                    self.writable_paths
+                        .iter()
+                        .map(|p| (p.as_path(), handled_fs)),
+                );
+            }
+            rules
+        } else {
+            vec![(Path::new("/"), handled_fs)]
+        };
+        for (index, (path, access)) in rules.into_iter().enumerate() {
+            if !add_rule(&ruleset, path, access & handled_fs, handled_fs) && index == 0 {
+                return (None, LandlockStatus::NotEnforced);
             }
         }
         let status = if !self.allow_network && !restrict_net {
@@ -317,39 +231,41 @@ impl SandboxPolicy {
     }
 }
 
-fn add_path_rule(ruleset_fd: libc::c_int, path: &Path, desired: u64, handled_fs: u64) -> bool {
+fn add_rule(ruleset: &OwnedFd, path: &Path, desired: u64, handled_fs: u64) -> bool {
+    use std::os::fd::AsRawFd;
+
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if fd < 0 {
+    // SAFETY: c_path is a valid NUL-terminated string.
+    let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    let Some(parent) = own(raw.into()) else {
         return false;
-    }
-    let parent = unsafe { OwnedFd::from_raw_fd(fd) };
+    };
     let allowed = if meta.is_dir() {
-        desired & handled_fs
+        desired
     } else {
-        desired & (FS_READ_EXEC_FILE | FS_WRITE_FILE_ONLY) & handled_fs
+        desired & (FS_EXECUTE | FS_READ_FILE | WRITE_ONLY) & handled_fs
     };
     if allowed == 0 {
         return true;
     }
-    let attr = LandlockPathBeneathAttr {
+    let attr = PathBeneathAttr {
         allowed_access: allowed,
-        parent_fd: fd,
+        parent_fd: parent.as_raw_fd(),
     };
+    // SAFETY: attr outlives the call and both descriptors are open.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_landlock_add_rule,
-            ruleset_fd,
-            LANDLOCK_RULE_PATH_BENEATH,
-            &attr as *const LandlockPathBeneathAttr,
+            ruleset.as_raw_fd(),
+            RULE_PATH_BENEATH,
+            &raw const attr,
             0u32,
         )
     };
-    drop(parent);
     rc == 0
 }

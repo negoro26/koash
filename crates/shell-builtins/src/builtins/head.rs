@@ -1,43 +1,36 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::{HASHLINE_COLUMNS, operands_read_stdin};
 use super::slice::{self, End};
-use crate::builtin::{Builtin, InputMode, Placement, ReadBound, Signature, TxPolicy};
-
-pub(super) struct Head;
+use crate::builtin::{InputMode, ReadBound, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "head",
-    aliases: &[],
     description: "Take first N records, file lines, or raw lines",
     flags: &slice::FLAGS,
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
-impl Builtin for Head {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(
+    Head,
+    &SIGNATURE,
+    run,
+    reads_input = reads_input,
+    read_bound = read_bound
+);
 
-    fn reads_input(&self, args: &[String]) -> bool {
-        operands_read_stdin(&SIGNATURE, args)
-    }
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    slice::run(session, &SIGNATURE, End::Head, args, input)
+}
 
-    fn read_bound(&self, args: &[String]) -> Option<ReadBound> {
-        slice::head_read_bound(&SIGNATURE, args)
-    }
+fn reads_input(args: &[String]) -> bool {
+    operands_read_stdin(&SIGNATURE, args)
+}
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        slice::run(session, &SIGNATURE, End::Head, args, input)
-    }
+fn read_bound(args: &[String]) -> Option<ReadBound> {
+    slice::head_read_bound(&SIGNATURE, args)
 }

@@ -1,44 +1,34 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Status;
 
-use super::common::sole_stage_only;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
-
-pub(super) struct Exit;
 
 static SIGNATURE: Signature = Signature {
     name: "exit",
-    aliases: &[],
     description: "Exit the shell with a status",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
     placement: Placement::SoleStage,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
-impl Builtin for Exit {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+alone!(Exit, &SIGNATURE, run_exit);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        Err(sole_stage_only(&SIGNATURE))
+fn run_exit(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+    let args = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
+    let Some((first, rest)) = args.split_first() else {
+        let code = session.last_status;
+        session.request_exit(code);
+        return code;
+    };
+    let Ok(operand) = first.trim_matches([' ', '\t', '\n']).parse::<i64>() else {
+        sink.stderr_line(&format!("koa: exit: {first}: numeric argument required"));
+        return Status::USAGE;
+    };
+    if !rest.is_empty() {
+        sink.stderr_line("koa: exit: too many arguments");
+        return Status::USAGE;
     }
-
-    fn run_alone(&self, session: &mut Session, args: &[String], _sink: &Sink) -> i32 {
-        let code = args
-            .first()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(session.last_status);
-        session.should_exit = Some(code);
-        code
-    }
+    let code = Status::from_operand(operand);
+    session.request_exit(code);
+    code
 }

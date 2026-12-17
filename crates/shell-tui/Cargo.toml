@@ -14,3 +14,4 @@ shell-value.workspace = true
 shell-builtins.workspace = true
 shell-kernel.workspace = true
 crossterm.workspace = true
+nix.workspace = true

@@ -1,45 +1,25 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::usage_error;
+use super::first::slice_sig;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Run, Signature, builtin};
 
-pub(super) struct Skip;
+static SIGNATURE: Signature = slice_sig("skip", "Skip the first N records", true);
 
-static SIGNATURE: Signature = Signature {
-    name: "skip",
-    aliases: &[],
-    description: "Skip the first N records",
-    flags: &[],
-    columns: &[],
-    input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: true,
-};
+builtin!(Skip, &SIGNATURE, run);
 
-impl Builtin for Skip {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
-
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&SIGNATURE, args)?;
-        let n = match parsed.operands.as_slice() {
-            [] => 1usize,
-            [raw] => raw
-                .parse::<usize>()
-                .map_err(|_| usage_error(format!("skip: invalid count `{raw}`"), "skip [N]"))?,
-            _ => return Err(usage_error("skip takes at most one count", "skip [N]")),
-        };
-        let mut batch = input.into_batch()?;
-        batch.skip_rows(n);
-        Ok(Value::from_batch(batch))
-    }
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let parsed = Args::parse(&SIGNATURE, args)?;
+    let n = match parsed.operands.as_slice() {
+        [] => 1usize,
+        [raw] => raw
+            .parse::<usize>()
+            .map_err(|_| usage_error(format!("skip: invalid count `{raw}`"), "skip [N]"))?,
+        _ => return Err(usage_error("skip takes at most one count", "skip [N]")),
+    };
+    let mut batch = input.into_batch();
+    batch.skip_rows(n);
+    Ok(Value::from_batch(batch))
 }

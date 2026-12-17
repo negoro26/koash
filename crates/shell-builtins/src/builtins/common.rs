@@ -1,11 +1,11 @@
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
-use grep_searcher::Searcher;
-use grep_searcher::sinks::UTF8;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use shell_kernel::Session;
 use shell_value::{
-    Column, Record, RecordBatch, Rows, StructuredDiagnostic, hashline_bytes, record,
+    Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes, record,
 };
 
 use crate::args::Args;
@@ -14,7 +14,7 @@ use crate::builtin::Signature;
 pub(crate) fn check_killed(session: &Session) -> Result<(), StructuredDiagnostic> {
     if session.kill.is_killed() {
         return Err(StructuredDiagnostic::new(
-            "E_KILLED",
+            Code::Killed,
             "command killed",
             None,
             None,
@@ -41,19 +41,31 @@ record! {
     }
 }
 
-pub(crate) const HASHLINE_COLUMNS: &[Column] = <HashlineRow<'static> as Record>::COLUMNS;
-
-pub(crate) type HashlineRows = Rows<HashlineRow<'static>>;
-
 record! {
-    pub(crate) struct WhatIfRow<'a> {
+    struct WhatIfRow<'a> {
         action: &'a str,
         #[text] path: &'a str,
         detail: &'a str,
     }
 }
 
-pub(crate) type WhatIfRows = Rows<WhatIfRow<'static>>;
+pub(crate) fn what_if<'a>(plan: impl IntoIterator<Item = (&'a str, &'a str, String)>) -> Value {
+    let mut rows = Rows::of::<WhatIfRow>(0);
+    for (action, path, detail) in plan {
+        rows.push(&WhatIfRow {
+            action,
+            path,
+            detail: &detail,
+        });
+    }
+    Value::from_batch(rows.finish_or_empty())
+}
+
+pub(crate) const HASHLINE_COLUMNS: &[Column] = <HashlineRow<'static> as Record>::COLUMNS;
+
+pub(crate) fn hashline_rows(rows: usize) -> Rows {
+    Rows::of::<HashlineRow>(rows)
+}
 
 pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
     batch
@@ -62,7 +74,7 @@ pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
         .eq(HASHLINE_COLUMNS.iter().map(Column::name))
 }
 
-pub(crate) fn push_hashline_row(rows: &mut HashlineRows, file: &str, line: u64, text: &str) {
+pub(crate) fn push_hashline_row(rows: &mut Rows, file: &str, line: u64, text: &str) {
     let tag = hashline_bytes(text.as_bytes());
     rows.push(&HashlineRow {
         file,
@@ -82,46 +94,107 @@ pub(crate) fn text_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 pub(crate) fn push_hashline_rows<'a>(
-    rows: &mut HashlineRows,
+    rows: &mut Rows,
     label: &str,
     first: u64,
     lines: impl Iterator<Item = &'a [u8]>,
 ) {
     for (offset, line) in lines.enumerate() {
-        push_hashline_row(
-            rows,
-            label,
-            first + offset as u64,
-            &String::from_utf8_lossy(line),
-        );
+        let text = String::from_utf8_lossy(line);
+        push_hashline_row(rows, label, first + offset as u64, &text);
+    }
+}
+
+pub(crate) fn basic_to_extended_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars();
+    let mut bracket_len = None::<usize>;
+    while let Some(c) = chars.next() {
+        if let Some(len) = bracket_len.as_mut() {
+            out.push(c);
+            let closes = c == ']' && *len > 0 && !(*len == 1 && out.ends_with("^]"));
+            if closes {
+                bracket_len = None;
+            } else {
+                *len += 1;
+            }
+            continue;
+        }
+        match c {
+            '[' => {
+                bracket_len = Some(0);
+                out.push(c);
+            }
+            '\\' => match chars.next() {
+                Some(next @ ('|' | '(' | ')' | '+' | '?' | '{' | '}')) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '|' | '(' | ')' | '+' | '?' | '{' | '}' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn grep_matcher(
+    pattern: &str,
+    ignore_case: bool,
+    fixed: bool,
+    word: bool,
+    extended: bool,
+) -> Result<RegexMatcher, StructuredDiagnostic> {
+    let translated;
+    let pattern = if fixed || extended {
+        pattern
+    } else {
+        translated = basic_to_extended_regex(pattern);
+        &translated
+    };
+    RegexMatcherBuilder::new()
+        .case_insensitive(ignore_case)
+        .fixed_strings(fixed)
+        .word(word)
+        .build(pattern)
+        .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))
+}
+
+#[derive(Clone, Debug)]
+pub struct GrepPlan {
+    pub pattern: String,
+    pub ignore_case: bool,
+    pub fixed: bool,
+    pub extended: bool,
+    pub word: bool,
+    pub invert: bool,
+    pub count: bool,
+    pub window: Window,
+}
+
+impl GrepPlan {
+    pub fn matcher(&self) -> Result<RegexMatcher, StructuredDiagnostic> {
+        grep_matcher(
+            &self.pattern,
+            self.ignore_case,
+            self.fixed,
+            self.word,
+            self.extended,
+        )
     }
 }
 
 pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_ARGS", message, None, Some(format!("usage: {usage}")))
+    StructuredDiagnostic::new(Code::Args, message, None, Some(format!("usage: {usage}")))
 }
 
 pub(crate) fn operands_read_stdin(sig: &'static Signature, args: &[String]) -> bool {
     Args::parse(sig, args).is_ok_and(|a| a.operands.is_empty() || a.operands.contains(&"-"))
-}
-
-pub(crate) fn search_file_with_hashline(
-    searcher: &mut Searcher,
-    matcher: &grep_regex::RegexMatcher,
-    path: &Path,
-    label: &str,
-    rows: &mut HashlineRows,
-) {
-    let _ = searcher.search_path(
-        matcher,
-        path,
-        UTF8(|line_number, line| {
-            let trimmed = line.strip_suffix('\n').unwrap_or(line);
-            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-            push_hashline_row(rows, label, line_number, trimmed);
-            Ok(true)
-        }),
-    );
 }
 
 pub(crate) fn kind_of(meta: &std::fs::Metadata) -> &'static str {
@@ -147,9 +220,83 @@ pub(crate) fn job_index(
 
 pub(crate) fn sole_stage_only(sig: &Signature) -> StructuredDiagnostic {
     StructuredDiagnostic::new(
-        "E_PLACEMENT",
+        Code::Placement,
         format!("`{}` runs only as a whole foreground pipeline", sig.name),
         None,
         None,
     )
+}
+
+const CHUNK: usize = 64 * 1024;
+
+pub(crate) trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+pub(crate) fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Result<u64> {
+    if n == 0 {
+        return Ok(len);
+    }
+    let mut buf = vec![0u8; CHUNK];
+    let mut pos = len;
+    let mut seen = 0u64;
+    let mut at_end = true;
+    while pos > 0 {
+        let take = pos.min(CHUNK as u64) as usize;
+        pos -= take as u64;
+        s.seek(SeekFrom::Start(pos))?;
+        s.read_exact(&mut buf[..take])?;
+        let mut chunk = &buf[..take];
+        if at_end {
+            if chunk.last() == Some(&b'\n') {
+                chunk = &chunk[..take - 1];
+            }
+            at_end = false;
+        }
+        let mut limit = chunk.len();
+        while let Some(at) = memchr::memrchr(b'\n', &chunk[..limit]) {
+            seen += 1;
+            if seen == n {
+                return Ok(pos + at as u64 + 1);
+            }
+            limit = at;
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) fn skip_lines(s: &mut dyn ReadSeek, lines: u64) -> io::Result<u64> {
+    let mut reader = BufReader::new(s);
+    let mut offset = 0u64;
+    let mut scratch = Vec::new();
+    for _ in 0..lines {
+        scratch.clear();
+        let read = reader.read_until(b'\n', &mut scratch)?;
+        if read == 0 {
+            break;
+        }
+        offset += read as u64;
+    }
+    Ok(offset)
+}
+
+pub(crate) fn count_newlines(s: &mut dyn ReadSeek, before: u64) -> io::Result<u64> {
+    s.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(CHUNK, s.take(before));
+    let mut count = 0u64;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(count);
+        }
+        count += memchr::memchr_iter(b'\n', chunk).count() as u64;
+        let used = chunk.len();
+        reader.consume(used);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    First(u64),
+    Last(u64),
+    From(u64),
 }

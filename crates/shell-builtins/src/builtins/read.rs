@@ -1,0 +1,568 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read as _, Seek, SeekFrom};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
+use shell_syntax::ast::Name;
+use shell_value::{Code, Status, Value};
+
+use super::fs_ops::fail;
+use crate::args::Args;
+use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
+use crate::sink::write_endpoint;
+
+static SIGNATURE: Signature = Signature {
+    name: "read",
+    description: "Read one record from standard input into variables",
+    flags: &[
+        Flag::switch('r', "raw", "backslashes are literal"),
+        Flag::valued('a', "array", "assign the fields to array ARR"),
+        Flag::valued(
+            'd',
+            "delim",
+            "end the record at the first character of DELIM",
+        ),
+        Flag::valued('n', "chars", "read at most N characters"),
+        Flag::valued('p', "prompt", "write PROMPT before reading"),
+        Flag::switch('s', "silent", "do not echo what is typed"),
+        Flag::valued('t', "timeout", "give up after SECONDS (status 142)"),
+    ],
+    tx: TxPolicy::Skip,
+    strict_options: true,
+    ..Signature::BASE
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanEnd {
+    Delim,
+    Limit,
+    Eof,
+    Timeout,
+}
+
+pub(super) struct Record {
+    pub(super) bytes: Vec<u8>,
+    pub(super) escaped: Vec<bool>,
+    pub(super) end: ScanEnd,
+}
+
+pub(super) struct FileSource {
+    file: File,
+    base: u64,
+    buf: Vec<u8>,
+    at: usize,
+    eof: bool,
+    regular: bool,
+    deadline: Option<Instant>,
+}
+
+impl FileSource {
+    fn new(mut file: File) -> std::io::Result<Self> {
+        let regular = file.metadata().is_ok_and(|m| m.is_file());
+        let base = if regular { file.stream_position()? } else { 0 };
+        Ok(Self {
+            file,
+            base,
+            buf: Vec::new(),
+            at: 0,
+            eof: false,
+            regular,
+            deadline: None,
+        })
+    }
+
+    fn next(&mut self) -> std::io::Result<Option<u8>> {
+        if self.at >= self.buf.len() && !self.eof {
+            if let Some(deadline) = self.deadline.filter(|_| !self.regular) {
+                wait_readable(self.file.as_fd(), deadline)?;
+            }
+            let cap = if self.regular { 8192 } else { 1 };
+            self.buf.clear();
+            self.buf.resize(cap, 0);
+            let read = self.file.read(&mut self.buf)?;
+            if read == 0 {
+                self.eof = true;
+                self.buf.clear();
+            } else {
+                self.buf.truncate(read);
+                self.at = 0;
+            }
+        }
+        if self.at >= self.buf.len() {
+            return Ok(None);
+        }
+        let b = self.buf[self.at];
+        self.at += 1;
+        Ok(Some(b))
+    }
+}
+
+pub(super) enum Source<'a> {
+    Slice(&'a [u8], usize),
+    Buffered(&'a ByteSource),
+    File(FileSource),
+    Tty(std::io::StdinLock<'a>, Option<Instant>),
+    Dead,
+}
+
+impl Source<'_> {
+    fn next_byte(&mut self) -> std::io::Result<Option<u8>> {
+        match self {
+            Self::Slice(bytes, pos) => {
+                let b = bytes.get(*pos).copied();
+                *pos += usize::from(b.is_some());
+                Ok(b)
+            }
+            Self::Buffered(src) => Ok(src.read_byte()),
+            Self::File(file) => file.next(),
+            Self::Tty(stdin, deadline) => {
+                if let Some(deadline) = *deadline {
+                    wait_readable(stdin.as_fd(), deadline)?;
+                }
+                stdin.bytes().next().transpose()
+            }
+            Self::Dead => Ok(None),
+        }
+    }
+
+    fn set_deadline(&mut self, at: Instant) {
+        match self {
+            Self::File(file) => file.deadline = Some(at),
+            Self::Tty(_, deadline) => *deadline = Some(at),
+            _ => {}
+        }
+    }
+
+    fn ready_now(&mut self) -> bool {
+        match self {
+            Self::Slice(bytes, pos) => *pos < bytes.len(),
+            Self::Buffered(_) => true,
+            Self::File(file) => poll_ready(file.file.as_fd()),
+            Self::Tty(stdin, _) => poll_ready(stdin.as_fd()),
+            Self::Dead => false,
+        }
+    }
+
+    pub(super) fn rewind(&mut self) -> std::io::Result<()> {
+        if let Self::File(file) = self
+            && file.at < file.buf.len()
+        {
+            file.file
+                .seek(SeekFrom::Start(file.base + file.at as u64))?;
+            file.buf.clear();
+            file.at = 0;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn open_source<'a>(
+    endpoint: &'a Endpoint,
+    stdin: &'a std::io::Stdin,
+) -> std::io::Result<Source<'a>> {
+    Ok(match endpoint {
+        Endpoint::Bytes(src) => Source::Buffered(src),
+        Endpoint::File(fd) => {
+            let file = File::from(fd.try_clone()?);
+            Source::File(FileSource::new(file)?)
+        }
+        Endpoint::Tty(Stream::In) => Source::Tty(stdin.lock(), None),
+        _ => Source::Dead,
+    })
+}
+
+fn wait_readable(fd: BorrowedFd<'_>, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
+        match poll(
+            &mut [PollFd::new(fd, PollFlags::POLLIN)],
+            PollTimeout::from(ms),
+        ) {
+            Ok(0) if left.is_zero() => return Err(ErrorKind::TimedOut.into()),
+            Ok(0) | Err(Errno::EINTR) => {}
+            Ok(_) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn poll_ready(fd: BorrowedFd<'_>) -> bool {
+    matches!(
+        poll(
+            &mut [PollFd::new(fd, PollFlags::POLLIN)],
+            PollTimeout::from(0_u16)
+        ),
+        Ok(1)
+    )
+}
+
+pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
+    match input {
+        Value::Empty => None,
+        other => Some(other.into_text_bytes()),
+    }
+}
+
+pub(super) fn indexed_name(
+    session: &mut Session,
+    cmd: &str,
+    code: Code,
+    word: &str,
+) -> Option<Name> {
+    let Some(name) = Name::parse(word) else {
+        fail(
+            session,
+            code,
+            format!("{cmd}: `{word}': not a valid identifier"),
+        );
+        return None;
+    };
+    if matches!(
+        session.vars.get(word),
+        Some(Variable {
+            value: VarValue::Assoc(_),
+            ..
+        })
+    ) {
+        fail(
+            session,
+            code,
+            format!("{cmd}: {word}: not an indexed array"),
+        );
+        return None;
+    }
+    Some(name)
+}
+
+pub(super) fn scan_record(
+    source: &mut Source<'_>,
+    delim: Option<u8>,
+    max_chars: Option<usize>,
+    raw: bool,
+) -> std::io::Result<Record> {
+    if max_chars == Some(0) {
+        return Ok(Record {
+            bytes: Vec::new(),
+            escaped: Vec::new(),
+            end: ScanEnd::Limit,
+        });
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut escaped: Vec<bool> = Vec::new();
+    let mut chars = 0usize;
+    let mut pending = false;
+    let mut esc_cont = false;
+    let mut end = ScanEnd::Eof;
+    loop {
+        let b = match source.next_byte() {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(err) if err.kind() == ErrorKind::TimedOut => {
+                end = ScanEnd::Timeout;
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        if esc_cont && b & 0xC0 == 0x80 {
+            bytes.push(b);
+            escaped.push(true);
+            continue;
+        }
+        esc_cont = false;
+        if pending {
+            pending = false;
+            if b == b'\n' || b == 0 {
+                continue;
+            }
+            bytes.push(b);
+            escaped.push(true);
+            esc_cont = b >= 0xC0;
+            chars += 1;
+            if max_chars.is_some_and(|m| chars >= m) {
+                end = ScanEnd::Limit;
+                break;
+            }
+            continue;
+        }
+        if !raw && b == b'\\' {
+            pending = true;
+            continue;
+        }
+        if delim.is_some_and(|d| b == d) {
+            end = ScanEnd::Delim;
+            break;
+        }
+        if b == 0 {
+            continue;
+        }
+        bytes.push(b);
+        escaped.push(false);
+        chars += 1;
+        if max_chars.is_some_and(|m| chars >= m) {
+            end = ScanEnd::Limit;
+            break;
+        }
+    }
+    Ok(Record {
+        bytes,
+        escaped,
+        end,
+    })
+}
+
+pub(super) struct Splitter<'a> {
+    bytes: &'a [u8],
+    escaped: &'a [bool],
+    ws: [bool; 256],
+    sep: [bool; 256],
+    pos: usize,
+}
+
+impl<'a> Splitter<'a> {
+    pub(super) fn new(bytes: &'a [u8], escaped: &'a [bool], ifs: &'a str) -> Self {
+        let mut ws = [false; 256];
+        let mut sep = [false; 256];
+        for b in ifs.bytes() {
+            sep[b as usize] = true;
+            if matches!(b, b' ' | b'\t' | b'\n') {
+                ws[b as usize] = true;
+            }
+        }
+        Self {
+            bytes,
+            escaped,
+            ws,
+            sep,
+            pos: 0,
+        }
+    }
+
+    fn is_ws(&self, i: usize) -> bool {
+        !self.escaped[i] && self.ws[self.bytes[i] as usize]
+    }
+
+    fn is_sep(&self, i: usize) -> bool {
+        !self.escaped[i] && self.sep[self.bytes[i] as usize]
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.is_ws(self.pos) {
+            self.pos += 1;
+        }
+    }
+
+    pub(super) fn next_word(&mut self) -> Option<Vec<u8>> {
+        self.skip_ws();
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() && !self.is_sep(self.pos) {
+            self.pos += 1;
+        }
+        let word = self.bytes[start..self.pos].to_vec();
+        if self.pos >= self.bytes.len() {
+            return Some(word);
+        }
+        let whitesep = self.is_ws(self.pos);
+        self.pos += 1;
+        self.skip_ws();
+        if whitesep && self.pos < self.bytes.len() && self.is_sep(self.pos) {
+            self.pos += 1;
+            self.skip_ws();
+        }
+        Some(word)
+    }
+
+    pub(super) fn last_word(&mut self) -> Vec<u8> {
+        self.skip_ws();
+        if self.pos >= self.bytes.len() {
+            return Vec::new();
+        }
+        let start = self.pos;
+        let word = self.next_word();
+        if self.pos >= self.bytes.len() {
+            return word.unwrap_or_default();
+        }
+        let mut end = self.bytes.len();
+        while end > start && self.is_ws(end - 1) {
+            end -= 1;
+        }
+        self.bytes[start..end].to_vec()
+    }
+
+    pub(super) fn all_words(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.next_word()).collect()
+    }
+}
+
+builtin!(Read, &SIGNATURE, run);
+
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let raw = args.has("raw");
+    let silent = args.has("silent");
+    let delim_spec = args.value("delim");
+    let delim = match delim_spec {
+        None => Some(b'\n'),
+        Some(d) => d.bytes().next(),
+    };
+    let whole = delim_spec.is_some_and(|d| d.is_empty());
+    let max_chars = match args.value("chars") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                fail(session, Code::Read, format!("read: {v}: invalid number"));
+                return Ok(Value::Empty);
+            }
+        },
+    };
+
+    let timeout = match args.value("timeout") {
+        None => None,
+        Some(v) => match v
+            .parse::<f64>()
+            .ok()
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        {
+            Some(limit) => Some(limit),
+            None => {
+                fail(
+                    session,
+                    Code::Read,
+                    format!("read: {v}: invalid timeout specification"),
+                );
+                return Ok(Value::Empty);
+            }
+        },
+    };
+
+    let tty_in = matches!(session.fds.get(0), Some(Endpoint::Tty(Stream::In)))
+        && nix::unistd::isatty(0).unwrap_or(false);
+    if let Some(prompt) = args.value("prompt")
+        && tty_in
+    {
+        let err_fd = session.fds.get(2).cloned().unwrap_or(Endpoint::Closed);
+        let _ = write_endpoint(&err_fd, prompt.as_bytes().to_vec());
+    }
+
+    let stdin = std::io::stdin();
+    let mut saved_termios = None;
+    if silent
+        && tty_in
+        && let Ok(termios) = nix::sys::termios::tcgetattr(&stdin)
+    {
+        let mut quiet = termios.clone();
+        quiet.local_flags &= !nix::sys::termios::LocalFlags::ECHO;
+        if nix::sys::termios::tcsetattr(&stdin, nix::sys::termios::SetArg::TCSADRAIN, &quiet)
+            .is_ok()
+        {
+            saved_termios = Some(termios);
+        }
+    }
+
+    let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
+    let owned = owned_input(input);
+    let mut source = match &owned {
+        Some(bytes) => Source::Slice(bytes, 0),
+        None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
+    };
+    if timeout.is_some_and(|limit| limit.is_zero()) {
+        let ready = source.ready_now();
+        restore_echo(&stdin, saved_termios);
+        if !ready {
+            session.report_status(Status::FAILURE);
+        }
+        return Ok(Value::Empty);
+    }
+    if let Some(limit) = timeout {
+        source.set_deadline(Instant::now() + limit);
+    }
+    let scanned = scan_record(&mut source, delim, max_chars, raw);
+    let mut record = match scanned {
+        Ok(record) => record,
+        Err(_) => {
+            restore_echo(&stdin, saved_termios);
+            fail(session, Code::Read, "read: input error".to_string());
+            return Ok(Value::Empty);
+        }
+    };
+    let _ = source.rewind();
+    restore_echo(&stdin, saved_termios);
+
+    if whole && record.end == ScanEnd::Eof && record.bytes.last() == Some(&b'\n') {
+        record.bytes.pop();
+    }
+
+    if let Some(arr) = args.value("array") {
+        let Some(name) = indexed_name(session, "read", Code::Read, arr) else {
+            return Ok(Value::Empty);
+        };
+        let ifs = session.vars.ifs().to_string();
+        let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
+        let words = splitter.all_words();
+        let map: BTreeMap<u64, String> = words
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| (i as u64, String::from_utf8_lossy(&w).into_owned()))
+            .collect();
+        if let Err(err) = session.vars.assign(&name, VarValue::Indexed(map)) {
+            fail(session, Code::Read, err.to_string());
+        }
+    } else if args.operands.is_empty() {
+        let value = String::from_utf8_lossy(&record.bytes).into_owned();
+        if let Some(name) = Name::parse("REPLY")
+            && let Err(err) = session.vars.set_scalar(&name, value)
+        {
+            fail(session, Code::Read, err.to_string());
+        }
+    } else {
+        let mut names = Vec::with_capacity(args.operands.len());
+        for operand in &args.operands {
+            let Some(name) = Name::parse(operand) else {
+                fail(
+                    session,
+                    Code::Read,
+                    format!("read: `{operand}': not a valid identifier"),
+                );
+                return Ok(Value::Empty);
+            };
+            names.push(name);
+        }
+        let ifs = session.vars.ifs().to_string();
+        let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
+        let last = names.len() - 1;
+        for (i, name) in names.iter().enumerate() {
+            let word = if i < last {
+                splitter.next_word().unwrap_or_default()
+            } else {
+                splitter.last_word()
+            };
+            let value = String::from_utf8_lossy(&word).into_owned();
+            if let Err(err) = session.vars.set_scalar(name, value) {
+                fail(session, Code::Read, err.to_string());
+                return Ok(Value::Empty);
+            }
+        }
+    }
+
+    match record.end {
+        ScanEnd::Eof => session.report_status(Status::FAILURE),
+        ScanEnd::Timeout => session.report_status(Status::READ_TIMEOUT),
+        _ => {}
+    }
+    Ok(Value::Empty)
+}
+
+fn restore_echo(stdin: &std::io::Stdin, saved: Option<nix::sys::termios::Termios>) {
+    if let Some(termios) = saved {
+        let _ = nix::sys::termios::tcsetattr(stdin, nix::sys::termios::SetArg::TCSADRAIN, &termios);
+    }
+}

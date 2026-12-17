@@ -17,7 +17,7 @@ DEFAULT_TASKS = [
     "openssl-selfsigned-cert",
     "sqlite-db-truncate",
 ]
-KOA = "/home/alex/.local/bin/koa" if os.path.exists("/home/alex/.local/bin/koa") else (shutil.which("koa") or "koa")
+KOA = shutil.which("koa") or "koa"
 BASH = shutil.which("bash") or "/usr/bin/bash"
 
 
@@ -199,7 +199,9 @@ def run_arm(tb2_dir, task, arm, model, timeout_s):
 
 
 def main():
+    global KOA
     ap = argparse.ArgumentParser()
+    ap.add_argument("--koa", default=KOA, help="koa binary for the koa arm")
     ap.add_argument("--tb2", default=DEFAULT_TB2)
     ap.add_argument("--model", default="gemini-4-hydrogen-medium")
     ap.add_argument("--tasks", nargs="+", default=DEFAULT_TASKS)
@@ -207,6 +209,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=180)
     ap.add_argument("--out", default="/mnt/chestii/bench/tb2_koa_sock_results.json")
     args = ap.parse_args()
+    KOA = os.path.abspath(args.koa)
 
     results = []
     for task in args.tasks:

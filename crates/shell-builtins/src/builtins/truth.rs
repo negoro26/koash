@@ -1,61 +1,44 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Status, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use super::common::sole_stage_only;
+use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
+use crate::sink::Sink;
 
-pub(super) struct True;
-pub(super) struct False;
+pub(super) struct Truth {
+    status: Status,
+    sig: &'static Signature,
+}
 
-static TRUE_SIGNATURE: Signature = Signature {
-    name: "true",
-    aliases: &[":"],
-    description: "Return exit status 0 without side effects",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: false,
-};
-
-static FALSE_SIGNATURE: Signature = Signature {
-    name: "false",
-    aliases: &[],
-    description: "Return exit status 1 without side effects",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Skip,
-    strict_options: false,
-};
-
-impl Builtin for True {
+impl Builtin for Truth {
     fn signature(&self) -> &'static Signature {
-        &TRUE_SIGNATURE
+        self.sig
     }
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        Ok(Value::Empty)
+    fn run(&self, _session: &mut Session, _args: &[String], _input: Value) -> Run {
+        Err(sole_stage_only(self.sig))
+    }
+
+    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> Status {
+        self.status
     }
 }
 
-impl Builtin for False {
-    fn signature(&self) -> &'static Signature {
-        &FALSE_SIGNATURE
-    }
-
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        Err(StructuredDiagnostic::new("E_FALSE", "", None, None))
-    }
+macro_rules! truth {
+    ($ident:ident, $name:literal, $success:literal, $description:literal) => {
+        pub(super) static $ident: Truth = Truth {
+            status: Status::from_success($success),
+            sig: &Signature {
+                name: $name,
+                description: $description,
+                placement: Placement::SoleStage,
+                tx: TxPolicy::Skip,
+                ..Signature::BASE
+            },
+        };
+    };
 }
+
+truth!(TRUE, "true", true, "Return a successful status");
+truth!(FALSE, "false", false, "Return an unsuccessful status");
+truth!(COLON, ":", true, "Do nothing, return a successful status");

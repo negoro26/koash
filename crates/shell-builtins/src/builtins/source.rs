@@ -1,91 +1,66 @@
 use std::path::PathBuf;
 
-use shell_kernel::{FlowControl, Session};
-use shell_value::{StructuredDiagnostic, Value};
+use shell_kernel::{Flow, Session};
+use shell_value::Status;
 
-use super::common::resolve_path;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-use crate::pipeline::run_program;
+use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::diagnostics::syntax_error_line;
+use crate::pipeline::run_parsed;
 use crate::sink::Sink;
-
-pub(super) struct Source;
 
 static SIGNATURE: Signature = Signature {
     name: "source",
     aliases: &["."],
-    description: "Execute commands from a file in the current shell environment",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
+    description: "Run a file as shell code in this shell, with optional positional arguments",
+    placement: Placement::SoleStage,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
-impl Builtin for Source {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+alone!(Source, &SIGNATURE, run_source);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        _args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        Ok(Value::Empty)
+fn locate(session: &Session, file: &str) -> PathBuf {
+    if !file.contains('/')
+        && let Some(path) = session.vars.get_scalar("PATH")
+        && let Some(found) = std::env::split_paths(path)
+            .map(|dir| session.cwd.join(dir).join(file))
+            .find(|candidate| candidate.is_file())
+    {
+        return found;
     }
+    session.cwd.join(file)
 }
 
-fn find_source_file(session: &Session, name: &str) -> PathBuf {
-    if name.contains('/') {
-        return resolve_path(session, name);
-    }
-    if let Some(path_env) = session.env.get("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    resolve_path(session, name)
-}
-
-pub(crate) fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
-    let Some((filename, rest)) = args.split_first() else {
+fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+    let Some(file) = args.first() else {
         sink.stderr_line("koa: source: filename argument required");
-        return 2;
+        return Status::USAGE;
     };
-    let path = find_source_file(session, filename);
-    let src = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
+    let path = locate(session, file);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(e) => {
-            sink.diag(&StructuredDiagnostic::from_io("E_SOURCE", &e, None));
-            return 1;
+            sink.stderr_line(&format!("koa: {file}: {}", super::fs_ops::describe(&e)));
+            return Status::FAILURE;
         }
     };
-    session.record_read(&path);
-    let program = match session.parse(&src) {
-        Ok(p) => p,
-        Err(e) => {
-            sink.diag(&e.into());
-            return 2;
+    let text = String::from_utf8_lossy(&bytes);
+    let program = match session.parse(&text) {
+        Ok(program) => program,
+        Err(err) => {
+            sink.stderr_line(&syntax_error_line(file, &text, &err));
+            return Status::USAGE;
         }
     };
-    let pushed = !rest.is_empty();
-    if pushed {
-        session.push_frame(rest.to_vec());
+    let saved = (args.len() > 1).then(|| session.vars.replace_positional(args[1..].to_vec()));
+    session.begin_call();
+    let flow = run_parsed(session, &program, sink.mode());
+    session.end_call();
+    if let Some(saved) = saved {
+        session.vars.set_positional(saved);
     }
-    session.source_depth += 1;
-    let mut status = run_program(session, &program, sink);
-    session.source_depth = session.source_depth.saturating_sub(1);
-    if let Some(FlowControl::Return(code)) = session.flow_control {
-        session.flow_control = None;
-        status = code;
+    if !matches!(flow, Flow::Next | Flow::Return) {
+        session.request_flow(flow);
     }
-    if pushed {
-        session.pop_frame();
-    }
-    status
+    session.last_status
 }

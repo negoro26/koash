@@ -1,17 +1,25 @@
 use std::fs;
 use std::path::Path;
 
-use glob::{MatchOptions, Pattern};
+use crate::options::Options;
+use crate::pattern::Pattern;
 
-use crate::word_expand::{Kind, Sym};
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Raw,
+    Value,
+    Quoted,
+    Break,
+    Anchor,
+}
 
-const OPTIONS: MatchOptions = MatchOptions {
-    case_sensitive: true,
-    require_literal_separator: false,
-    require_literal_leading_dot: true,
-};
+#[derive(Clone, Copy, Debug)]
+pub struct Sym {
+    pub ch: char,
+    pub kind: Kind,
+}
 
-pub(crate) fn has_meta(syms: &[Sym]) -> bool {
+pub fn has_meta(syms: &[Sym]) -> bool {
     syms.iter().any(|s| is_meta(*s))
 }
 
@@ -19,7 +27,8 @@ fn is_meta(sym: Sym) -> bool {
     sym.kind != Kind::Quoted && matches!(sym.ch, '*' | '?' | '[')
 }
 
-pub(crate) fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
+pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
+    let dotglob = options.dotglob;
     let absolute = syms.first().is_some_and(|s| s.ch == '/');
     let mut segments: Vec<&[Sym]> = syms.split(|s| s.ch == '/').collect();
     if absolute {
@@ -35,7 +44,7 @@ pub(crate) fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
     let mut prefix_literal = true;
     let last = segments.len().saturating_sub(1);
     for (i, segment) in segments.iter().enumerate() {
-        if is_globstar(segment) {
+        if options.globstar && is_globstar(segment) {
             tail_is_literal = false;
             if i != last && is_globstar(segments[i + 1]) {
                 prefix_literal = false;
@@ -44,9 +53,9 @@ pub(crate) fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
             let mut next = Vec::new();
             for candidate in &candidates {
                 if i == last {
-                    globstar_tail(cwd, candidate, dir_only, prefix_literal, &mut next);
+                    globstar_tail(cwd, candidate, dir_only, prefix_literal, dotglob, &mut next);
                 } else {
-                    globstar_dirs(cwd, candidate, !candidate.is_empty(), &mut next);
+                    globstar_dirs(cwd, candidate, !candidate.is_empty(), dotglob, &mut next);
                 }
             }
             candidates = next;
@@ -56,7 +65,7 @@ pub(crate) fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
             }
             continue;
         }
-        let Some(pattern) = compile(segment) else {
+        let Some(pattern) = compile(segment, dotglob) else {
             let literal: String = segment.iter().map(|s| s.ch).collect();
             for candidate in &mut candidates {
                 *candidate = join(candidate, &literal);
@@ -116,7 +125,13 @@ fn is_globstar(segment: &[Sym]) -> bool {
             .all(|s| s.kind != Kind::Quoted && s.ch == '*')
 }
 
-fn globstar_dirs(cwd: &Path, base: &str, symlink_leaves: bool, out: &mut Vec<String>) {
+fn globstar_dirs(
+    cwd: &Path,
+    base: &str,
+    symlink_leaves: bool,
+    dotglob: bool,
+    out: &mut Vec<String>,
+) {
     let start = cwd.join(if base.is_empty() { "." } else { base });
     if !fs::metadata(&start).is_ok_and(|m| m.is_dir()) {
         return;
@@ -133,7 +148,7 @@ fn globstar_dirs(cwd: &Path, base: &str, symlink_leaves: bool, out: &mut Vec<Str
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else {
+            let Some(name) = name.to_str().filter(|n| dotglob || !n.starts_with('.')) else {
                 continue;
             };
             match entry.file_type() {
@@ -152,10 +167,11 @@ fn globstar_tail(
     base: &str,
     dir_only: bool,
     prefix_literal: bool,
+    dotglob: bool,
     out: &mut Vec<String>,
 ) {
     let mut dirs = Vec::new();
-    globstar_dirs(cwd, base, dir_only, &mut dirs);
+    globstar_dirs(cwd, base, dir_only, dotglob, &mut dirs);
     if dir_only {
         out.extend(
             dirs.into_iter()
@@ -177,7 +193,11 @@ fn globstar_tail(
             continue;
         };
         for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str().filter(|n| !n.starts_with('.')) {
+            if let Some(name) = entry
+                .file_name()
+                .to_str()
+                .filter(|n| dotglob || !n.starts_with('.'))
+            {
                 out.push(join(dir, name));
             }
         }
@@ -206,53 +226,30 @@ fn join(base: &str, name: &str) -> String {
 
 struct Compiled {
     pattern: Pattern,
-    prefix: String,
-    suffix: String,
+    dot_first: bool,
 }
 
 impl Compiled {
     fn matches(&self, name: &str) -> bool {
-        name.len() >= self.prefix.len() + self.suffix.len()
-            && name.starts_with(&self.prefix)
-            && name.ends_with(&self.suffix)
-            && self.pattern.matches_with(name, OPTIONS)
+        (self.dot_first || !name.starts_with('.')) && self.pattern.matches(name)
     }
 }
 
-fn compile(segment: &[Sym]) -> Option<Compiled> {
-    let first = segment.iter().position(|s| is_meta(*s))?;
-    let mut pattern = String::with_capacity(segment.len() + 2);
-    let mut after_open = false;
-    for &sym in segment {
-        let active = sym.kind != Kind::Quoted;
-        match sym.ch {
-            '*' if active => {
-                if !pattern.ends_with('*') {
-                    pattern.push('*');
-                }
-            }
-            '^' if active && after_open => pattern.push('!'),
-            '*' | '?' | '[' if !active => {
-                pattern.push('[');
-                pattern.push(sym.ch);
-                pattern.push(']');
-            }
-            ch => pattern.push(ch),
-        }
-        after_open = active && sym.ch == '[';
+fn compile(segment: &[Sym], dotglob: bool) -> Option<Compiled> {
+    if !has_meta(segment) {
+        return None;
     }
-    let has_class = segment
-        .iter()
-        .any(|s| s.kind != Kind::Quoted && s.ch == '[');
-    let last = segment.iter().rposition(|s| is_meta(*s))?;
-    let suffix = if has_class {
-        &[][..]
-    } else {
-        &segment[last + 1..]
-    };
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    for sym in segment {
+        let quoted = sym.kind == Kind::Quoted;
+        match runs.last_mut() {
+            Some((text, q)) if *q == quoted => text.push(sym.ch),
+            _ => runs.push((sym.ch.to_string(), quoted)),
+        }
+    }
+    let runs: Vec<(&str, bool)> = runs.iter().map(|(t, q)| (t.as_str(), *q)).collect();
     Some(Compiled {
-        pattern: Pattern::new(&pattern).ok()?,
-        prefix: segment[..first].iter().map(|s| s.ch).collect(),
-        suffix: suffix.iter().map(|s| s.ch).collect(),
+        pattern: Pattern::compile(&runs),
+        dot_first: dotglob || segment.first().is_some_and(|s| s.ch == '.'),
     })
 }

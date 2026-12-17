@@ -4,18 +4,16 @@ use std::path::{Component, Path, PathBuf};
 
 use nix::unistd::{AccessFlags, access};
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_syntax::ast::Name;
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::describe;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Cd;
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "cd",
-    aliases: &[],
     description: "Change working directory",
     flags: &[
         Flag::short_switch(
@@ -24,11 +22,8 @@ static SIGNATURE: Signature = Signature {
         ),
         Flag::short_switch('P', "resolve symlinks in the new directory"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 const ENOENT: i32 = 2;
@@ -39,45 +34,46 @@ struct Candidate {
     from_cdpath: bool,
 }
 
-impl Builtin for Cd {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+builtin!(Cd, &SIGNATURE, run);
+
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    if args.operands.len() > 1 {
+        return Err(usage_error("cd: too many arguments", "cd [-L|-P] [DIR]"));
     }
+    let physical = args.last_of(&["L", "P"]) == Some("P");
+    let operand = args.operands.first().copied();
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        if args.operands.len() > 1 {
-            return Err(usage_error("cd: too many arguments", "cd [-L|-P] [DIR]"));
-        }
-        let physical = args.last_of(&["L", "P"]) == Some("P");
-        let operand = args.operands.first().copied();
+    let (dir, search_cdpath, announce) = match operand {
+        None => match session
+            .vars
+            .get_scalar("HOME")
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+        {
+            Some(home) => (home, false, false),
+            None => return Err(cd_error("cd: HOME not set")),
+        },
+        Some("-") => match session
+            .vars
+            .get_scalar("OLDPWD")
+            .filter(|d| !d.is_empty())
+            .map(str::to_string)
+        {
+            Some(old) => (old, false, true),
+            None => return Err(cd_error("cd: OLDPWD not set")),
+        },
+        Some(dir) => (dir.to_string(), true, false),
+    };
 
-        let (dir, search_cdpath, announce) = match operand {
-            None => match session.env.get("HOME").filter(|h| !h.is_empty()) {
-                Some(home) => (home, false, false),
-                None => return Err(cd_error("cd: HOME not set")),
-            },
-            Some("-") => match session.env.get("OLDPWD").filter(|d| !d.is_empty()) {
-                Some(old) => (old, false, true),
-                None => return Err(cd_error("cd: OLDPWD not set")),
-            },
-            Some(dir) => (dir.to_string(), true, false),
-        };
-
-        let resolved = resolve(session, &dir, search_cdpath, physical)
-            .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?;
-        let text = resolved.path.to_string_lossy().to_string();
-        enter(session, resolved.path);
-        if announce || resolved.from_cdpath {
-            return Ok(Value::from_bytes(format!("{text}\n").into_bytes()));
-        }
-        Ok(Value::Empty)
+    let resolved = resolve(session, &dir, search_cdpath, physical)
+        .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?;
+    let text = resolved.path.to_string_lossy().to_string();
+    enter(session, resolved.path);
+    if announce || resolved.from_cdpath {
+        return Ok(Value::from_bytes(format!("{text}\n").into_bytes()));
     }
+    Ok(Value::Empty)
 }
 
 pub(super) struct Resolved {
@@ -126,15 +122,20 @@ pub(super) fn resolve(
 
 pub(super) fn enter(session: &mut Session, new_dir: PathBuf) {
     let old = session.cwd.to_string_lossy().to_string();
-    session.env.insert("OLDPWD".to_string(), old);
-    session
-        .env
-        .insert("PWD".to_string(), new_dir.to_string_lossy().to_string());
+    for (name, value) in [
+        ("OLDPWD", old),
+        ("PWD", new_dir.to_string_lossy().to_string()),
+    ] {
+        if let Some(name) = Name::parse(name) {
+            let _ = session.vars.set_scalar(&name, value);
+            session.vars.set_exported(&name, true);
+        }
+    }
     session.cwd = new_dir;
 }
 
 fn cd_error(message: impl Into<String>) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_CD", message, None, None)
+    StructuredDiagnostic::new(Code::Cd, message, None, None)
 }
 
 fn probe(path: &Path) -> io::Result<()> {
@@ -160,7 +161,11 @@ fn candidates(session: &Session, dir: &str, search_cdpath: bool) -> Vec<Candidat
             from_cdpath: false,
         }];
     }
-    let cdpath = session.env.get("CDPATH").unwrap_or_default();
+    let cdpath = session
+        .vars
+        .get_scalar("CDPATH")
+        .unwrap_or_default()
+        .to_string();
     cdpath
         .split(':')
         .chain(std::iter::once("."))

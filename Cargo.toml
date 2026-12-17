@@ -15,7 +15,6 @@ members = [
 version = "0.5.0"
 edition = "2024"
 license = "MIT"
-authors = ["Alex Negrescu"]
 publish = false
 
 [workspace.dependencies]
@@ -34,21 +33,14 @@ nix = { version = "0.29", default-features = false, features = [
   "fs",
   "ioctl",
   "poll",
-] }
-tokio = { version = "1", default-features = false, features = [
-  "rt",
-  "net",
-  "io-util",
-  "io-std",
-  "sync",
-  "time",
+  "resource",
+  "user",
 ] }
 serde = { version = "1", default-features = false, features = [
   "std",
   "derive",
 ] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
-thiserror = { version = "2", default-features = false, features = ["std"] }
 crossterm = { version = "0.28", default-features = false, features = [
   "events",
 ] }
@@ -60,14 +52,14 @@ grep-searcher = { version = "0.1", default-features = false }
 grep-matcher = { version = "0.1", default-features = false }
 grep-regex = { version = "0.1", default-features = false }
 globset = { version = "0.4", default-features = false }
-glob = { version = "0.3", default-features = false }
 rustc-hash = { version = "2", default-features = false, features = ["std"] }
 memchr = { version = "2", default-features = false, features = ["std"] }
-tree-sitter = { version = "0.24", default-features = false, features = ["std"] }
-tree-sitter-rust = { version = "0.23", default-features = false }
-rusqlite = { version = "0.41", default-features = false, features = [
-  "bundled",
-  "hooks",
+regex-automata = { version = "0.4", default-features = false, features = [
+  "std",
+  "syntax",
+  "meta",
+  "perf",
+  "unicode",
 ] }
 
 [workspace.lints.rust]
@@ -89,22 +81,14 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
-[profile.dev]
+[profile.dev.package."*"]
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
-opt-level = 2
-
 [profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
-
-[profile.dist]
-inherits = "release"
 lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
 
 [profile.profiling]
 inherits = "release"

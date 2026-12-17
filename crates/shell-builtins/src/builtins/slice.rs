@@ -1,16 +1,17 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, SeekFrom};
 
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
-use super::common::{HashlineRows, push_hashline_rows, resolve_path, text_lines, usage_error};
+use super::common::{
+    ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
+    resolve_path, skip_lines, text_lines, usage_error,
+};
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
 use crate::builtin::{Flag, ReadBound, Signature};
-use crate::wiring::read_bounded;
 
-const CHUNK: usize = 64 * 1024;
 const DEFAULT_LINES: u64 = 10;
 
 pub(super) const FLAGS: [Flag; 5] = [
@@ -33,13 +34,6 @@ enum Unit {
     Bytes,
 }
 
-#[derive(Clone, Copy)]
-enum Window {
-    First(u64),
-    Last(u64),
-    From(u64),
-}
-
 fn parse_window(
     sig: &Signature,
     end: End,
@@ -59,29 +53,49 @@ fn parse_window(
     }
 }
 
-pub(super) fn head_read_bound(sig: &'static Signature, raw_args: &[String]) -> Option<ReadBound> {
-    let Ok(args) = Args::parse(sig, raw_args) else {
-        return Some(ReadBound::Bytes(0));
-    };
-    let (unit, what) = match args.last_of(&["n", "c"]) {
-        Some("c") => (Unit::Bytes, "bytes"),
-        _ => (Unit::Lines, "lines"),
-    };
-    let key = if matches!(unit, Unit::Bytes) {
-        "c"
+fn read_fail(session: &mut Session, name: &str, label: &str, e: &io::Error) {
+    fail(
+        session,
+        Code::Read,
+        format!("{name}: error reading '{label}': {}", describe(e)),
+    );
+}
+
+fn selection(
+    sig: &Signature,
+    end: End,
+    args: &Args,
+) -> Result<(Unit, Window), StructuredDiagnostic> {
+    let key = args.last_of(&["n", "c"]).unwrap_or("n");
+    let (unit, what) = if key == "c" {
+        (Unit::Bytes, "bytes")
     } else {
-        "n"
+        (Unit::Lines, "lines")
     };
     let default = DEFAULT_LINES.to_string();
-    let Ok(Window::First(n)) =
-        parse_window(sig, End::Head, args.value(key).unwrap_or(&default), what)
-    else {
-        return Some(ReadBound::Bytes(0));
-    };
-    Some(match unit {
+    parse_window(sig, end, args.value(key).unwrap_or(&default), what).map(|window| (unit, window))
+}
+
+fn first(unit: Unit, n: u64) -> ReadBound {
+    match unit {
         Unit::Bytes => ReadBound::Bytes(n),
         Unit::Lines => ReadBound::Lines(n),
-    })
+    }
+}
+
+fn bound(unit: Unit, window: Window) -> Option<ReadBound> {
+    match window {
+        Window::First(n) => Some(first(unit, n)),
+        Window::Last(_) | Window::From(_) => None,
+    }
+}
+
+pub(super) fn head_read_bound(sig: &'static Signature, raw_args: &[String]) -> Option<ReadBound> {
+    Args::parse(sig, raw_args)
+        .ok()
+        .and_then(|args| selection(sig, End::Head, &args).ok())
+        .and_then(|(unit, window)| bound(unit, window))
+        .or(Some(ReadBound::Bytes(0)))
 }
 
 pub(super) fn run(
@@ -92,36 +106,25 @@ pub(super) fn run(
     input: Value,
 ) -> Result<Value, StructuredDiagnostic> {
     let args = Args::parse(sig, raw_args)?;
-    let (unit, what) = match args.last_of(&["n", "c"]) {
-        Some("c") => (Unit::Bytes, "bytes"),
-        _ => (Unit::Lines, "lines"),
-    };
-    let key = if matches!(unit, Unit::Bytes) {
-        "c"
-    } else {
-        "n"
-    };
-    let default = DEFAULT_LINES.to_string();
-    let window = parse_window(sig, end, args.value(key).unwrap_or(&default), what)?;
+    let (unit, window) = selection(sig, end, &args)?;
     let raw = args.has("raw") || matches!(unit, Unit::Bytes);
 
     if args.operands.is_empty() {
         return from_input(input, unit, window);
     }
 
-    let streaming = matches!(window, Window::First(_));
     let named = args.operands.len() > 1;
     let headers = args.has("verbose") || (named && !args.has("quiet"));
     let mut input = Some(input);
     let mut out = Vec::new();
-    let mut rows = HashlineRows::new();
+    let mut rows = hashline_rows(0);
     let mut printed = 0usize;
     for operand in &args.operands {
         let (label, mut source) = if *operand == "-" {
             let bytes = input.take().map(Value::into_raw_bytes).unwrap_or_default();
             ("standard input", Source::Memory(Cursor::new(bytes)))
         } else {
-            match open(session, sig, operand, streaming) {
+            match open(session, sig, operand, bound(unit, window)) {
                 Some(source) => (*operand, source),
                 None => continue,
             }
@@ -129,11 +132,7 @@ pub(super) fn run(
         let (start, bytes) = match source.select(unit, window) {
             Ok(selected) => selected,
             Err(e) => {
-                fail(
-                    session,
-                    "E_READ",
-                    format!("{}: error reading '{label}': {}", sig.name, describe(&e)),
-                );
+                read_fail(session, sig.name, label, &e);
                 continue;
             }
         };
@@ -152,11 +151,7 @@ pub(super) fn run(
                 Window::Last(_) => match source.newlines_before(start) {
                     Ok(count) => count + 1,
                     Err(e) => {
-                        fail(
-                            session,
-                            "E_READ",
-                            format!("{}: error reading '{label}': {}", sig.name, describe(&e)),
-                        );
+                        read_fail(session, sig.name, label, &e);
                         continue;
                     }
                 },
@@ -168,7 +163,7 @@ pub(super) fn run(
     Ok(if raw {
         Value::from_bytes(out)
     } else {
-        Value::from_batch(rows.finish()?)
+        Value::from_batch(rows.finish())
     })
 }
 
@@ -190,7 +185,7 @@ fn from_input(input: Value, unit: Unit, window: Window) -> Result<Value, Structu
             let mut source = Source::Memory(Cursor::new(other.into_raw_bytes()));
             let (_, bytes) = source
                 .select(unit, window)
-                .map_err(|e| StructuredDiagnostic::from_io("E_READ", &e, None))?;
+                .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None))?;
             Ok(Value::from_bytes(bytes))
         }
     }
@@ -200,57 +195,56 @@ fn to_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-fn open(session: &mut Session, sig: &Signature, operand: &str, streaming: bool) -> Option<Source> {
+fn cannot_open(session: &mut Session, name: &str, operand: &str, e: &io::Error) {
+    fail(
+        session,
+        Code::Read,
+        format!(
+            "{name}: cannot open '{operand}' for reading: {}",
+            describe(e)
+        ),
+    );
+}
+
+fn open(
+    session: &mut Session,
+    sig: &Signature,
+    operand: &str,
+    bound: Option<ReadBound>,
+) -> Option<Source> {
     let path = resolve_path(session, operand);
     let meta = match fs::metadata(&path) {
         Ok(meta) => meta,
         Err(e) => {
-            fail(
-                session,
-                "E_READ",
-                format!(
-                    "{}: cannot open '{operand}' for reading: {}",
-                    sig.name,
-                    describe(&e)
-                ),
-            );
+            cannot_open(session, sig.name, operand, &e);
             return None;
         }
     };
     if meta.is_dir() {
         fail(
             session,
-            "E_READ",
+            Code::Read,
             format!("{}: error reading '{operand}': Is a directory", sig.name),
         );
         return None;
     }
-    let opened = File::open(&path).and_then(|mut file| {
+    match File::open(&path).and_then(|mut file| {
         if meta.is_file() {
             Ok(Source::Seekable(file, meta.len()))
-        } else if streaming {
-            Ok(Source::Stream(file))
+        } else if let Some(bound) = bound {
+            Ok(Source::Stream(file, bound))
         } else {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             Ok(Source::Memory(Cursor::new(bytes)))
         }
-    });
-    match opened {
+    }) {
         Ok(source) => {
             session.record_read(&path);
             Some(source)
         }
         Err(e) => {
-            fail(
-                session,
-                "E_READ",
-                format!(
-                    "{}: cannot open '{operand}' for reading: {}",
-                    sig.name,
-                    describe(&e)
-                ),
-            );
+            cannot_open(session, sig.name, operand, &e);
             None
         }
     }
@@ -259,7 +253,7 @@ fn open(session: &mut Session, sig: &Signature, operand: &str, streaming: bool) 
 enum Source {
     Seekable(File, u64),
     Memory(Cursor<Vec<u8>>),
-    Stream(File),
+    Stream(File, ReadBound),
 }
 
 impl Source {
@@ -270,14 +264,7 @@ impl Source {
                 let len = cursor.get_ref().len() as u64;
                 select(cursor, len, unit, window)
             }
-            Source::Stream(file) => {
-                let bound = match (unit, window) {
-                    (Unit::Bytes, Window::First(n)) => Some(ReadBound::Bytes(n)),
-                    (Unit::Lines, Window::First(n)) => Some(ReadBound::Lines(n)),
-                    _ => None,
-                };
-                read_bounded(file, bound).map(|bytes| (0, bytes))
-            }
+            Source::Stream(file, bound) => bound.read(file).map(|bytes| (0, bytes)),
         }
     }
 
@@ -285,13 +272,10 @@ impl Source {
         match self {
             Source::Seekable(file, _) => count_newlines(file, offset),
             Source::Memory(cursor) => count_newlines(cursor, offset),
-            Source::Stream(_) => Ok(0),
+            Source::Stream(..) => Ok(0),
         }
     }
 }
-
-trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
 
 fn select(
     s: &mut dyn ReadSeek,
@@ -301,21 +285,7 @@ fn select(
 ) -> io::Result<(u64, Vec<u8>)> {
     s.seek(SeekFrom::Start(0))?;
     let start = match (unit, window) {
-        (Unit::Bytes, Window::First(n)) => {
-            let mut bytes = Vec::new();
-            s.take(n).read_to_end(&mut bytes)?;
-            return Ok((0, bytes));
-        }
-        (Unit::Lines, Window::First(n)) => {
-            let mut reader = BufReader::new(s);
-            let mut bytes = Vec::new();
-            for _ in 0..n {
-                if reader.read_until(b'\n', &mut bytes)? == 0 {
-                    break;
-                }
-            }
-            return Ok((0, bytes));
-        }
+        (_, Window::First(n)) => return first(unit, n).read(s).map(|bytes| (0, bytes)),
         (Unit::Bytes, Window::Last(n)) => len.saturating_sub(n),
         (Unit::Bytes, Window::From(n)) => n.saturating_sub(1).min(len),
         (Unit::Lines, Window::Last(n)) => last_lines_start(s, len, n)?,
@@ -327,65 +297,10 @@ fn select(
     Ok((start, bytes))
 }
 
-fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Result<u64> {
-    if n == 0 {
-        return Ok(len);
-    }
-    let mut buf = vec![0u8; CHUNK];
-    let mut pos = len;
-    let mut seen = 0u64;
-    let mut at_end = true;
-    while pos > 0 {
-        let take = pos.min(CHUNK as u64) as usize;
-        pos -= take as u64;
-        s.seek(SeekFrom::Start(pos))?;
-        s.read_exact(&mut buf[..take])?;
-        let mut chunk = &buf[..take];
-        if at_end {
-            // The newline that ends the last line separates nothing.
-            if chunk.last() == Some(&b'\n') {
-                chunk = &chunk[..take - 1];
-            }
-            at_end = false;
-        }
-        let mut limit = chunk.len();
-        while let Some(at) = memchr::memrchr(b'\n', &chunk[..limit]) {
-            seen += 1;
-            if seen == n {
-                return Ok(pos + at as u64 + 1);
-            }
-            limit = at;
-        }
-    }
-    Ok(0)
-}
-
-fn skip_lines(s: &mut dyn ReadSeek, lines: u64) -> io::Result<u64> {
-    let mut reader = BufReader::new(s);
-    let mut offset = 0u64;
-    let mut scratch = Vec::new();
-    for _ in 0..lines {
-        scratch.clear();
-        let read = reader.read_until(b'\n', &mut scratch)?;
-        if read == 0 {
-            break;
-        }
-        offset += read as u64;
-    }
-    Ok(offset)
-}
-
-fn count_newlines(s: &mut dyn ReadSeek, before: u64) -> io::Result<u64> {
-    s.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::with_capacity(CHUNK, s.take(before));
-    let mut count = 0u64;
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            return Ok(count);
-        }
-        count += memchr::memchr_iter(b'\n', chunk).count() as u64;
-        let used = chunk.len();
-        reader.consume(used);
-    }
+pub(super) fn select_lines(
+    s: &mut dyn ReadSeek,
+    len: u64,
+    window: Window,
+) -> io::Result<(u64, Vec<u8>)> {
+    select(s, len, Unit::Lines, window)
 }

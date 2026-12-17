@@ -124,7 +124,6 @@ def check(label, script, want_rc, want_out=None, want_len=None, want_json=None, 
         bad.append(f"{label}: err={err[:120]!r} want {want_err!r}")
 
 
-# Differential verification against bash across line, byte, buffer-boundary, and pipefail cases.
 for label, script in [
     ("yes | head -n 1", "yes | head -n 1"),
     ("yes | head -1", "yes | head -1"),
@@ -149,7 +148,6 @@ for label, script in [
 ]:
     agree_bash(label, script)
 
-# Non-deterministic /dev/urandom and Koa-specific table/error contracts.
 check("head -c 16 /dev/urandom", "head -c 16 /dev/urandom", 0, want_len=16)
 check("head -c 70000 /dev/urandom", "head -c 70000 /dev/urandom", 0, want_len=70000)
 check("head -c 16 < /dev/urandom", "head -c 16 < /dev/urandom", 0, want_len=16)
@@ -172,7 +170,6 @@ check(
 check("yes | first 0", "yes | first 0 | to json", 0, want_json=[])
 check("echo hi < /nonexistent", "echo hi < /nonexistent", 1, want_out=b"", want_err=None)
 
-# Piped shell stdin into koa -c 'head -n 1'
 checked += 1
 yes_proc = subprocess.Popen(["yes"], stdout=subprocess.PIPE)
 try:
@@ -197,7 +194,6 @@ finally:
     yes_proc.kill()
     yes_proc.wait()
 
-# FIFO read with head -n 2
 fifo = os.path.join(root, "stream.fifo")
 os.mkfifo(fifo)
 stop_writer = threading.Event()

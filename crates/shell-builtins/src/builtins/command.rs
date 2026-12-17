@@ -1,0 +1,82 @@
+use shell_kernel::{Session, find_executable};
+use shell_value::Status;
+
+use super::lookup;
+use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::quote::{Quote, quote};
+use crate::sink::Sink;
+
+static SIGNATURE: Signature = Signature {
+    name: "command",
+    description: "Run a command without function lookup, or describe how a name resolves (-v, -V)",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
+
+alone!(Command, &SIGNATURE, run_command);
+
+fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
+    let (terse, long) = if let Some(value) = session.aliases.get(name) {
+        (
+            format!("alias {name}={}", quote(value, Quote::Single)),
+            format!("{name} is aliased to `{value}'"),
+        )
+    } else if session.function(name).is_some() {
+        (name.to_string(), format!("{name} is a function"))
+    } else if lookup(name).is_some() || crate::INTERPRETER_BUILTINS.contains(&name) {
+        (name.to_string(), format!("{name} is a shell builtin"))
+    } else {
+        let path = find_executable(session, name)?
+            .to_string_lossy()
+            .into_owned();
+        (path.clone(), format!("{name} is {path}"))
+    };
+    Some(if verbose { long } else { terse })
+}
+
+fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+    let mut verbose = false;
+    let mut describing = false;
+    let mut rest = args;
+    while let Some((flag, tail)) = rest.split_first() {
+        match flag.as_str() {
+            "-v" => describing = true,
+            "-V" => {
+                describing = true;
+                verbose = true;
+            }
+            "-p" => {}
+            "--" => {
+                rest = tail;
+                break;
+            }
+            _ => break,
+        }
+        rest = tail;
+    }
+    if !describing {
+        sink.stderr_line(
+            "koa: command: usage: command [-p] name [arg ...] | command -v|-V name ...",
+        );
+        return Status::USAGE;
+    }
+    let mut status = Status::OK;
+    let mut out = String::new();
+    for name in rest {
+        match describe(session, name, verbose) {
+            Some(line) => {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            None => {
+                if verbose {
+                    sink.stderr_line(&format!("koa: command: {name}: not found"));
+                }
+                status = Status::FAILURE;
+            }
+        }
+    }
+    sink.stdout(out.into_bytes());
+    status
+}

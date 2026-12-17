@@ -29,8 +29,13 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --bin koa
+      - name: Install PGO tooling
+        run: rustup component add llvm-tools-preview
+
+      - name: Build release binary (PGO)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/pgo.sh
 
       - name: Package archive
         shell: bash
@@ -38,7 +43,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           PKG="koash-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
-          cp target/release/koa README.md LICENSE "dist/${PKG}/"
+          cp "target/${{ matrix.target }}/release/koa" README.md LICENSE "dist/${PKG}/"
           tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 

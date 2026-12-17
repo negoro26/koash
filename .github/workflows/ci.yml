@@ -36,7 +36,7 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
-      - name: Install GNU coreutils (if needed) and btrfs-progs
+      - name: Install GNU coreutils (scripts/verify-flags.py compares against them) and btrfs-progs
         run: |
           sudo apt-get update
           pkgs=(btrfs-progs)
@@ -56,7 +56,7 @@ jobs:
       - name: Undo of a file over the copy budget on btrfs
         env:
           KOA_TEST_REFLINK_DIR: /mnt/btrfs
-        run: cargo nextest run -p shell-cli --test regressions --locked a_file_over_the_copy_budget
+        run: cargo nextest run -p shell-cli --test cli --locked a_file_over_the_copy_budget
       - name: Unmount and delete the btrfs image
         if: always()
         run: |

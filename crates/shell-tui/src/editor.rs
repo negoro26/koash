@@ -2,16 +2,16 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Once;
-use std::time::Duration;
 
 use crossterm::cursor;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{self, Clear, ClearType};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
-use crate::complete::complete_line_with_aliases;
-use crate::highlight::highlight_line_with_aliases;
+use crate::complete::complete_line;
+use crate::highlight::highlight_line;
+use crate::keys::{Key, KeyReader};
 use shell_kernel::History;
 
 static PANIC_HOOK_INIT: Once = Once::new();
@@ -28,7 +28,7 @@ impl RawModeGuard {
             }));
         });
         terminal::enable_raw_mode()
-            .map_err(|e| StructuredDiagnostic::from_io("E_RAW_MODE", &e, None))?;
+            .map_err(|e| StructuredDiagnostic::from_io(Code::RawMode, &e, None))?;
         Ok(Self)
     }
 }
@@ -46,31 +46,18 @@ pub enum ReadLineResult {
 
 pub struct LineEditor {
     pub history: History,
-}
-
-impl Default for LineEditor {
-    fn default() -> Self {
-        Self::new()
-    }
+    keys: KeyReader,
 }
 
 impl LineEditor {
     pub fn new() -> Self {
         Self {
             history: History::load_default(),
+            keys: KeyReader::default(),
         }
     }
 
     pub fn read_line(
-        &mut self,
-        prompt: &str,
-        cwd: &Path,
-    ) -> Result<ReadLineResult, StructuredDiagnostic> {
-        let empty = BTreeMap::new();
-        self.read_line_with_aliases(prompt, cwd, &empty)
-    }
-
-    pub fn read_line_with_aliases(
         &mut self,
         prompt: &str,
         cwd: &Path,
@@ -84,49 +71,35 @@ impl LineEditor {
         let mut saved_draft = String::new();
         let mut search: Option<Search> = None;
 
-        redraw_prompt(&mut stdout, prompt, &buf, cur, None, aliases)?;
+        redraw(&mut stdout, prompt, &buf, cur, None, aliases)?;
 
         loop {
-            if !event::poll(Duration::from_millis(16))
-                .map_err(|e| StructuredDiagnostic::from_io("E_TERM_POLL", &e, None))?
-            {
-                continue;
-            }
-            let ev = event::read()
-                .map_err(|e| StructuredDiagnostic::from_io("E_TERM_EVENT", &e, None))?;
-            let Event::Key(KeyEvent {
-                code, modifiers, ..
-            }) = ev
-            else {
-                continue;
+            let Some(Key { code, modifiers }) = self.keys.read()? else {
+                return Ok(ReadLineResult::Eof);
             };
 
             if let Some(mut s) = search.take() {
-                match s.key(&self.history, code, modifiers) {
+                let key = s.key(&self.history, code, modifiers);
+                match key {
                     SearchKey::Stay => {
                         s.draw(&mut stdout, &self.history, aliases)?;
                         search = Some(s);
                         continue;
                     }
-                    SearchKey::Cancel => {
-                        buf = s.origin;
-                        cur = s.origin_cur;
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                        continue;
-                    }
                     SearchKey::Run => {
                         let line = s.shown(&self.history).0.to_string();
-                        redraw_prompt(&mut stdout, prompt, &line, line.len(), None, aliases)?;
+                        redraw(&mut stdout, prompt, &line, line.len(), None, aliases)?;
                         let _ = write!(stdout, "\r\n");
                         let _ = stdout.flush();
                         return Ok(ReadLineResult::Line(line));
                     }
-                    SearchKey::Abort => {
+                    SearchKey::Cancel | SearchKey::Abort => {
                         buf = s.origin;
                         cur = s.origin_cur;
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                        self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
+                        if matches!(key, SearchKey::Cancel) {
+                            continue;
+                        }
                     }
                     SearchKey::Leave => {
                         match s.found.and_then(|i| self.history.get(i).map(|e| (i, e))) {
@@ -138,13 +111,9 @@ impl LineEditor {
                                 cur = s.at;
                                 hist_idx = Some(i);
                             }
-                            None => {
-                                buf = s.origin;
-                                cur = s.origin_cur;
-                            }
+                            None => (buf, cur) = (s.origin, s.origin_cur),
                         }
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                        self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
                         if code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL) {
                             continue;
                         }
@@ -152,100 +121,71 @@ impl LineEditor {
                 }
             }
 
+            let mut dirty = false;
             match (code, modifiers) {
                 (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.clear();
                     cur = 0;
                     hist_idx = None;
                     let _ = write!(stdout, "^C\r\n");
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, None, aliases)?;
+                    dirty = true;
                 }
-                (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    if buf.is_empty() {
-                        let _ = write!(stdout, "\r\n");
-                        let _ = stdout.flush();
-                        return Ok(ReadLineResult::Eof);
-                    }
+                (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) && buf.is_empty() => {
+                    let _ = write!(stdout, "\r\n");
+                    let _ = stdout.flush();
+                    return Ok(ReadLineResult::Eof);
                 }
                 (KeyCode::Enter, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, None, aliases)?;
+                    redraw(&mut stdout, prompt, &buf, cur, None, aliases)?;
                     let _ = write!(stdout, "\r\n");
                     let _ = stdout.flush();
                     return Ok(ReadLineResult::Line(buf));
                 }
-                (KeyCode::Backspace, _) => {
-                    if cur > 0 {
-                        let prev = prev_char_boundary(&buf, cur);
-                        buf.drain(prev..cur);
-                        cur = prev;
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                    }
+                (KeyCode::Backspace, _) if cur > 0 => {
+                    cur = prev_char_boundary(&buf, cur);
+                    buf.remove(cur);
+                    dirty = true;
                 }
-                (KeyCode::Delete, _) => {
-                    if cur < buf.len() {
-                        let next = next_char_boundary(&buf, cur);
-                        buf.drain(cur..next);
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                    }
+                (KeyCode::Delete, _) if cur < buf.len() => {
+                    buf.remove(cur);
+                    dirty = true;
                 }
-                (KeyCode::Left, _) => {
-                    if cur > 0 {
-                        cur = prev_char_boundary(&buf, cur);
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                    }
+                (KeyCode::Left, _) if cur > 0 => {
+                    cur = prev_char_boundary(&buf, cur);
+                    dirty = true;
                 }
-                (KeyCode::Right, _) => {
-                    if cur < buf.len() {
-                        cur = next_char_boundary(&buf, cur);
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                    } else if let Some(suffix) = ghost_for(&self.history, &buf, cur) {
-                        buf.push_str(suffix);
-                        cur = buf.len();
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, None, aliases)?;
-                    }
+                (KeyCode::Right, _) if cur < buf.len() => {
+                    cur = next_char_boundary(&buf, cur);
+                    dirty = true;
+                }
+                (KeyCode::Right | KeyCode::End, _) => {
+                    self.accept(&mut buf, &mut cur, hist_idx, false);
+                    dirty = true;
                 }
                 (KeyCode::Home, _) => {
                     cur = 0;
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
                 }
-                (KeyCode::End, _) => {
-                    if cur < buf.len() {
-                        cur = buf.len();
-                    } else if let Some(suffix) = ghost_for(&self.history, &buf, cur) {
-                        buf.push_str(suffix);
-                        cur = buf.len();
-                    }
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                }
-                (KeyCode::Up, _) => {
-                    if !self.history.is_empty() {
-                        let next_idx = match hist_idx {
-                            None => {
-                                saved_draft = buf.clone();
-                                self.history.len().saturating_sub(1)
-                            }
-                            Some(i) => i.saturating_sub(1),
-                        };
-                        hist_idx = Some(next_idx);
-                        if let Some(entry) = self.history.get(next_idx) {
-                            buf = entry.command.clone();
-                            cur = buf.len();
-                            redraw_prompt(&mut stdout, prompt, &buf, cur, None, aliases)?;
+                (KeyCode::Up, _) if !self.history.is_empty() => {
+                    let next = match hist_idx {
+                        None => {
+                            saved_draft = buf.clone();
+                            self.history.len() - 1
                         }
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    hist_idx = Some(next);
+                    if let Some(entry) = self.history.get(next) {
+                        buf = entry.command.clone();
+                        cur = buf.len();
+                        dirty = true;
                     }
                 }
                 (KeyCode::Down, _) => {
                     if let Some(i) = hist_idx {
                         if i + 1 < self.history.len() {
-                            let next_idx = i + 1;
-                            hist_idx = Some(next_idx);
-                            if let Some(entry) = self.history.get(next_idx) {
+                            hist_idx = Some(i + 1);
+                            if let Some(entry) = self.history.get(i + 1) {
                                 buf = entry.command.clone();
                                 cur = buf.len();
                             }
@@ -254,27 +194,23 @@ impl LineEditor {
                             buf = saved_draft.clone();
                             cur = buf.len();
                         }
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                        dirty = true;
                     }
                 }
                 (KeyCode::Tab, _) => {
-                    let candidates = complete_line_with_aliases(&buf, cur, cwd, aliases);
+                    let candidates = complete_line(&buf, cur, cwd, aliases);
                     if candidates.len() == 1 {
                         apply_completion(&mut buf, &mut cur, &candidates[0], false);
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                    } else if candidates.len() > 1 {
+                        dirty = true;
+                    } else if !candidates.is_empty() {
                         let lcp = longest_common_prefix(&candidates);
                         let token_start = current_token_start(&buf, cur);
-                        let current_tok = &buf[token_start..cur];
-                        if lcp.len() > current_tok.len() {
+                        if lcp.len() > buf[token_start..cur].len() {
                             apply_completion(&mut buf, &mut cur, &lcp, true);
                         } else {
                             let _ = write!(stdout, "\r\n{}\r\n", candidates.join("  "));
                         }
-                        let ghost = ghost_for(&self.history, &buf, cur);
-                        redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                        dirty = true;
                     }
                 }
                 (KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
@@ -282,74 +218,97 @@ impl LineEditor {
                     s.draw(&mut stdout, &self.history, aliases)?;
                     search = Some(s);
                 }
-                (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    cur = 0;
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                }
-                (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    if cur < buf.len() {
-                        cur = buf.len();
-                    } else if let Some(suffix) = ghost_for(&self.history, &buf, cur) {
-                        buf.push_str(suffix);
-                        cur = buf.len();
-                    }
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
-                }
                 (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.drain(..cur);
                     cur = 0;
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
                 }
                 (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.truncate(cur);
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
+                }
+                (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
+                    cur = 0;
+                    dirty = true;
+                }
+                (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
+                    self.accept(&mut buf, &mut cur, hist_idx, false);
+                    dirty = true;
                 }
                 (KeyCode::Char('w'), m) if m.contains(KeyModifiers::CONTROL) => {
                     let start = word_back(&buf, cur, char::is_whitespace);
                     buf.drain(start..cur);
                     cur = start;
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
                 }
                 (KeyCode::Char('b'), m) if m.contains(KeyModifiers::ALT) => {
                     cur = word_back(&buf, cur, not_alnum);
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
                 }
                 (KeyCode::Char('f'), m) if m.contains(KeyModifiers::ALT) => {
                     if cur < buf.len() {
                         cur = word_forward(&buf, cur, not_alnum);
-                    } else if let Some(suffix) = ghost_for(&self.history, &buf, cur) {
-                        let end = word_forward(suffix, 0, not_alnum);
-                        buf.push_str(&suffix[..end]);
-                        cur = buf.len();
+                    } else {
+                        self.accept(&mut buf, &mut cur, hist_idx, true);
                     }
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
                 }
                 (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
                     buf.insert(cur, c);
                     cur += c.len_utf8();
-                    let ghost = ghost_for(&self.history, &buf, cur);
-                    redraw_prompt(&mut stdout, prompt, &buf, cur, ghost, aliases)?;
+                    dirty = true;
                 }
                 _ => {}
             }
+            if dirty {
+                self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
+            }
         }
+    }
+
+    fn suggestion(&self, buf: &str, cur: usize, hist_idx: Option<usize>) -> Option<&str> {
+        (hist_idx.is_none() && cur == buf.len())
+            .then(|| self.history.suggest_prefix(buf))
+            .flatten()
+    }
+
+    fn accept(&self, buf: &mut String, cur: &mut usize, hist_idx: Option<usize>, one_word: bool) {
+        if let Some(rest) = self.suggestion(buf, *cur, hist_idx) {
+            let end = if one_word {
+                word_forward(rest, 0, not_alnum)
+            } else {
+                rest.len()
+            };
+            buf.push_str(&rest[..end]);
+        }
+        *cur = buf.len();
+    }
+
+    fn show(
+        &self,
+        stdout: &mut io::Stdout,
+        prompt: &str,
+        buf: &str,
+        cur: usize,
+        hist_idx: Option<usize>,
+        aliases: &BTreeMap<String, String>,
+    ) -> Result<(), StructuredDiagnostic> {
+        let ghost = self.suggestion(buf, cur, hist_idx);
+        redraw(stdout, prompt, buf, cur, ghost, aliases)
     }
 }
 
-fn ghost_for<'a>(history: &'a History, buf: &str, cur: usize) -> Option<&'a str> {
-    (cur == buf.len() && !buf.is_empty())
-        .then(|| history.suggest_prefix(buf))
-        .flatten()
+impl Default for LineEditor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-fn redraw_prompt(
+fn term_write(e: io::Error) -> StructuredDiagnostic {
+    StructuredDiagnostic::from_io(Code::TermWrite, &e, None)
+}
+
+fn redraw(
     stdout: &mut io::Stdout,
     prompt: &str,
     buf: &str,
@@ -357,28 +316,22 @@ fn redraw_prompt(
     ghost: Option<&str>,
     aliases: &BTreeMap<String, String>,
 ) -> Result<(), StructuredDiagnostic> {
-    let highlighted = highlight_line_with_aliases(buf, aliases);
+    let highlighted = highlight_line(buf, aliases);
     let char_offset = buf.get(..cur).map(|s| s.chars().count()).unwrap_or(0);
-    let prompt_chars = prompt.chars().count();
-    let target_col = (prompt_chars + char_offset) as u16;
+    let target_col = (prompt.chars().count() + char_offset) as u16;
 
     queue!(
         stdout,
         cursor::MoveToColumn(0),
-        Clear(ClearType::UntilNewLine),
+        Clear(ClearType::UntilNewLine)
     )
-    .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
-    write!(stdout, "{prompt}{highlighted}")
-        .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
-    if let Some(suffix) = ghost {
-        write!(stdout, "\x1b[90m{suffix}\x1b[0m")
-            .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
+    .map_err(term_write)?;
+    write!(stdout, "{prompt}{highlighted}").map_err(term_write)?;
+    if let Some(rest) = ghost {
+        write!(stdout, "\x1b[90m{rest}\x1b[0m").map_err(term_write)?;
     }
-    queue!(stdout, cursor::MoveToColumn(target_col))
-        .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
-    stdout
-        .flush()
-        .map_err(|e| StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None))?;
+    queue!(stdout, cursor::MoveToColumn(target_col)).map_err(term_write)?;
+    stdout.flush().map_err(term_write)?;
     Ok(())
 }
 
@@ -484,7 +437,7 @@ impl Search {
             "reverse-i-search"
         };
         let prompt = format!("({label})'{}': ", self.query);
-        redraw_prompt(stdout, &prompt, text, at, None, aliases)
+        redraw(stdout, &prompt, text, at, None, aliases)
     }
 }
 
@@ -533,19 +486,13 @@ fn not_alnum(c: char) -> bool {
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+    (0..idx).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
 }
 
 fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = (idx + 1).min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
+    ((idx + 1)..=s.len())
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(s.len())
 }
 
 fn current_token_start(buf: &str, cur: usize) -> usize {

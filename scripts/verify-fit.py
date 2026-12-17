@@ -1,22 +1,7 @@
-#!/usr/bin/env python3
-import fcntl
-import json
-import os
-import re
-import select
-import shutil
-import signal
-import struct
-import subprocess
-import sys
-import tempfile
-import termios
-import time
 import unicodedata
-import pty
 
-koa = os.path.abspath(sys.argv[1])
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+from verify_harness import *
+
 WIDTHS = [40, 80, 120]
 LONG = "an-extraordinarily-long-file-name-that-goes-on-and-on-and-on-forever-and-ever-amen.txt"
 CJK = "日本語のとても長いファイル名がここにあります日本語のとても長いファイル名がここにあります.md"
@@ -32,79 +17,23 @@ def width(text):
     return total
 
 
-def spawn(argv, cols, cwd, env_extra, stdout_fd=None):
-    pid, fd = pty.fork()
-    if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, cols, 0, 0))
-        os.chdir(cwd)
-        if stdout_fd is not None:
-            os.dup2(stdout_fd, 1)
-        env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "TERM_PROGRAM")}
-        env.update({"TERM": "xterm-256color", "HOME": cwd, **env_extra})
-        os.execve(argv[0], argv, env)
-    return pid, fd
-
-
-def drain(fd, quiet, limit):
-    out = b""
-    end = time.time() + limit
-    while time.time() < end:
-        ready, _, _ = select.select([fd], [], [], quiet)
-        if not ready:
-            return out, True
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError:
-            return out, False
-        if not chunk:
-            return out, False
-        out += chunk
-    return out, False
-
-
-def reap(pid):
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    os.waitpid(pid, 0)
-
-
-def clean(raw):
-    return ANSI.sub("", raw.decode(errors="replace").replace("\r\n", "\n"))
-
-
 def on_tty(script, cols, cwd, env_extra=None):
-    pid, fd = spawn([koa, "-c", script], cols, cwd, env_extra or {})
-    out, _ = drain(fd, 5, 30)
+    pid, fd = spawn([koa, "-c", script], cwd, env_extra, cols)
+    out = pump(fd, quiet=5, limit=30)
     reap(pid)
     return clean(out)
 
 
 def on_split_tty(script, control_cols, stdout_cols, cwd):
     master, slave = os.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, stdout_cols, 0, 0))
-    pid, fd = spawn([koa, "-c", script], control_cols, cwd, {}, stdout_fd=slave)
+    set_winsize(slave, stdout_cols)
+    pid, fd = spawn([koa, "-c", script], cwd, cols=control_cols, stdout_fd=slave)
     os.close(slave)
-    out, _ = drain(master, 5, 30)
+    out = pump(master, quiet=5, limit=30)
     reap(pid)
     os.close(master)
     os.close(fd)
     return clean(out)
-
-
-def read_until(fd, buf, ready, limit=60):
-    end = time.time() + limit
-    while time.time() < end and not ready(buf):
-        if select.select([fd], [], [], 0.5)[0]:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-    return buf
 
 
 def synced(fd, buf, line, mark):
@@ -116,16 +45,16 @@ def synced(fd, buf, line, mark):
         found = pattern.search(data, start)
         return found is not None and b"koa> " in data[found.end() :]
 
-    return read_until(fd, buf, done), start
+    return pump(fd, buf, until=done), start
 
 
 def on_tty_repl(script, cols, cwd, env_extra=None, before=(), resize=None):
-    pid, fd = spawn([koa], cols, cwd, env_extra or {})
-    buf = read_until(fd, b"", lambda data: b"koa> " in data)
+    pid, fd = spawn([koa], cwd, env_extra, cols)
+    buf = pump(fd, until=lambda data: b"koa> " in data)
     for n, line in enumerate(before):
         buf, _ = synced(fd, buf, line, f"before{n}")
     if resize:
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, resize, 0, 0))
+        set_winsize(fd, resize)
     buf, start = synced(fd, buf, script, "after")
     reap(pid)
     lines = clean(buf[start:]).split("\n")
@@ -144,17 +73,6 @@ def widest(text):
 root = tempfile.mkdtemp()
 for name in ("a.txt", "b.txt", LONG, CJK, EMOJI):
     open(os.path.join(root, name), "w").close()
-
-bad = []
-checks = 0
-
-
-def expect(ok, message):
-    global checks
-    checks += 1
-    if not ok:
-        bad.append(message)
-
 
 grep_row = json.loads(piped("help grep | to json", root))[0]
 flags = grep_row["flags"].split()
@@ -216,10 +134,6 @@ for cols in [1, 2, 3, 5, 10]:
     preview = re.sub(r"\x1b\]9001;.*?\x07", "", out)
     expect(widest(preview) <= cols, f"{cols} cols tern preview: widest line is {widest(preview)}")
 
-out = on_tty("@sql SELECT 1.0 AS x, 2.5 AS y", 80, root, {"TERM_PROGRAM": "Tern"})
-preview = re.sub(r"\x1b\]9001;.*?\x07", "", out)
-expect("1.0" in preview and "2.5" in preview, "tern preview rewrote a float cell")
-
 out = piped("COLUMNS=40 ls", root)
 expect(LONG in out and "…" not in out, "piped ls with COLUMNS=40 must not cut")
 out = piped("help", root)
@@ -232,9 +146,5 @@ expect(
     "ls | to json lost a name",
 )
 
-shutil.rmtree(root)
-shutil.rmtree(one)
-print(f"checked {checks} terminal fit forms")
-for line in bad:
-    print(line)
-sys.exit(1 if bad else 0)
+dispose(root, one)
+finish("checked {checked} terminal fit forms")

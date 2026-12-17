@@ -1,51 +1,35 @@
 use serde_json::Value as JsonVal;
 use shell_kernel::Session;
 use shell_value::{
-    Column, Datum, DynRows, RecordBatch, Schema, StructuredDiagnostic, StructuredRecord, Value,
+    Code, Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, StructuredRecord, Value,
 };
 
 use super::common::text_lines;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct FromFormat;
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "from",
-    aliases: &[],
     description: "Parse structured input (from json, csv, tsv, lines)",
-    flags: &[],
-    columns: &[],
     input: InputMode::Bytes,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
-impl Builtin for FromFormat {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(FromFormat, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
-        let bytes = input.into_raw_bytes();
-        match fmt {
-            "json" => parse_json(&bytes),
-            "csv" => parse_delimited(&bytes, ','),
-            "tsv" => parse_delimited(&bytes, '\t'),
-            "lines" => parse_lines(&bytes),
-            other => Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                format!("unsupported `from` format `{other}`"),
-                None,
-                Some("formats: json, csv, tsv, lines".to_string()),
-            )),
-        }
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
+    let bytes = input.into_raw_bytes();
+    match fmt {
+        "json" => parse_json(&bytes),
+        "csv" => parse_delimited(&bytes, ','),
+        "tsv" => parse_delimited(&bytes, '\t'),
+        "lines" => parse_lines(&bytes),
+        other => Err(StructuredDiagnostic::new(
+            Code::Args,
+            format!("unsupported `from` format `{other}`"),
+            None,
+            Some("formats: json, csv, tsv, lines".to_string()),
+        )),
     }
 }
 
@@ -55,59 +39,46 @@ fn parse_json(bytes: &[u8]) -> Result<Value, StructuredDiagnostic> {
     if trimmed.is_empty() {
         return Ok(Value::from_batch(RecordBatch::empty()));
     }
-    if let Ok(val) = serde_json::from_str::<JsonVal>(trimmed) {
-        match val {
-            JsonVal::Array(arr) => {
-                let mut objs = Vec::with_capacity(arr.len());
-                for v in arr {
-                    if let JsonVal::Object(m) = v {
-                        objs.push(m);
-                    }
-                }
-                return Ok(Value::from_batch(batch_from_json_objects(objs)?));
-            }
-            JsonVal::Object(map) => {
-                return Ok(Value::from_batch(batch_from_json_objects(vec![map])?));
-            }
-            _ => {}
-        }
-    }
-    let mut objs = Vec::new();
-    for line in trimmed.lines() {
-        if let Ok(JsonVal::Object(map)) = serde_json::from_str::<JsonVal>(line) {
-            objs.push(map);
-        }
-    }
+    let objs = if let Ok(JsonVal::Array(arr)) = serde_json::from_str::<JsonVal>(trimmed) {
+        arr.into_iter().filter_map(object_of).collect()
+    } else if let Ok(JsonVal::Object(map)) = serde_json::from_str::<JsonVal>(trimmed) {
+        vec![map]
+    } else {
+        trimmed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<JsonVal>(line).ok())
+            .filter_map(object_of)
+            .collect()
+    };
     Ok(Value::from_batch(batch_from_json_objects(objs)?))
+}
+
+fn object_of(value: JsonVal) -> Option<serde_json::Map<String, JsonVal>> {
+    match value {
+        JsonVal::Object(map) => Some(map),
+        _ => None,
+    }
 }
 
 fn parse_lines(bytes: &[u8]) -> Result<Value, StructuredDiagnostic> {
     static COLS: &[Column] = &[Column::new("line").text()];
-    let mut rows = DynRows::new(Schema::of(COLS));
-    let mut any = false;
+    let mut rows = Rows::new(Schema::of(COLS));
     for line in text_lines(bytes) {
-        any = true;
         let text = String::from_utf8_lossy(line);
         rows.push_with(|sink| sink.put_str(&text));
     }
-    if !any {
-        return Ok(Value::from_batch(RecordBatch::empty()));
-    }
-    Ok(Value::from_batch(rows.finish()?))
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }
 
 fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnostic> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let records = split_delimited_records(text, delim);
-    let Some((header, data)) = records.split_first() else {
+    let Some((header, data)) = records.split_first().filter(|(head, _)| !head.is_empty()) else {
         return Ok(Value::from_batch(RecordBatch::empty()));
     };
-    if header.is_empty() {
-        return Ok(Value::from_batch(RecordBatch::empty()));
-    }
     let schema = Schema::named(header.iter().map(String::as_str));
-    let mut rows = DynRows::new(schema);
+    let mut rows = Rows::new(schema);
     let ncols = header.len();
     for rec in data {
         rows.push_with(|sink| {
@@ -119,13 +90,11 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnos
             }
         });
     }
-    Ok(Value::from_batch(rows.finish()?))
+    Ok(Value::from_batch(rows.finish()))
 }
 
 fn put_inferred(sink: &mut shell_value::RowSink<'_>, raw: &str) {
-    if raw.is_empty() {
-        sink.put_str("");
-    } else if raw == "true" {
+    if raw == "true" {
         sink.put(Datum::Bool(true));
     } else if raw == "false" {
         sink.put(Datum::Bool(false));
@@ -198,9 +167,9 @@ fn split_delimited_records(input: &str, delim: char) -> Vec<Vec<String>> {
 fn batch_from_json_objects(
     objs: Vec<serde_json::Map<String, JsonVal>>,
 ) -> Result<RecordBatch, StructuredDiagnostic> {
-    let records = objs
+    let records: Vec<StructuredRecord> = objs
         .into_iter()
-        .map(|map| map.into_iter().collect::<StructuredRecord>())
+        .map(|map| map.into_iter().collect())
         .collect();
-    RecordBatch::from_maps(records)
+    Ok(RecordBatch::from_maps(records))
 }

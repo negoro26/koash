@@ -22,15 +22,15 @@ impl History {
     pub fn load_default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
         let path = PathBuf::from(home).join(".koa_history");
-        let mut entries = Vec::new();
-        if let Ok(file) = File::open(&path) {
-            let reader = BufReader::new(file);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) {
-                    entries.push(entry);
-                }
-            }
-        }
+        let entries = File::open(&path)
+            .map(|file| {
+                BufReader::new(file)
+                    .lines()
+                    .map_while(Result::ok)
+                    .filter_map(|line| serde_json::from_str(&line).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self { path, entries }
     }
 
@@ -39,22 +39,19 @@ impl History {
         if trimmed.is_empty() {
             return;
         }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         let entry = HistoryEntry {
             command: trimmed.to_string(),
             cwd: cwd.to_string(),
             exit_code,
-            timestamp,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
         };
-        if let Ok(mut file) = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)
-            && let Ok(json) = serde_json::to_string(&entry)
-        {
+            .open(&self.path);
+        if let (Ok(mut file), Ok(json)) = (file, serde_json::to_string(&entry)) {
             let _ = writeln!(file, "{json}");
         }
         self.entries.push(entry);

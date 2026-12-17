@@ -1,5 +1,8 @@
-use std::fmt;
-use std::sync::Arc;
+use std::borrow::Cow;
+
+use crate::RecordBatch;
+
+pub type TextForm = fn(&RecordBatch, &mut Vec<u8>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -10,14 +13,8 @@ pub enum ColType {
 }
 
 #[derive(Debug, Clone)]
-enum Name {
-    Static(&'static str),
-    Shared(Arc<str>),
-}
-
-#[derive(Debug, Clone)]
 pub struct Column {
-    name: Name,
+    name: Cow<'static, str>,
     ty: ColType,
     text: bool,
     detail: bool,
@@ -30,7 +27,7 @@ impl Column {
 
     pub const fn typed(name: &'static str, ty: ColType) -> Self {
         Column {
-            name: Name::Static(name),
+            name: Cow::Borrowed(name),
             ty,
             text: false,
             detail: false,
@@ -56,43 +53,12 @@ impl Column {
     }
 
     pub fn name(&self) -> &str {
-        match &self.name {
-            Name::Static(name) => name,
-            Name::Shared(name) => name,
-        }
+        &self.name
     }
 
     pub fn ty(&self) -> ColType {
         self.ty
     }
-}
-
-#[allow(clippy::panic)]
-pub const fn column_index(columns: &[Column], name: &str) -> usize {
-    let mut at = 0;
-    while at < columns.len() {
-        if let Name::Static(candidate) = columns[at].name
-            && bytes_equal(candidate.as_bytes(), name.as_bytes())
-        {
-            return at;
-        }
-        at += 1;
-    }
-    panic!("no such column")
-}
-
-const fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut at = 0;
-    while at < a.len() {
-        if a[at] != b[at] {
-            return false;
-        }
-        at += 1;
-    }
-    true
 }
 
 impl PartialEq for Column {
@@ -103,78 +69,76 @@ impl PartialEq for Column {
 
 impl Eq for Column {}
 
-impl fmt::Display for Column {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 #[derive(Debug, Clone)]
-enum Columns {
-    Static(&'static [Column]),
-    Shared(Arc<[Column]>),
+pub struct Schema {
+    columns: Cow<'static, [Column]>,
+    text_form: Option<TextForm>,
 }
-
-#[derive(Debug, Clone)]
-pub struct Schema(Columns);
 
 impl Schema {
-    pub const fn empty() -> Self {
-        Schema(Columns::Static(&[]))
-    }
-
-    pub const fn of(columns: &'static [Column]) -> Self {
-        Schema(Columns::Static(columns))
-    }
-
-    pub fn named<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Self {
-        let columns: Arc<[Column]> = names
-            .into_iter()
-            .map(|name| Column {
-                name: Name::Shared(Arc::from(name.as_ref())),
-                ty: ColType::Any,
-                text: false,
-                detail: false,
-            })
-            .collect();
-        Schema(Columns::Shared(columns))
-    }
-
-    pub fn columns(&self) -> &[Column] {
-        match &self.0 {
-            Columns::Static(columns) => columns,
-            Columns::Shared(columns) => columns,
+    const fn with(columns: Cow<'static, [Column]>) -> Self {
+        Schema {
+            columns,
+            text_form: None,
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.columns().len()
+    pub const fn empty() -> Self {
+        Self::with(Cow::Borrowed(&[]))
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.columns().is_empty()
+    pub const fn of(columns: &'static [Column]) -> Self {
+        Self::with(Cow::Borrowed(columns))
+    }
+
+    pub const fn with_text_form(mut self, form: TextForm) -> Self {
+        self.text_form = Some(form);
+        self
+    }
+
+    pub fn text_form(&self) -> Option<TextForm> {
+        self.text_form
+    }
+
+    pub fn named<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Self {
+        Self::with(Cow::Owned(
+            names
+                .into_iter()
+                .map(|name| Column {
+                    name: Cow::Owned(name.as_ref().to_owned()),
+                    ..Column::new("")
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.columns.len()
     }
 
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.columns().iter().map(Column::name)
+        self.columns.iter().map(Column::name)
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.columns().iter().position(|c| c.name() == name)
+        self.columns.iter().position(|c| c.name() == name)
     }
 
     pub fn text_column(&self) -> Option<usize> {
-        self.columns().iter().position(Column::is_text)
+        self.columns.iter().position(Column::is_text)
     }
 
     pub fn project(&self, cols: &[usize]) -> Self {
-        let columns = self.columns();
-        Schema(Columns::Shared(
+        Self::with(Cow::Owned(
             cols.iter()
                 .map(|&col| Column {
                     text: false,
                     detail: false,
-                    ..columns[col].clone()
+                    ..self.columns[col].clone()
                 })
                 .collect(),
         ))
@@ -183,6 +147,6 @@ impl Schema {
 
 impl From<Vec<Column>> for Schema {
     fn from(columns: Vec<Column>) -> Self {
-        Schema(Columns::Shared(columns.into()))
+        Self::with(Cow::Owned(columns))
     }
 }

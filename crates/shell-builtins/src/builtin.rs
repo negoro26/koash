@@ -1,7 +1,11 @@
+use std::io::{self, BufRead, BufReader, Read};
+
 use shell_kernel::Session;
-use shell_value::{Column, StructuredDiagnostic, Value};
+use shell_value::{Column, Status, StructuredDiagnostic, Value};
 
 use crate::sink::Sink;
+
+pub type Run = Result<Value, StructuredDiagnostic>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -113,6 +117,98 @@ macro_rules! columns {
 }
 pub(crate) use columns;
 
+macro_rules! builtin {
+    (@reads_input $hook:path) => {
+        fn reads_input(&self, args: &[String]) -> bool {
+            $hook(args)
+        }
+    };
+    (@read_bound $hook:path) => {
+        fn read_bound(&self, args: &[String]) -> Option<$crate::builtin::ReadBound> {
+            $hook(args)
+        }
+    };
+    (@text_writes $hook:path) => {
+        fn text_writes(&self, args: &[String]) -> Option<Vec<String>> {
+            $hook(args)
+        }
+    };
+    ($struct:ident, $sig:expr, $run:path $(, $hook:ident = $path:path)*) => {
+        pub(super) struct $struct;
+
+        impl $crate::builtin::Builtin for $struct {
+            fn signature(&self) -> &'static $crate::builtin::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                session: &mut shell_kernel::Session,
+                args: &[String],
+                input: shell_value::Value,
+            ) -> $crate::builtin::Run {
+                $run(session, args, input)
+            }
+
+            $($crate::builtin::builtin!(@$hook $path);)*
+        }
+    };
+}
+pub(crate) use builtin;
+
+macro_rules! simple {
+    ($struct:ident, $sig:expr, $run:path) => {
+        pub(super) struct $struct;
+
+        impl $crate::builtin::Builtin for $struct {
+            fn signature(&self) -> &'static $crate::builtin::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                session: &mut shell_kernel::Session,
+                args: &[String],
+                _input: shell_value::Value,
+            ) -> $crate::builtin::Run {
+                $run(session, args)
+            }
+        }
+    };
+}
+pub(crate) use simple;
+
+macro_rules! alone {
+    ($struct:ident, $sig:expr, $run_alone:path) => {
+        pub(super) struct $struct;
+
+        impl $crate::builtin::Builtin for $struct {
+            fn signature(&self) -> &'static $crate::builtin::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                _session: &mut shell_kernel::Session,
+                _args: &[String],
+                _input: shell_value::Value,
+            ) -> $crate::builtin::Run {
+                Err($crate::builtins::common::sole_stage_only($sig))
+            }
+
+            fn run_alone(
+                &self,
+                session: &mut shell_kernel::Session,
+                args: &[String],
+                sink: &$crate::sink::Sink,
+            ) -> shell_value::Status {
+                $run_alone(session, args, sink)
+            }
+        }
+    };
+}
+pub(crate) use alone;
+
 #[derive(Debug)]
 pub struct Signature {
     pub name: &'static str,
@@ -127,6 +223,18 @@ pub struct Signature {
 }
 
 impl Signature {
+    pub const BASE: Self = Self {
+        name: "",
+        aliases: &[],
+        description: "",
+        flags: &[],
+        columns: &[],
+        input: InputMode::None,
+        placement: Placement::Any,
+        tx: TxPolicy::Track,
+        strict_options: false,
+    };
+
     pub fn column_names(&self) -> impl Iterator<Item = &'static str> {
         self.columns.iter().map(Column::name)
     }
@@ -136,6 +244,26 @@ impl Signature {
 pub enum ReadBound {
     Bytes(u64),
     Lines(u64),
+}
+
+impl ReadBound {
+    pub(crate) fn read(self, reader: impl Read) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Bytes(n) => {
+                reader.take(n).read_to_end(&mut bytes)?;
+            }
+            Self::Lines(n) => {
+                let mut buf = BufReader::new(reader);
+                for _ in 0..n {
+                    if buf.read_until(b'\n', &mut bytes)? == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(bytes)
+    }
 }
 
 pub trait Builtin: Sync {
@@ -160,7 +288,7 @@ pub trait Builtin: Sync {
         input: Value,
     ) -> Result<Value, StructuredDiagnostic>;
 
-    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> i32 {
-        2
+    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> Status {
+        Status::USAGE
     }
 }

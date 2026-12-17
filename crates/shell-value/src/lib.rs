@@ -9,20 +9,21 @@ mod text;
 mod typed;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
+pub use shell_syntax::{Code, Status};
 use shell_syntax::{Span, SyntaxError};
-use thiserror::Error;
 
 pub use batch::{RecordBatch, Row, RowOrder};
 pub use datum::Datum;
 pub use fit::{TableStyle, render_fitted};
 pub use json::{Records, StructuredRecord};
-pub use rows::{CellValue, DynRows, Record, RowSink, Rows};
-pub use schema::{ColType, Column, Schema, column_index};
+pub use rows::{CellValue, Record, RowSink, Rows};
+pub use schema::{ColType, Column, Schema, TextForm};
 pub use text::{batch_to_compact_sigil, render_batch_table};
-pub use typed::{FileMode, OrBlank, ShortText, UnixTime};
+pub use typed::{FileMode, OrBlank, UnixTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -32,33 +33,40 @@ pub enum TaintLevel {
     UntrustedExternal,
 }
 
-#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
-#[error("{code}: {message}")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StructuredDiagnostic {
-    pub code: String,
+    pub code: Code,
     pub message: String,
     pub span: Option<Span>,
     pub hint: Option<String>,
 }
 
+impl fmt::Display for StructuredDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for StructuredDiagnostic {}
+
 impl StructuredDiagnostic {
     pub fn new(
-        code: impl Into<String>,
+        code: Code,
         message: impl Into<String>,
         span: Option<Span>,
         hint: Option<String>,
     ) -> Self {
         Self {
-            code: code.into(),
+            code,
             message: message.into(),
             span,
             hint,
         }
     }
 
-    pub fn from_io(code: impl Into<String>, err: &std::io::Error, span: Option<Span>) -> Self {
+    pub fn from_io(code: Code, err: &std::io::Error, span: Option<Span>) -> Self {
         Self {
-            code: code.into(),
+            code,
             message: err.to_string(),
             span,
             hint: None,
@@ -88,18 +96,14 @@ impl Value {
         Value::Batch(batch)
     }
 
-    pub fn from_records(records: Vec<StructuredRecord>) -> Result<Self, StructuredDiagnostic> {
-        Ok(Value::Batch(RecordBatch::from_maps(records)?))
-    }
-
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Value::Bytes(bytes)
     }
 
-    pub fn into_batch(self) -> Result<RecordBatch, StructuredDiagnostic> {
+    pub fn into_batch(self) -> RecordBatch {
         match self {
-            Value::Empty => Ok(RecordBatch::empty()),
-            Value::Batch(batch) => Ok(batch),
+            Value::Empty => RecordBatch::empty(),
+            Value::Batch(batch) => batch,
             Value::Bytes(bytes) => json::batch_from_raw_bytes(&bytes),
         }
     }
@@ -164,13 +168,10 @@ pub fn redact_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
     let mut out = text.to_string();
     for (k, v) in env {
         let upper = k.to_ascii_uppercase();
-        if (upper.ends_with("_KEY")
-            || upper.ends_with("_TOKEN")
-            || upper.ends_with("_SECRET")
-            || upper.ends_with("_PASSWORD"))
-            && v.len() >= 8
-            && out.contains(v.as_str())
-        {
+        let secret = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
+            .iter()
+            .any(|suffix| upper.ends_with(suffix));
+        if secret && v.len() >= 8 && out.contains(v.as_str()) {
             out = out.replace(v.as_str(), "[REDACTED]");
         }
     }

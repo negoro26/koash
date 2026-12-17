@@ -1,0 +1,57 @@
+#### an option ls lacks runs the real ls
+## setup: : > a; : > b
+## stderr: !is not built in
+ls -X .
+---
+a
+b
+
+#### a fallback stage is opaque to undo
+## setup: echo payload > src
+## stderr: E_TX_OPAQUE
+echo k > k; cp -a src k; undo; echo st=$?; cat --raw k
+---
+st=1
+payload
+
+#### a bad value for a known option stays an args error
+## setup: printf 'one\ntwo\n' > f
+## stderr: E_ARGS
+## stderr: !is not built in
+head -n abc f; echo $?
+---
+2
+
+#### without an executable an unknown option stays an args error
+## setup: mkdir empty
+## stderr: E_ARGS
+## stderr: '-X'
+PATH=$PWD/empty; ls -X; echo $?
+---
+2
+
+#### a file without the executable bit is not a fallback target
+## setup: mkdir bin; printf '#!/bin/sh\necho wrong\n' > bin/ls
+## stderr: E_ARGS
+PATH=$PWD/bin; ls -X; echo $?
+---
+2
+
+#### a builtin that reads dashes as operands never falls back
+## setup: mkdir bin; printf '#!/bin/sh\necho ran > fake-patch-ran\n' > bin/patch; chmod 755 bin/patch; echo old > f
+## stderr: !is not built in
+h=$(cat f | select hash | to compact | /usr/bin/tail -n 1); PATH=$PWD/bin; patch f 1:$h -x > /dev/null; echo $?; [ -e fake-patch-ran ] || echo not-run; cat --raw f
+---
+0
+not-run
+-x
+
+#### the fallback notice is silent outside interactive sessions
+## setup: mkdir d; echo payload > d/a
+{ ls -X d; ls -X d; ls -v d; cp -a d/a d/b; } 2> err; [ -s err ] && echo noisy || echo quiet; cat --raw d/b
+---
+a
+a
+a
+quiet
+payload

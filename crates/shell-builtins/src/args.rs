@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use crate::builtin::{Flag, Signature, flag_spellings};
 
@@ -23,7 +23,7 @@ fn args_error(sig: &Signature, message: String) -> StructuredDiagnostic {
         format!("{} accepts: {}", sig.name, accepted.join(" "))
     };
     StructuredDiagnostic::new(
-        "E_ARGS",
+        Code::Args,
         format!("{}: {message}", sig.name),
         None,
         Some(hint),

@@ -1,47 +1,49 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, ReadBound, Signature, TxPolicy};
+use crate::builtin::{InputMode, ReadBound, Run, Signature, builtin};
 
-pub(super) struct First;
-
-static SIGNATURE: Signature = Signature {
-    name: "first",
-    aliases: &[],
-    description: "Take first N records",
-    flags: &[],
-    columns: &[],
-    input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
-};
-
-impl Builtin for First {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+pub(super) const fn slice_sig(
+    name: &'static str,
+    description: &'static str,
+    strict: bool,
+) -> Signature {
+    Signature {
+        name,
+        description,
+        input: InputMode::Table,
+        strict_options: strict,
+        ..Signature::BASE
     }
+}
 
-    fn read_bound(&self, args: &[String]) -> Option<ReadBound> {
-        let n = args
-            .first()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(1);
-        Some(ReadBound::Lines(n))
-    }
+fn count(args: &[String]) -> usize {
+    args.first()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+}
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let n = args
-            .first()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let mut batch = input.into_batch()?;
-        batch.truncate_rows(n);
-        Ok(Value::from_batch(batch))
-    }
+pub(super) fn run_take(
+    args: &[String],
+    input: Value,
+    take: impl FnOnce(&mut RecordBatch, usize),
+) -> Result<Value, StructuredDiagnostic> {
+    let n = count(args);
+    let mut batch = input.into_batch();
+    take(&mut batch, n);
+    Ok(Value::from_batch(batch))
+}
+
+static SIGNATURE: Signature = slice_sig("first", "Take first N records", false);
+
+builtin!(First, &SIGNATURE, run, read_bound = read_bound);
+
+fn read_bound(args: &[String]) -> Option<ReadBound> {
+    Some(ReadBound::Lines(
+        u64::try_from(count(args)).unwrap_or(u64::MAX),
+    ))
+}
+
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    run_take(args, input, RecordBatch::truncate_rows)
 }

@@ -1,15 +1,7 @@
 #!/usr/bin/env python3
-import json
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
+from verify_harness import *
 
-koa = os.path.abspath(sys.argv[1])
-gnu_ls = subprocess.run(["ls", "--version"], capture_output=True, text=True).stdout
-if "GNU coreutils" not in gnu_ls:
-    sys.exit(f"verify-flags.py compares koa with GNU coreutils, but ls is: {gnu_ls.splitlines()[:1]}")
+require_gnu("verify-flags.py")
 TEXT = "".join(f"line {i}\n" for i in range(1, 21))
 
 READS = [
@@ -123,19 +115,12 @@ def tree(root):
     )
 
 
-def gnu(cmd, cwd):
-    return subprocess.run(["bash", "-c", cmd], cwd=cwd, capture_output=True, text=True)
+gnu = sh
 
 
-bad = []
-
-
-def koa_run(cmd, cwd, lines, fallback_ok=False):
+def koa_run(cmd, cwd, lines):
     script = f"{cmd} | select text | to json" if lines else cmd
-    out = subprocess.run([koa, "-c", script], cwd=cwd, capture_output=True, text=True)
-    if not fallback_ok and "is not built in, running" in out.stderr:
-        bad.append(f"{cmd!r}: koa handed it to the external program, so its own parser was not tested")
-    return out
+    return subprocess.run([koa, "-c", script], cwd=cwd, capture_output=True, text=True)
 
 
 for cmd in READS:
@@ -148,7 +133,7 @@ for cmd in READS:
     shutil.rmtree(root)
 for cmd in FAILS:
     root = scratch()
-    g, k = gnu(cmd, root).returncode, koa_run(cmd, root, False, fallback_ok=True).returncode
+    g, k = gnu(cmd, root).returncode, koa_run(cmd, root, False).returncode
     if (g == 0) != (k == 0):
         bad.append(f"{cmd!r}: gnu rc={g}, koa rc={k}")
     shutil.rmtree(root)
@@ -196,7 +181,7 @@ for cmd in GLOB_TREES:
     shutil.rmtree(b, ignore_errors=True)
 for cmd in FINDS:
     root = scratch()
-    want = sorted(p.removeprefix("./") for p in gnu(cmd, root).stdout.splitlines() if p != ".")
+    want = sorted(gnu(cmd, root).stdout.splitlines())
     out = koa_run(f"{cmd} | select path | to json", root, False)
     got = sorted(row["path"] for row in json.loads(out.stdout or "[]"))
     if out.returncode != 0 or got != want:
@@ -217,8 +202,8 @@ for flags in LS_FALLBACKS:
         [koa, "-c", f"ls {flags}"], cwd=root, capture_output=True, text=True,
         env={**os.environ, "LC_ALL": "C"},
     )
-    if "is not built in, running" not in out.stderr or out.stdout != want:
-        bad.append(f"ls {flags}: must fall back to the real ls, gnu {want!r}, koa {out.stdout!r} {out.stderr!r}")
+    if "is not built in, running" in out.stderr or out.stdout != want:
+        bad.append(f"ls {flags}: must fall back to the real ls, silently, gnu {want!r}, koa {out.stdout!r} {out.stderr!r}")
     shutil.rmtree(root)
 
 TABLE_FILES = ["Bar.RS", "baz.txt", "foo.rs", "FOO.md", "my file.rs", "foobar.txt", "sub/foo.c", "sub/Zed.rs"]
@@ -254,7 +239,7 @@ def table_scratch():
     return root
 
 
-def table_case(label, root, source, case, column, sort=False, strip_dot=False):
+def table_case(label, root, source, case, column, sort=False):
     args, mode = case if isinstance(case, tuple) else (case, "")
     tail = {"count": "", "number": f" | select line {column}", "": f" | select {column}"}[mode]
     out = subprocess.run(
@@ -268,8 +253,6 @@ def table_case(label, root, source, case, column, sort=False, strip_dot=False):
         have = [f"{row['line']}:{row[column]}" for row in rows]
     else:
         have = [row[column] for row in rows]
-        if strip_dot:
-            want = [p.removeprefix("./") for p in want if p != "."]
     if sort:
         have, want = sorted(have), sorted(want)
     if out.returncode not in (0, 1) or have != want:
@@ -280,7 +263,7 @@ root = table_scratch()
 for case in LS_GREPS:
     table_case("ls", root, "ls", case, "name")
 for case in FIND_GREPS:
-    table_case("find .", root, "find .", case, "path", sort=True, strip_dot=True)
+    table_case("find .", root, "find .", case, "path", sort=True)
 for case in CAT_GREPS:
     table_case("cat t", root, "cat t", case, "text")
 shutil.rmtree(root)
@@ -347,29 +330,7 @@ if tree(root) != before:
     bad.append("'rm *.log; undo': undo must restore every file the glob removed")
 shutil.rmtree(root)
 
-SIGILS = {
-    "@sql SELECT '{a,b}' AS v | to json": [{"v": "{a,b}"}],
-    "@sql SELECT '*' AS v | to json": [{"v": "*"}],
-}
-root = glob_scratch()
-open(os.path.join(root, "SELECT 'x' AS v"), "w").close()
-for cmd, want in SIGILS.items():
-    out = koa_run(cmd, root, False)
-    if out.returncode != 0 or json.loads(out.stdout or "null") != want:
-        bad.append(f"{cmd!r}: sigil code must reach SQLite as typed, want {want}, koa rc={out.returncode} {out.stdout!r} {out.stderr!r}")
-shutil.rmtree(root)
-
-root = tempfile.mkdtemp()
-open(os.path.join(root, "SELECT 42"), "w").close()
-out = koa_run("@sql *", root, False)
-if out.returncode == 0 or "42" in out.stdout:
-    bad.append(f"'@sql *' next to a file named 'SELECT 42' must reach SQLite as '*', koa rc={out.returncode} {out.stdout!r}")
-shutil.rmtree(root)
-
 checked = len(READS) + len(FAILS) + len(USAGE) + len(TREES) + len(RAW) + len(FINDS) + TABLE_FORMS
-checked += len(LS_ORDERS) + len(LS_FALLBACKS) + len(GLOB_ARGS) + len(GLOB_ASSIGNED) + len(GLOB_TREES) + len(SIGILS)
+checked += len(LS_ORDERS) + len(LS_FALLBACKS) + len(GLOB_ARGS) + len(GLOB_ASSIGNED) + len(GLOB_TREES)
 checked += len(BACKGROUND) + 4
-print(f"checked {checked} flag forms against GNU")
-for line in bad:
-    print(line)
-sys.exit(1 if bad else 0)
+finish(f"checked {checked} flag forms against GNU")

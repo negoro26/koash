@@ -1,15 +1,11 @@
-use serde_json::Value as JsonVal;
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
 
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Pwd;
+use crate::builtin::{Flag, Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "pwd",
-    aliases: &[],
     description: "Print current working directory",
     flags: &[
         Flag::short_switch(
@@ -19,37 +15,27 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('P', "print the physical directory, symlinks resolved"),
     ],
     columns: crate::builtin::columns!["path"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
-impl Builtin for Pwd {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+record! { struct PwdRow<'a> { path: &'a str } }
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let path = if args.last_of(&["L", "P"]) == Some("P") {
-            session
-                .cwd
-                .canonicalize()
-                .map_err(|e| StructuredDiagnostic::from_io("E_PWD", &e, None))?
-        } else {
-            session.cwd.clone()
-        };
-        let mut rec = StructuredRecord::new();
-        rec.insert(
-            "path".to_string(),
-            JsonVal::String(path.to_string_lossy().to_string()),
-        );
-        Value::from_records(vec![rec])
-    }
+simple!(Pwd, &SIGNATURE, run_pwd);
+
+fn run_pwd(session: &mut Session, args: &[String]) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let path = if args.last_of(&["L", "P"]) == Some("P") {
+        session
+            .cwd
+            .canonicalize()
+            .map_err(|e| StructuredDiagnostic::from_io(Code::Pwd, &e, None))?
+    } else {
+        session.cwd.clone()
+    };
+    let mut rows = Rows::of::<PwdRow>(1);
+    rows.push(&PwdRow {
+        path: &path.to_string_lossy(),
+    });
+    Ok(Value::from_batch(rows.finish()))
 }

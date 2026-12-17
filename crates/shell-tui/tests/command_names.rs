@@ -1,5 +1,4 @@
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -41,23 +40,27 @@ fn builtin_commands_complete_and_highlight_as_commands() {
 }
 
 fn assertions(cwd: &Path) {
-    let unset = complete_line("unse", 4, cwd);
+    let aliases = BTreeMap::new();
+    let unset = complete_line("unse", 4, cwd, &aliases);
     assert!(unset.contains(&"unset".to_string()), "got {unset:?}");
-    let jobs = complete_line("jo", 2, cwd);
+    let jobs = complete_line("jo", 2, cwd, &aliases);
     assert!(jobs.contains(&"jobs".to_string()), "got {jobs:?}");
-    let ls = complete_line("l", 1, cwd);
+    let ls = complete_line("l", 1, cwd, &aliases);
     assert!(ls.contains(&"ls".to_string()), "got {ls:?}");
-    let nothing = complete_line("zzqq-no-such", 12, cwd);
+    let nothing = complete_line("zzqq-no-such", 12, cwd, &aliases);
     assert!(nothing.is_empty(), "got {nothing:?}");
 
-    assert_eq!(highlight_line("jobs"), format!("{GREEN}jobs{RESET}"));
     assert_eq!(
-        highlight_line("unset FOO"),
+        highlight_line("jobs", &aliases),
+        format!("{GREEN}jobs{RESET}")
+    );
+    assert_eq!(
+        highlight_line("unset FOO", &aliases),
         format!("{GREEN}unset{RESET} FOO")
     );
-    assert_eq!(highlight_line("ls"), format!("{GREEN}ls{RESET}"));
+    assert_eq!(highlight_line("ls", &aliases), format!("{GREEN}ls{RESET}"));
     assert_eq!(
-        highlight_line("zzqq-no-such"),
+        highlight_line("zzqq-no-such", &aliases),
         format!("{RED}zzqq-no-such{RESET}")
     );
 }

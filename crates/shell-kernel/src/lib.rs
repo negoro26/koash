@@ -1,34 +1,33 @@
-pub mod arith;
-mod brace;
-pub mod cow;
-pub mod env;
+pub mod brace;
 pub mod exec;
 mod fs_util;
 pub mod history;
+pub mod io;
 mod job_signals;
 pub mod kill;
 pub mod landlock;
-mod pathname;
+pub mod options;
+pub mod pathname;
+pub mod pattern;
+mod postimage;
+pub mod printf;
+pub mod scope;
 pub mod session;
+pub mod test_eval;
 mod undo_store;
-pub mod word_expand;
+pub mod vars;
 
-pub use cow::{CowWorkspace, MutationState};
-pub use env::SessionEnv;
 pub use exec::{
-    ChildGroup, ChildSetup, ExternalSpec, ForegroundOutcome, SpawnError, Stopped, find_executable,
-    group_stopped, prepare_child, reap_background_jobs, resume_group, spawn_external,
-    wait_foreground,
+    ChildGroup, ExternalSpec, SpawnError, close_inherited, find_executable, group_stopped,
+    reap_background_jobs, replace_process, resume_group, spawn_external, wait_foreground,
 };
-pub use history::{History, HistoryEntry};
-pub use job_signals::forward_to_jobs;
+pub use fs_util::{sweep_orphans, sweep_stale_spills};
+pub use history::History;
+pub use io::{ByteSource, Chunk, Endpoint, Fds, Stream};
+pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
 pub use kill::KillSwitch;
-pub use landlock::{
-    LandlockStatus, SandboxPolicy, normalize_path, normalize_path_checked, probe_landlock_abi,
-};
-pub use session::{CallFrame, FlowControl, Job, JobState, Preimage, Session, TxRecord};
-pub use undo_store::Snapshot;
-pub use word_expand::{
-    command_word, expand_for_words_with, expand_word, expand_word_with, expand_words,
-    expand_words_with, unbound_variable,
-};
+pub use landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
+pub use pathname::{Kind, Sym};
+pub use scope::SessionSnapshot;
+pub use session::{Flow, Function, JobState, Reports, Session};
+pub use vars::{CaseAttr, FrameKind, Key, VarError, VarValue, Variable};

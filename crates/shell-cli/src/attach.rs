@@ -1,220 +1,152 @@
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
-fn env_bool_false(key: &str) -> bool {
-    std::env::var(key).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
+use serde_json::{Value, json};
+
+fn env_text(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.is_empty())
 }
 
-fn env_bool_true(key: &str) -> bool {
-    std::env::var(key).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+fn env_flag(key: &str, default: bool) -> bool {
+    match env_text(key)
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "false" | "no" | "off") => false,
+        Some("1" | "true" | "yes" | "on") => true,
+        _ => default,
+    }
 }
 
-fn build_request(script: &str) -> serde_json::Value {
-    let session_id = std::env::var("KOA_SESSION")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "default".to_string());
-    let format = std::env::var("KOA_FORMAT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "text".to_string());
-    let initial_cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let writable_paths: Vec<String> = std::env::var("KOA_WRITABLE_PATHS")
-        .ok()
-        .map(|raw| {
-            raw.split(':')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let allow_network = !env_bool_false("KOA_ALLOW_NETWORK");
-    let dry_run = env_bool_true("KOA_DRY_RUN");
-    let max_output_bytes = std::env::var("KOA_MAX_OUTPUT_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let timeout_ms = std::env::var("KOA_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok());
-
-    let mut params = serde_json::json!({
-        "session_id": session_id,
+fn request(script: &str) -> Value {
+    let writable = env_text("KOA_WRITABLE_PATHS").unwrap_or_default();
+    let writable_paths: Vec<&str> = writable
+        .split(':')
+        .filter(|path| !path.is_empty())
+        .collect();
+    let mut params = json!({
+        "session_id": env_text("KOA_SESSION").unwrap_or_else(|| "default".to_string()),
         "command": script,
         "auto_create": true,
-        "format": format,
+        "format": env_text("KOA_FORMAT").unwrap_or_else(|| "text".to_string()),
         "policy": {
             "writable_paths": writable_paths,
-            "allow_network": allow_network,
-            "dry_run": dry_run,
-        }
+            "allow_network": env_flag("KOA_ALLOW_NETWORK", true),
+            "dry_run": env_flag("KOA_DRY_RUN", false),
+        },
     });
-    if let Some(obj) = params.as_object_mut() {
-        if let Some(cwd) = initial_cwd {
-            obj.insert("initial_cwd".to_string(), serde_json::Value::String(cwd));
-        }
-        if let Some(max_b) = max_output_bytes {
-            obj.insert(
-                "max_output_bytes".to_string(),
-                serde_json::Value::Number(max_b.into()),
-            );
-        }
-        if let Some(ms) = timeout_ms {
-            obj.insert(
-                "timeout_ms".to_string(),
-                serde_json::Value::Number(ms.into()),
-            );
+    let optional = [
+        (
+            "initial_cwd",
+            std::env::current_dir()
+                .ok()
+                .map(|dir| json!(dir.to_string_lossy())),
+        ),
+        (
+            "max_output_bytes",
+            env_text("KOA_MAX_OUTPUT_BYTES")
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Value::from),
+        ),
+        (
+            "timeout_ms",
+            env_text("KOA_TIMEOUT_MS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Value::from),
+        ),
+    ];
+    for (key, value) in optional {
+        if let (Some(value), Some(map)) = (value, params.as_object_mut()) {
+            map.insert(key.to_string(), value);
         }
     }
-    serde_json::json!({
-        "id": 1,
-        "method": "exec",
-        "params": params,
-    })
+    json!({ "id": 1, "method": "exec", "params": params })
 }
 
-fn append_meta_log(script: &str, msg: &serde_json::Value) {
-    let Ok(log_path) = std::env::var("KOA_META_LOG") else {
+fn log_completion(script: &str, completed: &Value) {
+    let Some(path) = env_text("KOA_META_LOG") else {
         return;
     };
-    if log_path.is_empty() {
-        return;
+    let mut entry = completed.clone();
+    if let Some(map) = entry.as_object_mut() {
+        map.remove("event");
+        map.remove("id");
+        map.insert("command".to_string(), json!(script));
     }
-    let entry = serde_json::json!({
-        "command": script,
-        "exit_code": msg.get("exit_code"),
-        "duration_ms": msg.get("duration_ms"),
-        "read_files_manifest": msg.get("read_files_manifest"),
-        "mutated_files_manifest": msg.get("mutated_files_manifest"),
-        "landlock_status": msg.get("landlock_status"),
-        "truncated": msg.get("truncated"),
-        "spill_uri": msg.get("spill_uri"),
-    });
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{entry}");
     }
 }
 
+fn text<'a>(message: &'a Value, key: &str) -> Option<&'a str> {
+    message.get(key).and_then(Value::as_str)
+}
+
 pub(crate) fn try_attach_socket(script: &str) -> Option<ExitCode> {
-    let sock_path = std::env::var_os("KOA_SOCK")?;
-    if sock_path.is_empty() {
+    if shell_syntax::parse(script).is_err() {
         return None;
     }
-    let mut stream = UnixStream::connect(&sock_path).ok()?;
-    let req = build_request(script);
-    let mut payload = serde_json::to_string(&req).ok()?;
-    payload.push('\n');
-    stream.write_all(payload.as_bytes()).ok()?;
-    stream.flush().ok()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let mut emitted_any = false;
-    let mut out = io::stdout().lock();
-    let mut err = io::stderr().lock();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                return emitted_any.then_some(ExitCode::from(1));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                return emitted_any.then_some(ExitCode::from(1));
-            }
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    let mut stream =
+        UnixStream::connect(std::env::var_os("KOA_SOCK").filter(|s| !s.is_empty())?).ok()?;
+    writeln!(stream, "{}", request(script)).ok()?;
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    let mut emitted = false;
+    for line in BufReader::new(stream).lines() {
+        let Ok(message) = serde_json::from_str::<Value>(line.ok()?.trim()) else {
             continue;
         };
-        if let Some(rpc_err) = msg.get("error").filter(|v| !v.is_null()) {
-            let code = rpc_err
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("E_RPC");
-            let message = rpc_err
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("rpc error");
-            if code == "E_SESSION_BUSY" && !emitted_any {
+        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+            let code = text(error, "code").unwrap_or("E_RPC");
+            if code == "E_SESSION_BUSY" && !emitted {
                 return None;
             }
-            if code.starts_with("E_EXPECTED_")
-                || code.starts_with("E_UNTERMINATED_")
-                || code.starts_with("E_UNCLOSED_")
-                || code == "E_SYNTAX"
-            {
-                let _ = writeln!(err, "koa: syntax error ({code}): {message}");
-                let _ = err.flush();
-                return Some(ExitCode::from(2));
-            }
-            let _ = writeln!(err, "koa: {code}: {message}");
-            let _ = err.flush();
-            return Some(ExitCode::from(1));
+            let _ = writeln!(err, "koa: {code}: {}", text(error, "message").unwrap_or(""));
+            return Some(ExitCode::FAILURE);
         }
-        match msg.get("event").and_then(|v| v.as_str()) {
+        match text(&message, "event") {
             Some("stream_chunk") => {
-                if let Some(s) = msg.get("stdout").and_then(|v| v.as_str()) {
-                    let _ = out.write_all(s.as_bytes());
-                    emitted_any = true;
+                emitted = true;
+                for key in ["stdout", "compact"] {
+                    let _ = out.write_all(text(&message, key).unwrap_or("").as_bytes());
                 }
-                if let Some(s) = msg.get("compact").and_then(|v| v.as_str()) {
-                    let _ = out.write_all(s.as_bytes());
-                    emitted_any = true;
+                for record in message
+                    .get("records")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let _ = writeln!(out, "{record}");
                 }
-                if let Some(records) = msg.get("records").and_then(|v| v.as_array()) {
-                    for rec in records {
-                        let _ = writeln!(out, "{rec}");
-                    }
-                    emitted_any = true;
-                }
-                if let Some(s) = msg.get("stderr").and_then(|v| v.as_str()) {
-                    let _ = err.write_all(s.as_bytes());
-                    emitted_any = true;
-                }
+                let _ = err.write_all(text(&message, "stderr").unwrap_or("").as_bytes());
             }
             Some("policy_blocked") => {
-                let reason = msg
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("blocked by policy");
-                let _ = writeln!(err, "koa: policy blocked: {reason}");
-                emitted_any = true;
+                emitted = true;
+                let _ = writeln!(
+                    err,
+                    "koa: policy blocked: {}",
+                    text(&message, "reason").unwrap_or("blocked by policy")
+                );
             }
             Some("rule_triggered") => {
-                let rule = msg.get("rule").and_then(|v| v.as_str()).unwrap_or("rule");
-                let matched = msg
-                    .get("matched_line")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let _ = writeln!(err, "koa: rule triggered ({rule}): {matched}");
-                emitted_any = true;
+                emitted = true;
+                let _ = writeln!(
+                    err,
+                    "koa: rule triggered ({}): {}",
+                    text(&message, "rule").unwrap_or("rule"),
+                    text(&message, "matched_line").unwrap_or("")
+                );
             }
             Some("completed") => {
-                append_meta_log(script, &msg);
+                log_completion(script, &message);
                 let _ = out.flush();
-                let _ = err.flush();
-                let code = msg.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                return Some(ExitCode::from((code & 0xff) as u8));
+                let code = message.get("exit_code").and_then(Value::as_i64);
+                return Some(ExitCode::from(code.unwrap_or(0) as u8));
             }
             _ => {}
         }
     }
+    emitted.then_some(ExitCode::FAILURE)
 }
