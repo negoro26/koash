@@ -21,7 +21,7 @@ printf 'x\n' | tee alias/t >/dev/null; cat real/t
 
 #### write path cp -rp keeps modes and mtimes of a tree
 mkdir -p src/sub; echo a > src/f; echo b > src/sub/g; chmod 640 src/f; chmod 750 src/sub
-touch -d '2001-02-03 04:05:06' src/f
+touch -d '2001-02-03 04:05:06' src/f; touch -d '2002-03-04 05:06:07' src/sub
 cp -rp src dst; echo rc=$?
 stat -c '%a %Y' dst/f dst/sub
 cat dst/f dst/sub/g
