@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,8 +23,8 @@ use shell_value::{
 };
 
 use crate::protocol::{
-    ExecParams, ForkParams, RestoreParams, RpcEvent, RpcRequest, RpcResponse, SessionIdParams,
-    StreamRule,
+    ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
+    SessionIdParams, StreamRule,
 };
 
 const STACK: usize = 256 * 1024 * 1024;
@@ -35,22 +35,91 @@ const REAPER_INTERVAL: Duration = Duration::from_secs(30);
 
 enum Slot {
     Ready(Box<Session>),
-    Busy(Arc<WatchFlags>),
+    Running(Run),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Running,
+    Killing,
+    Abandoned,
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    number: u64,
+    phase: Phase,
+}
+
+struct Entry {
+    slot: Slot,
+    pending: u32,
+    runs: u64,
+}
+
+impl Entry {
+    fn ready(session: Session) -> Self {
+        Self {
+            slot: Slot::Ready(Box::new(session)),
+            pending: 0,
+            runs: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    entries: BTreeMap<String, Entry>,
+    waiting: u32,
 }
 
 struct Registry {
-    slots: Mutex<BTreeMap<String, Slot>>,
+    slots: Mutex<Table>,
     freed: Condvar,
-    waiting: AtomicUsize,
-    queued: AtomicUsize,
+}
+
+impl Registry {
+    fn wake(&self, table: &Table) {
+        if table.waiting > 0 {
+            self.freed.notify_all();
+        }
+    }
 }
 
 type Sessions = Arc<Registry>;
+
+struct Ticket {
+    sessions: Sessions,
+    key: String,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut table = lock(&self.sessions);
+        if let Some(entry) = table.entries.get_mut(&self.key) {
+            entry.pending -= 1;
+            if entry.pending == 0 {
+                self.sessions.wake(&table);
+            }
+        }
+    }
+}
+
+struct Queued {
+    job: Job,
+    ticket: Ticket,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Idle,
+    Armed,
+    Closed,
+}
+
 struct Out {
     sink: Box<dyn Write + Send>,
     buf: Vec<u8>,
-    armed: bool,
-    closed: bool,
+    wire: Wire,
 }
 
 struct Port {
@@ -59,17 +128,57 @@ struct Port {
 }
 
 type Writer = Arc<Port>;
-struct ExecRequest {
+struct Job {
+    id: Option<serde_json::Value>,
     params: ExecParams,
     program: Result<Program, SyntaxError>,
 }
 
+type Rejected = (Option<serde_json::Value>, StructuredDiagnostic);
+
 enum Incoming {
-    Exec(
-        Option<serde_json::Value>,
-        Result<Box<ExecRequest>, StructuredDiagnostic>,
-    ),
+    Exec(Result<Box<Job>, Rejected>),
     Other(RpcRequest),
+}
+
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    writer: &'a Writer,
+    id: Option<&'a serde_json::Value>,
+}
+
+impl<'a> Call<'a> {
+    fn send(self, event: &RpcEvent) -> Result<(), StructuredDiagnostic> {
+        send(self.writer, event)
+    }
+
+    fn send_now(self, event: &RpcEvent) -> Result<(), StructuredDiagnostic> {
+        send_now(self.writer, event)
+    }
+
+    fn chunk(self, payload: Payload<'a>) -> RpcEvent<'a> {
+        let (mut records, mut compact, mut stdout, mut stderr) = (None, None, None, None);
+        match payload {
+            Payload::Records(rows) => records = Some(rows),
+            Payload::Compact(text) => compact = Some(text),
+            Payload::Stdout(text) => stdout = Some(text),
+            Payload::Stderr(text) => stderr = Some(text),
+        }
+        RpcEvent::StreamChunk {
+            id: self.id,
+            records,
+            compact,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+enum Payload<'a> {
+    Records(Records<'a>),
+    Compact(String),
+    Stdout(String),
+    Stderr(String),
 }
 
 type Parsed = Result<Incoming, StructuredDiagnostic>;
@@ -89,46 +198,38 @@ fn not_found(id: &str) -> StructuredDiagnostic {
     diag(Code::SessionNotFound, format!("session `{id}` not found"))
 }
 
-fn ready<'a>(
-    slots: &'a mut BTreeMap<String, Slot>,
-    id: &str,
-) -> Result<&'a mut Session, StructuredDiagnostic> {
-    match slots.get_mut(id) {
-        Some(Slot::Ready(session)) => Ok(session),
-        Some(Slot::Busy(_)) => Err(busy(id)),
+fn ready<'a>(table: &'a mut Table, id: &str) -> Result<&'a mut Session, StructuredDiagnostic> {
+    match table.entries.get_mut(id) {
+        Some(Entry {
+            slot: Slot::Ready(session),
+            ..
+        }) => Ok(session),
+        Some(_) => Err(busy(id)),
         None => Err(not_found(id)),
     }
 }
 
-fn lock(sessions: &Sessions) -> MutexGuard<'_, BTreeMap<String, Slot>> {
+fn lock(sessions: &Registry) -> MutexGuard<'_, Table> {
     sessions
         .slots
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, BTreeMap<String, Slot>> {
-    let mut slots = lock(sessions);
-    while sessions.queued.load(Ordering::SeqCst) > 0
-        || matches!(
-            slots.get(key),
-            Some(Slot::Busy(watch)) if !watch.abandoned.load(Ordering::Relaxed)
-        )
-    {
-        sessions.waiting.fetch_add(1, Ordering::SeqCst);
-        slots = sessions
+fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, Table> {
+    let mut table = lock(sessions);
+    while table.entries.get(key).is_some_and(|entry| {
+        entry.pending > 0
+            || matches!(&entry.slot, Slot::Running(run) if run.phase != Phase::Abandoned)
+    }) {
+        table.waiting += 1;
+        table = sessions
             .freed
-            .wait(slots)
+            .wait(table)
             .unwrap_or_else(PoisonError::into_inner);
-        sessions.waiting.fetch_sub(1, Ordering::SeqCst);
+        table.waiting -= 1;
     }
-    slots
-}
-
-fn wake(sessions: &Sessions) {
-    if sessions.waiting.load(Ordering::SeqCst) > 0 {
-        sessions.freed.notify_all();
-    }
+    table
 }
 
 fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
@@ -157,30 +258,34 @@ fn lock_out(writer: &Writer) -> MutexGuard<'_, Out> {
 
 fn arm(writer: &Writer) {
     let mut out = lock_out(writer);
-    if !out.armed {
-        out.armed = true;
+    if out.wire == Wire::Idle {
+        out.wire = Wire::Armed;
         writer.armed.notify_one();
     }
 }
 
 fn close(writer: &Writer) {
-    lock_out(writer).closed = true;
+    lock_out(writer).wire = Wire::Closed;
     writer.armed.notify_one();
+}
+
+fn is_closed(writer: &Writer) -> bool {
+    lock_out(writer).wire == Wire::Closed
 }
 
 fn trickle(writer: &Writer) {
     let mut out = lock_out(writer);
     loop {
-        while !out.armed && !out.closed {
+        while out.wire == Wire::Idle {
             out = writer
                 .armed
                 .wait(out)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if out.closed {
+        if out.wire == Wire::Closed {
             return;
         }
-        out.armed = false;
+        out.wire = Wire::Idle;
         drop(out);
         thread::sleep(TRICKLE);
         out = lock_out(writer);
@@ -193,7 +298,10 @@ fn trickle(writer: &Writer) {
 fn drain(out: &mut Out) -> Result<(), StructuredDiagnostic> {
     let written = out.sink.write_all(&out.buf);
     out.buf.clear();
-    written.map_err(io_err(Code::RpcWrite))
+    written.map_err(|e| {
+        out.wire = Wire::Closed;
+        io_err(Code::RpcWrite)(e)
+    })
 }
 
 fn flush(writer: &Writer) -> Result<(), StructuredDiagnostic> {
@@ -206,6 +314,9 @@ fn flush(writer: &Writer) -> Result<(), StructuredDiagnostic> {
 
 fn send(writer: &Writer, msg: &impl serde::Serialize) -> Result<(), StructuredDiagnostic> {
     let mut out = lock_out(writer);
+    if out.wire == Wire::Closed {
+        return Err(diag(Code::RpcWrite, "connection closed"));
+    }
     let start = out.buf.len();
     if let Err(e) = serde_json::to_writer(&mut out.buf, msg) {
         out.buf.truncate(start);
@@ -225,28 +336,56 @@ fn send_now(writer: &Writer, msg: &impl serde::Serialize) -> Result<(), Structur
 
 fn respond(
     writer: &Writer,
-    id: Option<serde_json::Value>,
+    id: Option<&serde_json::Value>,
     result: Result<serde_json::Value, StructuredDiagnostic>,
 ) -> Result<(), StructuredDiagnostic> {
-    let (result, error) = match result {
-        Ok(value) => (Some(value), None),
-        Err(diag) => (None, Some(diag)),
+    let response = match result {
+        Ok(result) => RpcResponse::Ok { id, result },
+        Err(error) => RpcResponse::Err { id, error },
     };
-    send_now(writer, &RpcResponse { id, result, error })
+    send_now(writer, &response)
 }
 
-fn restore(sessions: &Sessions, key: &str, mut session: Box<Session>) {
-    session.sandbox = SandboxPolicy::default();
-    {
-        let mut slots = lock(sessions);
-        match slots.get_mut(key) {
-            Some(slot) => *slot = Slot::Ready(session),
-            None => {
-                slots.insert(key.to_string(), Slot::Ready(session));
+#[derive(Clone)]
+struct Lease {
+    sessions: Sessions,
+    key: String,
+    run: u64,
+}
+
+impl Lease {
+    fn advance(&self, from: Phase, to: Phase, effect: impl FnOnce()) -> bool {
+        let mut table = lock(&self.sessions);
+        let moved = match table.entries.get_mut(&self.key) {
+            Some(Entry {
+                slot: Slot::Running(run),
+                ..
+            }) if run.number == self.run && run.phase == from => {
+                run.phase = to;
+                true
             }
+            _ => false,
+        };
+        if moved {
+            effect();
+            self.sessions.wake(&table);
         }
+        moved
     }
-    wake(sessions);
+
+    fn finish(&self, mut session: Box<Session>) -> Phase {
+        session.sandbox = SandboxPolicy::default();
+        let mut table = lock(&self.sessions);
+        let Some(entry) = table.entries.get_mut(&self.key) else {
+            return Phase::Abandoned;
+        };
+        let phase = match std::mem::replace(&mut entry.slot, Slot::Ready(session)) {
+            Slot::Running(run) => run.phase,
+            Slot::Ready(_) => Phase::Running,
+        };
+        self.sessions.wake(&table);
+        phase
+    }
 }
 
 #[derive(Default)]
@@ -267,13 +406,13 @@ impl Touched {
 }
 
 fn completed_event(
-    id: Option<serde_json::Value>,
+    id: Option<&serde_json::Value>,
     exit_code: Status,
     started: Instant,
     touched: Touched,
     truncated: bool,
     spill_uri: Option<String>,
-) -> RpcEvent<'static> {
+) -> RpcEvent<'_> {
     RpcEvent::Completed {
         id,
         exit_code,
@@ -286,38 +425,16 @@ fn completed_event(
     }
 }
 
-fn fire_rule(
-    writer: &Writer,
-    id: &Option<serde_json::Value>,
-    rules: &[StreamRule],
-    text: &str,
-) -> Result<bool, StructuredDiagnostic> {
+fn fire_rule(call: Call, rules: &[StreamRule], text: &str) -> Result<bool, StructuredDiagnostic> {
     let Some(rule) = rules.iter().find(|rule| text.contains(&rule.pattern)) else {
         return Ok(false);
     };
-    let event = RpcEvent::RuleTriggered {
-        id: id.clone(),
+    call.send(&RpcEvent::RuleTriggered {
+        id: call.id,
         rule: rule.name.clone(),
         matched_line: text.to_string(),
-    };
-    send(writer, &event)?;
+    })?;
     Ok(rule.abort_on_match)
-}
-
-fn stream_chunk<'a>(
-    id: &Option<serde_json::Value>,
-    records: Option<Records<'a>>,
-    compact: Option<String>,
-    stdout: Option<String>,
-    stderr: Option<String>,
-) -> RpcEvent<'a> {
-    RpcEvent::StreamChunk {
-        id: id.clone(),
-        records,
-        compact,
-        stdout,
-        stderr,
-    }
 }
 
 fn redact(text: String, env: Option<&BTreeMap<String, String>>) -> String {
@@ -353,10 +470,8 @@ impl RpcServer {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Registry {
-                slots: Mutex::new(BTreeMap::new()),
+                slots: Mutex::new(Table::default()),
                 freed: Condvar::new(),
-                waiting: AtomicUsize::new(0),
-                queued: AtomicUsize::new(0),
             }),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -396,8 +511,7 @@ impl RpcServer {
             out: Mutex::new(Out {
                 sink: Box::new(writer),
                 buf: Vec::with_capacity(FLUSH_AT + 4096),
-                armed: false,
-                closed: false,
+                wire: Wire::Idle,
             }),
             armed: Condvar::new(),
         });
@@ -416,15 +530,13 @@ impl RpcServer {
     }
 
     fn dispatch(&self, rx: Receiver<Parsed>, writer: &Writer) -> Result<(), StructuredDiagnostic> {
-        let (tx, jobs) = mpsc::channel::<Job>();
-        let closed = Arc::new(AtomicBool::new(false));
+        let (tx, jobs) = mpsc::channel::<Queued>();
         let worker = {
             let sessions = Arc::clone(&self.sessions);
             let writer = Arc::clone(writer);
-            let closed = Arc::clone(&closed);
             thread::Builder::new()
                 .stack_size(STACK)
-                .spawn(move || run_jobs(jobs, &sessions, &writer, &closed))
+                .spawn(move || run_jobs(jobs, &sessions, &writer))
                 .map_err(io_err(Code::RpcThread))?
         };
         let flusher = {
@@ -439,15 +551,15 @@ impl RpcServer {
                 return Err(io_err(Code::RpcThread)(e));
             }
         };
-        let served = rx
-            .iter()
-            .take_while(|_| !closed.load(Ordering::Relaxed))
-            .try_for_each(|parsed| match parsed {
-                Ok(Incoming::Exec(id, Ok(exec))) => self.handle_exec(id, exec, writer, &tx),
-                Ok(Incoming::Exec(id, Err(diag))) => respond(writer, id, Err(diag)),
-                Ok(Incoming::Other(req)) => self.handle_request(req, writer),
-                Err(diag) => respond(writer, None, Err(diag)),
-            });
+        let served =
+            rx.iter()
+                .take_while(|_| !is_closed(writer))
+                .try_for_each(|parsed| match parsed {
+                    Ok(Incoming::Exec(Ok(job))) => self.handle_exec(*job, writer, &tx),
+                    Ok(Incoming::Exec(Err((id, diag)))) => respond(writer, id.as_ref(), Err(diag)),
+                    Ok(Incoming::Other(req)) => self.handle_request(req, writer),
+                    Err(diag) => respond(writer, None, Err(diag)),
+                });
         drop(tx);
         let _ = worker.join();
         close(writer);
@@ -457,7 +569,7 @@ impl RpcServer {
 
     fn handle_request(&self, req: RpcRequest, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
-            "session.create" => respond(writer, req.id, self.create()),
+            "session.create" => respond(writer, req.id.as_ref(), self.create()),
             "session.fork" => self.params_call(req, writer, Self::fork),
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
             "session.restore" => self.params_call(req, writer, Self::restore),
@@ -465,13 +577,13 @@ impl RpcServer {
                 let schemas = catalog().map(schema_json).collect::<Vec<_>>();
                 respond(
                     writer,
-                    req.id,
+                    req.id.as_ref(),
                     Ok(serde_json::json!({ "schemas": schemas })),
                 )
             }
             other => respond(
                 writer,
-                req.id,
+                req.id.as_ref(),
                 Err(diag(Code::RpcMethod, format!("unknown method `{other}`"))),
             ),
         }
@@ -487,15 +599,15 @@ impl RpcServer {
         T: serde::de::DeserializeOwned,
         F: FnOnce(&Self, T) -> Result<serde_json::Value, StructuredDiagnostic>,
     {
-        match parse_params::<T>(req.params) {
-            Ok(params) => respond(writer, req.id, f(self, params)),
-            Err(diag) => respond(writer, req.id, Err(diag)),
-        }
+        let result = parse_params::<T>(req.params).and_then(|params| f(self, params));
+        respond(writer, req.id.as_ref(), result)
     }
 
     fn register(&self, session: Session) -> serde_json::Value {
         let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
+        lock(&self.sessions)
+            .entries
+            .insert(sid.clone(), Entry::ready(session));
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
@@ -538,36 +650,38 @@ impl RpcServer {
 
     fn handle_exec(
         &self,
-        id: Option<serde_json::Value>,
-        exec: Box<ExecRequest>,
+        job: Job,
         writer: &Writer,
-        tx: &Sender<Job>,
+        tx: &Sender<Queued>,
     ) -> Result<(), StructuredDiagnostic> {
-        let ExecRequest { params, program } = *exec;
-        let refused = {
-            let slots = lock(&self.sessions);
-            match slots.get(&params.session_id) {
-                _ if self.sessions.queued.load(Ordering::SeqCst) > 0 => None,
-                None if params.auto_create => None,
-                None => Some(not_found(&params.session_id)),
-                Some(Slot::Busy(watch)) if watch.abandoned.load(Ordering::Relaxed) => {
-                    Some(busy(&params.session_id))
-                }
-                Some(_) => None,
-            }
+        let ticket = match self.reserve(&job.params) {
+            Ok(ticket) => ticket,
+            Err(diag) => return respond(writer, job.id.as_ref(), Err(diag)),
         };
-        if let Some(diag) = refused {
-            return respond(writer, id, Err(diag));
+        tx.send(Queued { job, ticket })
+            .map_err(|_| diag(Code::RpcWrite, "exec worker is gone"))
+    }
+
+    fn reserve(&self, params: &ExecParams) -> Result<Ticket, StructuredDiagnostic> {
+        let key = &params.session_id;
+        let mut table = lock(&self.sessions);
+        let entry = match table.entries.entry(key.clone()) {
+            btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            btree_map::Entry::Vacant(vacant) if params.auto_create => {
+                let session = new_session(params.initial_cwd.as_deref())?;
+                vacant.insert(Entry::ready(session))
+            }
+            btree_map::Entry::Vacant(_) => return Err(not_found(key)),
+        };
+        if entry.pending == 0
+            && matches!(&entry.slot, Slot::Running(run) if run.phase == Phase::Abandoned)
+        {
+            return Err(busy(key));
         }
-        self.sessions.queued.fetch_add(1, Ordering::SeqCst);
-        tx.send(Job {
-            id,
-            params,
-            program,
-        })
-        .map_err(|_| {
-            unqueue(&self.sessions);
-            diag(Code::RpcWrite, "exec worker is gone")
+        entry.pending += 1;
+        Ok(Ticket {
+            sessions: Arc::clone(&self.sessions),
+            key: key.clone(),
         })
     }
 
@@ -580,18 +694,20 @@ impl RpcServer {
         let _ = thread::Builder::new().spawn(move || {
             loop {
                 thread::sleep(REAPER_INTERVAL);
-                let mut slots = lock(&sessions);
-                slots.retain(
-                    |_, slot| !matches!(slot, Slot::Ready(session) if session.is_expired()),
-                );
+                let mut table = lock(&sessions);
+                table.entries.retain(|_, entry| {
+                    entry.pending > 0
+                        || !matches!(&entry.slot, Slot::Ready(session) if session.is_expired())
+                });
                 loop {
-                    let before = slots.len();
-                    let active: HashSet<String> = slots.keys().cloned().collect();
-                    slots.retain(|_, slot| {
-                        !matches!(slot, Slot::Ready(session)
-                            if session.isolation.as_ref().is_some_and(|i| !active.contains(&i.parent_id)))
+                    let before = table.entries.len();
+                    let active: HashSet<String> = table.entries.keys().cloned().collect();
+                    table.entries.retain(|_, entry| {
+                        entry.pending > 0
+                            || !matches!(&entry.slot, Slot::Ready(session)
+                                if session.isolation.as_ref().is_some_and(|i| !active.contains(&i.parent_id)))
                     });
-                    if slots.len() == before {
+                    if table.entries.len() == before {
                         break;
                     }
                 }
@@ -601,15 +717,28 @@ impl RpcServer {
 }
 
 enum Admission {
-    Run(Box<Session>, Program, KillSwitch),
+    Run {
+        session: Box<Session>,
+        program: Program,
+        kill: KillSwitch,
+        lease: Lease,
+    },
     Reject(StructuredDiagnostic),
     Blocked(String),
 }
 
-fn exec_request(params: serde_json::Value) -> Result<Box<ExecRequest>, StructuredDiagnostic> {
-    let params = parse_params::<ExecParams>(params)?;
-    let program = shell_syntax::parse(&params.command);
-    Ok(Box::new(ExecRequest { params, program }))
+fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
+    match parse_params::<ExecParams>(req.params) {
+        Ok(params) => {
+            let program = shell_syntax::parse(&params.command);
+            Ok(Box::new(Job {
+                id: req.id,
+                params,
+                program,
+            }))
+        }
+        Err(diag) => Err((req.id, diag)),
+    }
 }
 
 fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), StructuredDiagnostic> {
@@ -621,7 +750,7 @@ fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), Struc
         }
         let parsed = serde_json::from_str::<RpcRequest>(trimmed)
             .map(|req| match req.method.as_str() {
-                "exec" => Incoming::Exec(req.id, exec_request(req.params)),
+                "exec" => Incoming::Exec(exec_request(req)),
                 _ => Incoming::Other(req),
             })
             .map_err(|e| diag(Code::RpcParse, e.to_string()));
@@ -630,13 +759,6 @@ fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), Struc
         }
     }
     Ok(())
-}
-
-fn unqueue(sessions: &Sessions) {
-    let _slots = lock(sessions);
-    if sessions.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
-        wake(sessions);
-    }
 }
 
 fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
@@ -654,23 +776,13 @@ fn admit(
     sessions: &Sessions,
     params: &ExecParams,
     parsed: Result<Program, SyntaxError>,
-    watch: &Arc<WatchFlags>,
 ) -> Admission {
     let key = &params.session_id;
-    let mut slots = lock(sessions);
-    if sessions.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
-        wake(sessions);
-    }
-    if params.auto_create && !slots.contains_key(key) {
-        match new_session(params.initial_cwd.as_deref()) {
-            Ok(session) => slots.insert(key.clone(), Slot::Ready(Box::new(session))),
-            Err(diag) => return Admission::Reject(diag),
-        };
-    }
-    let Some(slot) = slots.get_mut(key) else {
+    let mut table = lock(sessions);
+    let Some(entry) = table.entries.get_mut(key) else {
         return Admission::Reject(not_found(key));
     };
-    let Slot::Ready(session) = slot else {
+    let Slot::Ready(session) = &mut entry.slot else {
         return Admission::Reject(busy(key));
     };
     session.touch();
@@ -705,197 +817,198 @@ fn admit(
     }
     session.sandbox = sandbox;
     let kill = session.kill.clone();
-    match std::mem::replace(slot, Slot::Busy(Arc::clone(watch))) {
-        Slot::Ready(session) => Admission::Run(session, program, kill),
-        Slot::Busy(_) => Admission::Reject(busy(key)),
+    entry.runs += 1;
+    let run = Run {
+        number: entry.runs,
+        phase: Phase::Running,
+    };
+    match std::mem::replace(&mut entry.slot, Slot::Running(run)) {
+        Slot::Ready(session) => Admission::Run {
+            session,
+            program,
+            kill,
+            lease: Lease {
+                sessions: Arc::clone(sessions),
+                key: key.clone(),
+                run: run.number,
+            },
+        },
+        Slot::Running(_) => Admission::Reject(busy(key)),
     }
 }
 
 fn blocked(
-    writer: &Writer,
-    id: &Option<serde_json::Value>,
+    call: Call,
     params: &ExecParams,
     started: Instant,
     reason: String,
 ) -> Result<(), StructuredDiagnostic> {
-    send(
-        writer,
-        &RpcEvent::PolicyBlocked {
-            id: id.clone(),
-            reason,
-            command: params.command.clone(),
-        },
-    )?;
-    send_now(
-        writer,
-        &completed_event(
-            id.clone(),
-            Status::FAILURE,
-            started,
-            Touched::default(),
-            false,
-            None,
-        ),
-    )
+    call.send(&RpcEvent::PolicyBlocked {
+        id: call.id,
+        reason,
+        command: params.command.clone(),
+    })?;
+    call.send_now(&completed_event(
+        call.id,
+        Status::FAILURE,
+        started,
+        Touched::default(),
+        false,
+        None,
+    ))
+}
+
+fn watch(lease: &Lease, ms: u64, done: &Receiver<()>, kill: impl FnOnce()) -> bool {
+    let expired = |wait| matches!(done.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
+    expired(Duration::from_millis(ms))
+        && lease.advance(Phase::Running, Phase::Killing, kill)
+        && expired(KILL_GRACE)
+        && lease.advance(Phase::Killing, Phase::Abandoned, || ())
 }
 
 fn spawn_watchdog(
     writer: Writer,
-    sessions: Sessions,
+    lease: Lease,
     id: Option<serde_json::Value>,
     ms: u64,
     started: Instant,
     kill: KillSwitch,
-    watch: Arc<WatchFlags>,
 ) -> Result<Sender<()>, std::io::Error> {
     let (done_tx, done_rx) = mpsc::channel();
     thread::Builder::new()
         .spawn(move || {
-            if done_rx.recv_timeout(Duration::from_millis(ms)).is_ok() {
-                return;
+            if watch(&lease, ms, &done_rx, || kill.kill()) {
+                let event = completed_event(
+                    id.as_ref(),
+                    Status::KILLED,
+                    started,
+                    Touched::default(),
+                    false,
+                    None,
+                );
+                let _ = send_now(&writer, &event);
             }
-            kill.kill();
-            watch.killed.store(true, Ordering::Relaxed);
-            if done_rx.recv_timeout(KILL_GRACE).is_ok() {
-                return;
-            }
-            if watch.claimed.swap(true, Ordering::Relaxed) {
-                return;
-            }
-            {
-                let _slots = lock(&sessions);
-                watch.abandoned.store(true, Ordering::Relaxed);
-            }
-            sessions.freed.notify_all();
-            let event =
-                completed_event(id, Status::KILLED, started, Touched::default(), false, None);
-            let _ = send_now(&writer, &event);
         })
         .map(|_| done_tx)
 }
 
-#[derive(Default)]
-struct WatchFlags {
-    killed: AtomicBool,
-    claimed: AtomicBool,
-    abandoned: AtomicBool,
-}
-
-struct Job {
-    id: Option<serde_json::Value>,
-    params: ExecParams,
-    program: Result<Program, SyntaxError>,
-}
-
-fn run_jobs(rx: Receiver<Job>, sessions: &Sessions, writer: &Writer, closed: &AtomicBool) {
+fn run_jobs(rx: Receiver<Queued>, sessions: &Sessions, writer: &Writer) {
     let pid = std::process::id();
-    for job in rx {
-        if closed.load(Ordering::Relaxed) {
-            unqueue(sessions);
-        } else if run_job(job, sessions, writer, pid).is_err() {
-            closed.store(true, Ordering::Relaxed);
+    let mut next = rx.recv().ok();
+    while let Some(queued) = next {
+        next = rx.try_recv().ok();
+        if is_closed(writer) {
+            drop(queued);
+        } else if run_job(queued, sessions, writer, pid, next.is_some()).is_err() {
+            close(writer);
         }
-        if sessions.queued.load(Ordering::SeqCst) == 0 && flush(writer).is_err() {
-            closed.store(true, Ordering::Relaxed);
+        if next.is_none() {
+            let _ = flush(writer);
+            next = rx.recv().ok();
         }
     }
 }
 
 fn run_job(
-    job: Job,
+    queued: Queued,
     sessions: &Sessions,
     writer: &Writer,
     pid: u32,
+    backlog: bool,
 ) -> Result<(), StructuredDiagnostic> {
-    let Job {
-        id,
-        params,
-        program,
-    } = job;
-    let watch = Arc::new(WatchFlags::default());
-    let admission = admit(sessions, &params, program, &watch);
+    let Queued {
+        job: Job {
+            id,
+            params,
+            program,
+        },
+        ticket,
+    } = queued;
+    let admission = admit(sessions, &params, program);
+    drop(ticket);
     let started = Instant::now();
-    let (mut session, program, kill) = match admission {
-        Admission::Run(session, program, kill) => (session, program, kill),
-        Admission::Reject(diag) => return respond(writer, id, Err(diag)),
-        Admission::Blocked(reason) => return blocked(writer, &id, &params, started, reason),
+    let call = Call {
+        writer,
+        id: id.as_ref(),
+    };
+    let (mut session, program, kill, lease) = match admission {
+        Admission::Run {
+            session,
+            program,
+            kill,
+            lease,
+        } => (session, program, kill, lease),
+        Admission::Reject(diag) => return respond(writer, id.as_ref(), Err(diag)),
+        Admission::Blocked(reason) => return blocked(call, &params, started, reason),
     };
     let done = match params
         .timeout_ms
         .map(|ms| {
             spawn_watchdog(
                 Arc::clone(writer),
-                Arc::clone(sessions),
+                lease.clone(),
                 id.clone(),
                 ms,
                 started,
                 kill,
-                Arc::clone(&watch),
             )
         })
         .transpose()
     {
         Ok(done) => done,
         Err(e) => {
-            restore(sessions, &params.session_id, session);
+            lease.finish(session);
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let ran = run_captured(&mut session, &program, &params, &id, writer, pid, sessions);
+    let ran = run_captured(&mut session, &program, &params, call, pid, backlog);
     if let Some(done) = done {
         let _ = done.send(());
     }
     let (code, out) = match ran {
         Ok(ran) => ran,
         Err(err) => {
-            restore(sessions, &params.session_id, session);
+            lease.finish(session);
             return Err(err);
         }
     };
-    if watch.claimed.swap(true, Ordering::Relaxed) {
-        restore(sessions, &params.session_id, session);
-        return Ok(());
-    }
-    let timed_out = watch.killed.load(Ordering::Relaxed);
     let touched = Touched::take(&mut session);
     let redact_env =
         (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
-    restore(sessions, &params.session_id, session);
-    let exit_code = if timed_out { Status::KILLED } else { code };
-    let summary = send_output(writer, &id, &params, out, redact_env.as_ref(), exit_code)?;
-    send(
-        writer,
-        &completed_event(
-            id,
-            summary.exit_code,
-            started,
-            touched,
-            summary.truncated,
-            summary.spill_uri,
-        ),
-    )
+    let exit_code = match lease.finish(session) {
+        Phase::Abandoned => return Ok(()),
+        Phase::Killing => Status::KILLED,
+        Phase::Running => code,
+    };
+    let summary = send_output(call, &params, out, redact_env.as_ref(), exit_code)?;
+    call.send(&completed_event(
+        call.id,
+        summary.exit_code,
+        started,
+        touched,
+        summary.truncated,
+        summary.spill_uri,
+    ))
 }
 
 fn run_captured(
     session: &mut Session,
     program: &Program,
     params: &ExecParams,
-    id: &Option<serde_json::Value>,
-    writer: &Writer,
+    call: Call,
     pid: u32,
-    sessions: &Sessions,
+    backlog: bool,
 ) -> Result<(Status, RunOutput), StructuredDiagnostic> {
-    let spawned = RpcEvent::ProcessSpawned {
-        id: id.clone(),
+    call.send(&RpcEvent::ProcessSpawned {
+        id: call.id,
         pid,
         argv: vec![params.command.clone()],
         cwd: session.cwd.to_string_lossy().to_string(),
-    };
-    send(writer, &spawned)?;
-    if sessions.queued.load(Ordering::SeqCst) == 0 {
-        flush(writer)?;
+    })?;
+    if backlog {
+        arm(call.writer);
     } else {
-        arm(writer);
+        flush(call.writer)?;
     }
     let (chunks_tx, chunks_rx) = mpsc::channel::<Chunk>();
     let code = {
@@ -1026,105 +1139,251 @@ struct OutputSummary {
     spill_uri: Option<String>,
 }
 
+impl OutputSummary {
+    fn spill(&mut self, write: impl FnOnce() -> Option<String>) {
+        self.truncated = true;
+        if self.spill_uri.is_none() {
+            self.spill_uri = write();
+        }
+    }
+}
+
+enum Budget {
+    Within { used: usize, kept: usize },
+    Spilling { kept: usize, buf: String },
+}
+
+impl Budget {
+    fn kept(&self) -> usize {
+        match self {
+            Self::Within { kept, .. } | Self::Spilling { kept, .. } => *kept,
+        }
+    }
+
+    fn admit(&mut self, records: &Records, line: &str, max: usize) {
+        if let Self::Within { used, kept } = *self
+            && used + line.len() + 1 > max
+        {
+            let mut buf = String::new();
+            for earlier in records.json_lines().take(kept) {
+                buf.push_str(&earlier);
+                buf.push('\n');
+            }
+            *self = Self::Spilling { kept, buf };
+        }
+        match self {
+            Self::Within { used, kept } => {
+                *used += line.len() + 1;
+                *kept += 1;
+            }
+            Self::Spilling { buf, .. } => {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+    }
+}
+
 fn send_output(
-    writer: &Writer,
-    id: &Option<serde_json::Value>,
+    call: Call,
     params: &ExecParams,
     out: RunOutput,
     redact_env: Option<&BTreeMap<String, String>>,
-    mut exit_code: Status,
+    exit_code: Status,
 ) -> Result<OutputSummary, StructuredDiagnostic> {
-    let mut truncated = false;
-    let mut spill_uri: Option<String> = None;
-    let max_bytes = params.max_output_bytes.unwrap_or(usize::MAX);
-
-    let records = Records::of(&out.batches);
-    if !records.is_empty() {
-        let (mut total_bytes, mut kept, mut spill_buf) = (0usize, 0usize, String::new());
-        for serialized in records.json_lines() {
-            if fire_rule(writer, id, &params.stream_rules, &serialized)? {
-                exit_code = Status::FAILURE;
-                break;
-            }
-            if !truncated && total_bytes + serialized.len() + 1 > max_bytes {
-                truncated = true;
-                for existing in records.json_lines().take(kept) {
-                    spill_buf.push_str(&existing);
-                    spill_buf.push('\n');
-                }
-            }
-            if truncated {
-                spill_buf.push_str(&serialized);
-                spill_buf.push('\n');
-            } else {
-                total_bytes += serialized.len() + 1;
-                kept += 1;
-            }
-        }
-        if truncated {
-            spill_uri = write_spill_file(spill_buf.as_bytes(), "ndjson");
-        }
-        if kept > 0 {
-            let event = match params.format.as_deref() {
-                Some("compact") => {
-                    let sigil = batch_to_compact_sigil(&RecordBatch::merged(&out.batches, kept));
-                    stream_chunk(id, None, Some(redact(sigil, redact_env)), None, None)
-                }
-                Some("text") => {
-                    let mut text = Vec::new();
-                    let mut left = kept;
-                    for batch in &out.batches {
-                        if left == 0 {
-                            break;
-                        }
-                        let mut batch = batch.clone();
-                        batch.truncate_rows(left);
-                        left -= batch.nrows();
-                        Value::from_batch(batch).render_tty(&mut text, false, None);
-                    }
-                    let text = String::from_utf8_lossy(&text).into_owned();
-                    stream_chunk(id, None, None, Some(redact(text, redact_env)), None)
-                }
-                _ => stream_chunk(id, Some(records.take(kept)), None, None, None),
-            };
-            send(writer, &event)?;
-        }
-    }
-
+    let mut summary = OutputSummary {
+        exit_code,
+        truncated: false,
+        spill_uri: None,
+    };
+    let max = params.max_output_bytes.unwrap_or(usize::MAX);
+    send_records(call, params, &out.batches, max, redact_env, &mut summary)?;
     // Chunks are merged per kind, so notices like "running the real ls" must be sent before the output they announce.
     if !out.stderr.is_empty() {
         let text = redact(out.stderr, redact_env);
-        send(writer, &stream_chunk(id, None, None, None, Some(text)))?;
+        call.send(&call.chunk(Payload::Stderr(text)))?;
+    }
+    send_stdout(call, params, &out.stdout, max, redact_env, &mut summary)?;
+    Ok(summary)
+}
+
+fn send_records(
+    call: Call,
+    params: &ExecParams,
+    batches: &[RecordBatch],
+    max: usize,
+    redact_env: Option<&BTreeMap<String, String>>,
+    summary: &mut OutputSummary,
+) -> Result<(), StructuredDiagnostic> {
+    let records = Records::of(batches);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut budget = Budget::Within { used: 0, kept: 0 };
+    for line in records.json_lines() {
+        if fire_rule(call, &params.stream_rules, &line)? {
+            summary.exit_code = Status::FAILURE;
+            break;
+        }
+        budget.admit(&records, &line, max);
+    }
+    let kept = budget.kept();
+    if let Budget::Spilling { buf, .. } = &budget {
+        summary.spill(|| write_spill_file(buf.as_bytes(), "ndjson"));
+    }
+    if kept == 0 {
+        return Ok(());
+    }
+    let payload = match params.format {
+        OutputFormat::Compact => {
+            let sigil = batch_to_compact_sigil(&RecordBatch::merged(batches, kept));
+            Payload::Compact(redact(sigil, redact_env))
+        }
+        OutputFormat::Text => {
+            let mut text = Vec::new();
+            let mut left = kept;
+            for batch in batches {
+                if left == 0 {
+                    break;
+                }
+                let mut batch = batch.clone();
+                batch.truncate_rows(left);
+                left -= batch.nrows();
+                Value::from_batch(batch).render_tty(&mut text, false, None);
+            }
+            let text = String::from_utf8_lossy(&text).into_owned();
+            Payload::Stdout(redact(text, redact_env))
+        }
+        OutputFormat::Json => Payload::Records(records.take(kept)),
+    };
+    call.send(&call.chunk(payload))
+}
+
+fn send_stdout(
+    call: Call,
+    params: &ExecParams,
+    bytes: &[u8],
+    max: usize,
+    redact_env: Option<&BTreeMap<String, String>>,
+    summary: &mut OutputSummary,
+) -> Result<(), StructuredDiagnostic> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    for line in String::from_utf8_lossy(bytes).lines() {
+        if fire_rule(call, &params.stream_rules, line)? {
+            summary.exit_code = Status::FAILURE;
+            return Ok(());
+        }
+    }
+    let kept = if bytes.len() > max {
+        summary.spill(|| write_spill_file(bytes, "log"));
+        &bytes[..max]
+    } else {
+        bytes
+    };
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let text = redact(String::from_utf8_lossy(kept).into_owned(), redact_env);
+    call.send(&call.chunk(Payload::Stdout(text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec_params(session_id: &str) -> ExecParams {
+        serde_json::from_value(serde_json::json!({"session_id": session_id, "command": "true"}))
+            .unwrap()
     }
 
-    if !out.stdout.is_empty() {
-        let bytes = out.stdout;
-        let mut aborted = false;
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            aborted = fire_rule(writer, id, &params.stream_rules, line)?;
-            if aborted {
-                exit_code = Status::FAILURE;
-                break;
-            }
-        }
-        if !aborted {
-            let slice = if bytes.len() > max_bytes {
-                truncated = true;
-                spill_uri = spill_uri.or_else(|| write_spill_file(&bytes, "log"));
-                &bytes[..max_bytes]
-            } else {
-                &bytes[..]
-            };
-            if !slice.is_empty() {
-                let text = redact(String::from_utf8_lossy(slice).to_string(), redact_env);
-                send(writer, &stream_chunk(id, None, None, Some(text), None))?;
-            }
+    fn session_in(server: &RpcServer) -> String {
+        let registered = server.register(new_session(None).unwrap());
+        registered["session_id"].as_str().unwrap().to_string()
+    }
+
+    fn reaches_ready_within(server: &RpcServer, sid: &str, wait: Duration) -> bool {
+        let (done_tx, done_rx) = mpsc::channel();
+        let (server, sid) = (server.clone(), sid.to_string());
+        thread::spawn(move || {
+            let _ = done_tx.send(server.with_session(&sid, |_| Ok(())).is_ok());
+        });
+        done_rx.recv_timeout(wait).unwrap_or(false)
+    }
+
+    #[test]
+    fn dropping_a_queued_job_releases_its_session() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let ticket = server.reserve(&exec_params(&sid)).unwrap();
+        assert!(!reaches_ready_within(
+            &server,
+            &sid,
+            Duration::from_millis(100)
+        ));
+        drop(ticket);
+        assert!(reaches_ready_within(&server, &sid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_queued_job_only_holds_its_own_session() {
+        let server = RpcServer::new();
+        let (queued, other) = (session_in(&server), session_in(&server));
+        let _ticket = server.reserve(&exec_params(&queued)).unwrap();
+        assert!(reaches_ready_within(
+            &server,
+            &other,
+            Duration::from_secs(5)
+        ));
+    }
+
+    fn admit_run(server: &RpcServer, sid: &str) -> (Box<Session>, Lease) {
+        let params = exec_params(sid);
+        let admission = admit(&server.sessions, &params, shell_syntax::parse("true"));
+        match admission {
+            Admission::Run { session, lease, .. } => (session, lease),
+            _ => panic!("the session was not admitted"),
         }
     }
 
-    Ok(OutputSummary {
-        exit_code,
-        truncated,
-        spill_uri,
-    })
+    #[test]
+    fn a_watchdog_that_wakes_after_its_run_ended_cannot_kill_the_next_run() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (first, stale) = admit_run(&server, &sid);
+        assert_eq!(stale.finish(first), Phase::Running);
+        let (_second, next) = admit_run(&server, &sid);
+        let (_done_tx, done_rx) = mpsc::channel();
+        let mut killed = false;
+        assert!(!watch(&stale, 0, &done_rx, || killed = true));
+        assert!(!killed);
+        assert!(!next.advance(Phase::Killing, Phase::Abandoned, || ()));
+        assert!(next.advance(Phase::Running, Phase::Killing, || ()));
+    }
+
+    #[test]
+    fn a_run_that_ends_in_the_grace_period_finishes_as_killed_and_is_not_abandoned() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (session, lease) = admit_run(&server, &sid);
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(!watch(&lease, 0, &done_rx, || done_tx.send(()).unwrap()));
+        assert_eq!(lease.finish(session), Phase::Killing);
+    }
+
+    #[test]
+    fn a_run_that_outlives_the_grace_period_is_abandoned_and_its_session_reusable() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (session, lease) = admit_run(&server, &sid);
+        let (_done_tx, done_rx) = mpsc::channel();
+        assert!(watch(&lease, 0, &done_rx, || ()));
+        assert!(matches!(
+            server.reserve(&exec_params(&sid)),
+            Err(diag) if diag.code == Code::SessionBusy
+        ));
+        assert_eq!(lease.finish(session), Phase::Abandoned);
+        assert!(reaches_ready_within(&server, &sid, Duration::from_secs(5)));
+    }
 }

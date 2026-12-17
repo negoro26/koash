@@ -262,31 +262,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn socket_exec(
-    stream: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    id: u64,
-    request: Value,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    writeln!(stream, "{request}")?;
-    let mut out = Vec::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(out);
-        }
-        let event: Value = serde_json::from_str(line.trim_end())?;
-        let done = event["id"] == id
-            && (event["event"] == "completed"
-                || event.get("error").is_some()
-                || event.get("result").is_some());
-        out.push(line);
-        if done {
-            return Ok(out);
-        }
-    }
-}
-
 fn connect(sock: &std::path::Path) -> Result<UnixStream, Box<dyn std::error::Error>> {
     let start = Instant::now();
     loop {
@@ -304,44 +279,104 @@ fn connect(sock: &std::path::Path) -> Result<UnixStream, Box<dyn std::error::Err
     }
 }
 
-#[test]
-fn a_client_hangup_after_exec_does_not_leave_the_session_busy() -> Test {
-    let dir = Scratch::new("rpc-hangup")?;
+fn serve(
+    dir: &std::path::Path,
+) -> Result<(KillOnDrop, std::path::PathBuf), Box<dyn std::error::Error>> {
     let sock = dir.join("koa.sock");
-    let _server = KillOnDrop(
+    let server = KillOnDrop(
         Command::new(KOA)
             .arg("--socket")
             .arg(&sock)
-            .current_dir(&dir)
+            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?,
     );
-    let mut first = connect(&sock)?;
-    let mut reader = BufReader::new(first.try_clone()?);
-    let created = socket_exec(
-        &mut first,
-        &mut reader,
-        1,
-        json!({"id": 1, "method": "session.create"}),
-    )?;
-    let created: Value = serde_json::from_str(created.last().ok_or("session.create reply")?)?;
-    let sid = created["result"]["session_id"]
-        .as_str()
-        .ok_or("session id")?
-        .to_string();
-    let exec = |id: u64, command: &str| json!({"id": id, "method": "exec", "params": {"session_id": sid, "command": command}});
-    socket_exec(&mut first, &mut reader, 2, exec(2, "echo warmup"))?;
-    writeln!(first, "{}", exec(3, "echo bye"))?;
-    drop(reader);
+    Ok((server, sock))
+}
+
+struct Peer {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Peer {
+    fn connect(sock: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let stream = connect(sock)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(Self { stream, reader })
+    }
+
+    fn send(&mut self, request: &Value) -> Result<(), Box<dyn std::error::Error>> {
+        writeln!(self.stream, "{request}")?;
+        Ok(())
+    }
+
+    fn until_done(&mut self, id: u64) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        loop {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                return Ok(out);
+            }
+            let event: Value = serde_json::from_str(line.trim_end())?;
+            let done = event["id"] == id
+                && (event["event"] == "completed"
+                    || event.get("error").is_some()
+                    || event.get("result").is_some());
+            out.push(line);
+            if done {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn until_mentions(&mut self, needle: &str) -> Result<(), Box<dyn std::error::Error>> {
+        loop {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                return Err("connection closed".into());
+            }
+            if line.contains(needle) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn call(&mut self, id: u64, request: Value) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        self.send(&request)?;
+        self.until_done(id)
+    }
+
+    fn session(&mut self, id: u64) -> Result<String, Box<dyn std::error::Error>> {
+        let created = self.call(id, json!({"id": id, "method": "session.create"}))?;
+        let created: Value = serde_json::from_str(created.last().ok_or("session.create reply")?)?;
+        Ok(created["result"]["session_id"]
+            .as_str()
+            .ok_or("session id")?
+            .to_string())
+    }
+}
+
+fn exec_request(id: u64, sid: &str, command: &str) -> Value {
+    json!({"id": id, "method": "exec", "params": {"session_id": sid, "command": command}})
+}
+
+#[test]
+fn a_client_hangup_after_exec_does_not_leave_the_session_busy() -> Test {
+    let dir = Scratch::new("rpc-hangup")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut first = Peer::connect(&sock)?;
+    let sid = first.session(1)?;
+    first.call(2, exec_request(2, &sid, "echo warmup"))?;
+    first.send(&exec_request(3, &sid, "echo bye"))?;
     drop(first);
 
-    let mut second = connect(&sock)?;
-    let mut reader = BufReader::new(second.try_clone()?);
+    let mut second = Peer::connect(&sock)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     for id in 10.. {
-        let lines = socket_exec(&mut second, &mut reader, id, exec(id, "echo from-b"))?;
+        let lines = second.call(id, exec_request(id, &sid, "echo from-b"))?;
         if lines.iter().any(|l| l.contains("from-b")) {
             return Ok(());
         }
@@ -351,6 +386,41 @@ fn a_client_hangup_after_exec_does_not_leave_the_session_busy() -> Test {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(())
+}
+
+#[test]
+fn a_queued_exec_on_one_connection_never_delays_another_connections_session() -> Test {
+    let dir = Scratch::new("rpc-cross-connection")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut a = Peer::connect(&sock)?;
+    let mut b = Peer::connect(&sock)?;
+    let running = a.session(1)?;
+    let idle = b.session(1)?;
+    a.send(&exec_request(2, &running, "sleep 2"))?;
+    a.send(&exec_request(3, &running, "echo queued"))?;
+    a.until_mentions("process_spawned")?;
+    let start = Instant::now();
+    let snapshot = b.call(
+        4,
+        json!({"id": 4, "method": "session.snapshot", "params": {"session_id": idle}}),
+    )?;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "an idle session waited {:?} behind another connection's queue",
+        start.elapsed()
+    );
+    assert!(
+        snapshot.last().is_some_and(|l| l.contains("snapshot")),
+        "{snapshot:?}"
+    );
+    let rest = a.until_done(2)?;
+    assert!(
+        rest.last().is_some_and(|l| l.contains("completed")),
+        "{rest:?}"
+    );
+    let queued = a.until_done(3)?;
+    assert!(queued.iter().any(|l| l.contains("queued")), "{queued:?}");
     Ok(())
 }
 
@@ -494,5 +564,92 @@ fn ulimit_belongs_to_one_session_and_never_changes_the_server_or_another_session
     let opens = format!("sh -c '{}; echo ok'", many.join("; "));
     assert_eq!(printed(&rpc.exec(&second, &opens, None)?), "ok");
     assert_ne!(printed(&rpc.exec(&first, &opens, None)?), "ok");
+    Ok(())
+}
+
+fn exec_with(
+    rpc: &mut RpcClient,
+    sid: &str,
+    command: &str,
+    extra: Value,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut params = json!({"session_id": sid, "command": command});
+    if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+        params.extend(extra.clone());
+    }
+    rpc.request("exec", params)
+}
+
+fn record_rows(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter_map(|e| e["records"].as_array())
+        .map(Vec::len)
+        .sum()
+}
+
+#[test]
+fn an_output_limit_spills_everything_and_sends_only_what_fits() -> Test {
+    let dir = Scratch::new("rpc-limit")?;
+    for n in 1..=10 {
+        std::fs::write(dir.join(format!("f{n:02}")), "")?;
+    }
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let all = exec_with(&mut rpc, &sid, "ls", json!({}))?;
+    assert_eq!(record_rows(&all), 10, "{all:?}");
+    assert_eq!(completed(&all)?["truncated"], false);
+    assert!(completed(&all)?.get("spill_uri").is_none());
+
+    let cut = exec_with(&mut rpc, &sid, "ls", json!({"max_output_bytes": 300}))?;
+    let sent = record_rows(&cut);
+    assert!((1..10).contains(&sent), "{sent} rows: {cut:?}");
+    let done = completed(&cut)?;
+    assert_eq!(done["truncated"], true, "{cut:?}");
+    let uri = done["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spilled = std::fs::read_to_string(uri.trim_start_matches("spill://"))?;
+    assert_eq!(spilled.lines().count(), 10, "{spilled}");
+
+    let text = exec_with(
+        &mut rpc,
+        &sid,
+        "echo 0123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    assert_eq!(stream(&text, "stdout"), "0123", "{text:?}");
+    let done = completed(&text)?;
+    assert_eq!(done["truncated"], true, "{text:?}");
+    let uri = done["spill_uri"].as_str().ok_or("spill_uri")?;
+    assert!(uri.ends_with(".log"), "{uri}");
+    assert_eq!(
+        std::fs::read_to_string(uri.trim_start_matches("spill://"))?,
+        "0123456789\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stream_rule_stops_output_where_it_matches_and_fails_the_exec() -> Test {
+    let dir = Scratch::new("rpc-rules")?;
+    for n in 1..=10 {
+        std::fs::write(dir.join(format!("f{n:02}")), "")?;
+    }
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let rule = json!({"stream_rules": [{"name": "stop", "pattern": "f05"}]});
+    let rows = exec_with(&mut rpc, &sid, "ls", rule.clone())?;
+    assert!(mentions(&rows, "rule_triggered"), "{rows:?}");
+    assert_eq!(record_rows(&rows), 4, "{rows:?}");
+    assert_eq!(completed(&rows)?["exit_code"], 1, "{rows:?}");
+
+    let lines = exec_with(&mut rpc, &sid, "echo a; echo f05; echo b", rule)?;
+    assert!(mentions(&lines, "rule_triggered"), "{lines:?}");
+    assert_eq!(stream(&lines, "stdout"), "", "{lines:?}");
+    assert_eq!(completed(&lines)?["exit_code"], 1, "{lines:?}");
+
+    let keep =
+        json!({"stream_rules": [{"name": "note", "pattern": "f05", "abort_on_match": false}]});
+    let rows = exec_with(&mut rpc, &sid, "ls", keep)?;
+    assert!(mentions(&rows, "rule_triggered"), "{rows:?}");
+    assert_eq!(record_rows(&rows), 10, "{rows:?}");
+    assert_eq!(completed(&rows)?["exit_code"], 0, "{rows:?}");
     Ok(())
 }
