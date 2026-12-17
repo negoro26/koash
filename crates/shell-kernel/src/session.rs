@@ -233,6 +233,11 @@ pub struct TxRecord {
     copied_bytes: u64,
 }
 
+struct CaptureOutcome {
+    fresh: bool,
+    descend: bool,
+}
+
 impl TxRecord {
     fn new(id: String, command: String) -> Self {
         Self {
@@ -242,11 +247,14 @@ impl TxRecord {
         }
     }
 
-    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<(bool, bool), String> {
+    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<CaptureOutcome, String> {
         let meta = stat_for_capture(path)?;
         if let Some(&idx) = self.index.get(path) {
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
-            return Ok((false, was_dir && meta.is_some_and(|m| m.is_dir())));
+            return Ok(CaptureOutcome {
+                fresh: false,
+                descend: was_dir && meta.is_some_and(|m| m.is_dir()),
+            });
         }
         if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
             return Err(CAPTURE_LIMIT.to_string());
@@ -257,7 +265,10 @@ impl TxRecord {
         self.copied_bytes += pre.copied_bytes();
         self.index.insert(path.to_path_buf(), self.preimages.len());
         self.preimages.push((path.to_path_buf(), pre));
-        Ok((true, is_dir))
+        Ok(CaptureOutcome {
+            fresh: true,
+            descend: is_dir,
+        })
     }
 }
 
@@ -609,12 +620,12 @@ impl Session {
         let Some(tx) = self.tx_log.last_mut() else {
             return Ok(false);
         };
-        let (fresh, descend) = tx.capture(&mut self.undo_store, path)?;
-        if fresh {
+        let outcome = tx.capture(&mut self.undo_store, path)?;
+        if outcome.fresh {
             self.redo_log.clear();
             self.opaque_floor = None;
         }
-        Ok(descend)
+        Ok(outcome.descend)
     }
 
     pub fn record_output_target(&mut self, path: &Path) -> bool {
@@ -704,8 +715,8 @@ impl Session {
         roots.sort_by_key(|&(_, descend)| !descend);
         for (root, descend) in roots {
             walk(vec![root.clone()], |path| {
-                let (fresh, is_dir) = saved.capture(&mut self.undo_store, path)?;
-                Ok(fresh && is_dir && descend)
+                let outcome = saved.capture(&mut self.undo_store, path)?;
+                Ok(outcome.fresh && outcome.descend && descend)
             })
             .ok()?;
         }
