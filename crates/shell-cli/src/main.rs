@@ -23,6 +23,7 @@ USAGE:
   koa -s [ARGS...]            Run a script from stdin
   koa -c <script> [NAME [ARGS...]]
                               Execute command string and exit ($0 = NAME, $1.. = ARGS)
+  koa -n FILE | -c <script>   Parse FILE, -c or stdin without running anything
   koa --norc                  Interactive shell without reading the startup file
   koa -e -u -f -o pipefail    Start with errexit, nounset, noglob or pipefail set
   koa --rpc                   Run headless NDJSON-RPC server on stdio

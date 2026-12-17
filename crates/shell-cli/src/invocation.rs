@@ -21,6 +21,7 @@ pub struct Run {
     pub tsp: bool,
     pub flags: Vec<Flag>,
     pub state_fd: Option<i32>,
+    pub noexec: bool,
 }
 
 pub enum Invocation {
@@ -40,6 +41,7 @@ impl Invocation {
         let mut state_fd = None;
         let mut command = false;
         let mut stdin = false;
+        let mut noexec = false;
         let mut flags = Vec::new();
         let mut operands = Vec::new();
         while let Some(arg) = args.next() {
@@ -79,6 +81,7 @@ impl Invocation {
                         match letter {
                             'c' => command = true,
                             's' => stdin = true,
+                            'n' => noexec = true,
                             'e' => flags.push(Flag::Errexit),
                             'u' => flags.push(Flag::Nounset),
                             'f' => flags.push(Flag::Noglob),
@@ -108,7 +111,7 @@ impl Invocation {
         } else if !operands.is_empty() {
             let file = operands.remove(0);
             (Input::File(PathBuf::from(&file)), Some(file))
-        } else if stdin_is_tty {
+        } else if stdin_is_tty && !noexec {
             return Ok(Self::Interactive { tsp, read_rc });
         } else {
             (Input::Stdin, None)
@@ -120,6 +123,7 @@ impl Invocation {
             tsp,
             flags,
             state_fd,
+            noexec,
         }))
     }
 }

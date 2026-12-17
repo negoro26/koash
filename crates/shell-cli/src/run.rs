@@ -6,7 +6,7 @@ use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_builtins::{STATE_FD, Sink, finish, run_program};
 use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
-use shell_syntax::SyntaxError;
+use shell_syntax::{SyntaxError, parse};
 
 use crate::invocation::{Flag, Input, Run};
 
@@ -115,6 +115,15 @@ pub fn execute(run: Run) -> ExitCode {
         eprintln!("koa: {message}");
         std::process::exit(127);
     });
+    if run.noexec {
+        return match parse(&text) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{}", syntax_error_line(&label, &text, &err));
+                ExitCode::from(2)
+            }
+        };
+    }
     let mut session = Session::new(false).unwrap_or_else(|diag| {
         eprintln!("koa: {diag}");
         std::process::exit(1);
