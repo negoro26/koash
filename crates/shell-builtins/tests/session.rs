@@ -66,7 +66,7 @@ fn a_scope_restores_everything_it_changed_and_hands_back_the_status() -> Test {
     run(&mut s, "kept=before")?;
     let status = s.scoped(|inner| {
         inner.cwd.clone_from(&other.0);
-        inner.noglob = true;
+        inner.options.noglob = true;
         inner.vars.set_positional(Vec::new());
         inner.aliases.insert("ll".into(), "ls -l".into());
         let _ = run(inner, "kept=changed; fresh=new; exec 7>/dev/null");
@@ -75,7 +75,7 @@ fn a_scope_restores_everything_it_changed_and_hands_back_the_status() -> Test {
     assert_eq!(status, 3);
     assert_eq!(s.last_status, 3);
     assert_eq!(s.cwd, dir.0);
-    assert!(!s.noglob && s.aliases.is_empty());
+    assert!(!s.options.noglob && s.aliases.is_empty());
     assert_eq!(s.vars.positional(), ["p1", "p2"]);
     assert_eq!(s.vars.get_scalar("kept"), Some("before"));
     assert_eq!(s.vars.get_scalar("fresh"), None);
