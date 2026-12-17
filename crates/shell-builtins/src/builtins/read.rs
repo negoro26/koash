@@ -138,6 +138,16 @@ impl Source<'_> {
         }
     }
 
+    fn ready_now(&mut self) -> bool {
+        match self {
+            Self::Slice(bytes, pos) => *pos < bytes.len(),
+            Self::Buffered(_) => true,
+            Self::File(file) => poll_ready(file.file.as_fd()),
+            Self::Tty(stdin, _) => poll_ready(stdin.as_fd()),
+            Self::Dead => false,
+        }
+    }
+
     pub(super) fn rewind(&mut self) -> std::io::Result<()> {
         if let Self::File(file) = self
             && file.at < file.buf.len()
@@ -180,6 +190,16 @@ fn wait_readable(fd: BorrowedFd<'_>, deadline: Instant) -> std::io::Result<()> {
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+fn poll_ready(fd: BorrowedFd<'_>) -> bool {
+    matches!(
+        poll(
+            &mut [PollFd::new(fd, PollFlags::POLLIN)],
+            PollTimeout::from(0_u16)
+        ),
+        Ok(1)
+    )
 }
 
 pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
@@ -454,6 +474,14 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         Some(bytes) => Source::Slice(bytes, 0),
         None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
     };
+    if timeout.is_some_and(|limit| limit.is_zero()) {
+        let ready = source.ready_now();
+        restore_echo(&stdin, saved_termios);
+        if !ready {
+            fail(session, "E_READ_EOF", "read: no input".to_string());
+        }
+        return Ok(Value::Empty);
+    }
     if let Some(limit) = timeout {
         source.set_deadline(Instant::now() + limit);
     }
