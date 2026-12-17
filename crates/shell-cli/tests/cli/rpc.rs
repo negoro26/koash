@@ -598,9 +598,8 @@ fn a_relative_writable_root_stays_the_creation_directory_after_cd_into_it() -> T
 #[test]
 fn the_writable_root_itself_and_dotdot_inside_it_resolve_under_confinement() -> Test {
     let home = Scratch::new("rpc-root-self")?;
-    let source = Scratch::new("rpc-root-self-src")?;
-    std::fs::create_dir_all(source.join("tree/deep"))?;
-    std::fs::write(source.join("tree/deep/leaf"), "leaf\n")?;
+    std::fs::create_dir_all(home.join("tree/deep"))?;
+    std::fs::write(home.join("tree/deep/leaf"), "leaf\n")?;
     let (mut rpc, sid) = RpcClient::session(&home)?;
     let policy = json!({"writable_paths": [home.display().to_string()]});
     let root = home.display();
@@ -608,8 +607,9 @@ fn the_writable_root_itself_and_dotdot_inside_it_resolve_under_confinement() -> 
         format!("mkdir -p {root}"),
         format!("mkdir -p {root}/x/../y"),
         format!("mkdir -p {root}/p/q/../../r"),
-        format!("cp -rp {}/tree {root}", source.display()),
-        format!("cp -r {}/tree {root}/.", source.display()),
+        "cd tree".to_string(),
+        format!("cp -rp . {root}"),
+        format!("cp -r . {root}/."),
     ] {
         let events = exec_with_policy(&mut rpc, &sid, &command, policy.clone())?;
         let done = completed(&events)?;
@@ -618,7 +618,7 @@ fn the_writable_root_itself_and_dotdot_inside_it_resolve_under_confinement() -> 
             "`{command}`: {events:?}"
         );
     }
-    for made in ["x", "y", "p/q", "r", "tree/deep/leaf"] {
+    for made in ["x", "y", "p/q", "r", "deep/leaf"] {
         assert!(home.join(made).exists(), "{made} was not created");
     }
     let escape = exec_with_policy(

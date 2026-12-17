@@ -228,6 +228,10 @@ impl Place {
     }
 
     pub fn mkdir(&self, mode: u32) -> io::Result<()> {
+        if self.rel.file_name().is_none() {
+            self.descriptor(&self.rel, OFlag::O_PATH | OFlag::O_DIRECTORY, 0)?;
+            return Err(Errno::EEXIST.into());
+        }
         let (dir, name) = self.split()?;
         mkdirat(
             Some(dir.as_raw_fd()),
@@ -237,16 +241,22 @@ impl Place {
         .map_err(io::Error::from)
     }
 
-    pub fn mkdir_all(&self, mode: u32) -> io::Result<()> {
+    fn mkdir_existing_ok(&self, mode: u32) -> io::Result<()> {
         match self.mkdir(mode) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && self.is_dir() => Ok(()),
+            other => other,
+        }
+    }
+
+    pub fn mkdir_all(&self, mode: u32) -> io::Result<()> {
+        match self.mkdir_existing_ok(mode) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let Some(parent) = self.parent() else {
                     return Err(e);
                 };
                 parent.mkdir_all(mode)?;
-                self.mkdir(mode)
+                self.mkdir_existing_ok(mode)
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && self.is_dir() => Ok(()),
             other => other,
         }
     }
@@ -288,9 +298,18 @@ impl Place {
         .map_err(io::Error::from)
     }
 
+    fn directory_itself(&self) -> io::Result<File> {
+        self.open(OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)
+    }
+
     pub fn chmod(&self, mode: u32) -> io::Result<()> {
         if matches!(self.base, Base::Process) {
             return std::fs::set_permissions(&self.rel, Permissions::from_mode(mode));
+        }
+        if self.rel.file_name().is_none() {
+            return self
+                .directory_itself()?
+                .set_permissions(Permissions::from_mode(mode));
         }
         let (dir, name) = self.split()?;
         fchmodat(
@@ -303,11 +322,14 @@ impl Place {
     }
 
     pub fn set_times(&self, accessed: SystemTime, modified: SystemTime) -> io::Result<()> {
+        let times = FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified);
         if matches!(self.base, Base::Process) {
-            let times = FileTimes::new()
-                .set_accessed(accessed)
-                .set_modified(modified);
             return File::open(&self.rel)?.set_times(times);
+        }
+        if self.rel.file_name().is_none() {
+            return self.directory_itself()?.set_times(times);
         }
         let (dir, name) = self.split()?;
         let stamp = |t: SystemTime| {
