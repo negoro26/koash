@@ -16,8 +16,9 @@ fi
 # instrumented build stays dynamic; the optimized build gets the static flags.
 env -u RUSTFLAGS cargo pgo build -- --target "$target" --bin koa --locked
 
-koa=$PWD/target/"$target"/release/koa
-export LLVM_PROFILE_FILE=$PWD/target/pgo-profiles/koa_%m_%p.profraw
+dir=${CARGO_TARGET_DIR:-$PWD/target}
+koa=$dir/"$target"/release/koa
+export LLVM_PROFILE_FILE=$dir/pgo-profiles/koa_%m_%p.profraw
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
