@@ -6,7 +6,7 @@ use crate::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "shopt",
-    description: "Set (-s), unset (-u) or query (-q) shell options; dotglob and nullglob are supported",
+    description: "Set (-s), unset (-u) or query (-q) shell options; dotglob, globstar and nullglob are supported",
     placement: Placement::SoleStage,
     tx: TxPolicy::Skip,
     ..Signature::BASE
@@ -45,7 +45,7 @@ static OPTIONS: [(&str, bool); 59] = [
     ("force_fignore", true),
     ("globasciiranges", true),
     ("globskipdots", true),
-    ("globstar", false),
+    ("globstar", true),
     ("gnu_errfmt", false),
     ("histappend", false),
     ("histreedit", false),
@@ -79,6 +79,7 @@ static OPTIONS: [(&str, bool); 59] = [
 fn option_state(session: &Session, name: &str, default: bool) -> bool {
     match name {
         "dotglob" => session.options.dotglob,
+        "globstar" => session.options.globstar,
         "nullglob" => session.options.nullglob,
         _ => default,
     }
@@ -87,6 +88,7 @@ fn option_state(session: &Session, name: &str, default: bool) -> bool {
 fn set_option(session: &mut Session, name: &str, on: bool) {
     match name {
         "dotglob" => session.options.dotglob = on,
+        "globstar" => session.options.globstar = on,
         "nullglob" => session.options.nullglob = on,
         _ => {}
     }

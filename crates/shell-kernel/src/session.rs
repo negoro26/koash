@@ -163,6 +163,10 @@ impl Function {
     }
 }
 
+fn default_globstar() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
     pub errexit: bool,
@@ -171,6 +175,8 @@ pub struct Options {
     pub nullglob: bool,
     #[serde(default)]
     pub dotglob: bool,
+    #[serde(default = "default_globstar")]
+    pub globstar: bool,
     pub nounset: bool,
     pub unbound_status: Status,
     #[serde(default)]
@@ -187,6 +193,7 @@ impl Default for Options {
             noglob: false,
             nullglob: false,
             dotglob: false,
+            globstar: true,
             nounset: false,
             unbound_status: Status::FAILURE,
             command: false,
