@@ -310,6 +310,13 @@ impl<'a> Parser<'a> {
                 Ok(inner)
             }
             b'$' => self.arith_part(),
+            b'`' => {
+                let part = self.lex_backtick(false)?;
+                match part {
+                    WordPart::CommandSubst { body, .. } => Ok(Arith::CommandSubst(body)),
+                    _ => Err(self.arith_error("expected an expression")),
+                }
+            }
             b'0'..=b'9' => {
                 let token =
                     self.take(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'#'));

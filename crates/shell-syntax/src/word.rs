@@ -594,7 +594,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn lex_backtick(&mut self, in_dq: bool) -> PResult<WordPart> {
+    pub(crate) fn lex_backtick(&mut self, in_dq: bool) -> PResult<WordPart> {
         let start = self.pos;
         self.pos += 1;
         let mut text = String::new();
