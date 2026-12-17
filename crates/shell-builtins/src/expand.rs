@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use shell_kernel::io::decimal;
 use shell_kernel::pathname::{expand as pathname_expand, has_meta};
 use shell_kernel::pattern::Pattern;
@@ -12,6 +10,7 @@ use shell_syntax::ast::{
 use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::pipeline::{Ctx, run_list};
+use crate::quote::{Quote, quote};
 
 pub(crate) enum Failure {
     Unbound(String),
@@ -887,7 +886,7 @@ impl<'a> Expander<'a> {
                 let pat = pat.as_ref().map(|(_, pat)| pat);
                 val.map(|s| change_case(s, *upper, *all, pat))
             }
-            ParamOp::Quote => val.map(|s| shell_quote(&s)),
+            ParamOp::Quote => val.map(|s| quote(&s, Quote::Single)),
         };
         self.emit(val, quoted, out)
     }
@@ -1156,27 +1155,6 @@ fn change_case(s: String, upper: bool, all: bool, pattern: Option<&Pattern>) -> 
         convert(first);
     }
     out.push_str(chars.as_str());
-    out
-}
-
-pub(crate) fn shell_quote(s: &str) -> String {
-    if !s.chars().any(|c| c.is_control()) {
-        return format!("'{}'", s.replace('\'', "'\\''"));
-    }
-    let mut out = String::from("$'");
-    for c in s.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
     out
 }
 

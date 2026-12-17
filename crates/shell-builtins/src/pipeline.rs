@@ -22,8 +22,9 @@ use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
-use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
+use crate::expand::{ExpandError, Expanded, Expander, Failure};
 use crate::fuse::{self, Fused};
+use crate::quote::{Quote, quote};
 use crate::redirect;
 use crate::sink::Sink;
 use crate::timing;
@@ -497,9 +498,9 @@ fn run_inline(
 fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
     let mut text = String::new();
     for (name, value) in env {
-        text.push_str(&format!("{name}={} ", shell_quote(value)));
+        text.push_str(&format!("{name}={} ", quote(value, Quote::Single)));
     }
-    let words: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+    let words: Vec<String> = argv.iter().map(|a| quote(a, Quote::Single)).collect();
     text.push_str(&words.join(" "));
     text
 }

@@ -3,6 +3,7 @@ use shell_value::Status;
 
 use super::lookup;
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::quote::{Quote, quote};
 use crate::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
@@ -18,7 +19,7 @@ alone!(Command, &SIGNATURE, run_command);
 fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
     let (terse, long) = if let Some(value) = session.aliases.get(name) {
         (
-            format!("alias {name}='{}'", value.replace('\'', "'\\''")),
+            format!("alias {name}={}", quote(value, Quote::Single)),
             format!("{name} is aliased to `{value}'"),
         )
     } else if session.function(name).is_some() {

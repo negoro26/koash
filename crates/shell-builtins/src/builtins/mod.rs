@@ -17,7 +17,6 @@ mod echo;
 mod env;
 mod eval;
 mod exit;
-mod export;
 mod fg;
 mod find;
 mod first;
@@ -34,7 +33,6 @@ mod jobs;
 mod kill;
 mod last;
 mod let_;
-mod local;
 pub(crate) mod ls;
 mod mapfile;
 mod mkdir;
@@ -44,7 +42,6 @@ mod printf;
 mod ps;
 mod pwd;
 mod read;
-mod readonly;
 mod redo;
 mod reject;
 mod reverse;
@@ -90,10 +87,10 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &dirstack::Popd,
     &dirstack::Dirs,
     &pwd::Pwd,
-    &export::Export,
-    &declare::Declare,
-    &local::Local,
-    &readonly::Readonly,
+    &declare::EXPORT,
+    &declare::DECLARE,
+    &declare::LOCAL,
+    &declare::READONLY,
     &env::Env,
     &hash::Hash,
     &ls::Ls,

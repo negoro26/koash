@@ -6,6 +6,7 @@ use shell_value::{Code, Value};
 use super::fs_ops::fail;
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
+use crate::quote::{Quote, quote};
 
 static SIGNATURE: Signature = Signature {
     name: "alias",
@@ -30,8 +31,8 @@ fn push_definition(out: &mut String, name: &str, value: &str) {
     let separator = if name.starts_with('-') { "-- " } else { "" };
     let _ = writeln!(
         out,
-        "alias {separator}{name}='{}'",
-        value.replace('\'', "'\\''")
+        "alias {separator}{name}={}",
+        quote(value, Quote::Single)
     );
 }
 

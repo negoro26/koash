@@ -10,6 +10,7 @@ mod expand;
 mod fuse;
 pub mod pipeline;
 mod procsubst;
+mod quote;
 mod redirect;
 pub mod sink;
 mod timing;

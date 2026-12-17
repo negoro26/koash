@@ -4,7 +4,7 @@ use shell_kernel::Session;
 use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::expand::shell_quote;
+use crate::quote::{Quote, quote};
 use crate::sink::Sink;
 use crate::traps::EXIT;
 
@@ -39,7 +39,7 @@ fn canonical(spec: &str) -> Option<String> {
 fn listing(session: &Session) -> String {
     let mut out = String::new();
     for (name, command) in &session.traps {
-        let _ = writeln!(out, "trap -- {} {name}", shell_quote(command));
+        let _ = writeln!(out, "trap -- {} {name}", quote(command, Quote::Single));
     }
     out
 }

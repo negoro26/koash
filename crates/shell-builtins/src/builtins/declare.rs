@@ -7,19 +7,54 @@ use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, simple};
+use crate::builtin::{Builtin, Flag, Run, Signature};
 use crate::expand::{ExpandError, Expander};
 use crate::pipeline::Ctx;
+use crate::quote::{Quote, assignment_rhs};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DeclKind {
+enum Listing {
+    Nothing,
     Declare,
-    Local,
-    Readonly,
-    Export,
+    Only(fn(&Variable) -> bool),
 }
 
-static SIGNATURE: Signature = Signature {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Implied {
+    Nothing,
+    Export,
+    Readonly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locality {
+    Always,
+    InFunction,
+    Never,
+}
+
+struct Spec {
+    sig: &'static Signature,
+    code: Code,
+    listing: Listing,
+    implied: Implied,
+    locality: Locality,
+}
+
+pub(super) struct Decl {
+    spec: &'static Spec,
+}
+
+impl Builtin for Decl {
+    fn signature(&self) -> &'static Signature {
+        self.spec.sig
+    }
+
+    fn run(&self, session: &mut Session, args: &[String], _input: Value) -> Run {
+        run_decl(self.spec, session, args)
+    }
+}
+
+static DECLARE_SIG: Signature = Signature {
     name: "declare",
     aliases: &["typeset"],
     description: "Declare variables and their attributes",
@@ -40,98 +75,181 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-simple!(Declare, &SIGNATURE, run_declare);
+static LOCAL_SIG: Signature = Signature {
+    name: "local",
+    description: "Declare variables local to a function",
+    flags: &[
+        Flag::short_switch('a', "indexed array"),
+        Flag::short_switch('A', "associative array"),
+        Flag::short_switch('i', "integer arithmetic"),
+        Flag::short_switch('x', "export"),
+        Flag::short_switch('r', "read only"),
+    ],
+    strict_options: true,
+    ..Signature::BASE
+};
 
-fn run_declare(session: &mut Session, args: &[String]) -> Run {
-    decl_run(DeclKind::Declare, &SIGNATURE, session, args)
+static READONLY_SIG: Signature = Signature {
+    name: "readonly",
+    description: "Mark variables read only",
+    flags: &[
+        Flag::short_switch('p', "display declarations"),
+        Flag::short_switch('a', "indexed array"),
+        Flag::short_switch('A', "associative array"),
+        Flag::short_switch('i', "integer arithmetic"),
+    ],
+    strict_options: true,
+    ..Signature::BASE
+};
+
+static EXPORT_SIG: Signature = Signature {
+    name: "export",
+    description: "Export environment variables",
+    flags: &[
+        Flag::short_switch('n', "remove the export attribute"),
+        Flag::short_switch('p', "display declarations"),
+    ],
+    strict_options: true,
+    ..Signature::BASE
+};
+
+static DECLARE_SPEC: Spec = Spec {
+    sig: &DECLARE_SIG,
+    code: Code::Declare,
+    listing: Listing::Declare,
+    implied: Implied::Nothing,
+    locality: Locality::InFunction,
+};
+
+static LOCAL_SPEC: Spec = Spec {
+    sig: &LOCAL_SIG,
+    code: Code::Local,
+    listing: Listing::Nothing,
+    implied: Implied::Nothing,
+    locality: Locality::Always,
+};
+
+static READONLY_SPEC: Spec = Spec {
+    sig: &READONLY_SIG,
+    code: Code::Readonly,
+    listing: Listing::Only(|var| var.readonly),
+    implied: Implied::Readonly,
+    locality: Locality::Never,
+};
+
+static EXPORT_SPEC: Spec = Spec {
+    sig: &EXPORT_SIG,
+    code: Code::Export,
+    listing: Listing::Only(|var| var.exported),
+    implied: Implied::Export,
+    locality: Locality::Never,
+};
+
+pub(super) static DECLARE: Decl = Decl {
+    spec: &DECLARE_SPEC,
+};
+pub(super) static LOCAL: Decl = Decl { spec: &LOCAL_SPEC };
+pub(super) static READONLY: Decl = Decl {
+    spec: &READONLY_SPEC,
+};
+pub(super) static EXPORT: Decl = Decl { spec: &EXPORT_SPEC };
+
+enum Request<'a> {
+    Functions(&'a [&'a str]),
+    Declarations {
+        keep: fn(&Variable) -> bool,
+        names: &'a [&'a str],
+    },
+    Variables,
+    Nothing,
+    Unexport(&'a [&'a str]),
+    Define {
+        attrs: Attributes,
+        local: bool,
+        names: &'a [&'a str],
+    },
 }
 
-pub(super) fn decl_run(
-    kind: DeclKind,
-    sig: &'static Signature,
-    session: &mut Session,
-    args: &[String],
-) -> Run {
-    let args = Args::parse(sig, args)?;
-    match kind {
-        DeclKind::Declare => {
+fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
+    let names = &args.operands[..];
+    match spec.listing {
+        Listing::Declare => {
             if args.has("f") || args.has("F") {
-                return Ok(list_functions(session, &args));
+                return Request::Functions(names);
             }
             if args.has("p") {
-                return Ok(list_declarations(
-                    session,
-                    "declare",
-                    &args.operands,
-                    |_| true,
-                ));
+                return Request::Declarations {
+                    keep: |_| true,
+                    names,
+                };
             }
-            if args.operands.is_empty() {
-                return Ok(list_variables(session));
+            if names.is_empty() {
+                return Request::Variables;
             }
         }
-        DeclKind::Readonly if args.has("p") => {
-            return Ok(if args.operands.is_empty() {
-                list_declarations(session, "readonly", &[], |var| var.readonly)
+        Listing::Only(keep) if args.has("p") || (names.is_empty() && !args.has("n")) => {
+            return if names.is_empty() {
+                Request::Declarations { keep, names }
             } else {
-                Value::Empty
-            });
-        }
-        DeclKind::Readonly if args.operands.is_empty() => {
-            return Ok(list_declarations(session, "readonly", &[], |var| {
-                var.readonly
-            }));
-        }
-        DeclKind::Export if args.has("p") || (args.operands.is_empty() && !args.has("n")) => {
-            return Ok(if args.operands.is_empty() {
-                list_declarations(session, "export", &[], |var| var.exported)
-            } else {
-                Value::Empty
-            });
-        }
-        _ => {}
-    }
-    if kind == DeclKind::Export && args.has("n") {
-        for operand in &args.operands {
-            let Some(name) = Name::parse(operand) else {
-                fail(
-                    session,
-                    Code::Export,
-                    format!("export: '{operand}': not a valid identifier"),
-                );
-                continue;
+                Request::Nothing
             };
-            session.vars.set_exported(&name, false);
         }
-        return Ok(Value::Empty);
+        Listing::Only(_) | Listing::Nothing => {}
     }
-    let flags = DeclFlags {
-        array: array_kind(&args),
-        integer: args.has("i"),
-        export: args.has("x") || kind == DeclKind::Export,
-        readonly: args.has("r") || kind == DeclKind::Readonly,
-        case: case_attr(&args),
-    };
-    let cmd = match kind {
-        DeclKind::Declare => "declare",
-        DeclKind::Local => "local",
-        DeclKind::Readonly => "readonly",
-        DeclKind::Export => "export",
-    };
-    let scoped = kind == DeclKind::Local
-        || (kind == DeclKind::Declare && session.call_depth() > 0 && !args.has("g"));
-    for operand in &args.operands {
-        apply_operand(session, cmd, error_code(kind), operand, &flags, scoped);
+    if args.has("n") {
+        return Request::Unexport(names);
     }
-    Ok(Value::Empty)
+    let local = match spec.locality {
+        Locality::Always => true,
+        Locality::InFunction => in_function && !args.has("g"),
+        Locality::Never => false,
+    };
+    Request::Define {
+        attrs: Attributes {
+            array: array_kind(args),
+            integer: args.has("i"),
+            export: args.has("x") || spec.implied == Implied::Export,
+            readonly: args.has("r") || spec.implied == Implied::Readonly,
+            case: case_attr(args),
+        },
+        local,
+        names,
+    }
 }
 
-const fn error_code(kind: DeclKind) -> Code {
-    match kind {
-        DeclKind::Declare => Code::Declare,
-        DeclKind::Local => Code::Local,
-        DeclKind::Readonly => Code::Readonly,
-        DeclKind::Export => Code::Export,
+fn run_decl(spec: &Spec, session: &mut Session, args: &[String]) -> Run {
+    let args = Args::parse(spec.sig, args)?;
+    match request(spec, &args, session.call_depth() > 0) {
+        Request::Functions(names) => Ok(list_functions(session, names)),
+        Request::Declarations { keep, names } => {
+            Ok(list_declarations(session, spec.sig.name, names, keep))
+        }
+        Request::Variables => Ok(list_variables(session)),
+        Request::Nothing => Ok(Value::Empty),
+        Request::Unexport(names) => {
+            for operand in names {
+                let Some(name) = Name::parse(operand) else {
+                    fail(
+                        session,
+                        spec.code,
+                        format!("{}: '{operand}': not a valid identifier", spec.sig.name),
+                    );
+                    continue;
+                };
+                session.vars.set_exported(&name, false);
+            }
+            Ok(Value::Empty)
+        }
+        Request::Define {
+            attrs,
+            local,
+            names,
+        } => {
+            for operand in names {
+                apply_operand(session, spec, operand, &attrs, local);
+            }
+            Ok(Value::Empty)
+        }
     }
 }
 
@@ -141,7 +259,7 @@ enum ArrayKind {
     Assoc,
 }
 
-struct DeclFlags {
+struct Attributes {
     array: Option<ArrayKind>,
     integer: bool,
     export: bool,
@@ -170,7 +288,7 @@ fn case_attr(args: &Args) -> CaseAttr {
 }
 
 enum Action<'a> {
-    Attrs,
+    Bare,
     Element { subscript: &'a str, value: &'a str },
     Scalar(&'a str),
 }
@@ -207,7 +325,7 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
         if subscript.is_some() {
             return None;
         }
-        Action::Attrs
+        Action::Bare
     } else if let Some(subscript) = subscript {
         Action::Element {
             subscript,
@@ -301,59 +419,56 @@ fn scan_double(text: &str) -> (String, usize) {
 
 fn apply_operand(
     session: &mut Session,
-    cmd: &str,
-    code: Code,
+    spec: &Spec,
     operand: &str,
-    flags: &DeclFlags,
+    attrs: &Attributes,
     local: bool,
 ) -> bool {
     let Some(op) = parse_operand(operand) else {
-        fail(
+        refuse(
             session,
-            code,
-            format!("{cmd}: '{operand}': not a valid identifier"),
+            spec,
+            format!("'{operand}': not a valid identifier"),
         );
         return false;
     };
     if local && let Err(err) = session.vars.declare_local(&op.name) {
-        fail(session, code, format!("{cmd}: {err}"));
+        refuse(session, spec, err);
         return false;
     }
-    if flags.case != CaseAttr::Plain {
-        session.vars.set_case(&op.name, flags.case);
+    if attrs.case != CaseAttr::Plain {
+        session.vars.set_case(&op.name, attrs.case);
     }
     let existing = session
         .vars
         .get(op.name.as_str())
         .map(|var| var.value.clone());
-    if !apply_kind(session, cmd, code, &op, existing.as_ref(), flags) {
+    if !apply_kind(session, spec, &op, existing.as_ref(), attrs) {
         return false;
     }
-    if flags.integer {
+    if attrs.integer {
         session.vars.set_integer(&op.name, true);
     }
     let applied = match &op.action {
-        Action::Attrs => {
+        Action::Bare => {
             if session.vars.get(op.name.as_str()).is_none()
                 && let Err(err) = session.vars.assign(&op.name, VarValue::Unset)
             {
-                fail(session, code, format!("{cmd}: {err}"));
+                refuse(session, spec, err);
                 return false;
             }
             true
         }
-        Action::Element { subscript, value } => {
-            apply_element(session, cmd, code, &op, subscript, value)
-        }
+        Action::Element { subscript, value } => apply_element(session, spec, &op, subscript, value),
         Action::Scalar(text) => apply_scalar(session, &op, text),
     };
     if !applied {
         return false;
     }
-    if flags.export {
+    if attrs.export {
         session.vars.set_exported(&op.name, true);
     }
-    if flags.readonly {
+    if attrs.readonly {
         session.vars.set_readonly(&op.name);
     }
     true
@@ -361,13 +476,12 @@ fn apply_operand(
 
 fn apply_kind(
     session: &mut Session,
-    cmd: &str,
-    code: Code,
+    spec: &Spec,
     op: &Operand,
     existing: Option<&VarValue>,
-    flags: &DeclFlags,
+    attrs: &Attributes,
 ) -> bool {
-    let Some(want) = flags.array else {
+    let Some(want) = attrs.array else {
         return true;
     };
     let refusal = match (existing, want) {
@@ -382,7 +496,7 @@ fn apply_kind(
         _ => None,
     };
     if let Some(message) = refusal {
-        fail(session, code, format!("{cmd}: {}: {message}", op.name));
+        refuse(session, spec, format!("{}: {message}", op.name));
         return false;
     }
     let replacement = match (existing, want) {
@@ -401,7 +515,7 @@ fn apply_kind(
         return true;
     };
     if let Err(err) = session.vars.assign(&op.name, value) {
-        fail(session, code, format!("{cmd}: {err}"));
+        refuse(session, spec, err);
         return false;
     }
     true
@@ -421,8 +535,7 @@ fn apply_scalar(session: &mut Session, op: &Operand, text: &str) -> bool {
 
 fn apply_element(
     session: &mut Session,
-    cmd: &str,
-    code: Code,
+    spec: &Spec,
     op: &Operand,
     subscript: &str,
     text: &str,
@@ -437,11 +550,7 @@ fn apply_element(
         match arith(session, subscript) {
             Ok(index) if index >= 0 => Key::Index(index as u64),
             _ => {
-                fail(
-                    session,
-                    code,
-                    format!("{cmd}: {subscript}: bad array subscript"),
-                );
+                refuse(session, spec, format!("{subscript}: bad array subscript"));
                 return false;
             }
         }
@@ -464,7 +573,7 @@ fn apply_element(
     match session.vars.set_element(&op.name, key, text, op.append) {
         Ok(()) => true,
         Err(err) => {
-            fail(session, code, format!("{cmd}: {err}"));
+            refuse(session, spec, err);
             false
         }
     }
@@ -476,22 +585,18 @@ fn arith(session: &mut Session, text: &str) -> Result<i64, ExpandError> {
     expander.arith_text(text)
 }
 
-fn list_functions(session: &mut Session, args: &Args) -> Value {
+fn list_functions(session: &mut Session, names: &[&str]) -> Value {
     let mut lines = Vec::new();
-    if args.operands.is_empty() {
+    if names.is_empty() {
         for name in session.functions.keys() {
             lines.push(name.to_string());
         }
     } else {
-        for operand in &args.operands {
-            if session.functions.contains_key(*operand) {
-                lines.push((*operand).to_string());
+        for name in names {
+            if session.functions.contains_key(*name) {
+                lines.push((*name).to_string());
             } else {
-                fail(
-                    session,
-                    Code::Func,
-                    format!("declare: {operand}: not found"),
-                );
+                fail(session, Code::Func, format!("declare: {name}: not found"));
             }
         }
     }
@@ -536,49 +641,17 @@ fn list_declarations(
     join_lines(lines)
 }
 
-fn list_variables(session: &Session) -> Value {
-    let mut lines = Vec::new();
-    for (name, var) in session.vars.snapshot().vars {
-        lines.push(render_bare(&name, &var));
-    }
+pub(super) fn list_variables(session: &Session) -> Value {
+    let lines = session
+        .vars
+        .snapshot()
+        .vars
+        .into_iter()
+        .filter_map(|(name, var)| {
+            assignment_rhs(&var.value, Quote::Bare).map(|rhs| format!("{name}={rhs}"))
+        })
+        .collect();
     join_lines(lines)
-}
-
-fn render_bare(name: &str, var: &Variable) -> String {
-    match &var.value {
-        VarValue::Unset => format!("{name}="),
-        VarValue::Scalar(text) => format!("{name}={}", bare_value(text)),
-        VarValue::Indexed(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(key, text)| format!("[{key}]={}", render_value(text)))
-                .collect();
-            format!("{name}=({})", items.join(" "))
-        }
-        VarValue::Assoc(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(key, text)| format!("[{key}]={} ", render_value(text)))
-                .collect();
-            format!("{name}=({})", items.concat())
-        }
-    }
-}
-
-fn bare_value(text: &str) -> String {
-    let simple = !text.is_empty()
-        && text.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-' | '~' | '#'
-                )
-        });
-    if simple {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
 }
 
 fn join_lines(lines: Vec<String>) -> Value {
@@ -610,67 +683,19 @@ fn render_declaration(name: &str, var: &Variable) -> String {
         CaseAttr::Lower => attrs.push('l'),
         CaseAttr::Plain => {}
     }
-    let mut out = String::from("declare");
-    if attrs.is_empty() {
-        out.push_str(" -- ");
+    let mut out = if attrs.is_empty() {
+        String::from("declare -- ")
     } else {
-        out.push_str(" -");
-        out.push_str(&attrs);
-        out.push(' ');
-    }
+        format!("declare -{attrs} ")
+    };
     out.push_str(name);
-    match &var.value {
-        VarValue::Unset => {}
-        VarValue::Scalar(text) => {
-            out.push('=');
-            out.push_str(&render_value(text));
-        }
-        VarValue::Indexed(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(key, text)| format!("[{key}]={}", render_value(text)))
-                .collect();
-            out.push_str(&format!("=({})", items.join(" ")));
-        }
-        VarValue::Assoc(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(key, text)| format!("[{key}]={} ", render_value(text)))
-                .collect();
-            out.push_str(&format!("=({})", items.concat()));
-        }
+    if let Some(rhs) = assignment_rhs(&var.value, Quote::Double) {
+        out.push('=');
+        out.push_str(&rhs);
     }
     out
 }
 
-fn render_value(text: &str) -> String {
-    if text.chars().any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}') {
-        let mut out = String::from("$'");
-        for ch in text.chars() {
-            match ch {
-                '\n' => out.push_str("\\n"),
-                '\t' => out.push_str("\\t"),
-                '\r' => out.push_str("\\r"),
-                '\\' => out.push_str("\\\\"),
-                '\'' => out.push_str("\\'"),
-                ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
-                    out.push('\\');
-                    out.push_str(&format!("{:03o}", ch as u32));
-                }
-                ch => out.push(ch),
-            }
-        }
-        out.push('\'');
-        out
-    } else {
-        let mut out = String::from('"');
-        for ch in text.chars() {
-            if matches!(ch, '\\' | '"' | '$' | '`') {
-                out.push('\\');
-            }
-            out.push(ch);
-        }
-        out.push('"');
-        out
-    }
+fn refuse(session: &mut Session, spec: &Spec, message: impl std::fmt::Display) {
+    fail(session, spec.code, format!("{}: {message}", spec.sig.name));
 }

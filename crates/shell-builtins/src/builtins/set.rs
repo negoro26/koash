@@ -1,12 +1,11 @@
-use std::fmt::Write;
-
+use shell_kernel::Session;
 use shell_kernel::options::{Effect, OptionId, Scope};
-use shell_kernel::{Session, VarValue};
 use shell_value::{
     Code, Datum, Record, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
 };
 
 use super::common::usage_error;
+use super::declare::list_variables;
 use crate::builtin::{Run, Signature, TxPolicy, simple};
 
 record! {
@@ -132,81 +131,4 @@ fn parse(args: &[String]) -> Result<Parsed, StructuredDiagnostic> {
         }
     }
     Ok((changes, None, None))
-}
-
-fn list_variables(session: &Session) -> Value {
-    let mut out = String::new();
-    for (name, var) in session.vars.snapshot().vars {
-        let _ = match &var.value {
-            VarValue::Unset => continue,
-            VarValue::Scalar(text) => writeln!(out, "{name}={}", scalar_form(text)),
-            VarValue::Indexed(map) => {
-                let items: Vec<String> = map
-                    .iter()
-                    .map(|(key, text)| format!("[{key}]={}", element_form(text)))
-                    .collect();
-                writeln!(out, "{name}=({})", items.join(" "))
-            }
-            VarValue::Assoc(map) => {
-                let items: String = map
-                    .iter()
-                    .map(|(key, text)| format!("[{key}]={} ", element_form(text)))
-                    .collect();
-                writeln!(out, "{name}=({items})")
-            }
-        };
-    }
-    Value::from_bytes(out.into_bytes())
-}
-
-fn has_control(text: &str) -> bool {
-    text.chars().any(|ch| ch.is_control())
-}
-
-fn ansi_c(text: &str) -> String {
-    let mut out = String::from("$'");
-    for ch in text.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            ch if ch.is_control() => {
-                let _ = write!(out, "\\{:03o}", ch as u32);
-            }
-            ch => out.push(ch),
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn scalar_form(text: &str) -> String {
-    const SAFE: &str = "%+,-./:=@_";
-    if has_control(text) {
-        ansi_c(text)
-    } else if text
-        .chars()
-        .all(|ch| ch.is_alphanumeric() || SAFE.contains(ch))
-    {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
-}
-
-fn element_form(text: &str) -> String {
-    if has_control(text) {
-        return ansi_c(text);
-    }
-    let mut out = String::from('"');
-    for ch in text.chars() {
-        if matches!(ch, '\\' | '"' | '$' | '`') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
 }
