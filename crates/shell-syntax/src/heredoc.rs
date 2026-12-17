@@ -79,8 +79,22 @@ impl<'a> Parser<'a> {
             let mut stripped = String::with_capacity(text.len());
             let mut map = Vec::with_capacity(text.len() + 1);
             let mut at = start;
+            let mut continued = false;
             for line in text.split_inclusive('\n') {
-                let kept = line.trim_start_matches('\t');
+                let kept = if continued {
+                    line
+                } else {
+                    line.trim_start_matches('\t')
+                };
+                continued = !quoted
+                    && line
+                        .trim_end_matches('\n')
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'\\')
+                        .count()
+                        % 2
+                        == 1;
                 stripped.push_str(kept);
                 map.extend(
                     (at + line.len() - kept.len()..at + line.len()).map(|r| self.coords.at(r)),
