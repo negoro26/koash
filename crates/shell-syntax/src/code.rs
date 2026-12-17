@@ -39,6 +39,7 @@ codes! {
     ExpectedPipeCmd => "E_EXPECTED_PIPE_CMD",
     ExpectedRedirTarget => "E_EXPECTED_REDIR_TARGET",
     Export => "E_EXPORT",
+    Expansion => "E_EXPANSION",
     Find => "E_FIND",
     Func => "E_FUNC",
     FuncBody => "E_FUNC_BODY",

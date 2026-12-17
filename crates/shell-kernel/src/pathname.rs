@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::budget::{Matches, Overrun};
 use crate::options::Options;
 use crate::pattern::Pattern;
 
@@ -27,7 +28,16 @@ fn is_meta(sym: Sym) -> bool {
     sym.kind != Kind::Quoted && matches!(sym.ch, '*' | '?' | '[')
 }
 
-pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
+pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Result<Vec<String>, Overrun> {
+    expand_within(syms, cwd, options, Matches::default())
+}
+
+fn expand_within(
+    syms: &[Sym],
+    cwd: &Path,
+    options: &Options,
+    mut seen: Matches,
+) -> Result<Vec<String>, Overrun> {
     let dotglob = options.dotglob;
     let absolute = syms.first().is_some_and(|s| s.ch == '/');
     let mut segments: Vec<&[Sym]> = syms.split(|s| s.ch == '/').collect();
@@ -52,15 +62,30 @@ pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
             let mut next = Vec::new();
             for candidate in &candidates {
                 if i == last {
-                    globstar_tail(cwd, candidate, dir_only, prefix_literal, dotglob, &mut next);
+                    globstar_tail(
+                        cwd,
+                        candidate,
+                        dir_only,
+                        prefix_literal,
+                        dotglob,
+                        &mut seen,
+                        &mut next,
+                    )?;
                 } else {
-                    globstar_dirs(cwd, candidate, !candidate.is_empty(), dotglob, &mut next);
+                    globstar_dirs(
+                        cwd,
+                        candidate,
+                        !candidate.is_empty(),
+                        dotglob,
+                        &mut seen,
+                        &mut next,
+                    )?;
                 }
             }
             candidates = next;
             prefix_literal = false;
             if candidates.is_empty() {
-                return candidates;
+                return Ok(candidates);
             }
             continue;
         }
@@ -91,6 +116,7 @@ pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
                     if dir_only && i == last {
                         name.push('/');
                     }
+                    seen.add(1)?;
                     names.push(name);
                 }
             }
@@ -98,7 +124,7 @@ pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
         }
         candidates = next;
         if candidates.is_empty() {
-            return candidates;
+            return Ok(candidates);
         }
     }
 
@@ -113,7 +139,7 @@ pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
     }
     candidates.sort_unstable();
     candidates.dedup();
-    candidates
+    Ok(candidates)
 }
 
 fn is_globstar(segment: &[Sym]) -> bool {
@@ -128,12 +154,14 @@ fn globstar_dirs(
     base: &str,
     symlink_leaves: bool,
     dotglob: bool,
+    seen: &mut Matches,
     out: &mut Vec<String>,
-) {
+) -> Result<(), Overrun> {
     let start = cwd.join(if base.is_empty() { "." } else { base });
     if !fs::metadata(&start).is_ok_and(|m| m.is_dir()) {
-        return;
+        return Ok(());
     }
+    seen.add(1)?;
     let mut stack = vec![base.to_string()];
     while let Some(dir) = stack.pop() {
         let dir_path = cwd.join(if dir.is_empty() { "." } else { &dir });
@@ -150,14 +178,19 @@ fn globstar_dirs(
                 continue;
             };
             match entry.file_type() {
-                Ok(ft) if ft.is_dir() => stack.push(join(&dir, name)),
+                Ok(ft) if ft.is_dir() => {
+                    seen.add(1)?;
+                    stack.push(join(&dir, name));
+                }
                 Ok(ft) if ft.is_symlink() && symlink_leaves && is_dir(&entry, &dir_path) => {
+                    seen.add(1)?;
                     out.push(join(&dir, name));
                 }
                 _ => {}
             }
         }
     }
+    Ok(())
 }
 
 fn globstar_tail(
@@ -166,17 +199,18 @@ fn globstar_tail(
     dir_only: bool,
     prefix_literal: bool,
     dotglob: bool,
+    seen: &mut Matches,
     out: &mut Vec<String>,
-) {
+) -> Result<(), Overrun> {
     let mut dirs = Vec::new();
-    globstar_dirs(cwd, base, dir_only, dotglob, &mut dirs);
+    globstar_dirs(cwd, base, dir_only, dotglob, seen, &mut dirs)?;
     if dir_only {
         out.extend(
             dirs.into_iter()
                 .filter(|dir| !dir.is_empty())
                 .map(|dir| if dir == "/" { dir } else { format!("{dir}/") }),
         );
-        return;
+        return Ok(());
     }
     if !dirs.is_empty() && !base.is_empty() {
         out.push(if prefix_literal && base != "/" {
@@ -196,10 +230,12 @@ fn globstar_tail(
                 .to_str()
                 .filter(|n| dotglob || !n.starts_with('.'))
             {
+                seen.add(1)?;
                 out.push(join(dir, name));
             }
         }
     }
+    Ok(())
 }
 
 fn is_dir(entry: &fs::DirEntry, dir: &Path) -> bool {
@@ -250,4 +286,61 @@ fn compile(segment: &[Sym], dotglob: bool) -> Option<Compiled> {
         pattern: Pattern::compile(&runs),
         dot_first: dotglob || segment.first().is_some_and(|s| s.ch == '.'),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(text: &str) -> Vec<Sym> {
+        text.chars()
+            .map(|ch| Sym {
+                ch,
+                kind: Kind::Raw,
+            })
+            .collect()
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("koa-pathname-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for n in 0..10 {
+            fs::write(dir.join(format!("f{n}")), "").unwrap();
+            fs::write(dir.join("sub").join(format!("g{n}")), "").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn more_matches_than_the_budget_is_an_error_and_fewer_is_not() {
+        let dir = scratch();
+        let options = Options::default();
+        let flat = raw("f*");
+        let all = expand_within(&flat, &dir, &options, Matches::within(10)).unwrap();
+        assert_eq!(all.len(), 10);
+        let err = expand_within(&flat, &dir, &options, Matches::within(9)).unwrap_err();
+        assert_eq!(err.limit, 9);
+
+        let nested = raw("*/g*");
+        assert_eq!(
+            expand_within(&nested, &dir, &options, Matches::within(11))
+                .unwrap()
+                .len(),
+            10
+        );
+        assert!(expand_within(&nested, &dir, &options, Matches::within(10)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn globstar_stops_walking_at_the_budget() {
+        let dir = scratch();
+        let mut options = Options::default();
+        options.globstar = true;
+        let deep = raw("**/g*");
+        assert!(expand_within(&deep, &dir, &options, Matches::within(5)).is_err());
+        assert_eq!(expand(&deep, &dir, &options).unwrap().len(), 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

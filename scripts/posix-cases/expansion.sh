@@ -931,3 +931,14 @@ printf 'empty-size=%s\n' "${#empty_map[@]}"
 empty_map+=(["k"]=v)
 printf '%s\n' "${empty_map[k]}"
 printf 'final-ok\n'
+
+#### brace-product-over-the-word-limit-is-refused
+## koa-divergence: koa refuses a brace product over 4194304 words with E_EXPANSION; bash 5.3.20 leaves the word literal and runs the command
+if (echo {1..1000000}{1..1000000}) 2>/dev/null; then echo ran; else echo refused; fi
+echo after
+
+#### brace-bounds-beyond-int64-stay-literal
+printf '%s\n' {1..99999999999999999999} {1..5..99999999999999999999}
+printf '%s\n' {9223372036854775807..9223372036854775807}
+printf '%s\n' {-9223372036854775808..-9223372036854775806}
+printf '%s\n' {0..9223372036854775807..4611686018427387904}

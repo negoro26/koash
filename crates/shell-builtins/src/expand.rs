@@ -1,3 +1,4 @@
+use shell_kernel::budget::Overrun;
 use shell_kernel::io::decimal;
 use shell_kernel::pathname::{expand as pathname_expand, has_meta};
 use shell_kernel::pattern::Pattern;
@@ -47,6 +48,16 @@ impl From<VarError> for ExpandError {
 
 pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
     StructuredDiagnostic::new(code, message, None, None).into()
+}
+
+fn over(overrun: Overrun, what: &str) -> ExpandError {
+    StructuredDiagnostic::new(
+        Code::Expansion,
+        format!("{what} {overrun}"),
+        None,
+        Some("narrow the pattern or range".to_string()),
+    )
+    .into()
 }
 
 fn unsupported(what: &str) -> ExpandError {
@@ -349,7 +360,7 @@ impl<'a> Expander<'a> {
     }
 
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
-        if let Some(words) = brace::expand(word) {
+        if let Some(words) = brace::expand(word).map_err(|e| over(e, "brace expansion"))? {
             for word in &words {
                 self.fields(word, out)?;
             }
@@ -400,7 +411,8 @@ impl<'a> Expander<'a> {
         for field in split_fields(&syms, self.session.vars.ifs()) {
             if !self.session.options.noglob && has_meta(&field.syms) {
                 let matches =
-                    pathname_expand(&field.syms, &self.session.cwd, &self.session.options);
+                    pathname_expand(&field.syms, &self.session.cwd, &self.session.options)
+                        .map_err(|e| over(e, "pathname expansion"))?;
                 if !matches.is_empty() {
                     out.extend(matches);
                     continue;

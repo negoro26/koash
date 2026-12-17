@@ -1719,3 +1719,18 @@ fn the_remembered_secrets_are_bounded_and_the_oldest_are_forgotten_first() -> Te
     );
     Ok(())
 }
+
+#[test]
+fn a_brace_bomb_fails_only_its_own_request() -> Test {
+    let dir = Scratch::new("rpc-brace-bomb")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let bomb = rpc.exec(&sid, "echo {1..1000000}{1..1000000}", None)?;
+    assert_eq!(completed(&bomb)?["exit_code"], 1, "{bomb:?}");
+    assert!(stream(&bomb, "stderr").contains("E_EXPANSION"), "{bomb:?}");
+    assert_eq!(stream(&bomb, "stdout"), "");
+
+    let next = rpc.exec(&sid, "echo {1..3}", None)?;
+    assert_eq!(stream(&next, "stdout"), "1 2 3\n", "{next:?}");
+    assert_eq!(completed(&next)?["exit_code"], 0, "{next:?}");
+    Ok(())
+}
