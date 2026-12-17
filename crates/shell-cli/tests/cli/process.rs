@@ -301,3 +301,11 @@ fn non_utf8_argv_is_a_diagnostic_not_an_abort() -> Test {
     assert_eq!(ok.stdout, "é\n");
     Ok(())
 }
+
+#[test]
+fn last_argument_starts_as_the_invoking_path() -> Test {
+    let dir = Scratch::new("lastarg")?;
+    let run = koa(&dir, "echo \"$_\"; /bin/sh -c 'echo $_'")?;
+    assert_eq!(run.stdout, format!("{KOA}\n/bin/sh\n"));
+    Ok(())
+}

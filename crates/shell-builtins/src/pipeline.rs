@@ -478,6 +478,8 @@ fn run_inline(
                 let saved = begin_temporary(session, &stage.env);
                 let end = compound::call(session, function, &stage.argv[1..], ctx.mode);
                 end_temporary(session, saved);
+                let last = stage.argv.last().map_or("", String::as_str);
+                session.vars.set_last_arg(last);
                 end
             })
         }
@@ -700,6 +702,10 @@ fn build_simple<'a>(
             }
         }
     };
+    if alone && !matches!(kind, Kind::Inline(Inline::Function(_))) {
+        let last = argv.last().map_or("", String::as_str);
+        session.vars.set_last_arg(last);
+    }
     let mut stage = Stage::new(kind, argv);
     stage.then_exit = replaces && !matches!(stage.kind, Kind::ExecRedirs);
     stage.env = env;

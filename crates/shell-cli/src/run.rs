@@ -123,6 +123,17 @@ fn report_syntax(label: &str, chunk: &str, first_line: usize, err: &SyntaxError)
     Status::USAGE
 }
 
+pub(crate) fn invoked_path(session: &Session) -> String {
+    let invoked = std::env::args_os().next().unwrap_or_default();
+    let path = if invoked.as_encoded_bytes().contains(&b'/') {
+        Some(std::path::PathBuf::from(invoked))
+    } else {
+        shell_kernel::find_executable(session, &invoked.to_string_lossy())
+    };
+    path.or_else(|| std::env::current_exe().ok())
+        .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+}
+
 pub fn execute(run: Run) -> ExitCode {
     let (text, label) = read_input(&run.input).unwrap_or_else(|message| {
         eprintln!("koa: {message}");
@@ -157,6 +168,7 @@ pub fn execute(run: Run) -> ExitCode {
         session.options.unbound_status = Status::NOT_FOUND;
         session.options.command = true;
     }
+    session.vars.set_last_arg(&invoked_path(&session));
     match run.state_fd {
         Some(fd) => {
             debug_assert_eq!(fd, STATE_FD);
