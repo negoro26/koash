@@ -24,7 +24,7 @@ pub fn walk_items<'a>(
     })
 }
 
-fn command_node<'a>(command: &'a Command, visit: Visit<'_, 'a>) -> ControlFlow<String> {
+pub fn command_node<'a>(command: &'a Command, visit: Visit<'_, 'a>) -> ControlFlow<String> {
     match command {
         Command::Simple(simple) => {
             visit(Node::Command(simple))?;

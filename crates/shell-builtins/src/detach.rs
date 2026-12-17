@@ -1,13 +1,44 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
 use nix::sys::memfd::{MemFdCreateFlag, memfd_create};
 use shell_kernel::Session;
 use shell_surface::SurfaceMode;
+use shell_syntax::Span;
+use shell_syntax::ast::{Command, RedirectKind};
 use shell_value::StructuredDiagnostic;
 
 use crate::pipeline::{Ctx, Kind, Stage};
+use crate::walk::{Node, command_node};
+
+pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> String {
+    let mut text = span.slice(ctx.source).to_string();
+    let mut bodies = Vec::new();
+    for command in commands {
+        let _ = command_node(command, &mut |node| {
+            if let Node::Redirections(redirs) = node {
+                bodies.extend(
+                    redirs
+                        .iter()
+                        .filter(|r| r.kind == RedirectKind::HereDoc)
+                        .map(|r| r.target.span)
+                        .filter(|body| body.start >= span.end),
+                );
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    bodies.sort_unstable_by_key(|body| body.start);
+    for body in bodies {
+        let tail = ctx.source.get(body.end..).unwrap_or("");
+        let line = tail.find('\n').map_or(tail.len(), |n| n + 1);
+        text.push('\n');
+        text.push_str(ctx.source.get(body.start..body.end + line).unwrap_or(""));
+    }
+    text
+}
 
 pub const STATE_FD: i32 = 63;
 

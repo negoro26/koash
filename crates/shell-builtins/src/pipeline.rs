@@ -330,7 +330,8 @@ fn run_pipeline(
         }
     };
     let whole = |session: &Session| {
-        detach::stage(session, ctx, pipeline.span.slice(ctx.source).to_string())
+        let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
+        detach::stage(session, ctx, text)
     };
     let compound_background = background
         && pipeline
@@ -661,7 +662,8 @@ fn build_stage<'a>(
             Ok(Stage::new(Kind::Inline(Inline::Compound(c)), Vec::new()))
         }
         Command::Compound(c) => {
-            detach::stage(session, ctx, c.span.slice(ctx.source).to_string()).map_err(Into::into)
+            let text = detach::source_text(ctx, c.span, std::slice::from_ref(command));
+            detach::stage(session, ctx, text).map_err(Into::into)
         }
         Command::Function(def) if alone => {
             Ok(Stage::new(Kind::Inline(Inline::Define(def)), Vec::new()))
@@ -909,7 +911,9 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
 
         match &stage.kind {
             Kind::Assign(_) => {
-                let end = run_assignments(session, stage, plan.ctx, single);
+                let end = isolated(session, !single, Outcome::of(0), |session| {
+                    run_assignments(session, stage, plan.ctx, single)
+                });
                 fatal |= end.flow == Flow::Exit;
                 settle(&mut exits, &mut link, end.status);
             }
@@ -924,7 +928,11 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 let sink = Sink::from_fds(&fds, plan.ctx.mode);
                 let watch = launched.pgid.filter(|_| session.interactive);
                 let result = builtin_input(*builtin, stage, input, &fds, &ambient, watch, plan)
-                    .and_then(|value| run_native(session, *builtin, stage, value, &fds, plan.ctx));
+                    .and_then(|value| {
+                        isolated(session, !single, Ok(Value::Empty), |session| {
+                            run_native(session, *builtin, stage, value, &fds, plan.ctx)
+                        })
+                    });
                 let reports = session.take_reports();
                 for report in reports.iter().filter(|r| !is_status_only(r)) {
                     sink.diag(report);
@@ -1072,6 +1080,24 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         tracked,
         fatal,
     }
+}
+
+fn isolated<T>(
+    session: &mut Session,
+    active: bool,
+    placeholder: T,
+    body: impl FnOnce(&mut Session) -> T,
+) -> T {
+    if !active {
+        return body(session);
+    }
+    let mut out = placeholder;
+    let kept = session.last_status;
+    session.scoped(|session| {
+        out = body(session);
+        kept
+    });
+    out
 }
 
 fn record_pipestatus(session: &mut Session, codes: &[i32], last: i32, pipefail: bool) -> i32 {
