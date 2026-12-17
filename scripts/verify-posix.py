@@ -4,9 +4,11 @@ import glob
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 
 CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posix-cases")
 TIMEOUT = 5
@@ -50,10 +52,35 @@ def parse_cases(path):
     return cases
 
 
+def reap_strays(root, case_id):
+    prefix = root + os.sep
+    marker = f"KOA_CASE_ID={case_id}".encode()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        if cwd is None or not (cwd == root or cwd.startswith(prefix)):
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    if marker not in fh.read():
+                        continue
+            except OSError:
+                continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def run_case(argv, body, stdin):
     root = tempfile.mkdtemp(prefix="koa-posix-")
     script = os.path.join(root, "case.sh")
-    env = dict(ENV, HOME=root, PWD=root)
+    case_id = uuid.uuid4().hex
+    env = dict(ENV, HOME=root, PWD=root, KOA_CASE_ID=case_id)
     try:
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(body)
@@ -65,6 +92,7 @@ def run_case(argv, body, stdin):
     except subprocess.TimeoutExpired:
         return {"rc": None, "out": b"", "err": b"", "timeout": True}
     finally:
+        reap_strays(root, case_id)
         shutil.rmtree(root, ignore_errors=True)
 
 

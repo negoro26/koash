@@ -12,6 +12,7 @@ import sys
 import tempfile
 import termios
 import time
+import uuid
 
 koa = os.path.abspath(sys.argv[1])
 bad = []
@@ -39,12 +40,51 @@ def require_gnu(script):
         sys.exit(f"{script} compares koa with GNU coreutils, but ls is: {version.splitlines()[:1]}")
 
 
+def reap_strays(roots=(), case_id=None):
+    prefixes = [root + os.sep for root in roots]
+    marker = f"KOA_CASE_ID={case_id}".encode() if case_id else None
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        hit = cwd is not None and any(cwd == root or cwd.startswith(prefix) for root, prefix in zip(roots, prefixes))
+        if not hit:
+            if marker is None:
+                continue
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    hit = marker in fh.read()
+            except OSError:
+                continue
+        if hit:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def sh(script, cwd=None, argv0="bash", **kw):
-    return subprocess.run([argv0, "-c", script], cwd=cwd, capture_output=True, text=True, timeout=30, **kw)
+    case_id = uuid.uuid4().hex
+    base = kw.pop("env", None)
+    env = dict(os.environ if base is None else base, KOA_CASE_ID=case_id)
+    try:
+        return subprocess.run([argv0, "-c", script], cwd=cwd, capture_output=True, text=True, timeout=30, env=env, **kw)
+    finally:
+        reap_strays((cwd,) if cwd else (), case_id)
 
 
 def run_koa(script, cwd=None, stdin=None, **kw):
-    return subprocess.run([koa, "-c", script], cwd=cwd, input=stdin, capture_output=True, timeout=30, **kw)
+    case_id = uuid.uuid4().hex
+    base = kw.pop("env", None)
+    env = dict(os.environ if base is None else base, KOA_CASE_ID=case_id)
+    try:
+        return subprocess.run([koa, "-c", script], cwd=cwd, input=stdin, capture_output=True, timeout=30, env=env, **kw)
+    finally:
+        reap_strays((cwd,) if cwd else (), case_id)
 
 
 def koa_json(script, cwd=None, stdin=None):
@@ -122,5 +162,6 @@ def fixture(files=(), dirs=()):
 
 
 def dispose(*roots):
+    reap_strays(roots)
     for root in roots:
         shutil.rmtree(root, ignore_errors=True)

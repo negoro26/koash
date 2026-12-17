@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 TIMEOUT = 5
@@ -1210,10 +1211,35 @@ def gen_snippet(seed, index):
     return kinds, "\n".join(lines) + "\n"
 
 
+def reap_strays(root, case_id):
+    prefix = root + os.sep
+    marker = f"KOA_CASE_ID={case_id}".encode()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        if cwd is None or not (cwd == root or cwd.startswith(prefix)):
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    if marker not in fh.read():
+                        continue
+            except OSError:
+                continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def run_case(argv, body):
     root = tempfile.mkdtemp(prefix="koa-fuzz-")
     script = os.path.join(root, "case.sh")
-    env = dict(ENV, HOME=root)
+    case_id = uuid.uuid4().hex
+    env = dict(ENV, HOME=root, KOA_CASE_ID=case_id)
     try:
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(body)
@@ -1230,6 +1256,7 @@ def run_case(argv, body):
             out, err = proc.communicate(timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
+            reap_strays(root, case_id)
             proc.communicate()
             return {"rc": None, "out": b"", "err": b"", "timeout": True}
         try:
@@ -1239,6 +1266,7 @@ def run_case(argv, body):
         norm = root.encode()
         return {"rc": proc.returncode, "out": out.replace(norm, b"@ROOT@"), "err": err.replace(norm, b"@ROOT@"), "timeout": False}
     finally:
+        reap_strays(root, case_id)
         shutil.rmtree(root, ignore_errors=True)
 
 
