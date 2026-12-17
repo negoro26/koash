@@ -648,6 +648,24 @@ a
 b
 c
 
+#### patch accepts the anchor tag in upper case
+## setup: printf 'alpha\nbeta\n' > f
+patch f 1:NNW gamma | select status | to compact; cat -r f
+---
+@schema:status
+patched
+gamma
+beta
+
+#### patch rejects a different tag and leaves the file alone
+## setup: printf 'alpha\nbeta\n' > f
+## stderr: hash mismatch
+patch f 1:nnx gamma; echo st=$?; cat -r f
+---
+st=1
+alpha
+beta
+
 #### where combines clauses with and, or
 ## setup: echo xx > a; echo xxxxxxxxxxxx > b; echo x > c; mkdir d
 ls | where size > 5 and kind == file | select name | to compact; ls | where name == a or kind == dir | select name | to compact
