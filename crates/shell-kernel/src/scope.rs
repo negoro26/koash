@@ -97,7 +97,7 @@ impl Session {
             cwd: self.cwd.clone(),
             dir_stack: self.dir_stack.clone(),
             aliases: self.aliases.clone(),
-            options: self.options(),
+            options: self.options,
             last_status: self.last_status,
             functions: Arc::clone(&self.functions),
         }
@@ -107,7 +107,7 @@ impl Session {
         self.cwd = state.cwd;
         self.dir_stack = state.dir_stack;
         self.aliases = state.aliases;
-        self.set_options(state.options);
+        self.options = state.options;
         self.last_status = state.last_status;
         self.functions = state.functions;
     }

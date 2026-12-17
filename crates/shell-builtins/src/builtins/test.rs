@@ -48,10 +48,10 @@ impl Builtin for TestCmd {
         };
         let var_is_set = |name: &str| session.vars.is_set(name);
         let option_is_set = |name: &str| match name {
-            "errexit" => session.errexit,
-            "noglob" => session.noglob,
-            "nounset" => session.nounset,
-            "pipefail" => session.pipefail,
+            "errexit" => session.options.errexit,
+            "noglob" => session.options.noglob,
+            "nounset" => session.options.nounset,
+            "pipefail" => session.options.pipefail,
             _ => false,
         };
         let ctx = TestContext {

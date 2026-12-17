@@ -122,7 +122,7 @@ pub fn execute(run: Run) -> ExitCode {
     shell_kernel::forward_to_jobs(false);
     session.owns_process = true;
     if matches!(run.input, Input::Command(_)) {
-        session.unbound_status = 127;
+        session.options.unbound_status = 127;
     }
     match run.state_fd {
         Some(fd) => {
@@ -149,10 +149,10 @@ pub fn execute(run: Run) -> ExitCode {
     }
     for flag in run.flags {
         match flag {
-            Flag::Errexit => session.errexit = true,
-            Flag::Nounset => session.nounset = true,
-            Flag::Noglob => session.noglob = true,
-            Flag::Pipefail => session.pipefail = true,
+            Flag::Errexit => session.options.errexit = true,
+            Flag::Nounset => session.options.nounset = true,
+            Flag::Noglob => session.options.noglob = true,
+            Flag::Pipefail => session.options.pipefail = true,
         }
     }
     let sink = Sink::tty(SurfaceMode::detect(run.tsp, false));

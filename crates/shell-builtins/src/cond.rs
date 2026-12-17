@@ -13,10 +13,10 @@ use crate::pipeline::{Ctx, Outcome, Run, expand, report};
 fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
     let var_is_set = |name: &str| session.vars.is_set(name);
     let option = |name: &str| match name {
-        "errexit" => session.errexit,
-        "noglob" => session.noglob,
-        "nounset" => session.nounset,
-        "pipefail" => session.pipefail,
+        "errexit" => session.options.errexit,
+        "noglob" => session.options.noglob,
+        "nounset" => session.options.nounset,
+        "pipefail" => session.options.pipefail,
         _ => false,
     };
     f(&TestContext {

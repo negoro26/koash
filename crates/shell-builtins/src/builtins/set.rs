@@ -25,10 +25,10 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
     if args.is_empty() || (args.len() == 1 && args[0] == "-o") {
         let mut rows = Rows::of::<OptionRow>(4);
         for (option, enabled) in [
-            ("errexit", session.errexit),
-            ("noglob", session.noglob),
-            ("nounset", session.nounset),
-            ("pipefail", session.pipefail),
+            ("errexit", session.options.errexit),
+            ("noglob", session.options.noglob),
+            ("nounset", session.options.nounset),
+            ("pipefail", session.options.pipefail),
         ] {
             rows.push(&OptionRow { option, enabled });
         }
@@ -43,10 +43,10 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
     let mut ignored = Vec::new();
     for (option, enable) in changes {
         match option.support {
-            Support::Errexit => session.errexit = enable,
-            Support::Noglob => session.noglob = enable,
-            Support::Nounset => session.nounset = enable,
-            Support::Pipefail => session.pipefail = enable,
+            Support::Errexit => session.options.errexit = enable,
+            Support::Noglob => session.options.noglob = enable,
+            Support::Nounset => session.options.nounset = enable,
+            Support::Pipefail => session.options.pipefail = enable,
             Support::Ignored => ignored.push(option.name),
             Support::Refused | Support::RefusedOn => {}
         }

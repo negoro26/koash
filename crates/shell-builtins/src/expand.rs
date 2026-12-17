@@ -271,13 +271,13 @@ impl<'a> Expander<'a> {
         self.parts(&word.parts, false, &mut syms)?;
         for braced in brace::expand(&syms) {
             for field in split_fields(&braced, self.session.vars.ifs()) {
-                if !self.session.noglob && has_meta(&field.syms) {
+                if !self.session.options.noglob && has_meta(&field.syms) {
                     let matches = pathname_expand(&field.syms, &self.session.cwd);
                     if !matches.is_empty() {
                         out.extend(matches);
                         continue;
                     }
-                    if self.session.nullglob {
+                    if self.session.options.nullglob {
                         continue;
                     }
                 }
@@ -354,7 +354,7 @@ impl<'a> Expander<'a> {
         let ctx = self.ctx;
         let before = self.session.last_status;
         let status = self.session.scoped(|s| {
-            s.errexit = false;
+            s.options.errexit = false;
             s.fds.set(1, endpoint);
             run_list(s, body, ctx);
             s.last_status
@@ -434,9 +434,9 @@ impl<'a> Expander<'a> {
     fn flags(&self) -> String {
         let s = &*self.session;
         [
-            (s.errexit, 'e'),
-            (s.noglob, 'f'),
-            (s.nounset, 'u'),
+            (s.options.errexit, 'e'),
+            (s.options.noglob, 'f'),
+            (s.options.nounset, 'u'),
             (s.interactive, 'i'),
         ]
         .iter()
@@ -500,7 +500,7 @@ impl<'a> Expander<'a> {
             Param::Special(_) => String::new(),
         };
         if matches!(val, Val::Unset)
-            && self.session.nounset
+            && self.session.options.nounset
             && !matches!(p.op, ParamOp::Default { .. })
             && !matches!(p.param, Param::Special(_))
         {

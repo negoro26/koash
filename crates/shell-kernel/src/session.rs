@@ -276,12 +276,7 @@ pub struct Session {
     fallback_noticed: HashSet<String>,
     pub aliases: BTreeMap<String, String>,
     pub dir_stack: Vec<PathBuf>,
-    pub errexit: bool,
-    pub pipefail: bool,
-    pub noglob: bool,
-    pub nullglob: bool,
-    pub nounset: bool,
-    pub unbound_status: i32,
+    pub options: Options,
 }
 
 impl Session {
@@ -325,12 +320,7 @@ impl Session {
             fallback_noticed: HashSet::new(),
             aliases: BTreeMap::new(),
             dir_stack: Vec::new(),
-            errexit: false,
-            pipefail: false,
-            noglob: false,
-            nullglob: false,
-            nounset: false,
-            unbound_status: 1,
+            options: Options::default(),
         }
     }
 
@@ -391,26 +381,6 @@ impl Session {
         })
     }
 
-    pub fn options(&self) -> Options {
-        Options {
-            errexit: self.errexit,
-            pipefail: self.pipefail,
-            noglob: self.noglob,
-            nullglob: self.nullglob,
-            nounset: self.nounset,
-            unbound_status: self.unbound_status,
-        }
-    }
-
-    pub fn set_options(&mut self, options: Options) {
-        self.errexit = options.errexit;
-        self.pipefail = options.pipefail;
-        self.noglob = options.noglob;
-        self.nullglob = options.nullglob;
-        self.nounset = options.nounset;
-        self.unbound_status = options.unbound_status;
-    }
-
     pub fn request_exit(&mut self, status: i32) {
         self.exit_request = Some(status);
     }
@@ -436,7 +406,7 @@ impl Session {
     }
 
     pub fn errexit_active(&self) -> bool {
-        self.errexit && !self.in_condition()
+        self.options.errexit && !self.in_condition()
     }
 
     pub fn begin_condition(&mut self) {

@@ -232,8 +232,8 @@ pub(crate) fn failure(
     let (status, fatal) = match &err.failure {
         Failure::Unbound(name) => {
             sink.stderr_line(&format!("koa: {name}: unbound variable"));
-            let status = if single && !session.errexit {
-                session.unbound_status
+            let status = if single && !session.options.errexit {
+                session.options.unbound_status
             } else {
                 1
             };
@@ -355,7 +355,7 @@ fn run_pipeline(
     }
 
     begin_tx(session, &stages);
-    let pipefail = session.pipefail;
+    let pipefail = session.options.pipefail;
     let sink = Sink::from_fds(&session.fds, ctx.mode);
     let end = std::thread::scope(|scope| {
         let plan = Plan {
