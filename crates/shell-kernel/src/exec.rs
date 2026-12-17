@@ -263,6 +263,9 @@ fn prepare(
     command.envs(spec.env.iter().map(|(k, v)| (k, v)));
     let program_path = command.get_program().to_owned();
     command.env("_", program_path);
+    if session.sandbox.restricted() {
+        command.env_remove("KOA_SOCK");
+    }
     let tty = spec
         .claim_terminal
         .then(|| session.terminal.as_ref().map(|t| t.fd.as_fd()))

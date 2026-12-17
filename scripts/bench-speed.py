@@ -43,7 +43,7 @@ class KoaRpc:
             bufsize=1,
         )
         self.req_id = 1
-        self.proc.stdin.write(json.dumps({"id": self.req_id, "method": "session.create", "params": {"cwd": cwd}}) + "\n")
+        self.proc.stdin.write(json.dumps({"id": self.req_id, "method": "session.create", "params": {}}) + "\n")
         self.proc.stdin.flush()
         resp = json.loads(self.proc.stdout.readline())
         self.sid = resp["result"]["session_id"]

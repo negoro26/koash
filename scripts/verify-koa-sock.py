@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,21 @@ try:
 
     r = run_koa("echo fallback-ok", root, {"KOA_SOCK": os.path.join(root, "does-not-exist.sock")})
     expect(r.returncode == 0 and r.stdout.strip() == "fallback-ok", f"unreachable socket fallback failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+
+    marker = os.path.join(root, "unconfined-marker")
+    dead = {"KOA_SOCK": os.path.join(root, "does-not-exist.sock")}
+    for var, value in [("KOA_DRY_RUN", "1"), ("KOA_WRITABLE_PATHS", root), ("KOA_ALLOW_NETWORK", "0")]:
+        r = run_koa(f"echo x > {marker}", root, {**dead, var: value})
+        expect(r.returncode == 2 and not os.path.exists(marker), f"{var} fell back to an unconfined local run: rc={r.returncode} err={r.stderr!r}")
+    for var, value in [("KOA_DRY_RUN", "y"), ("KOA_TIMEOUT_MS", "30s")]:
+        r = run_koa(f"echo x > {marker}", root, {**env_sock, var: value})
+        expect(r.returncode == 2 and not os.path.exists(marker), f"{var}={value} was not rejected: rc={r.returncode} err={r.stderr!r}")
+
+    second = subprocess.run([koa, "--socket", sock], cwd=root, env=BASE_ENV, capture_output=True, text=True, timeout=10)
+    expect(second.returncode != 0, f"a second server took over a live socket: rc={second.returncode}")
+    r = run_koa("echo still-up", root, env_sock)
+    expect(r.returncode == 0 and r.stdout.strip() == "still-up", f"first server stopped serving: rc={r.returncode} err={r.stderr!r}")
+    expect(stat.S_IMODE(os.stat(sock).st_mode) == 0o600, f"socket mode is {oct(os.stat(sock).st_mode)}")
 
 finally:
     daemon.terminate()

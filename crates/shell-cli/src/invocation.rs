@@ -24,6 +24,23 @@ pub struct Run {
     pub noexec: bool,
 }
 
+impl Run {
+    pub fn attachable_command(&self) -> Option<&str> {
+        match &self.input {
+            Input::Command(script)
+                if self.name.is_none()
+                    && self.args.is_empty()
+                    && self.flags.is_empty()
+                    && self.state_fd.is_none()
+                    && !self.tsp =>
+            {
+                Some(script)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub enum Invocation {
     Version,
     Help,

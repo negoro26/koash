@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -23,15 +22,18 @@ use shell_value::{
 };
 
 use crate::protocol::{
-    ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
-    SessionIdParams, StreamRule,
+    CreateParams, ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
+    RpcResponse, SessionIdParams, StreamRule,
 };
+use crate::socket;
 
 const STACK: usize = 256 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
 const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONNECTIONS: usize = 64;
 
 enum Slot {
     Ready(Box<Session>),
@@ -97,7 +99,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut table = lock(&self.sessions);
         if let Some(entry) = table.entries.get_mut(&self.key) {
-            entry.pending -= 1;
+            entry.pending = entry.pending.saturating_sub(1);
             if entry.pending == 0 {
                 self.sessions.wake(&table);
             }
@@ -239,6 +241,11 @@ fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
 fn parse_params<T: serde::de::DeserializeOwned>(
     params: serde_json::Value,
 ) -> Result<T, StructuredDiagnostic> {
+    let params = if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params
+    };
     serde_json::from_value(params).map_err(|e| diag(Code::RpcParams, e.to_string()))
 }
 
@@ -374,17 +381,20 @@ impl Lease {
     }
 
     fn finish(&self, mut session: Box<Session>) -> Phase {
-        session.sandbox = SandboxPolicy::default();
+        session.release_sandbox();
         let mut table = lock(&self.sessions);
         let Some(entry) = table.entries.get_mut(&self.key) else {
             return Phase::Abandoned;
         };
-        let phase = match std::mem::replace(&mut entry.slot, Slot::Ready(session)) {
-            Slot::Running(run) => run.phase,
-            Slot::Ready(_) => Phase::Running,
+        let Slot::Running(run) = entry.slot else {
+            return Phase::Abandoned;
         };
+        if run.number != self.run {
+            return Phase::Abandoned;
+        }
+        entry.slot = Slot::Ready(session);
         self.sessions.wake(&table);
-        phase
+        run.phase
     }
 }
 
@@ -454,6 +464,40 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
     Some(format!("spill://{}", path.display()))
 }
 
+struct Seat(Arc<AtomicUsize>);
+
+impl Seat {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        open.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONNECTIONS).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Self(Arc::clone(open)))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn transient_accept(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(
+            Errno::EMFILE
+                | Errno::ENFILE
+                | Errno::ENOMEM
+                | Errno::ENOBUFS
+                | Errno::ECONNABORTED
+                | Errno::EINTR
+                | Errno::EPROTO
+        )
+    )
+}
+
 #[derive(Clone)]
 pub struct RpcServer {
     sessions: Sessions,
@@ -485,19 +529,35 @@ impl RpcServer {
 
     pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
         self.sweep();
-        let _ = std::fs::remove_file(socket_path);
-        let listener = UnixListener::bind(socket_path).map_err(io_err(Code::SocketBind))?;
-        for stream in listener.incoming() {
-            let stream = stream.map_err(io_err(Code::SocketAccept))?;
+        let bound = socket::bind_private(socket_path)?;
+        let open = Arc::new(AtomicUsize::new(0));
+        for stream in bound.listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) if transient_accept(&e) => {
+                    eprintln!("koa: accept failed, continuing: {e}");
+                    thread::sleep(ACCEPT_BACKOFF);
+                    continue;
+                }
+                Err(e) => return Err(io_err(Code::SocketAccept)(e)),
+            };
+            if !socket::same_user(&stream) {
+                continue;
+            }
+            let Some(seat) = Seat::take(&open) else {
+                continue;
+            };
             let server = self.clone();
-            thread::Builder::new()
-                .stack_size(STACK)
-                .spawn(move || {
-                    if let Ok(peer) = stream.try_clone() {
-                        let _ = server.serve_stream(BufReader::new(peer), stream);
-                    }
-                })
-                .map_err(io_err(Code::SocketThread))?;
+            let spawned = thread::Builder::new().stack_size(STACK).spawn(move || {
+                let _seat = seat;
+                if let Ok(peer) = stream.try_clone() {
+                    let _ = server.serve_stream(BufReader::new(peer), stream);
+                }
+            });
+            if let Err(e) = spawned {
+                eprintln!("koa: cannot start a connection thread, dropping the connection: {e}");
+                thread::sleep(ACCEPT_BACKOFF);
+            }
         }
         Ok(())
     }
@@ -569,7 +629,7 @@ impl RpcServer {
 
     fn handle_request(&self, req: RpcRequest, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
-            "session.create" => respond(writer, req.id.as_ref(), self.create()),
+            "session.create" => self.params_call(req, writer, Self::create),
             "session.fork" => self.params_call(req, writer, Self::fork),
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
             "session.restore" => self.params_call(req, writer, Self::restore),
@@ -604,15 +664,20 @@ impl RpcServer {
     }
 
     fn register(&self, session: Session) -> serde_json::Value {
-        let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        lock(&self.sessions)
-            .entries
-            .insert(sid.clone(), Entry::ready(session));
+        let mut table = lock(&self.sessions);
+        let sid = loop {
+            let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+            if let btree_map::Entry::Vacant(vacant) = table.entries.entry(sid.clone()) {
+                vacant.insert(Entry::ready(session));
+                break sid;
+            }
+        };
+        drop(table);
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
-    fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
-        Ok(self.register(new_session(None)?))
+    fn create(&self, params: CreateParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        Ok(self.register(new_session(None, params.policy.as_ref())?))
     }
 
     fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -636,7 +701,8 @@ impl RpcServer {
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
         let snapshot = serde_json::from_str(&params.snapshot)
             .map_err(|e| diag(Code::Restore, e.to_string()))?;
-        Ok(self.register(Session::restore(snapshot)))
+        let session = confine(Session::restore(snapshot), params.policy.as_ref())?;
+        Ok(self.register(session))
     }
 
     fn with_session<T>(
@@ -668,7 +734,7 @@ impl RpcServer {
         let entry = match table.entries.entry(key.clone()) {
             btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
             btree_map::Entry::Vacant(vacant) if params.auto_create => {
-                let session = new_session(params.initial_cwd.as_deref())?;
+                let session = new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?;
                 vacant.insert(Entry::ready(session))
             }
             btree_map::Entry::Vacant(_) => return Err(not_found(key)),
@@ -761,30 +827,57 @@ fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), Struc
     Ok(())
 }
 
-fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
+fn new_session(
+    cwd: Option<&str>,
+    ceiling: Option<&SandboxPolicy>,
+) -> Result<Session, StructuredDiagnostic> {
     let mut session = Session::new(false)?;
+    if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
+        session.start_in(dir);
+    }
+    confine(session, ceiling)
+}
+
+fn confine(
+    mut session: Session,
+    ceiling: Option<&SandboxPolicy>,
+) -> Result<Session, StructuredDiagnostic> {
     if let Some(name) = Name::parse("KOA_SOCK") {
         let _ = session.vars.unset(&name);
     }
-    if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
-        session.start_in(dir);
+    if let Some(ceiling) = ceiling {
+        session.pin_ceiling(ceiling)?;
     }
     Ok(session)
 }
 
-fn admit(
-    sessions: &Sessions,
+fn take(sessions: &Sessions, key: &str) -> Result<(Box<Session>, Lease), StructuredDiagnostic> {
+    let mut table = lock(sessions);
+    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;
+    if !matches!(entry.slot, Slot::Ready(_)) {
+        return Err(busy(key));
+    }
+    entry.runs += 1;
+    let run = Run {
+        number: entry.runs,
+        phase: Phase::Running,
+    };
+    let Slot::Ready(session) = std::mem::replace(&mut entry.slot, Slot::Running(run)) else {
+        return Err(busy(key));
+    };
+    let lease = Lease {
+        sessions: Arc::clone(sessions),
+        key: key.to_string(),
+        run: run.number,
+    };
+    Ok((session, lease))
+}
+
+fn vet(
+    session: &mut Session,
     params: &ExecParams,
     parsed: Result<Program, SyntaxError>,
-) -> Admission {
-    let key = &params.session_id;
-    let mut table = lock(sessions);
-    let Some(entry) = table.entries.get_mut(key) else {
-        return Admission::Reject(not_found(key));
-    };
-    let Slot::Ready(session) = &mut entry.slot else {
-        return Admission::Reject(busy(key));
-    };
+) -> Result<Program, Admission> {
     session.touch();
     session.mutated_files.clear();
     session.read_files.clear();
@@ -796,44 +889,37 @@ fn admit(
     } else {
         session.parse(&params.command)
     };
-    let program = match parsed {
-        Ok(program) => program,
-        Err(err) => return Admission::Reject(err.into()),
-    };
-    let sandbox = SandboxPolicy {
-        writable_paths: params
-            .policy
-            .writable_paths
-            .iter()
-            .map(|path| {
-                let root = session.origin().join(path);
-                root.canonicalize().unwrap_or(root)
-            })
-            .collect(),
-        ..params.policy.clone()
-    };
-    if let Some(reason) = check_policy(session, &program, &sandbox) {
-        return Admission::Blocked(reason);
+    let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
+    session
+        .narrow_sandbox(params.policy.as_ref())
+        .map_err(|diag| Admission::Blocked(diag.message))?;
+    let sandbox = session.sandbox.clone();
+    match check_policy(session, &program, &sandbox) {
+        Some(reason) => Err(Admission::Blocked(reason)),
+        None => Ok(program),
     }
-    session.sandbox = sandbox;
-    let kill = session.kill.clone();
-    entry.runs += 1;
-    let run = Run {
-        number: entry.runs,
-        phase: Phase::Running,
+}
+
+fn admit(
+    sessions: &Sessions,
+    params: &ExecParams,
+    parsed: Result<Program, SyntaxError>,
+) -> Admission {
+    let (mut session, lease) = match take(sessions, &params.session_id) {
+        Ok(taken) => taken,
+        Err(diag) => return Admission::Reject(diag),
     };
-    match std::mem::replace(&mut entry.slot, Slot::Running(run)) {
-        Slot::Ready(session) => Admission::Run {
+    match vet(&mut session, params, parsed) {
+        Ok(program) => Admission::Run {
+            kill: session.kill.clone(),
             session,
             program,
-            kill,
-            lease: Lease {
-                sessions: Arc::clone(sessions),
-                key: key.clone(),
-                run: run.number,
-            },
+            lease,
         },
-        Slot::Running(_) => Admission::Reject(busy(key)),
+        Err(refused) => {
+            lease.finish(session);
+            refused
+        }
     }
 }
 
@@ -1299,7 +1385,7 @@ mod tests {
     }
 
     fn session_in(server: &RpcServer) -> String {
-        let registered = server.register(new_session(None).unwrap());
+        let registered = server.register(new_session(None, None).unwrap());
         registered["session_id"].as_str().unwrap().to_string()
     }
 
