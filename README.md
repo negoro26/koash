@@ -105,12 +105,12 @@ A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: 
 
 What the kernel enforces on every child process of a confined exec, including background children:
 
-- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. Reads are not confined.
+- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. A file descriptor that `exec 3>file` left open in the session is closed when a later exec has a different `dry_run` or `writable_paths`, so it cannot carry a write across policies. Reads are not confined.
 - `allow_network: false` denies TCP bind and connect.
 - Pathname Unix sockets cannot be connected to (ABI 9). Abstract Unix sockets and signals to processes outside the exec are denied from ABI 6.
 - `ioctl` commands specific to a device file that the child opens are denied from ABI 5, except on `/dev/null` and under the `writable_paths` directories. Descriptors the child inherits from koa keep working. Below ABI 5 device `ioctl`s are not restricted.
 
-Under `dry_run` koa starts no external program. The executor refuses each one at the point it would be spawned, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy.
+Under `dry_run` koa starts no external program. The executor refuses each one at the point it would be spawned, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy. `tee` and `uniq` run the real program on text input, so `dry_run` refuses them, and any builtin given an option koa leaves to the real program, with `policy_blocked` before anything runs. `cat` of a pipe or device runs the builtin as `cat --raw`.
 
 What builtins enforce in-process: each writable root is opened when the exec is admitted and held until it ends, and `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused, and `cp -r` and `rm -r` never follow a link inside the tree.
 
