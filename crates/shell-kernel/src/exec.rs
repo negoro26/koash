@@ -143,10 +143,12 @@ fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
     failure(status, code, format!("{program}: {what}"))
 }
 
-fn lift_then_dup_above_targets(
-    command: &mut Command,
-    fds: Vec<(i32, OwnedFd)>,
-) -> std::io::Result<Vec<OwnedFd>> {
+struct Lifted {
+    mappings: Vec<(i32, i32)>,
+    fds: Vec<OwnedFd>,
+}
+
+fn lift_above_targets(fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Lifted> {
     let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
     let mut mappings = Vec::with_capacity(fds.len());
     let mut lifted = Vec::with_capacity(fds.len());
@@ -162,26 +164,54 @@ fn lift_then_dup_above_targets(
         mappings.push((target, copy.as_raw_fd()));
         lifted.push(copy);
     }
-    if !mappings.is_empty() {
-        // SAFETY: only dup2 and fcntl run between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                for &(target, source) in &mappings {
-                    // dup2 onto itself would leave close-on-exec set.
-                    let rc = if source == target {
-                        libc::fcntl(target, libc::F_SETFD, 0)
-                    } else {
-                        libc::dup2(source, target)
-                    };
-                    if rc < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+    Ok(Lifted {
+        mappings,
+        fds: lifted,
+    })
+}
+
+fn install_child_steps(
+    command: &mut Command,
+    umask: Option<u32>,
+    mappings: Vec<(i32, i32)>,
+    limits: Vec<(i32, u64)>,
+) {
+    if umask.is_none() && mappings.is_empty() && limits.is_empty() {
+        return;
     }
-    Ok(lifted)
+    // SAFETY: only umask, dup2, fcntl, getrlimit and setrlimit run between fork and exec, without allocating.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(mask) = umask {
+                libc::umask(mask);
+            }
+            for &(target, source) in &mappings {
+                // dup2 onto itself would leave close-on-exec set.
+                let rc = if source == target {
+                    libc::fcntl(target, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(source, target)
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            for &(resource, soft) in &limits {
+                let mut current = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(resource as _, &mut current) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                current.rlim_cur = soft.min(current.rlim_max);
+                if libc::setrlimit(resource as _, &current) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
 }
 
 static PROCESS_CWD: LazyLock<PathBuf> =
@@ -244,46 +274,16 @@ fn prepare(
         landlock: sandbox.as_ref().map(AsFd::as_fd),
     };
     prepare_child(&mut command, setup);
-    if let Some(mask) = session.child_umask() {
-        // SAFETY: umask is async-signal-safe.
-        unsafe {
-            command.pre_exec(move || {
-                libc::umask(mask);
-                Ok(())
-            });
-        }
-    }
-    let mut lifted = lift_then_dup_above_targets(&mut command, spec.extra_fds)
-        .map_err(|e| spawn_error(program, &e))?;
-    lifted.extend(sandbox);
-    install_soft_limits(&mut command, session.child_soft_limits());
-    Ok((command, lifted))
-}
-
-/// Installed after the fd mappings so a lowered RLIMIT_NOFILE cannot refuse their dup2 targets.
-fn install_soft_limits(command: &mut Command, limits: Vec<(i32, u64)>) {
-    if limits.is_empty() {
-        return;
-    }
-    // SAFETY: only getrlimit and setrlimit run between fork and exec, without allocating.
-    unsafe {
-        command.pre_exec(move || {
-            for &(resource, soft) in &limits {
-                let mut current = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(resource as _, &mut current) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                current.rlim_cur = soft.min(current.rlim_max);
-                if libc::setrlimit(resource as _, &current) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    let lifted = lift_above_targets(spec.extra_fds).map_err(|e| spawn_error(program, &e))?;
+    install_child_steps(
+        &mut command,
+        session.child_umask(),
+        lifted.mappings,
+        session.child_soft_limits(),
+    );
+    let mut fds = lifted.fds;
+    fds.extend(sandbox);
+    Ok((command, fds))
 }
 
 pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child, SpawnError> {
