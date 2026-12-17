@@ -9,11 +9,11 @@ mod text;
 mod typed;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 use shell_syntax::{Span, SyntaxError};
-use thiserror::Error;
 
 pub use batch::{RecordBatch, Row, RowOrder};
 pub use datum::Datum;
@@ -32,14 +32,21 @@ pub enum TaintLevel {
     UntrustedExternal,
 }
 
-#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
-#[error("{code}: {message}")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredDiagnostic {
     pub code: String,
     pub message: String,
     pub span: Option<Span>,
     pub hint: Option<String>,
 }
+
+impl fmt::Display for StructuredDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for StructuredDiagnostic {}
 
 impl StructuredDiagnostic {
     pub fn new(
