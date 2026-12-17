@@ -45,7 +45,6 @@ pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
     let last = segments.len().saturating_sub(1);
     for (i, segment) in segments.iter().enumerate() {
         if options.globstar && is_globstar(segment) {
-            tail_is_literal = false;
             if i != last && is_globstar(segments[i + 1]) {
                 prefix_literal = false;
                 continue;
@@ -73,7 +72,6 @@ pub fn expand(syms: &[Sym], cwd: &Path, options: &Options) -> Vec<String> {
             tail_is_literal = i == last;
             continue;
         };
-        tail_is_literal = false;
         prefix_literal = false;
         let needs_dir = i != last || dir_only;
         let mut next = Vec::new();

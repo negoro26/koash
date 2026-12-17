@@ -6,7 +6,7 @@ use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_builtins::{STATE_FD, Sink, finish, run_program};
 use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
-use shell_syntax::{Code, Status, SyntaxError, parse};
+use shell_syntax::{Status, SyntaxError, parse};
 
 use crate::attach;
 use crate::invocation::{Input, Run};
@@ -54,35 +54,30 @@ fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
     }
 }
 
-fn is_incomplete(err: &SyntaxError, chunk: &str) -> bool {
-    let at_end = err.span.start >= chunk.trim_end().len();
-    match err.code {
-        Code::UnexpectedEof
-        | Code::UnterminatedHeredoc
-        | Code::Unclosed
-        | Code::UnclosedArith
-        | Code::UnclosedBacktick
-        | Code::UnclosedBrace
-        | Code::UnclosedDoubleQuote
-        | Code::UnclosedSingleQuote
-        | Code::UnclosedSubst => true,
-        Code::ExpectedCommand
-        | Code::ExpectedPipeCmd
-        | Code::ExpectedRedirTarget
-        | Code::FuncBody
-        | Code::TestSyntax => at_end,
-        _ => false,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnSyntaxError {
+    Stop,
+    Continue,
 }
 
-fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<Status> {
+fn continues_on_next_line(chunk: &str) -> bool {
+    chunk
+        .strip_suffix('\n')
+        .is_some_and(|line| line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1)
+}
+
+pub(crate) fn run_lines(
+    session: &mut Session,
+    text: &str,
+    label: &str,
+    sink: &Sink,
+    on_error: OnSyntaxError,
+) -> Option<Status> {
     let mut chunk = String::new();
     let mut first_line = 1;
-    let mut line_no = 0;
-    for line in text.split_inclusive('\n') {
-        line_no += 1;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
         if chunk.is_empty() {
-            first_line = line_no;
+            first_line = index + 1;
         }
         chunk.push_str(line);
         if chunk.trim().is_empty() {
@@ -90,6 +85,7 @@ fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
             continue;
         }
         match session.parse(&chunk) {
+            Ok(_) if continues_on_next_line(&chunk) => {}
             Ok(program) => {
                 run_program(session, &program, sink);
                 chunk.clear();
@@ -97,8 +93,14 @@ fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
                     return None;
                 }
             }
-            Err(err) if is_incomplete(&err, &chunk) => {}
-            Err(err) => return Some(report_syntax(label, &chunk, first_line, &err)),
+            Err(err) if err.at_eof => {}
+            Err(err) => {
+                let status = report_syntax(label, &chunk, first_line, &err);
+                chunk.clear();
+                if on_error == OnSyntaxError::Stop {
+                    return Some(status);
+                }
+            }
         }
     }
     if chunk.trim().is_empty() {
@@ -109,7 +111,10 @@ fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
             run_program(session, &program, sink);
             None
         }
-        Err(err) => Some(report_syntax(label, &chunk, first_line, &err)),
+        Err(err) => {
+            let status = report_syntax(label, &chunk, first_line, &err);
+            (on_error == OnSyntaxError::Stop).then_some(status)
+        }
     }
 }
 
@@ -183,7 +188,7 @@ pub fn execute(run: Run) -> ExitCode {
     }
     let sink = Sink::tty(SurfaceMode::detect(run.tsp));
     let failed = match run.input {
-        Input::Stdin => run_stdin(&mut session, &text, &label, &sink),
+        Input::Stdin => run_lines(&mut session, &text, &label, &sink, OnSyntaxError::Stop),
         _ => run_whole(&mut session, &text, &label, &sink),
     };
     if let Some(code) = failed {

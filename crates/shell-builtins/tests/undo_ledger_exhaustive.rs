@@ -68,14 +68,16 @@ fn command_text(op: Op, step: usize, session: &Session) -> String {
         Op::RollbackOldest => format!(
             "rollback {}",
             session
-                .tx_log
+                .ledger
+                .log()
                 .first()
                 .map_or("tx_000".to_string(), |t| t.id.clone())
         ),
         Op::RollbackNewest => format!(
             "rollback {}",
             session
-                .tx_log
+                .ledger
+                .log()
                 .last()
                 .map_or("tx_000".to_string(), |t| t.id.clone())
         ),
@@ -117,9 +119,9 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
     for (step, op) in ops.iter().copied().enumerate() {
         let text = command_text(op, step, &session);
         let before = snapshot(dir);
-        let top_before = session.tx_log.last().map(|t| t.id.clone());
-        let redo_before = session.redo_depth();
-        let undo_target = session.tx_log.last().map(|t| {
+        let top_before = session.ledger.log().last().map(|t| t.id.clone());
+        let redo_before = session.ledger.redo_depth();
+        let undo_target = session.ledger.log().last().map(|t| {
             (
                 t.id.clone(),
                 t.preimages
@@ -140,7 +142,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
             .collect();
 
         let after = snapshot(dir);
-        if let Some(top) = session.tx_log.last()
+        if let Some(top) = session.ledger.log().last()
             && Some(&top.id) != top_before.as_ref()
             && !before_tx.contains_key(&top.id)
         {
@@ -156,7 +158,8 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
             },
             show(&after),
             session
-                .tx_log
+                .ledger
+                .log()
                 .iter()
                 .map(|t| match &t.opaque_after {
                     Some(o) => format!("{} opaque_after={o:?}", t.id),
@@ -173,7 +176,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
             .collect();
 
         let reverts = matches!(op, Op::Undo | Op::RollbackOldest | Op::RollbackNewest);
-        if reverts && session.redo_depth() > redo_before {
+        if reverts && session.ledger.redo_depth() > redo_before {
             redo_stack.push(before.clone());
         }
         if matches!(op, Op::Redo) && status.is_ok() {
@@ -188,7 +191,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
                     });
                 }
             }
-            if session.redo_depth() < redo_before {
+            if session.ledger.redo_depth() < redo_before {
                 let Some(expected) = redo_stack.pop() else {
                     return Err(Violation {
                         property: "P3: redo re-applies only an undo or rollback with no edit after it",

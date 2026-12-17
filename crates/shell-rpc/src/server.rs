@@ -589,7 +589,7 @@ impl RpcServer {
                     let active: HashSet<String> = slots.keys().cloned().collect();
                     slots.retain(|_, slot| {
                         !matches!(slot, Slot::Ready(session)
-                            if session.parent_id.as_ref().is_some_and(|pid| !active.contains(pid)))
+                            if session.isolation.as_ref().is_some_and(|i| !active.contains(&i.parent_id)))
                     });
                     if slots.len() == before {
                         break;

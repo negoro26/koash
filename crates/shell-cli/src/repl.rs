@@ -30,7 +30,7 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    shell_kernel::forward_to_jobs(session.interactive);
+    shell_kernel::forward_to_jobs(session.interactive());
 
     let mut editor = LineEditor::new();
     let sink = Sink::tty(SurfaceMode::detect(force_tsp));

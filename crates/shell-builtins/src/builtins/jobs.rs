@@ -19,7 +19,6 @@ fn list_jobs(session: &mut Session, _args: &[String], sink: &Sink) -> Status {
         let state = match job.state {
             JobState::Running => "Running",
             JobState::Stopped => "Stopped",
-            JobState::Done(_) => "Done",
         };
         out.push_str(&format!("[{}]+ {state:<23} {}\n", job.id, job.command));
     }

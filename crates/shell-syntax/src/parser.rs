@@ -71,7 +71,6 @@ pub struct Parser<'a> {
     pub(crate) ahead: Option<Tok>,
     pub(crate) resume: Option<usize>,
     pub(crate) depth: usize,
-    pub(crate) incomplete: bool,
     pub(crate) dangling: bool,
     pub(crate) in_test: bool,
     pub(crate) last_end: usize,
@@ -87,7 +86,6 @@ impl<'a> Parser<'a> {
             ahead: None,
             resume: None,
             depth: 0,
-            incomplete: false,
             dangling: false,
             in_test: false,
             last_end: 0,
@@ -126,19 +124,19 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn err(
-        &mut self,
-        eof: bool,
+        &self,
+        at_eof: bool,
         code: Code,
         message: impl Into<String>,
         (start, end): (usize, usize),
         hint: &str,
     ) -> Box<SyntaxError> {
-        self.incomplete |= eof;
         Box::new(SyntaxError {
             code,
             message: message.into(),
             span: self.sp(start, end),
             hint: (!hint.is_empty()).then(|| hint.to_string()),
+            at_eof,
         })
     }
 
@@ -233,7 +231,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn unexpected(&mut self, expected: &str) -> Box<SyntaxError> {
+    pub(crate) fn unexpected(&self, expected: &str) -> Box<SyntaxError> {
         let (op, at) = (self.front_op(), self.front());
         if op == Op::Eof {
             let message = format!("unexpected end of input, expected {expected}");
@@ -248,7 +246,7 @@ impl<'a> Parser<'a> {
         self.err(false, Code::UnexpectedToken, message, at, &hint)
     }
 
-    fn unterminated(&mut self, opener: Opener, closer: &str) -> Box<SyntaxError> {
+    fn unterminated(&self, opener: Opener, closer: &str) -> Box<SyntaxError> {
         self.err(
             true,
             Code::UnexpectedEof,
@@ -465,7 +463,7 @@ impl<'a> Parser<'a> {
             Op::Redirect => self.parse_simple(),
             Op::LParen => self.parse_paren_command().map(Command::Compound),
             Op::Eof => Err(self.err(
-                false,
+                true,
                 Code::ExpectedCommand,
                 "expected a command",
                 self.front(),
@@ -476,12 +474,11 @@ impl<'a> Parser<'a> {
     }
 
     fn select_loop(&mut self) -> PResult<bool> {
-        let (ahead, pos, last_end, resume, incomplete, dangling) = (
+        let (ahead, pos, last_end, resume, dangling) = (
             self.ahead.take(),
             self.pos,
             self.last_end,
             self.resume.take(),
-            self.incomplete,
             self.dangling,
         );
         let out = self.select_words_in();
@@ -489,7 +486,6 @@ impl<'a> Parser<'a> {
         self.pos = pos;
         self.last_end = last_end;
         self.resume = resume;
-        self.incomplete = incomplete;
         self.dangling = dangling;
         out
     }
@@ -513,7 +509,7 @@ impl<'a> Parser<'a> {
         Ok(self.front_is_word("in"))
     }
 
-    fn reserved_error(&mut self, reserved: &reserved::Reserved) -> Box<SyntaxError> {
+    fn reserved_error(&self, reserved: &reserved::Reserved) -> Box<SyntaxError> {
         let (word, at) = (reserved.word, self.front());
         if reserved.role == Role::Unsupported {
             let hint = format!("run it explicitly with `bash -c '{word} ...'`");
@@ -777,7 +773,7 @@ impl<'a> Parser<'a> {
         self.finish_function(keyword.start, name)
     }
 
-    fn function_name(&mut self, word: &Word, at: (usize, usize)) -> PResult<FunctionName> {
+    fn function_name(&self, word: &Word, at: (usize, usize)) -> PResult<FunctionName> {
         let Some(name) = plain_text(word)
             .filter(|text| reserved::lookup(text).is_none())
             .and_then(FunctionName::parse)
@@ -902,6 +898,7 @@ impl<'a> Parser<'a> {
                     .to_string(),
             span: *span,
             hint: Some("assign the array first, then use the variable".to_string()),
+            at_eof: false,
         }))
     }
 
@@ -942,7 +939,7 @@ impl<'a> Parser<'a> {
         };
         if self.look()? != Op::Word {
             return Err(self.err(
-                false,
+                self.front_op() == Op::Eof,
                 Code::ExpectedRedirTarget,
                 "expected a target after the redirection operator",
                 (op.start, op.end.max(self.front().1)),

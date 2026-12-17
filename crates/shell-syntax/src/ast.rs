@@ -3,6 +3,28 @@ use std::fmt;
 
 use crate::span::Span;
 
+macro_rules! text_newtype {
+    ($name:ident) => {
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Name(Box<str>);
 
@@ -14,23 +36,9 @@ impl Name {
             && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
         valid.then(|| Self(text.into()))
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl Borrow<str> for Name {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+text_newtype!(Name);
 
 impl TryFrom<String> for Name {
     type Error = String;
@@ -58,23 +66,9 @@ impl FunctionName {
                 .any(|c| c.is_whitespace() || "|&;<>()$`\\\"'".contains(c));
         valid.then(|| Self(text.into()))
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl fmt::Display for FunctionName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl Borrow<str> for FunctionName {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
+text_newtype!(FunctionName);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {

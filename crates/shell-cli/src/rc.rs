@@ -1,9 +1,11 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use shell_builtins::{Sink, run_program};
+use shell_builtins::Sink;
 use shell_kernel::Session;
 use shell_value::Status;
+
+use crate::run::{OnSyntaxError, run_lines};
 
 fn rc_path() -> Option<(PathBuf, bool)> {
     match std::env::var_os("KOA_RC") {
@@ -23,32 +25,15 @@ pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<Status> {
             return None;
         }
     };
-    let mut lines = text.lines().enumerate();
-    while let Some((index, first)) = lines.next() {
-        let mut command = first.to_string();
-        while shell_syntax::line_continues(&command)
-            && let Some((_, next)) = lines.next()
-        {
-            command.pop();
-            command.push_str(next);
-        }
-        let command = command.trim();
-        if command.is_empty() {
-            continue;
-        }
-        match session.parse(command) {
-            Ok(program) => session.last_status = run_program(session, &program, sink),
-            Err(err) => eprintln!(
-                "koa: {}:{}: syntax error ({}): {}",
-                path.display(),
-                index + 1,
-                err.code,
-                err.message
-            ),
-        }
-        if let Some(code) = session.exit_requested() {
-            return Some(code);
-        }
+    run_lines(
+        session,
+        &text,
+        &path.display().to_string(),
+        sink,
+        OnSyntaxError::Continue,
+    );
+    if let Some(code) = session.exit_requested() {
+        return Some(code);
     }
     session.last_status = Status::OK;
     None

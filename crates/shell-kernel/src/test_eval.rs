@@ -160,7 +160,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn run(&mut self, ctx: &TestContext) -> Result<bool, TestError> {
-        let value = self.chain(ctx, "-o")?;
+        let value = self.or_expr(ctx)?;
         match self.peek() {
             None => Ok(value),
             Some(_) => Err(TestError::TooManyArguments),
@@ -194,22 +194,22 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn chain(&mut self, ctx: &TestContext, op: &str) -> Result<bool, TestError> {
-        let or = op == "-o";
-        let mut value = if or {
-            self.chain(ctx, "-a")?
-        } else {
-            self.not_expr(ctx)?
-        };
-        while self.peek() == Some(op) {
+    fn or_expr(&mut self, ctx: &TestContext) -> Result<bool, TestError> {
+        let mut value = self.and_expr(ctx)?;
+        while self.peek() == Some("-o") {
             self.pos += 1;
-            self.expect_more(op)?;
-            let rhs = if or {
-                self.chain(ctx, "-a")?
-            } else {
-                self.not_expr(ctx)?
-            };
-            value = if or { value || rhs } else { value && rhs };
+            self.expect_more("-o")?;
+            value |= self.and_expr(ctx)?;
+        }
+        Ok(value)
+    }
+
+    fn and_expr(&mut self, ctx: &TestContext) -> Result<bool, TestError> {
+        let mut value = self.not_expr(ctx)?;
+        while self.peek() == Some("-a") {
+            self.pos += 1;
+            self.expect_more("-a")?;
+            value &= self.not_expr(ctx)?;
         }
         Ok(value)
     }
@@ -227,7 +227,7 @@ impl Parser<'_> {
         if self.peek() == Some("(") {
             self.pos += 1;
             self.expect_more(")")?;
-            let value = self.chain(ctx, "-o")?;
+            let value = self.or_expr(ctx)?;
             self.close_paren()?;
             return Ok(value);
         }

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Session, SpawnError, Stream, group_stopped,
-    replace_process, resume_group, spawn_external, wait_foreground,
+    ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Last, Session, SpawnError, Stream,
+    group_stopped, replace_process, resume_group, spawn_external, wait_foreground,
 };
 use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
@@ -216,7 +216,7 @@ pub(crate) fn launch_external(
             Some(Endpoint::Rpc(_) | Endpoint::Buffer(_))
         )
     });
-    let grouped = session.interactive || captured || plan.background;
+    let grouped = session.interactive() || captured || plan.background;
     let group = match (grouped, launched.pgid) {
         (false, _) => ChildGroup::Shared,
         (true, None) => ChildGroup::Leader,
@@ -230,7 +230,7 @@ pub(crate) fn launch_external(
         stderr,
         extra_fds,
         group,
-        claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
+        claim_terminal: !plan.background && session.interactive() && launched.pgid.is_none(),
     };
     if stage.then_exit && session.owns_process && !plan.background {
         return Err(replace_process(session, spec));
@@ -272,7 +272,7 @@ pub(crate) fn finish_foreground(
     session.restore_terminal();
     let prior = existing_job
         .and_then(|id| session.jobs.iter().find(|j| j.id == id))
-        .and_then(|job| job.last_status);
+        .and_then(|job| job.last.status());
     let last_status = outcome.watched.or(prior);
     let Some(stopped) = outcome.stopped else {
         if let Some(id) = existing_job {
@@ -283,20 +283,20 @@ pub(crate) fn finish_foreground(
             exits: outcome.exits,
         };
     };
+    let last = Last::new(watch, last_status);
     let id = match existing_job {
         Some(id) => {
             if let Some(job) = session.jobs.iter_mut().find(|j| j.id == id) {
                 job.state = JobState::Stopped;
                 job.pids = stopped.alive;
-                job.last_status = last_status;
+                job.last = last;
             }
             id
         }
         None => session.add_job(
             pgid,
             stopped.alive,
-            watch,
-            last_status,
+            last,
             summary.to_string(),
             JobState::Stopped,
         ),

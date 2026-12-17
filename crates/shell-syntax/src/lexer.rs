@@ -14,6 +14,8 @@ pub struct SyntaxError {
     pub message: String,
     pub span: Span,
     pub hint: Option<String>,
+    #[serde(skip)]
+    pub at_eof: bool,
 }
 
 impl fmt::Display for SyntaxError {
@@ -51,6 +53,7 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    pub redirect_target: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,16 +84,23 @@ impl Tok {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Role {
+    Plain,
+    Target,
+    Delimiter { strip_tabs: bool },
+}
+
 pub struct Lexer<'a> {
     parser: Parser<'a>,
-    heredoc_pending: Option<bool>,
+    next_role: Role,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
         Self {
             parser: Parser::new(src),
-            heredoc_pending: None,
+            next_role: Role::Plain,
         }
     }
 
@@ -108,24 +118,35 @@ impl<'a> Lexer<'a> {
 
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
         let tok = self.parser.lex().map_err(|e| *e)?;
+        let role = std::mem::replace(&mut self.next_role, Role::Plain);
+        let mut redirect_target = false;
         match &tok.kind {
             TokenKind::Redirect {
                 kind: RedirectKind::HereDoc,
                 strip_tabs,
                 ..
-            } => self.heredoc_pending = Some(*strip_tabs),
-            TokenKind::Word(_) => {
-                if let Some(strip) = self.heredoc_pending.take() {
-                    self.parser
-                        .heredoc_range(tok.start, tok.end, strip)
-                        .map_err(|e| *e)?;
+            } => {
+                self.next_role = Role::Delimiter {
+                    strip_tabs: *strip_tabs,
                 }
             }
-            _ => self.heredoc_pending = None,
+            TokenKind::Redirect { .. } => self.next_role = Role::Target,
+            TokenKind::Word(_) => match role {
+                Role::Plain => {}
+                Role::Target => redirect_target = true,
+                Role::Delimiter { strip_tabs } => {
+                    redirect_target = true;
+                    self.parser
+                        .heredoc_range(tok.start, tok.end, strip_tabs)
+                        .map_err(|e| *e)?;
+                }
+            },
+            _ => {}
         }
         Ok(Token {
             span: self.parser.sp(tok.start, tok.end),
             kind: tok.kind,
+            redirect_target,
         })
     }
 }
@@ -305,10 +326,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub fn line_continues(line: &str) -> bool {
-    let mut parser = Parser::new(line);
+pub fn needs_more_input(src: &str) -> bool {
+    let mut parser = Parser::new(src);
     match parser.parse_program() {
         Ok(_) => parser.dangling,
-        Err(_) => parser.incomplete,
+        Err(err) => err.at_eof,
     }
 }

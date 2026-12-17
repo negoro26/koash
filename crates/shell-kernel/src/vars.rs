@@ -120,10 +120,47 @@ impl fmt::Display for VarError {
 
 impl std::error::Error for VarError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameKind {
-    Function,
+    Function(Box<str>),
     Isolated,
+}
+
+#[derive(Debug, Clone)]
+enum EnvView {
+    Inherited,
+    Stale,
+    Fresh(EnvPairs),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Computed {
+    Random,
+    Seconds,
+    Lineno,
+    BashPid,
+    Ppid,
+    Uid,
+    Euid,
+}
+
+impl Computed {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "RANDOM" => Self::Random,
+            "SECONDS" => Self::Seconds,
+            "LINENO" => Self::Lineno,
+            "BASHPID" => Self::BashPid,
+            "PPID" => Self::Ppid,
+            "UID" => Self::Uid,
+            "EUID" => Self::Euid,
+            _ => return None,
+        })
+    }
+
+    fn readonly(self) -> bool {
+        matches!(self, Self::Ppid | Self::Uid | Self::Euid)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,11 +256,11 @@ impl Dynamic {
         (state >> 33) & 0x7fff
     }
 
-    fn assign(&mut self, name: &str, text: &str) -> bool {
+    fn assign(&mut self, var: Computed, text: &str) -> bool {
         let number = text.trim().parse::<i64>().unwrap_or(0);
-        match name {
-            "RANDOM" => self.random.set(Some(number as u64)),
-            "SECONDS" => {
+        match var {
+            Computed::Random => self.random.set(Some(number as u64)),
+            Computed::Seconds => {
                 self.started = Instant::now();
                 self.seconds_offset = number;
             }
@@ -232,19 +269,18 @@ impl Dynamic {
         true
     }
 
-    fn read(&self, name: &str) -> Option<String> {
-        Some(match name {
-            "RANDOM" => self.next_random().to_string(),
-            "SECONDS" => {
+    fn read(&self, var: Computed) -> String {
+        match var {
+            Computed::Random => self.next_random().to_string(),
+            Computed::Seconds => {
                 (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
             }
-            "LINENO" => self.lineno.to_string(),
-            "BASHPID" => std::process::id().to_string(),
-            "PPID" => nix::unistd::getppid().to_string(),
-            "UID" => nix::unistd::getuid().to_string(),
-            "EUID" => nix::unistd::geteuid().to_string(),
-            _ => return None,
-        })
+            Computed::Lineno => self.lineno.to_string(),
+            Computed::BashPid => std::process::id().to_string(),
+            Computed::Ppid => nix::unistd::getppid().to_string(),
+            Computed::Uid => nix::unistd::getuid().to_string(),
+            Computed::Euid => nix::unistd::geteuid().to_string(),
+        }
     }
 }
 
@@ -252,14 +288,12 @@ impl Dynamic {
 pub struct Vars {
     store: LazyCell<Store>,
     pipestatus: Variable,
-    call_names: Vec<Box<str>>,
     funcname: OnceCell<Variable>,
     frames: Vec<Frame>,
     positional: Vec<String>,
     script_name: String,
     last_background: Option<i32>,
-    pristine: bool,
-    cache: Option<EnvPairs>,
+    env: EnvView,
     dynamic: Dynamic,
 }
 
@@ -268,14 +302,12 @@ impl Clone for Vars {
         let mut vars = Self {
             store: LazyCell::new(Store::default),
             pipestatus: self.pipestatus.clone(),
-            call_names: self.call_names.clone(),
             funcname: OnceCell::new(),
             frames: self.frames.clone(),
             positional: self.positional.clone(),
             script_name: self.script_name.clone(),
             last_background: self.last_background,
-            pristine: self.pristine,
-            cache: self.cache.clone(),
+            env: self.env.clone(),
             dynamic: self.dynamic.clone(),
         };
         *LazyCell::force_mut(&mut vars.store) = Store::clone(&self.store);
@@ -300,14 +332,12 @@ impl Vars {
         Self {
             store: LazyCell::new(Store::default),
             pipestatus: Variable::default(),
-            call_names: Vec::new(),
             funcname: OnceCell::new(),
             frames: Vec::new(),
             positional: Vec::new(),
             script_name: "koa".to_string(),
             last_background: None,
-            pristine: false,
-            cache: None,
+            env: EnvView::Stale,
             dynamic: Dynamic::default(),
         }
     }
@@ -315,9 +345,16 @@ impl Vars {
     pub fn from_process_env() -> Self {
         Self {
             store: LazyCell::new(Store::from_process_env),
-            pristine: true,
+            env: EnvView::Inherited,
             ..Self::new()
         }
+    }
+
+    fn function_names(&self) -> impl Iterator<Item = &str> {
+        self.frames.iter().rev().filter_map(|f| match &f.kind {
+            FrameKind::Function(name) => Some(&**name),
+            FrameKind::Isolated => None,
+        })
     }
 
     fn table_mut(&mut self) -> &mut FxHashMap<Box<str>, Variable> {
@@ -329,15 +366,15 @@ impl Vars {
             return self.pipestatus.value.is_set().then_some(&self.pipestatus);
         }
         if name == "FUNCNAME" {
-            return (!self.call_names.is_empty()).then(|| {
-                self.funcname.get_or_init(|| {
-                    let names = self.call_names.iter().rev().map(|n| n.to_string());
-                    Variable {
-                        value: VarValue::Indexed(
-                            (0..).zip(names.chain(["main".to_string()])).collect(),
-                        ),
-                        ..Variable::default()
-                    }
+            let mut names = self.function_names().peekable();
+            return names.peek().is_some().then(|| {
+                self.funcname.get_or_init(|| Variable {
+                    value: VarValue::Indexed(
+                        (0..)
+                            .zip(names.map(str::to_string).chain(["main".to_string()]))
+                            .collect(),
+                    ),
+                    ..Variable::default()
                 })
             });
         }
@@ -345,8 +382,8 @@ impl Vars {
     }
 
     pub fn scalar(&self, name: &str) -> Option<Cow<'_, str>> {
-        self.dynamic
-            .read(name)
+        Computed::of(name)
+            .map(|computed| self.dynamic.read(computed))
             .map(Cow::Owned)
             .or_else(|| self.get_scalar(name).map(Cow::Borrowed))
     }
@@ -445,13 +482,20 @@ impl Vars {
 
     fn touch_env(&mut self, exported: bool) {
         if exported {
-            self.pristine = false;
-            self.cache = None;
+            self.env = EnvView::Stale;
         }
     }
 
-    fn journal(&mut self, name: &str, kind: FrameKind) -> bool {
-        let Some(frame) = self.frames.iter_mut().rev().find(|f| f.kind == kind) else {
+    fn journal_isolated(&mut self, name: &str) {
+        self.journal(name, |kind| matches!(kind, FrameKind::Isolated));
+    }
+
+    fn journal_function(&mut self, name: &str) -> bool {
+        self.journal(name, |kind| matches!(kind, FrameKind::Function(_)))
+    }
+
+    fn journal(&mut self, name: &str, nearest: impl Fn(&FrameKind) -> bool) -> bool {
+        let Some(frame) = self.frames.iter_mut().rev().find(|f| nearest(&f.kind)) else {
             return false;
         };
         if !frame.saved.contains_key(name) {
@@ -463,7 +507,7 @@ impl Vars {
     }
 
     fn slot(&mut self, name: &str) -> &mut Variable {
-        self.journal(name, FrameKind::Isolated);
+        self.journal_isolated(name);
         self.touch_env(self.store.table.get(name).is_some_and(|v| v.exported));
         self.table_mut().entry(name.into()).or_default()
     }
@@ -474,10 +518,10 @@ impl Vars {
         f: impl FnOnce(&mut Variable) -> Result<R, VarError>,
     ) -> Result<R, VarError> {
         let key = name.as_str();
-        if matches!(key, "UID" | "EUID" | "PPID") {
+        if Computed::of(key).is_some_and(Computed::readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
-        self.journal(key, FrameKind::Isolated);
+        self.journal_isolated(key);
         let table = self.table_mut();
         let (result, exported) = if let Some(var) = table.get_mut(key) {
             if var.readonly {
@@ -516,7 +560,9 @@ impl Vars {
     }
 
     pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {
-        if self.dynamic.assign(name.as_str(), &value) {
+        if let Some(computed) = Computed::of(name.as_str())
+            && self.dynamic.assign(computed, &value)
+        {
             return Ok(());
         }
         self.modify(name, |var| {
@@ -587,7 +633,7 @@ impl Vars {
         if self.get(name.as_str()).is_some_and(|v| v.readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
-        self.journal(name.as_str(), FrameKind::Isolated);
+        self.journal_isolated(name.as_str());
         self.drop_var(name.as_str());
         Ok(())
     }
@@ -631,8 +677,8 @@ impl Vars {
     }
 
     pub fn declare_local(&mut self, name: &Name) -> Result<(), VarError> {
-        self.journal(name.as_str(), FrameKind::Isolated);
-        if !self.journal(name.as_str(), FrameKind::Function) {
+        self.journal_isolated(name.as_str());
+        if !self.journal_function(name.as_str()) {
             return Err(VarError::NotInFunction);
         }
         self.drop_var(name.as_str());
@@ -640,12 +686,11 @@ impl Vars {
     }
 
     pub fn push_function(&mut self, name: &str) {
-        self.push_frame(FrameKind::Function);
-        self.call_names.push(name.into());
-        self.funcname = OnceCell::new();
+        self.push_frame(FrameKind::Function(name.into()));
     }
 
     pub fn push_frame(&mut self, kind: FrameKind) {
+        self.funcname = OnceCell::new();
         self.frames.push(Frame {
             kind,
             saved: FxHashMap::default(),
@@ -656,10 +701,7 @@ impl Vars {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        if frame.kind == FrameKind::Function {
-            self.call_names.pop();
-            self.funcname = OnceCell::new();
-        }
+        self.funcname = OnceCell::new();
         for (name, old) in frame.saved {
             let exported = [self.store.table.get(&name), old.as_ref()]
                 .into_iter()
@@ -678,18 +720,20 @@ impl Vars {
     }
 
     pub fn exported_env(&mut self) -> Option<EnvPairs> {
-        if self.pristine {
-            return None;
+        match &self.env {
+            EnvView::Inherited => None,
+            EnvView::Fresh(pairs) => Some(pairs.clone()),
+            EnvView::Stale => {
+                let pairs: EnvPairs = self
+                    .exported_scalars()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .chain(self.store.foreign.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .into();
+                self.env = EnvView::Fresh(pairs.clone());
+                Some(pairs)
+            }
         }
-        if self.cache.is_none() {
-            let pairs: Vec<_> = self
-                .exported_scalars()
-                .map(|(k, v)| (k.into(), v.into()))
-                .chain(self.store.foreign.iter().cloned())
-                .collect();
-            self.cache = Some(pairs.into());
-        }
-        self.cache.clone()
     }
 
     pub fn environment(&self) -> BTreeMap<String, String> {
@@ -753,7 +797,7 @@ mod tests {
     fn local_shadows_and_restores_the_outer_value() {
         let mut vars = Vars::new();
         vars.set_scalar(&name("x"), "outer".into()).expect("set");
-        vars.push_frame(FrameKind::Function);
+        vars.push_function("f");
         vars.declare_local(&name("x")).expect("local");
         assert_eq!(vars.get_scalar("x"), None);
         vars.set_scalar(&name("x"), "inner".into()).expect("set");
