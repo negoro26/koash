@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use nix::sys::resource::Resource;
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{Termios, tcgetattr};
@@ -328,6 +329,7 @@ pub struct Session {
     pub dir_stack: Vec<PathBuf>,
     pub options: Options,
     pub umask: u32,
+    pub(crate) soft_limits: BTreeMap<i32, u64>,
 }
 
 impl Session {
@@ -380,6 +382,7 @@ impl Session {
             dir_stack: Vec::new(),
             options: Options::default(),
             umask: with_masks(|masks| masks.inherited),
+            soft_limits: BTreeMap::new(),
         }
     }
 
@@ -496,6 +499,18 @@ impl Session {
 
     pub fn child_umask(&self) -> Option<u32> {
         with_masks(|masks| (masks.process != self.umask).then_some(self.umask))
+    }
+
+    pub fn soft_limit(&self, resource: Resource) -> Option<u64> {
+        self.soft_limits.get(&(resource as i32)).copied()
+    }
+
+    pub fn set_soft_limit(&mut self, resource: Resource, soft: u64) {
+        self.soft_limits.insert(resource as i32, soft);
+    }
+
+    pub(crate) fn child_soft_limits(&self) -> Vec<(i32, u64)> {
+        self.soft_limits.iter().map(|(r, v)| (*r, *v)).collect()
     }
 
     pub fn request_exit(&mut self, status: Status) {

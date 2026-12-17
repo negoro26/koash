@@ -1,4 +1,4 @@
-use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use nix::sys::resource::{Resource, getrlimit};
 use shell_kernel::Session;
 use shell_value::Value;
 
@@ -131,7 +131,7 @@ static SIGNATURE: Signature = Signature {
 
 simple!(Ulimit, &SIGNATURE, run_ulimit);
 
-fn run_ulimit(_session: &mut Session, args: &[String]) -> Run {
+fn run_ulimit(session: &mut Session, args: &[String]) -> Run {
     let mut all = false;
     let mut letter_spec: Option<&LimitSpec> = None;
     let mut value: Option<&str> = None;
@@ -164,13 +164,13 @@ fn run_ulimit(_session: &mut Session, args: &[String]) -> Run {
     if all {
         for spec in &LIMITS {
             out.push_str(spec.label);
-            out.push_str(&limit_text(spec, limit_soft(spec)));
+            out.push_str(&limit_text(spec, limit_soft(session, spec)));
             out.push('\n');
         }
     } else if let Some(spec) = letter_spec {
         match value {
             None => {
-                out.push_str(&limit_text(spec, limit_soft(spec)));
+                out.push_str(&limit_text(spec, limit_soft(session, spec)));
                 out.push('\n');
             }
             Some(text) => {
@@ -191,16 +191,17 @@ fn run_ulimit(_session: &mut Session, args: &[String]) -> Run {
                         })?,
                 };
                 let (_, hard) = limit_pair(resource);
-                if setrlimit(resource, new_soft, hard).is_err() {
+                if new_soft > hard {
                     return Err(usage_error(
                         format!("ulimit: {text}: cannot set limit"),
                         USAGE,
                     ));
                 }
+                session.set_soft_limit(resource, new_soft);
             }
         }
     } else {
-        out.push_str(&limit_text(&FILE_SIZE, limit_soft(&FILE_SIZE)));
+        out.push_str(&limit_text(&FILE_SIZE, limit_soft(session, &FILE_SIZE)));
         out.push('\n');
     }
     Ok(Value::from_bytes(out.into_bytes()))
@@ -210,9 +211,11 @@ fn limit_pair(resource: Resource) -> (u64, u64) {
     getrlimit(resource).unwrap_or((0, 0))
 }
 
-fn limit_soft(spec: &LimitSpec) -> u64 {
+fn limit_soft(session: &Session, spec: &LimitSpec) -> u64 {
     match spec.resource {
-        Some(resource) => limit_pair(resource).0,
+        Some(resource) => session
+            .soft_limit(resource)
+            .unwrap_or_else(|| limit_pair(resource).0),
         None => PIPE_BUF,
     }
 }

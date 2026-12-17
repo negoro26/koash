@@ -256,7 +256,34 @@ fn prepare(
     let mut lifted = lift_then_dup_above_targets(&mut command, spec.extra_fds)
         .map_err(|e| spawn_error(program, &e))?;
     lifted.extend(sandbox);
+    install_soft_limits(&mut command, session.child_soft_limits());
     Ok((command, lifted))
+}
+
+/// Installed after the fd mappings so a lowered RLIMIT_NOFILE cannot refuse their dup2 targets.
+fn install_soft_limits(command: &mut Command, limits: Vec<(i32, u64)>) {
+    if limits.is_empty() {
+        return;
+    }
+    // SAFETY: only getrlimit and setrlimit run between fork and exec, without allocating.
+    unsafe {
+        command.pre_exec(move || {
+            for &(resource, soft) in &limits {
+                let mut current = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(resource as _, &mut current) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                current.rlim_cur = soft.min(current.rlim_max);
+                if libc::setrlimit(resource as _, &current) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
 }
 
 pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child, SpawnError> {

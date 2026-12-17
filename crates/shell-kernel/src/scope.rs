@@ -61,6 +61,7 @@ pub(crate) struct SessionState {
     options: Options,
     last_status: Status,
     umask: Option<u32>,
+    soft_limits: BTreeMap<i32, u64>,
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<FunctionName, Function>>,
 }
@@ -102,6 +103,7 @@ impl Session {
             options: self.options,
             last_status: self.last_status,
             umask: Some(self.umask),
+            soft_limits: self.soft_limits.clone(),
             functions: Arc::clone(&self.functions),
         }
     }
@@ -115,6 +117,7 @@ impl Session {
         if let Some(mask) = state.umask.filter(|mask| *mask != self.umask) {
             self.set_umask(mask);
         }
+        self.soft_limits = state.soft_limits;
         self.functions = state.functions;
     }
 
