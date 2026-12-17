@@ -42,7 +42,7 @@ These stop at parse time with `E_UNSUPPORTED`, except process substitution, whic
 - process substitution, `<(cmd)` and `>(cmd)`
 - `${x@op}` other than `@Q`
 
-`set -C` is refused with status 2 so that a script cannot overwrite files it meant to protect. Options that only change output, such as `set -x`, print a warning and are ignored. `declare -n` is rejected.
+`set -C` (noclobber) makes `>` refuse an existing regular file with `cannot overwrite existing file` and status 1; `>|` overrides it. `set` with no arguments lists variables in bash's `name=value` form, and `set -o` lists the options as `name<TAB>on|off` lines when piped or redirected. Options that only change output, such as `set -x`, print a warning and are ignored. `declare -n` is rejected.
 
 An alias applies only to text parsed after it is defined. In a `-c` string or a script file, an `alias` line does not affect the lines that follow it.
 

@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nix::unistd::Pid;
 use shell_kernel::{
@@ -25,7 +25,7 @@ use crate::detach;
 use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
 use crate::fuse;
 use crate::redirect;
-use crate::sink::{Sink, diag_status, is_status_only};
+use crate::sink::{Sink, diag_status, is_status_only, option_lines, text_bytes};
 use crate::timing;
 use crate::traps;
 use crate::wiring::{
@@ -612,13 +612,27 @@ fn build_simple<'a>(
     };
     let mut env = Vec::new();
     if !argv.is_empty() {
+        let mut saved = Vec::new();
+        let mut expanded = Ok(());
         for assignment in &simple.assignments {
             if assignment.index.is_none()
                 && let AssignValue::Scalar(word) = &assignment.value
             {
-                env.push((assignment.name.to_string(), expander.string(word)?));
+                match Expander::new(session, ctx).string(word) {
+                    Ok(value) => {
+                        let pair = (assignment.name.to_string(), value);
+                        saved.extend(begin_temporary(session, std::slice::from_ref(&pair)));
+                        env.push(pair);
+                    }
+                    Err(err) => {
+                        expanded = Err(err);
+                        break;
+                    }
+                }
             }
         }
+        end_temporary(session, saved);
+        expanded?;
     }
     let bypass = peel_command(&mut argv);
     let replaces = argv.first().is_some_and(|name| name == "exec");
@@ -906,7 +920,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         let input = match incoming {
             Link::Value(_) | Link::Pipe(_) if native => incoming,
             Link::Value(value) => {
-                fds.set(0, Endpoint::Bytes(ByteSource::new(value.into_text_bytes())));
+                fds.set(0, Endpoint::Bytes(ByteSource::new(text_bytes(value))));
                 Link::None
             }
             Link::Pipe(fd) => {
@@ -917,12 +931,12 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         };
 
         let mut next_pipe: Option<OwnedFd> = None;
-        let mut marker: Option<Endpoint> = None;
+        let mut marker: Option<(Endpoint, Arc<Mutex<Vec<u8>>>)> = None;
         if !last {
             if native || matches!(stage.kind, Kind::Assign(_) | Kind::ExecRedirs) {
-                let (endpoint, _) = Endpoint::buffer();
+                let (endpoint, captured) = Endpoint::buffer();
                 fds.set(1, endpoint.clone());
-                marker = Some(endpoint);
+                marker = Some((endpoint, captured));
             } else {
                 match pipe() {
                     Ok((reader, writer)) => {
@@ -985,7 +999,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     .unwrap_or(0);
                 let to_link = marker
                     .as_ref()
-                    .is_some_and(|m| fds.get(1).is_some_and(|e| e.same(m)));
+                    .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
                 let mut produced = None;
                 let status = match result {
                     Ok(value) if to_link => {
@@ -1014,6 +1028,19 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         diag_status(&diag)
                     }
                 };
+                let feeds_grep = stages.get(idx + 1).is_some_and(
+                    |next| matches!(&next.kind, Kind::Builtin(b) if b.signature().name == "grep"),
+                );
+                if feeds_grep && let Some(text) = produced.as_ref().and_then(option_lines) {
+                    produced = Some(Value::Bytes(text));
+                }
+                let written = marker.as_ref().map(|(_, buf)| {
+                    std::mem::take(&mut *buf.lock().unwrap_or_else(|p| p.into_inner()))
+                });
+                if let Some(mut bytes) = written.filter(|bytes| !bytes.is_empty()) {
+                    bytes.extend(produced.take().map(text_bytes).unwrap_or_default());
+                    produced = Some(Value::Bytes(bytes));
+                }
                 settle(&mut exits, &mut link, status);
                 if let Some(value) = produced {
                     link = Link::Value(value);
@@ -1041,6 +1068,9 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     Err(LaunchError { status, diag }) => {
                         Sink::from_fds(&fds, plan.ctx.mode).diag(&diag);
                         settle(&mut exits, &mut link, status);
+                        if let Some(reader) = next_pipe {
+                            link = Link::Pipe(reader);
+                        }
                     }
                 }
             }

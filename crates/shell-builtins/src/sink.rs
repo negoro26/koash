@@ -4,7 +4,7 @@ use std::sync::mpsc::SyncSender;
 
 use shell_kernel::{Chunk, Endpoint, Fds, Stream};
 use shell_surface::{SurfaceMode, render_surface, terminal_width};
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Datum, StructuredDiagnostic, Value};
 
 #[derive(Clone)]
 pub struct Sink {
@@ -105,7 +105,7 @@ impl Sink {
                 render_surface(value, &mut stdout, self.mode, terminal_width(columns));
             }
             (out, value) => {
-                let bytes = value.into_text_bytes();
+                let bytes = text_bytes(value);
                 if !bytes.is_empty() {
                     let _ = write_endpoint(out, bytes);
                 }
@@ -139,6 +139,35 @@ impl Sink {
             _ => self.stderr_line(&format!("koa: {diag}")),
         }
     }
+}
+
+pub(crate) fn option_lines(value: &Value) -> Option<Vec<u8>> {
+    let Value::Batch(batch) = value else {
+        return None;
+    };
+    if batch.ncols() != 2
+        || batch.col_index("option") != Some(0)
+        || batch.col_index("enabled") != Some(1)
+    {
+        return None;
+    }
+    let mut out = String::new();
+    for row in batch.rows() {
+        let state = if row.get(1) == Datum::Bool(true) {
+            "on"
+        } else {
+            "off"
+        };
+        out.push_str(&format!(
+            "{:<15}\t{state}\n",
+            row.get(0).as_str().unwrap_or_default()
+        ));
+    }
+    Some(out.into_bytes())
+}
+
+pub(crate) fn text_bytes(value: Value) -> Vec<u8> {
+    option_lines(&value).unwrap_or_else(|| value.into_text_bytes())
 }
 
 pub fn diag_status(diag: &StructuredDiagnostic) -> i32 {

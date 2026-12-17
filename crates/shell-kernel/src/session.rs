@@ -175,6 +175,8 @@ pub struct Options {
     pub unbound_status: i32,
     #[serde(default)]
     pub command: bool,
+    #[serde(default)]
+    pub noclobber: bool,
 }
 
 impl Default for Options {
@@ -188,6 +190,7 @@ impl Default for Options {
             nounset: false,
             unbound_status: 1,
             command: false,
+            noclobber: false,
         }
     }
 }

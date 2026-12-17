@@ -160,12 +160,13 @@ abc
 ---
 3
 
-#### set -o lists the four options and pipefail makes a failing builtin stage fail the pipeline
+#### set -o lists the options and pipefail makes a failing builtin stage fail the pipeline
 ## stderr: nope
 set -o | to compact; cat nope | first 1; echo $PIPESTATUS; set -o pipefail; cat nope | first 1; echo $?
 ---
 @schema:option|enabled
 errexit¦false
+noclobber¦false
 noglob¦false
 nounset¦false
 pipefail¦false
@@ -227,13 +228,15 @@ hi
 hi
 hi
 
-#### set -C is not implemented and stops before the redirect
+#### set -C refuses to overwrite an existing file and >| overrides it
 ## setup: : > a.txt
-## stderr: noclobber
-(set -C; echo hi > a.txt); echo rc=$?; (set -o noclobber; echo hi > a.txt); echo rc=$?; cat --raw a.txt
+## stderr: cannot overwrite existing file
+(set -C; echo hi > a.txt); echo rc=$?; (set -o noclobber; echo hi > a.txt); echo rc=$?; cat --raw a.txt; (set -C; echo over >| a.txt); echo rc=$?; cat --raw a.txt
 ---
-rc=2
-rc=2
+rc=1
+rc=1
+rc=0
+over
 
 #### pushd popd and type refuse unsupported options with a usage error
 pushd +0 2>/dev/null; echo $?; pushd +1 2>/dev/null; echo $?; pushd -1 2>/dev/null; echo $?; popd +1 2>/dev/null; echo $?; popd -1 2>/dev/null; echo $?

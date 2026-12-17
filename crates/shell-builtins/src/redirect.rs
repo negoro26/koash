@@ -30,7 +30,17 @@ fn endpoint(
     if let Some(endpoint) = device.and_then(|fd| fds.get(fd)) {
         return Ok(endpoint.clone());
     }
+    let named = path;
     let path = session.cwd.join(path);
+    if session.options.noclobber
+        && matches!(kind, RedirectKind::Write | RedirectKind::WriteBoth)
+        && std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
+    {
+        return Err(error(
+            redir,
+            format!("{named}: cannot overwrite existing file"),
+        ));
+    }
     let mode = session.creation_mode(0o666);
     let mut options = OpenOptions::new();
     match kind {

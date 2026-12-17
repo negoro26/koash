@@ -1,4 +1,6 @@
-use shell_kernel::Session;
+use std::fmt::Write;
+
+use shell_kernel::{Session, VarValue};
 use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
@@ -13,7 +15,7 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "set",
-    description: "Inspect or toggle shell options (-e errexit, -f noglob, -u nounset, -o pipefail)",
+    description: "List variables, inspect or toggle shell options (-e errexit, -C noclobber, -f noglob, -u nounset, -o pipefail)",
     columns: <OptionRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
@@ -22,10 +24,14 @@ static SIGNATURE: Signature = Signature {
 simple!(Set, &SIGNATURE, run_set);
 
 fn run_set(session: &mut Session, args: &[String]) -> Run {
-    if args.is_empty() || (args.len() == 1 && args[0] == "-o") {
-        let mut rows = Rows::of::<OptionRow>(4);
+    if args.is_empty() {
+        return Ok(list_variables(session));
+    }
+    if args == ["-o"] {
+        let mut rows = Rows::of::<OptionRow>(5);
         for (option, enabled) in [
             ("errexit", session.options.errexit),
+            ("noclobber", session.options.noclobber),
             ("noglob", session.options.noglob),
             ("nounset", session.options.nounset),
             ("pipefail", session.options.pipefail),
@@ -35,20 +41,17 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
         return Ok(Value::from_batch(rows.finish()));
     }
 
-    let (changes, positional, deferred) = parse(args).inspect_err(|diag| {
-        if diag.code == "E_NOCLOBBER" && !session.interactive {
-            session.request_exit(2);
-        }
-    })?;
+    let (changes, positional, deferred) = parse(args)?;
     let mut ignored = Vec::new();
     for (option, enable) in changes {
         match option.support {
             Support::Errexit => session.options.errexit = enable,
+            Support::Noclobber => session.options.noclobber = enable,
             Support::Noglob => session.options.noglob = enable,
             Support::Nounset => session.options.nounset = enable,
             Support::Pipefail => session.options.pipefail = enable,
             Support::Ignored => ignored.push(option.name),
-            Support::Refused | Support::RefusedOn => {}
+            Support::Refused => {}
         }
     }
     if let Some(params) = positional {
@@ -71,12 +74,12 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Support {
     Errexit,
+    Noclobber,
     Noglob,
     Nounset,
     Pipefail,
     Ignored,
     Refused,
-    RefusedOn,
 }
 
 struct ShellOption {
@@ -107,7 +110,7 @@ static OPTIONS: [ShellOption; 27] = [
     opt("interactive-comments", None, Support::Ignored),
     opt("keyword", Some('k'), Support::Ignored),
     opt("monitor", Some('m'), Support::Ignored),
-    opt("noclobber", Some('C'), Support::RefusedOn),
+    opt("noclobber", Some('C'), Support::Noclobber),
     opt("noexec", Some('n'), Support::Refused),
     opt("noglob", Some('f'), Support::Noglob),
     opt("nolog", None, Support::Ignored),
@@ -174,18 +177,87 @@ fn parse(args: &[String]) -> Result<Parsed, StructuredDiagnostic> {
                             USAGE,
                         ));
                     }
-                    if enable && option.support == Support::RefusedOn {
-                        return Err(StructuredDiagnostic::new(
-                            "E_NOCLOBBER",
-                            "set: noclobber is not supported; stopping so nothing is overwritten",
-                            None,
-                            None,
-                        ));
-                    }
                     changes.push((option, enable));
                 }
             }
         }
     }
     Ok((changes, None, None))
+}
+
+fn list_variables(session: &Session) -> Value {
+    let mut out = String::new();
+    for (name, var) in session.vars.snapshot().vars {
+        let _ = match &var.value {
+            VarValue::Unset => continue,
+            VarValue::Scalar(text) => writeln!(out, "{name}={}", scalar_form(text)),
+            VarValue::Indexed(map) => {
+                let items: Vec<String> = map
+                    .iter()
+                    .map(|(key, text)| format!("[{key}]={}", element_form(text)))
+                    .collect();
+                writeln!(out, "{name}=({})", items.join(" "))
+            }
+            VarValue::Assoc(map) => {
+                let items: String = map
+                    .iter()
+                    .map(|(key, text)| format!("[{key}]={} ", element_form(text)))
+                    .collect();
+                writeln!(out, "{name}=({items})")
+            }
+        };
+    }
+    Value::from_bytes(out.into_bytes())
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars().any(|ch| ch.is_control())
+}
+
+fn ansi_c(text: &str) -> String {
+    let mut out = String::from("$'");
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            ch if ch.is_control() => {
+                let _ = write!(out, "\\{:03o}", ch as u32);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn scalar_form(text: &str) -> String {
+    const SAFE: &str = "%+,-./:=@_";
+    if has_control(text) {
+        ansi_c(text)
+    } else if text
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || SAFE.contains(ch))
+    {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+fn element_form(text: &str) -> String {
+    if has_control(text) {
+        return ansi_c(text);
+    }
+    let mut out = String::from('"');
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
 }
