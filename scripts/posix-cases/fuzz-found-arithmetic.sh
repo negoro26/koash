@@ -86,3 +86,8 @@ echo $(( 0 ? 2 : x ? 7 : 8 )) $(( x = 0 ? 1 : 2 )) $x
 #### arith-assignment-after-ternary-else-is-non-variable-assignment
 ## koa-divergence: bash reports the invalid assignment when it evaluates the line; koa rejects it with the whole script at parse time (DESIGN.md D2)
 echo "$((8 ? y : x <<= 7))"
+
+#### arith-double-sign-before-a-non-variable-is-two-unary-operators
+x=5
+echo $((--32)) $((++3)) $((!--3)) $((2 ** --3)) $((- - x)) $((--(x)))
+echo $((---x)) $x $((+++x)) $x $((-- x)) $x $((1 - --x)) $x

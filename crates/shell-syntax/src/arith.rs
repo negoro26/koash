@@ -263,7 +263,11 @@ impl<'a> Parser<'a> {
             p.blanks(true, false);
             let op = match p.byte() {
                 Some(b'+' | b'-')
-                    if matches!(p.bytes.get(p.pos..p.pos + 2), Some(b"++" | b"--")) =>
+                    if matches!(p.bytes.get(p.pos..p.pos + 2), Some(b"++" | b"--"))
+                        && p.bytes[p.pos + 2..]
+                            .iter()
+                            .find(|b| !matches!(b, b' ' | b'\t'))
+                            .is_some_and(|b| *b == b'_' || b.is_ascii_alphabetic()) =>
                 {
                     let increment = p.byte() == Some(b'+');
                     p.pos += 2;
