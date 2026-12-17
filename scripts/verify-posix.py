@@ -59,7 +59,7 @@ def run_case(argv, body, stdin):
             if stdin:
                 proc = subprocess.run(argv, input=body.encode(), cwd=case.root, env=env, capture_output=True, timeout=TIMEOUT)
             else:
-                proc = subprocess.run(argv + [script], cwd=case.root, env=env, capture_output=True, timeout=TIMEOUT)
+                proc = subprocess.run(argv + [script], stdin=subprocess.DEVNULL, cwd=case.root, env=env, capture_output=True, timeout=TIMEOUT)
             return {"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr, "timeout": False}
         except subprocess.TimeoutExpired:
             return {"rc": None, "out": b"", "err": b"", "timeout": True}

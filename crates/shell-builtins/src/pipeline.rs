@@ -478,6 +478,8 @@ fn run_inline(
                 let saved = begin_temporary(session, &stage.env);
                 let end = compound::call(session, function, &stage.argv[1..], ctx.mode);
                 end_temporary(session, saved);
+                let last = stage.argv.last().map_or("", String::as_str);
+                session.vars.set_last_arg(last);
                 end
             })
         }
@@ -526,13 +528,17 @@ fn defers_to_executable(
     argv: &[String],
 ) -> Option<Option<String>> {
     let sig = builtin.signature();
-    if !sig.strict_options {
+    let unaccepted = (!sig.takes_arguments).then(|| argv.get(1)).flatten();
+    if !sig.strict_options && unaccepted.is_none() {
         return None;
     }
     if streams_non_regular(session, sig, argv) && find_executable(session, &argv[0]).is_some() {
         return Some(None);
     }
-    let option = Args::unknown_option(sig, &argv[1..])?;
+    let option = match unaccepted {
+        Some(argument) => argument.clone(),
+        None => Args::unknown_option(sig, &argv[1..])?,
+    };
     let path = find_executable(session, &argv[0])?;
     if !session.interactive() {
         return Some(None);
@@ -700,6 +706,10 @@ fn build_simple<'a>(
             }
         }
     };
+    if alone && !matches!(kind, Kind::Inline(Inline::Function(_))) {
+        let last = argv.last().map_or("", String::as_str);
+        session.vars.set_last_arg(last);
+    }
     let mut stage = Stage::new(kind, argv);
     stage.then_exit = replaces && !matches!(stage.kind, Kind::ExecRedirs);
     stage.env = env;

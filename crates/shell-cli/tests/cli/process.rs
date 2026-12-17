@@ -262,3 +262,50 @@ fn stdin_scripts_run_command_by_command_and_syntax_errors_name_their_location() 
     );
     Ok(())
 }
+
+fn non_utf8() -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b'])
+}
+
+#[test]
+fn non_utf8_argv_is_a_diagnostic_not_an_abort() -> Test {
+    let dir = Scratch::new("argv")?;
+    let script = dir.join("s.sh");
+    std::fs::write(&script, "echo \"$1\"\n")?;
+    let flag: Run = piped(KOA, &dir).arg(non_utf8()).output()?.into();
+    assert_eq!(flag.code, 127, "{}", flag.stderr);
+    assert!(flag.stderr.starts_with("koa: "), "{}", flag.stderr);
+    let option: Run = piped(KOA, &dir)
+        .args(["-o"])
+        .arg(non_utf8())
+        .output()?
+        .into();
+    assert_eq!(option.code, 2, "{}", option.stderr);
+    assert!(
+        option.stderr.contains("not valid UTF-8"),
+        "{}",
+        option.stderr
+    );
+    let command: Run = piped(KOA, &dir).arg("-c").arg(non_utf8()).output()?.into();
+    assert_eq!(command.code, 2, "{}", command.stderr);
+    let param: Run = piped(KOA, &dir)
+        .arg(&script)
+        .arg(non_utf8())
+        .output()?
+        .into();
+    assert_eq!(param.code, 2, "{}", param.stderr);
+    assert!(param.stderr.contains("argument 1"), "{}", param.stderr);
+    assert!(param.stderr.contains("not valid UTF-8"), "{}", param.stderr);
+    let ok: Run = piped(KOA, &dir).arg(&script).arg("é").output()?.into();
+    assert_eq!(ok.stdout, "é\n");
+    Ok(())
+}
+
+#[test]
+fn last_argument_starts_as_the_invoking_path() -> Test {
+    let dir = Scratch::new("lastarg")?;
+    let run = koa(&dir, "echo \"$_\"; /bin/sh -c 'echo $_'")?;
+    assert_eq!(run.stdout, format!("{KOA}\n/bin/sh\n"));
+    Ok(())
+}

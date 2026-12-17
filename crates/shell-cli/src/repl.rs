@@ -31,6 +31,9 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
         }
     };
     shell_kernel::forward_to_jobs(session.interactive());
+    session
+        .vars
+        .set_last_arg(&crate::run::invoked_path(&session));
 
     let mut editor = LineEditor::new();
     let sink = Sink::tty(SurfaceMode::detect(force_tsp));

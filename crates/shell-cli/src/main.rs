@@ -78,7 +78,7 @@ fn serve(result: Result<(), shell_value::StructuredDiagnostic>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let invocation = match Invocation::parse(args, std::io::stdin().is_terminal()) {
         Ok(invocation) => invocation,
         Err(message) => {

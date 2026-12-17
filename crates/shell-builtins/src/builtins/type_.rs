@@ -21,10 +21,14 @@ record! {
 static SIGNATURE: Signature = Signature {
     name: "type",
     description: "Describe how each command name would be interpreted (alias, function, builtin, external)",
-    flags: &[Flag::short_switch(
-        't',
-        "print only the kind: alias, function, builtin or file",
-    )],
+    flags: &[
+        Flag::short_switch('t', "print only the kind: alias, function, builtin or file"),
+        Flag::short_switch('p', "print the path only when the name runs a file"),
+        Flag::short_switch(
+            'P',
+            "print the path found by searching PATH, whatever else the name is",
+        ),
+    ],
     columns: <TypeRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     strict_options: true,
@@ -33,45 +37,44 @@ static SIGNATURE: Signature = Signature {
 
 builtin!(TypeCmd, &SIGNATURE, run);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Table,
+    Kind,
+    FilePath,
+    ForcedPath,
+}
+
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let parsed = Args::parse(&SIGNATURE, args)?;
     if parsed.operands.is_empty() {
         return Err(usage_error("type requires a command name", "type NAME..."));
     }
-    let kinds_only = parsed.has("t");
-    let mut kinds = String::new();
+    let mode = if parsed.has("P") {
+        Mode::ForcedPath
+    } else if parsed.has("p") {
+        Mode::FilePath
+    } else if parsed.has("t") {
+        Mode::Kind
+    } else {
+        Mode::Table
+    };
+    let mut text = String::new();
     let mut rows = Rows::with_capacity(
         Schema::of(TypeRow::COLUMNS).with_text_form(type_lines),
         parsed.operands.len(),
     );
     let mut missing = false;
     for &name in &parsed.operands {
-        let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
-            Some(("alias", Cow::Borrowed(val.as_str())))
-        } else if let Some(function) = session.function(name) {
-            Some((
-                "function",
-                Cow::Borrowed(function.def.body.span.slice(&function.source)),
-            ))
-        } else if lookup(name).is_some() || crate::INTERPRETER_BUILTINS.contains(&name) {
-            Some(("builtin", Cow::Borrowed("")))
+        let found = if mode == Mode::ForcedPath {
+            external(session, name)
         } else {
-            find_executable(session, name)
-                .map(|path| ("external", Cow::Owned(path.display().to_string())))
+            describe(session, name)
         };
-        match found {
-            Some((kind, _)) if kinds_only => {
-                kinds.push_str(if kind == "external" { "file" } else { kind });
-                kinds.push('\n');
-            }
-            Some((kind, detail)) => rows.push(&TypeRow {
-                name,
-                kind,
-                detail: &detail,
-            }),
-            None => {
+        match (mode, found) {
+            (_, None) => {
                 missing = true;
-                if !kinds_only {
+                if mode == Mode::Table {
                     session.report(StructuredDiagnostic::new(
                         Code::NotFound,
                         format!("type: {name}: not found"),
@@ -80,15 +83,49 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                     ));
                 }
             }
+            (Mode::Table, Some((kind, detail))) => rows.push(&TypeRow {
+                name,
+                kind,
+                detail: &detail,
+            }),
+            (Mode::Kind, Some((kind, _))) => {
+                text.push_str(if kind == "external" { "file" } else { kind });
+                text.push('\n');
+            }
+            (Mode::FilePath | Mode::ForcedPath, Some((kind, detail))) => {
+                if kind == "external" {
+                    text.push_str(&detail);
+                    text.push('\n');
+                }
+            }
         }
     }
-    if kinds_only {
-        if missing {
-            session.report_status(Status::FAILURE);
-        }
-        return Ok(Value::from_bytes(kinds.into_bytes()));
+    if mode == Mode::Table {
+        return Ok(Value::from_batch(rows.finish_or_empty()));
     }
-    Ok(Value::from_batch(rows.finish_or_empty()))
+    if missing {
+        session.report_status(Status::FAILURE);
+    }
+    Ok(Value::from_bytes(text.into_bytes()))
+}
+
+fn describe<'a>(session: &'a Session, name: &str) -> Option<(&'static str, Cow<'a, str>)> {
+    if let Some(val) = session.aliases.get(name) {
+        Some(("alias", Cow::Borrowed(val.as_str())))
+    } else if let Some(function) = session.function(name) {
+        Some((
+            "function",
+            Cow::Borrowed(function.def.body.span.slice(&function.source)),
+        ))
+    } else if lookup(name).is_some() || crate::INTERPRETER_BUILTINS.contains(&name) {
+        Some(("builtin", Cow::Borrowed("")))
+    } else {
+        external(session, name)
+    }
+}
+
+fn external<'a>(session: &Session, name: &str) -> Option<(&'static str, Cow<'a, str>)> {
+    find_executable(session, name).map(|path| ("external", Cow::Owned(path.display().to_string())))
 }
 
 fn type_lines(batch: &RecordBatch, out: &mut Vec<u8>) {

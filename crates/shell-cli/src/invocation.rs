@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use shell_kernel::options::{Effect, OptionId, Scope};
@@ -31,8 +33,13 @@ pub enum Invocation {
     Run(Run),
 }
 
+fn utf8(arg: OsString, what: &str) -> Result<String, String> {
+    arg.into_string()
+        .map_err(|raw| format!("{what}: {} is not valid UTF-8", raw.to_string_lossy()))
+}
+
 impl Invocation {
-    pub fn parse(args: Vec<String>, stdin_is_tty: bool) -> Result<Self, String> {
+    pub fn parse(args: Vec<OsString>, stdin_is_tty: bool) -> Result<Self, String> {
         let mut args = args.into_iter();
         let mut tsp = false;
         let mut read_rc = true;
@@ -42,7 +49,15 @@ impl Invocation {
         let mut noexec = false;
         let mut flags = Vec::new();
         let mut operands = Vec::new();
-        while let Some(arg) = args.next() {
+        while let Some(raw) = args.next() {
+            let Some(arg) = raw.to_str().map(str::to_owned) else {
+                if raw.as_bytes().starts_with(b"-") {
+                    return Err(format!("{}: not valid UTF-8", raw.to_string_lossy()));
+                }
+                operands.push(raw);
+                operands.extend(args);
+                break;
+            };
             match arg.as_str() {
                 "--version" | "-V" => return Ok(Self::Version),
                 "--help" | "-h" => return Ok(Self::Help),
@@ -54,7 +69,10 @@ impl Invocation {
                 "--tsp" => tsp = true,
                 "--norc" => read_rc = false,
                 "--state-fd" => {
-                    let fd = args.next().ok_or("--state-fd requires a descriptor")?;
+                    let fd = utf8(
+                        args.next().ok_or("--state-fd requires a descriptor")?,
+                        "--state-fd",
+                    )?;
                     state_fd = Some(
                         fd.parse::<i32>()
                             .map_err(|_| format!("--state-fd {fd}: not a descriptor"))?,
@@ -65,7 +83,7 @@ impl Invocation {
                     break;
                 }
                 "-o" => {
-                    let name = args.next().ok_or("-o requires an option name")?;
+                    let name = utf8(args.next().ok_or("-o requires an option name")?, "-o")?;
                     let id = live_option(OptionId::find(&name, Scope::Set))
                         .ok_or_else(|| format!("-o {name}: unsupported option name"))?;
                     flags.push(id);
@@ -85,7 +103,7 @@ impl Invocation {
                     }
                 }
                 _ => {
-                    operands.push(arg);
+                    operands.push(raw);
                     operands.extend(args);
                     break;
                 }
@@ -95,25 +113,33 @@ impl Invocation {
             return Err("-c requires a command string".to_string());
         }
         let (input, name) = if command {
-            let script = operands.remove(0);
-            (
-                Input::Command(script),
-                (!operands.is_empty()).then(|| operands.remove(0)),
-            )
+            let script = utf8(operands.remove(0), "-c")?;
+            let name = if operands.is_empty() {
+                None
+            } else {
+                Some(utf8(operands.remove(0), "-c name")?)
+            };
+            (Input::Command(script), name)
         } else if stdin {
             (Input::Stdin, None)
         } else if !operands.is_empty() {
-            let file = operands.remove(0);
-            (Input::File(PathBuf::from(&file)), Some(file))
+            let file = PathBuf::from(operands.remove(0));
+            let name = file.to_string_lossy().into_owned();
+            (Input::File(file), Some(name))
         } else if stdin_is_tty && !noexec {
             return Ok(Self::Interactive { tsp, read_rc });
         } else {
             (Input::Stdin, None)
         };
+        let args = operands
+            .into_iter()
+            .enumerate()
+            .map(|(i, arg)| utf8(arg, &format!("argument {}", i + 1)))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self::Run(Run {
             input,
             name,
-            args: operands,
+            args,
             tsp,
             flags,
             state_fd,

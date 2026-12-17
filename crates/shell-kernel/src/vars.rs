@@ -396,6 +396,29 @@ impl Vars {
             .or_else(|| self.get_scalar(name).map(Cow::Borrowed))
     }
 
+    pub fn set_last_arg(&mut self, arg: &str) {
+        self.journal_isolated("_");
+        let table = self.table_mut();
+        if let Some(var) = table.get_mut("_") {
+            var.exported = false;
+            match &mut var.value {
+                VarValue::Scalar(text) => {
+                    text.clear();
+                    text.push_str(arg);
+                }
+                other => *other = VarValue::Scalar(arg.to_string()),
+            }
+        } else {
+            table.insert(
+                "_".into(),
+                Variable {
+                    value: VarValue::Scalar(arg.to_string()),
+                    ..Variable::default()
+                },
+            );
+        }
+    }
+
     pub fn set_lineno(&mut self, line: u32) {
         self.dynamic.lineno = line;
     }

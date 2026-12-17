@@ -213,6 +213,7 @@ pub struct Signature {
     pub placement: Placement,
     pub tx: TxPolicy,
     pub strict_options: bool,
+    pub takes_arguments: bool,
 }
 
 impl Signature {
@@ -226,6 +227,7 @@ impl Signature {
         placement: Placement::Any,
         tx: TxPolicy::Track,
         strict_options: false,
+        takes_arguments: true,
     };
 
     pub fn column_names(&self) -> impl Iterator<Item = &'static str> {
