@@ -1,3 +1,5 @@
+mod ls_rule;
+
 use crate::builtins::common::Window;
 use crate::pipeline::{Kind, Stage};
 
@@ -47,6 +49,7 @@ fn window_of(stage: &Stage<'_>) -> Option<(Window, Option<&'static [&'static str
 }
 
 pub(crate) fn apply(stages: &mut [Stage<'_>]) {
+    ls_rule::apply(stages);
     let [cat, next, ..] = stages else { return };
     if !is_plain_cat(cat) {
         return;
@@ -122,6 +125,6 @@ mod tests {
         assert!(unchanged(&["cat", "a"], &["head", "-c", "4"]));
         assert!(unchanged(&["cat", "a"], &["tail", "-n", "+"]));
         assert!(unchanged(&["cat", "a"], &["count"]));
-        assert!(unchanged(&["ls", "a"], &["last", "3"]));
+        assert!(unchanged(&["echo", "a"], &["last", "3"]));
     }
 }

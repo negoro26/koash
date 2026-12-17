@@ -20,6 +20,11 @@ static SIGNATURE: Signature = Signature {
 
 builtin!(SortBy, &SIGNATURE, run);
 
+pub(super) fn sorts_only(args: &[String], columns: &[&str]) -> bool {
+    Args::parse(&SIGNATURE, args)
+        .is_ok_and(|a| matches!(a.operands.as_slice(), [col] if columns.contains(col)))
+}
+
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let desc = args.has("desc");

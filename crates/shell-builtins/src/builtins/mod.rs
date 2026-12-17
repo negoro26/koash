@@ -35,7 +35,7 @@ mod kill;
 mod last;
 mod let_;
 mod local;
-mod ls;
+pub(crate) mod ls;
 mod mapfile;
 mod mkdir;
 mod mv;

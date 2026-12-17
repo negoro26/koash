@@ -1,8 +1,12 @@
 name = "fusion"
-defaultTargets = ["Fusion"]
+defaultTargets = ["Fusion", "FusionLate"]
 
 [[lean_lib]]
 name = "Fusion"
+
+[[lean_lib]]
+name = "FusionLate"
+roots = ["Fusion.Late"]
 
 [[lean_exe]]
 name = "fusion-ref"

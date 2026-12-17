@@ -50,6 +50,10 @@ impl Cmp {
 
 builtin!(Where, &SIGNATURE, run);
 
+pub(super) fn reads_only(args: &[String], columns: &[&str]) -> bool {
+    matches!(args, [field, op, _] if columns.contains(&field.as_str()) && Cmp::parse(op).is_some())
+}
+
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     let [field, op, rhs_raw] = args else {
         return Err(StructuredDiagnostic::new(

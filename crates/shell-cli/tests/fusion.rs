@@ -202,3 +202,286 @@ fn fused_windows_keep_line_numbers_across_files() -> Check {
     );
     Ok(())
 }
+
+fn ls_fixtures(dir: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    let files: [(&str, usize); 24] = [
+        ("a.txt", 3),
+        ("b.txt", 40),
+        ("c.rs", 0),
+        ("Makefile", 7),
+        ("README.md", 100),
+        (".hidden", 1),
+        (".dot.rs", 2),
+        ("2", 5),
+        ("9", 6),
+        ("10", 8),
+        ("x.tar.gz", 9),
+        ("noext", 11),
+        ("trailing.", 12),
+        ("sp ace.txt", 13),
+        ("\u{e9}t\u{e9}.txt", 14),
+        ("UPPER.TXT", 15),
+        ("1e3", 16),
+        ("0x10", 17),
+        ("a.b.c.d", 18),
+        ("same1.log", 19),
+        ("same2.log", 19),
+        ("same3.log", 19),
+        ("same4.log", 19),
+        ("..dots", 20),
+    ];
+    for (name, len) in files {
+        fs::write(dir.join(name), "x".repeat(len))?;
+    }
+    fs::write(dir.join(std::ffi::OsStr::from_bytes(b"\xff\xfe.bin")), "b")?;
+    for sub in ["dir1", "dir2.d", "emptydir", "sub"] {
+        fs::create_dir(dir.join(sub))?;
+    }
+    symlink("a.txt", dir.join("link-file"))?;
+    symlink("dir1", dir.join("link-dir"))?;
+    symlink("nowhere", dir.join("link-dangling"))?;
+    for (name, len) in [("n1.txt", 1), ("n2.rs", 2), (".h", 3), ("z", 4)] {
+        fs::write(dir.join("sub").join(name), "y".repeat(len))?;
+    }
+    let _ = Command::new("mkfifo").arg(dir.join("fifo")).status();
+    Ok(())
+}
+
+const LS_WHERE: [&str; 13] = [
+    "where kind == file",
+    "where kind != dir",
+    "where kind == symlink",
+    "where ext == txt",
+    "where ext != txt",
+    "where name > c",
+    "where name <= 9",
+    "where name contains a",
+    "where name == 10",
+    "where name =~ .",
+    "where ext == nope",
+    "where size > 5",
+    "where nope == 1",
+];
+
+const LS_SORT: [&str; 7] = [
+    "sort-by name",
+    "sort-by --desc name",
+    "sort_by ext",
+    "sort-by -r kind",
+    "sort-by size",
+    "sort-by nope",
+    "sort-by",
+];
+
+const LS_WINDOW: [&str; 10] = [
+    "first",
+    "first 1",
+    "first 3",
+    "first 0",
+    "first x",
+    "last",
+    "last 2",
+    "skip 2",
+    "skip 1000",
+    "last 99999999999999999999",
+];
+
+fn ls_chains(stages_per_slot: bool) -> Vec<String> {
+    let none = [""];
+    let sorts: Vec<&str> = none.iter().chain(LS_SORT.iter()).copied().collect();
+    let windows: Vec<&str> = none.iter().chain(LS_WINDOW.iter()).copied().collect();
+    let mut chains = Vec::new();
+    for filter in none.iter().chain(LS_WHERE.iter()) {
+        for sort in &sorts {
+            for window in &windows {
+                chains.push([filter, sort, window]);
+            }
+        }
+    }
+    let mut chains: Vec<String> = chains
+        .iter()
+        .filter(|parts| parts.iter().any(|p| !p.is_empty()))
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| format!(" | {p}"))
+                .collect()
+        })
+        .collect();
+    if stages_per_slot {
+        for (a, b, c) in [
+            ("where kind == file", "where ext == txt", "first 1"),
+            ("where kind == file", "first 5", "where name > c"),
+            ("first 6", "sort-by name", "last 2"),
+            ("skip 3", "first 4", "skip 1"),
+            ("where kind == file", "sort-by name", "where size > 5"),
+            ("sort-by --desc name", "where kind == file", "first 2"),
+        ] {
+            chains.push(format!(" | {a} | {b} | {c}"));
+        }
+    }
+    chains
+}
+
+const LS_VARIANTS: [&str; 14] = [
+    "ls",
+    "ls -a",
+    "ls -A",
+    "ls -r",
+    "ls -ar",
+    "ls -l",
+    "ls -1h",
+    "ls sub",
+    "ls -a sub",
+    "ls emptydir",
+    "ls missing",
+    "ls a.txt",
+    "ls . sub",
+    "ls link-dir",
+];
+
+fn ls_script(ls: &str, chains: &[String], tail: &str, twin: bool) -> String {
+    let marker = if twin { "KOA_TWIN=1 " } else { "" };
+    chains
+        .iter()
+        .map(|chain| format!("{marker}{ls}{chain}{tail}; echo \"status=$?\"\n"))
+        .collect()
+}
+
+fn assert_ls_same(dir: &Path, flags: &[&str], ls: &str, chains: &[String], tail: &str) -> Check {
+    let run = |twin: bool| -> io::Result<Output> {
+        Command::new(KOA)
+            .args(flags)
+            .args(["-c", &ls_script(ls, chains, tail, twin)])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+    };
+    let (fused, plain) = (run(false)?, run(true)?);
+    let (fused_out, plain_out) = (
+        String::from_utf8_lossy(&fused.stdout).into_owned(),
+        String::from_utf8_lossy(&plain.stdout).into_owned(),
+    );
+    assert!(
+        !plain_out.is_empty(),
+        "{ls}{tail} {flags:?} printed nothing"
+    );
+    assert_eq!(fused_out, plain_out, "stdout differs for `{ls}` {flags:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&fused.stderr).replace("KOA_TWIN=1 ", ""),
+        String::from_utf8_lossy(&plain.stderr).replace("KOA_TWIN=1 ", ""),
+        "stderr differs for `{ls}` {flags:?}"
+    );
+    assert_eq!(fused.status.code(), plain.status.code());
+    Ok(())
+}
+
+#[test]
+fn late_materialized_ls_matches_unfused_text() -> Check {
+    let dir = scratch("ls-text")?;
+    ls_fixtures(&dir)?;
+    let chains = ls_chains(true);
+    for ls in LS_VARIANTS {
+        assert_ls_same(&dir, &[], ls, &chains, "")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn late_materialized_ls_matches_unfused_tables_and_json() -> Check {
+    let dir = scratch("ls-render")?;
+    ls_fixtures(&dir)?;
+    let chains = ls_chains(false);
+    let every_third: Vec<String> = chains.iter().step_by(3).cloned().collect();
+    for ls in ["ls", "ls -ar", "ls sub", "ls emptydir", "ls missing"] {
+        assert_ls_same(&dir, &["--tsp"], ls, &every_third, "")?;
+        assert_ls_same(&dir, &[], ls, &every_third, " | to json")?;
+        assert_ls_same(&dir, &[], ls, &every_third, " | to compact")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn late_materialized_ls_matches_unfused_rpc() -> Check {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = scratch("ls-rpc")?;
+    ls_fixtures(&dir)?;
+    let chains: Vec<String> = ls_chains(true).into_iter().step_by(7).collect();
+    let run = |twin: bool| -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let mut child = Command::new(KOA)
+            .arg("--rpc")
+            .current_dir(&*dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("stdin")?;
+        let mut lines = BufReader::new(child.stdout.take().ok_or("stdout")?).lines();
+        let mut ask = |id: u64, method: &str, params: serde_json::Value| {
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({"id": id, "method": method, "params": params})
+            )?;
+            stdin.flush()?;
+            let mut events = Vec::new();
+            for line in lines.by_ref() {
+                let event: serde_json::Value = serde_json::from_str(&line?)?;
+                let done = event["event"] == "completed"
+                    || event.get("error").is_some()
+                    || event.get("result").is_some();
+                if event["event"] != "process_spawned" {
+                    events.push(event);
+                }
+                if done {
+                    break;
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error>>(events)
+        };
+        ask(1, "session.create", serde_json::json!({}))?;
+        let mut all = Vec::new();
+        for (id, ls) in (2u64..).zip(["ls", "ls -a sub", "ls missing"]) {
+            for (n, chain) in chains.iter().enumerate() {
+                let marker = if twin { "KOA_TWIN=1 " } else { "" };
+                let params = serde_json::json!({
+                    "session_id": "sess-1",
+                    "command": format!("{marker}{ls}{chain}"),
+                    "timeout_ms": null,
+                });
+                for mut event in ask(id * 10_000 + n as u64, "exec", params)? {
+                    event["duration_ms"] = serde_json::Value::Null;
+                    event["id"] = serde_json::Value::Null;
+                    all.push(event);
+                }
+            }
+        }
+        child.kill()?;
+        child.wait()?;
+        Ok(all)
+    };
+    let (fused, plain) = (run(false)?, run(true)?);
+    assert!(fused.len() > chains.len());
+    assert_eq!(fused, plain);
+    Ok(())
+}
+
+#[test]
+fn late_materialized_ls_reports_stat_failures_like_the_unfused_path() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("ls-unstatable")?;
+    ls_fixtures(&dir)?;
+    let locked = dir.join("locked");
+    fs::create_dir(&locked)?;
+    for name in ["p", "q.txt", "r.rs"] {
+        fs::write(locked.join(name), "z")?;
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o444))?;
+    let chains = ls_chains(false);
+    let outcome = assert_ls_same(&dir, &[], "ls locked", &chains, "");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+    outcome
+}
