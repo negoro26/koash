@@ -1,6 +1,5 @@
-use serde_json::Value as JsonVal;
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use crate::args::Args;
 use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, simple};
@@ -23,6 +22,8 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
+record! { struct PwdRow<'a> { path: &'a str } }
+
 simple!(Pwd, &SIGNATURE, run_pwd);
 
 fn run_pwd(session: &mut Session, args: &[String]) -> Run {
@@ -35,10 +36,9 @@ fn run_pwd(session: &mut Session, args: &[String]) -> Run {
     } else {
         session.cwd.clone()
     };
-    let mut rec = StructuredRecord::new();
-    rec.insert(
-        "path".to_string(),
-        JsonVal::String(path.to_string_lossy().to_string()),
-    );
-    Value::from_records(vec![rec])
+    let mut rows = Rows::of::<PwdRow>(1);
+    rows.push(&PwdRow {
+        path: &path.to_string_lossy(),
+    });
+    Ok(Value::from_batch(rows.finish()))
 }

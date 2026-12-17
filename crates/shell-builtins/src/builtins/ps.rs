@@ -1,10 +1,18 @@
-use serde_json::{Value as JsonVal, json};
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct Ps;
+
+record! {
+    struct PsRow<'a> {
+        cmdline: &'a str,
+        name: &'a str,
+        pid: u64,
+        state: &'a str,
+    }
+}
 
 static SIGNATURE: Signature = Signature {
     name: "ps",
@@ -29,7 +37,7 @@ impl Builtin for Ps {
         _args: &[String],
         _input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
-        let mut records = Vec::new();
+        let mut procs = Vec::new();
         let entries = std::fs::read_dir("/proc")
             .map_err(|e| StructuredDiagnostic::from_io("E_PS", &e, None))?;
         for entry_res in entries {
@@ -52,15 +60,19 @@ impl Builtin for Ps {
                         .join(" ")
                 })
                 .unwrap_or_default();
-            let mut rec = StructuredRecord::new();
-            rec.insert("pid".to_string(), json!(pid));
-            rec.insert("name".to_string(), JsonVal::String(name));
-            rec.insert("state".to_string(), JsonVal::String(state));
-            rec.insert("cmdline".to_string(), JsonVal::String(cmdline));
-            records.push(rec);
+            procs.push((pid, name, state, cmdline));
         }
-        records.sort_by_key(|r| r.get("pid").and_then(|v| v.as_u64()).unwrap_or(0));
-        Value::from_records(records)
+        procs.sort_by_key(|proc| proc.0);
+        let mut rows = Rows::of::<PsRow>(procs.len());
+        for (pid, name, state, cmdline) in &procs {
+            rows.push(&PsRow {
+                cmdline,
+                name,
+                pid: u64::from(*pid),
+                state,
+            });
+        }
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }
 

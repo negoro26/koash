@@ -1,6 +1,5 @@
-use serde_json::Value as JsonVal;
 use shell_kernel::Session;
-use shell_value::{StructuredRecord, Value};
+use shell_value::{Rows, Value, record};
 
 use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
 
@@ -16,6 +15,8 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
+record! { struct WhichRow<'a> { name: &'a str, path: &'a str } }
+
 simple!(Which, &SIGNATURE, run_which);
 
 fn run_which(session: &mut Session, args: &[String]) -> Run {
@@ -25,29 +26,19 @@ fn run_which(session: &mut Session, args: &[String]) -> Run {
         .unwrap_or_default()
         .to_string();
 
-    let mut records = Vec::new();
-    for cmd in args {
-        if session.function(cmd).is_some() {
-            let mut rec = StructuredRecord::new();
-            rec.insert("name".to_string(), JsonVal::String(cmd.clone()));
-            rec.insert("path".to_string(), JsonVal::String("function".to_string()));
-            records.push(rec);
-            continue;
-        }
-        let mut found = None;
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(cmd);
-            if candidate.is_file() {
-                found = Some(candidate.to_string_lossy().to_string());
-                break;
-            }
-        }
-        if let Some(p) = found {
-            let mut rec = StructuredRecord::new();
-            rec.insert("name".to_string(), JsonVal::String(cmd.clone()));
-            rec.insert("path".to_string(), JsonVal::String(p));
-            records.push(rec);
+    let mut rows = Rows::of::<WhichRow>(0);
+    for name in args {
+        let found = if session.function(name).is_some() {
+            Some("function".to_string())
+        } else {
+            std::env::split_paths(&path_var)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+                .map(|candidate| candidate.to_string_lossy().into_owned())
+        };
+        if let Some(path) = found {
+            rows.push(&WhichRow { name, path: &path });
         }
     }
-    Value::from_records(records)
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }

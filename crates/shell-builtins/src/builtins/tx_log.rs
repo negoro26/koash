@@ -1,12 +1,21 @@
-use serde_json::{Value as JsonVal, json};
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
 use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct TxLog;
+
+record! {
+    struct TxLogRow<'a> {
+        command: Option<&'a str>,
+        files: u64,
+        opaque_after: Option<&'a str>,
+        redo: u64,
+        tx_id: Option<&'a str>,
+    }
+}
 
 static SIGNATURE: Signature = Signature {
     name: "tx-log",
@@ -37,34 +46,26 @@ impl Builtin for TxLog {
                 "tx-log",
             ));
         }
-        let redo = session.redo_depth();
-        let records = session
-            .tx_log
-            .iter()
-            .map(|tx| {
-                let mut rec = StructuredRecord::new();
-                rec.insert("tx_id".to_string(), JsonVal::String(tx.id.clone()));
-                rec.insert("command".to_string(), JsonVal::String(tx.command.clone()));
-                rec.insert("files".to_string(), json!(tx.preimages.len()));
-                rec.insert("redo".to_string(), json!(redo));
-                rec.insert(
-                    "opaque_after".to_string(),
-                    tx.opaque_after
-                        .clone()
-                        .map_or(JsonVal::Null, JsonVal::String),
-                );
-                rec
-            })
-            .collect::<Vec<_>>();
-        if records.is_empty() && redo > 0 {
-            let mut rec = StructuredRecord::new();
-            rec.insert("tx_id".to_string(), JsonVal::Null);
-            rec.insert("command".to_string(), JsonVal::Null);
-            rec.insert("files".to_string(), json!(0));
-            rec.insert("redo".to_string(), json!(redo));
-            rec.insert("opaque_after".to_string(), JsonVal::Null);
-            return Value::from_records(vec![rec]);
+        let redo = session.redo_depth() as u64;
+        let mut rows = Rows::of::<TxLogRow>(session.tx_log.len());
+        for tx in &session.tx_log {
+            rows.push(&TxLogRow {
+                command: Some(&tx.command),
+                files: tx.preimages.len() as u64,
+                opaque_after: tx.opaque_after.as_deref(),
+                redo,
+                tx_id: Some(&tx.id),
+            });
         }
-        Value::from_records(records)
+        if session.tx_log.is_empty() && redo > 0 {
+            rows.push(&TxLogRow {
+                command: None,
+                files: 0,
+                opaque_after: None,
+                redo,
+                tx_id: None,
+            });
+        }
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }

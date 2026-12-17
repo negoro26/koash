@@ -1,11 +1,20 @@
-use serde_json::{Value as JsonVal, json};
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value, hashline_tag};
+use shell_value::{Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
 use super::common::resolve_path;
 use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct Patch;
+
+record! {
+    struct PatchRow<'a> {
+        file: &'a str,
+        line: u64,
+        new_hash: &'a str,
+        old_hash: &'a str,
+        status: &'a str,
+    }
+}
 
 static SIGNATURE: Signature = Signature {
     name: "patch",
@@ -110,15 +119,14 @@ impl Builtin for Patch {
         std::fs::write(&path, updated)
             .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_WRITE", &e, None))?;
         session.record_mutation(path.to_string_lossy().to_string());
-        let mut rec = StructuredRecord::new();
-        rec.insert("file".to_string(), JsonVal::String(file_arg.clone()));
-        rec.insert("line".to_string(), json!(line_num));
-        rec.insert("old_hash".to_string(), JsonVal::String(actual_hash));
-        rec.insert("new_hash".to_string(), JsonVal::String(new_hash));
-        rec.insert(
-            "status".to_string(),
-            JsonVal::String(if is_delete { "deleted" } else { "patched" }.to_string()),
-        );
-        Value::from_records(vec![rec])
+        let mut rows = Rows::of::<PatchRow>(1);
+        rows.push(&PatchRow {
+            file: file_arg,
+            line: line_num as u64,
+            new_hash: &new_hash,
+            old_hash: &actual_hash,
+            status: if is_delete { "deleted" } else { "patched" },
+        });
+        Ok(Value::from_batch(rows.finish()))
     }
 }

@@ -88,10 +88,6 @@ impl Value {
         Value::Batch(batch)
     }
 
-    pub fn from_records(records: Vec<StructuredRecord>) -> Result<Self, StructuredDiagnostic> {
-        Ok(Value::Batch(RecordBatch::from_maps(records)))
-    }
-
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Value::Bytes(bytes)
     }

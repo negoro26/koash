@@ -1,12 +1,13 @@
-use serde_json::{Value as JsonVal, json};
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, StructuredRecord, Value};
+use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
 use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
 
 pub(super) struct Undo;
+
+record! { struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
 
 static SIGNATURE: Signature = Signature {
     name: "undo",
@@ -53,13 +54,12 @@ pub(super) fn ledger_step(
 }
 
 pub(super) fn tx_result(restored: Option<(String, usize)>) -> Result<Value, StructuredDiagnostic> {
-    match restored {
-        Some((tx_id, count)) => {
-            let mut rec = StructuredRecord::new();
-            rec.insert("tx_id".to_string(), JsonVal::String(tx_id));
-            rec.insert("restored_files".to_string(), json!(count));
-            Value::from_records(vec![rec])
-        }
-        None => Value::from_records(Vec::new()),
+    let mut rows = Rows::of::<TxRow>(1);
+    if let Some((tx_id, count)) = restored {
+        rows.push(&TxRow {
+            restored_files: count as u64,
+            tx_id: &tx_id,
+        });
     }
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }

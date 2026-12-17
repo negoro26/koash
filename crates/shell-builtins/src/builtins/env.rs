@@ -1,6 +1,5 @@
-use serde_json::Value as JsonVal;
 use shell_kernel::Session;
-use shell_value::{StructuredRecord, Value};
+use shell_value::{Rows, Value, record};
 
 use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
 
@@ -16,19 +15,17 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
+record! { struct EnvRow<'a> { key: &'a str, value: &'a str } }
+
 simple!(Env, &SIGNATURE, run_env);
 
 fn run_env(session: &mut Session, _args: &[String]) -> Run {
-    let records = session
-        .vars
-        .environment()
-        .into_iter()
-        .map(|(k, v)| {
-            let mut rec = StructuredRecord::new();
-            rec.insert("key".to_string(), JsonVal::String(k));
-            rec.insert("value".to_string(), JsonVal::String(v));
-            rec
-        })
-        .collect();
-    Value::from_records(records)
+    let mut rows = Rows::of::<EnvRow>(0);
+    for (key, value) in session.vars.environment() {
+        rows.push(&EnvRow {
+            key: &key,
+            value: &value,
+        });
+    }
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }
