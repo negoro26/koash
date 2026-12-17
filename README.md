@@ -103,7 +103,7 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 
 - A command holds a whole table in memory before it passes it on. Tables do not stream.
 - The RPC policy matches names. `/usr/bin/touch` and `bash -c` get past it, so it is not a sandbox.
-- Redaction is a literal match of the secret values koa has seen and of the encodings koa itself writes (raw, JSON, CSV, TSV, Markdown, shell quoting, `printf %q`). It is not a boundary against a command that transforms a secret, such as `base64`, `rev` or `cut`.
+- Redaction is a literal match of the secret values koa has seen and of the encodings koa itself writes (raw, JSON, CSV, TSV, Markdown, shell quoting, `printf %q`). It is not a boundary against a command that transforms a secret, such as `base64`, `rev` or `cut`, or that turns it into a number that prints differently (`from csv` reads `007654321` as `7654321`).
 - macOS is untested.
 
 ## Development
