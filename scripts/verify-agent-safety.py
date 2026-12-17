@@ -92,7 +92,6 @@ with open(os.path.join(allowed, "b.txt"), "w") as fh:
 with open(os.path.join(allowed, "c.txt"), "w") as fh:
     fh.write("line1\nline2\n")
 
-# 1. PowerShell --what-if dry-run: returns typed table and leaves filesystem byte-for-byte untouched.
 before = tree_snapshot(root)
 cat_rows = json.loads(run_cli("cat a.txt | to json", allowed).stdout)
 anchor = f"1:{cat_rows[0]['hash']}"
@@ -114,14 +113,12 @@ for label, cmd, want_action in [
 after = tree_snapshot(root)
 expect(before == after, f"--what-if mutated filesystem! before={before} after={after}")
 
-# 2. RPC provenance (read_files_manifest) and Landlock kernel sandbox enforcement.
 rpc = RpcClient(allowed)
 created = rpc.call("session.create", {"cwd": allowed})["result"]
 sid = created["session_id"]
 abi = created.get("landlock_abi")
 expect(isinstance(sid, str) and sid.startswith("sess-"), f"bad session_id: {created}")
 
-# 2a. read_files_manifest tracks reads from cat, head, grep, stat, and < redirect, and clears per exec.
 for label, cmd, expected_suffix in [
     ("cat read provenance", "cat a.txt", "/a.txt"),
     ("head read provenance", "head -n 1 c.txt", "/c.txt"),
@@ -137,11 +134,9 @@ for label, cmd, expected_suffix in [
         f"{label}: rc={comp['exit_code']} reads={reads}",
     )
 
-# Clean exec with no file reads produces empty read_files_manifest.
 events = rpc.call("exec", {"session_id": sid, "command": "echo hi"})
 expect(events[-1].get("read_files_manifest", []) == [], f"read_files_manifest leaked across execs: {events[-1]}")
 
-# 2b. Path traversal blocked in static pre-flight check AND builtins.
 escape_path = os.path.join(blocked_dir, "traversal.txt")
 events = rpc.call(
     "exec",
@@ -156,7 +151,6 @@ expect(
     f"traversal redirect not blocked: {events}",
 )
 
-# 2c. Kernel Landlock LSM blocks external binaries (/usr/bin/touch, python3) bypassing name blocklists!
 if abi is not None and abi >= 1:
     touch_bin = shutil.which("touch") or "/usr/bin/touch"
     blocked_file = os.path.join(blocked_dir, "escaped_touch.txt")
@@ -191,7 +185,6 @@ if abi is not None and abi >= 1:
         f"Landlock failed to block python3 file write outside writable_paths: {events}",
     )
 
-    # Writing INSIDE allowed dir with external binary succeeds!
     ok_file = os.path.join(allowed, "inside_ok.txt")
     events = rpc.call(
         "exec",
@@ -207,7 +200,6 @@ if abi is not None and abi >= 1:
         f"Landlock blocked legitimate write inside writable_paths: {events}",
     )
 
-    # dry_run blocks external binary writes via Landlock too!
     dry_file = os.path.join(allowed, "dry_nope.txt")
     events = rpc.call(
         "exec",
@@ -223,7 +215,6 @@ if abi is not None and abi >= 1:
         f"Landlock dry_run failed to block external touch: {events}",
     )
 
-    # Landlock ABI v4+ blocks TCP network connect when allow_network=False!
     if abi >= 4:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))

@@ -65,20 +65,17 @@ with open(os.path.join(root, ".hidden_dir/secret.rs"), "wb") as fh:
 os.symlink("readme.md", os.path.join(root, "link.md"))
 os.symlink(root, os.path.join(root, "src/loop_link"))
 
-# 1. PowerShell aliases (ls, dir, gci) emit identical typed JSON data.
 ls_json = json.loads(run([koa, "-c", "ls | to json"], root).stdout)
 for alias in ("dir", "gci"):
     got = json.loads(run([koa, "-c", f"{alias} | to json"], root).stdout)
     expect(got == ls_json, f"{alias} | to json differs from ls")
 
-# 2. Data layer stays typed bytes for math/sort, while external pipes stay POSIX text.
 big = json.loads(run([koa, "-c", "ls | where size >= 2048 | select name size | to json"], root).stdout)
 expect(any(r["name"] == "readme.md" and r["size"] == 2048 for r in big), f"typed size filter broken: {big}")
 k_wc = run([koa, "-c", "ls | wc -l"], root).stdout.strip()
 b_wc = run([bash, "-c", "ls | wc -l"], root).stdout.strip()
 expect(k_wc == b_wc, f"ls | wc -l: koa={k_wc} bash={b_wc}")
 
-# 3. Differential oracle against Python os.walk for --recurse, --depth, --file, --dir, --filter, --force, --name.
 def py_walk(show_all=False, recurse=False, max_depth=None, only_files=False, only_dirs=False, filt=None):
     found = []
     def visit(d, prefix, depth):
@@ -128,7 +125,6 @@ expect(
 expect(run([koa, "-c", "ls --depth nope"], root).returncode == 2, "invalid --depth must exit 2")
 expect(run([koa, "-c", "ls --filter '[bad'"], root).returncode == 2, "invalid --filter must exit 2")
 
-# 4. Real PTY PowerShell table view checks (headers, Unix modes, human sizes, blank dir sizes, clean colors).
 tty_raw = run_tty("ls -a", root, cols=100)
 tty_plain = ANSI.sub("", tty_raw)
 header = tty_plain.splitlines()[0] if tty_plain.splitlines() else ""
@@ -151,7 +147,6 @@ for line in tty_plain.splitlines():
         parts = line.split()
         expect(len(parts) == 4, f"dir row should leave size blank (mode date time name): {line!r}")
 
-# 5. Differential bash verification for zero-fork true, false, and : builtins.
 for script in [
     "true",
     "false",
