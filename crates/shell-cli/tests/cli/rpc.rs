@@ -735,6 +735,90 @@ fn builtins_that_would_need_a_program_under_dry_run_are_refused_before_anything_
 }
 
 #[test]
+fn cat_of_a_device_fifo_or_descriptor_path_under_dry_run_is_refused_and_the_session_survives() -> Test {
+    let dir = Scratch::new("rpc-dry-cat")?;
+    let fifo = dir.join("pipe");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+    let dry = json!({"dry_run": true});
+    for command in [
+        "cat /dev/zero".to_string(),
+        "cat /dev/urandom".to_string(),
+        format!("cat {}", fifo.display()),
+        "cat /dev/stdin".to_string(),
+        "cat /dev/fd/0".to_string(),
+        "cat /proc/self/fd/0".to_string(),
+    ] {
+        let (mut rpc, sid) = RpcClient::session(&dir)?;
+        let start = Instant::now();
+        let events = exec_with_policy(&mut rpc, &sid, &command, dry.clone())?;
+        assert!(
+            mentions(&events, "policy_blocked") && start.elapsed() < Duration::from_secs(5),
+            "`{command}`: {events:?}"
+        );
+        let next = rpc.exec(&sid, "echo alive", None)?;
+        assert_eq!(stream(&next, "stdout"), "alive\n", "`{command}`: {next:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_device_named_only_at_run_time_is_refused_by_the_native_cat_under_dry_run() -> Test {
+    let dir = Scratch::new("rpc-dry-cat-late")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let start = Instant::now();
+    let events = exec_with_policy(
+        &mut rpc,
+        &sid,
+        "x=/dev/zero; cat $x",
+        json!({"dry_run": true}),
+    )?;
+    assert!(start.elapsed() < Duration::from_secs(5), "{events:?}");
+    assert_ne!(completed(&events)?["exit_code"], 0, "{events:?}");
+    assert!(mentions(&events, "E_CAT"), "{events:?}");
+    let next = rpc.exec(&sid, "echo alive", None)?;
+    assert_eq!(stream(&next, "stdout"), "alive\n", "{next:?}");
+    Ok(())
+}
+
+#[test]
+fn a_native_cat_of_an_endless_process_substitution_stops_at_the_cap_under_dry_run() -> Test {
+    let dir = Scratch::new("rpc-dry-cat-cap")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = exec_with_policy(
+        &mut rpc,
+        &sid,
+        "cat <(while true; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done)",
+        json!({"dry_run": true}),
+    )?;
+    assert_ne!(completed(&events)?["exit_code"], 0, "{events:?}");
+    assert!(mentions(&events, "E_CAT"), "{events:?}");
+    let next = rpc.exec(&sid, "echo alive", None)?;
+    assert_eq!(stream(&next, "stdout"), "alive\n", "{next:?}");
+    Ok(())
+}
+
+#[test]
+fn the_policy_pre_check_never_writes_through_a_descriptor_opened_under_another_policy() -> Test {
+    let dir = Scratch::new("rpc-precheck-fd")?;
+    std::fs::create_dir_all(dir.join("A"))?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let opened = rpc.exec(&sid, "exec 2>A/log", None)?;
+    assert_eq!(completed(&opened)?["exit_code"], 0, "{opened:?}");
+    let events = exec_with_policy(
+        &mut rpc,
+        &sid,
+        "echo ${a[-5]}",
+        json!({"dry_run": true}),
+    )?;
+    assert_eq!(
+        std::fs::read(dir.join("A/log"))?,
+        b"",
+        "the pre-check wrote through a stale descriptor: {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn koa_children_of_a_confined_exec_run_and_stay_confined() -> Test {
     let dir = Scratch::new("rpc-koa-child")?;
     std::fs::create_dir_all(dir.join("A"))?;
