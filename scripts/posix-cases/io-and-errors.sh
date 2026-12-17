@@ -378,6 +378,13 @@ printf 'num:[%s]\n' "$num"
 printf '[%3d][%-3d][%04d]\n' 7 7 42
 printf '[%8s]\n' 'right'
 
+#### printf-precision-beyond-the-formatter-limit
+for f in '%.70000f' '%.70000e' '%.70000g' '%#.70000g' '%+.70000F'; do
+  printf "$f" 0.1 | md5sum
+  printf "$f" 1e-300 | md5sum
+  printf "$f" 1 | wc -c
+done
+
 #### printf-literal-args
 printf '%s %s\n' '*' '$HOME'
 printf '%d\n' 007

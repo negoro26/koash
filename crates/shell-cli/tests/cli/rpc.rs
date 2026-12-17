@@ -1806,3 +1806,71 @@ fn invalid_utf8_on_stdio_is_a_protocol_error_and_not_an_exit() -> Test {
     assert!(created["result"]["session_id"].is_string(), "{created}");
     Ok(())
 }
+
+fn growth_while(
+    command: &str,
+    dir: &std::path::Path,
+) -> Result<(Vec<String>, u64), Box<dyn std::error::Error>> {
+    let (server, sock) = serve(dir)?;
+    let mut peer = Peer::connect(&sock)?;
+    let sid = peer.session(1)?;
+    let before = rss_kib(server.0.id(), "VmHWM")?;
+    let events = peer.call(2, exec_request(2, &sid, command))?;
+    let after = rss_kib(server.0.id(), "VmHWM")?;
+    let again = peer.call(3, exec_request(3, &sid, "echo still-here"))?;
+    assert!(again.iter().any(|l| l.contains("still-here")), "{again:?}");
+    Ok((events, after.saturating_sub(before)))
+}
+
+fn assert_refused_cheaply(command: &str, dir: &std::path::Path) -> Test {
+    let (events, grew) = growth_while(command, dir)?;
+    let text = events.concat();
+    assert!(text.contains("E_EXPANSION"), "{:.300}", text);
+    assert!(grew < 300 * 1024, "server grew {grew} KiB before refusing");
+    Ok(())
+}
+
+#[test]
+fn a_padded_brace_sequence_is_charged_its_width_before_it_is_built() -> Test {
+    let dir = Scratch::new("rpc-padded-brace")?;
+    let zeros = "0".repeat(800);
+    assert_refused_cheaply(&format!("echo {{{zeros}1..100000}} | wc -c"), &dir)
+}
+
+#[test]
+fn one_command_has_one_brace_budget_across_all_its_words() -> Test {
+    let dir = Scratch::new("rpc-brace-words")?;
+    let words = "{1..200000} ".repeat(30);
+    assert_refused_cheaply(&format!("echo {words}| wc -c"), &dir)
+}
+
+#[test]
+fn one_command_has_one_glob_budget_across_brace_words() -> Test {
+    let dir = Scratch::new("rpc-brace-glob")?;
+    for n in 0..3000 {
+        std::fs::write(dir.join(format!("f{n}")), "")?;
+    }
+    let words = "f*".to_string() + &"{,}".repeat(11);
+    assert_refused_cheaply(&format!("echo {words} | wc -c"), &dir)
+}
+
+#[test]
+fn a_policy_pre_check_that_cannot_expand_a_word_blocks_the_exec() -> Test {
+    let dir = Scratch::new("rpc-precheck-overrun")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for command in [
+        "rm victim.txt {1..1000000}{1..1000000}",
+        "echo x > {1..1000000}{1..1000000}",
+    ] {
+        std::fs::write(dir.join("victim.txt"), "keep me\n")?;
+        let events = rpc.request(
+            "exec",
+            json!({"session_id": sid, "command": command, "policy": {"dry_run": true}}),
+        )?;
+        assert!(
+            mentions(&events, "policy_blocked"),
+            "`{command}`: {events:?}"
+        );
+    }
+    Ok(())
+}
