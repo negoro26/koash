@@ -97,7 +97,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut table = lock(&self.sessions);
         if let Some(entry) = table.entries.get_mut(&self.key) {
-            entry.pending -= 1;
+            entry.pending = entry.pending.saturating_sub(1);
             if entry.pending == 0 {
                 self.sessions.wake(&table);
             }
@@ -384,12 +384,15 @@ impl Lease {
         let Some(entry) = table.entries.get_mut(&self.key) else {
             return Phase::Abandoned;
         };
-        let phase = match std::mem::replace(&mut entry.slot, Slot::Ready(session)) {
-            Slot::Running(run) => run.phase,
-            Slot::Ready(_) => Phase::Running,
+        let Slot::Running(run) = entry.slot else {
+            return Phase::Abandoned;
         };
+        if run.number != self.run {
+            return Phase::Abandoned;
+        }
+        entry.slot = Slot::Ready(session);
         self.sessions.wake(&table);
-        phase
+        run.phase
     }
 }
 
@@ -611,10 +614,15 @@ impl RpcServer {
     }
 
     fn register(&self, session: Session) -> serde_json::Value {
-        let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        lock(&self.sessions)
-            .entries
-            .insert(sid.clone(), Entry::ready(session));
+        let mut table = lock(&self.sessions);
+        let sid = loop {
+            let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+            if let btree_map::Entry::Vacant(vacant) = table.entries.entry(sid.clone()) {
+                vacant.insert(Entry::ready(session));
+                break sid;
+            }
+        };
+        drop(table);
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
@@ -643,7 +651,8 @@ impl RpcServer {
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
         let snapshot = serde_json::from_str(&params.snapshot)
             .map_err(|e| diag(Code::Restore, e.to_string()))?;
-        Ok(self.register(Session::restore(snapshot)))
+        let session = confine(Session::restore(snapshot), params.policy.as_ref())?;
+        Ok(self.register(session))
     }
 
     fn with_session<T>(
@@ -773,14 +782,21 @@ fn new_session(
     ceiling: Option<&SandboxPolicy>,
 ) -> Result<Session, StructuredDiagnostic> {
     let mut session = Session::new(false)?;
-    if let Some(name) = Name::parse("KOA_SOCK") {
-        let _ = session.vars.unset(&name);
-    }
     if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
         session.start_in(dir);
     }
+    confine(session, ceiling)
+}
+
+fn confine(
+    mut session: Session,
+    ceiling: Option<&SandboxPolicy>,
+) -> Result<Session, StructuredDiagnostic> {
+    if let Some(name) = Name::parse("KOA_SOCK") {
+        let _ = session.vars.unset(&name);
+    }
     if let Some(ceiling) = ceiling {
-        session.pin_ceiling(ceiling);
+        session.pin_ceiling(ceiling)?;
     }
     Ok(session)
 }

@@ -90,6 +90,8 @@ pub struct ForkParams {
 #[serde(deny_unknown_fields)]
 pub struct RestoreParams {
     pub snapshot: String,
+    #[serde(default)]
+    pub policy: Option<SandboxPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -554,23 +554,32 @@ impl Session {
         }
     }
 
-    fn rooted(&self, policy: &SandboxPolicy) -> SandboxPolicy {
-        SandboxPolicy {
-            writable_paths: policy
-                .writable_paths
-                .iter()
-                .map(|path| {
-                    let root = self.origin.join(path);
-                    root.canonicalize().unwrap_or(root)
+    fn rooted(&self, policy: &SandboxPolicy) -> Result<SandboxPolicy, StructuredDiagnostic> {
+        let writable_paths = policy
+            .writable_paths
+            .iter()
+            .map(|path| {
+                let root = self.origin.join(path);
+                root.canonicalize().map_err(|e| {
+                    StructuredDiagnostic::new(
+                        Code::Policy,
+                        format!("writable path `{}` cannot be resolved: {e}", root.display()),
+                        None,
+                        None,
+                    )
                 })
-                .collect(),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(SandboxPolicy {
+            writable_paths,
             ..policy.clone()
-        }
+        })
     }
 
-    pub fn pin_ceiling(&mut self, policy: &SandboxPolicy) {
-        self.ceiling = self.rooted(policy);
+    pub fn pin_ceiling(&mut self, policy: &SandboxPolicy) -> Result<(), StructuredDiagnostic> {
+        self.ceiling = self.rooted(policy)?;
         self.sandbox = self.ceiling.clone();
+        Ok(())
     }
 
     pub fn release_sandbox(&mut self) {
@@ -585,7 +594,7 @@ impl Session {
             self.release_sandbox();
             return Ok(());
         };
-        let wanted = self.rooted(request);
+        let wanted = self.rooted(request)?;
         let ceiling = &self.ceiling;
         let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();
         if bounded
