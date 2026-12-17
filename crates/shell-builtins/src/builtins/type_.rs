@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 
-use shell_kernel::{Function, Session, find_executable};
-use shell_value::{Code, Record, Rows, Status, StructuredDiagnostic, Value, record};
+use shell_kernel::{Session, find_executable};
+use shell_value::{
+    Code, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
+};
 
 use super::common::usage_error;
 use super::lookup;
@@ -12,7 +14,7 @@ record! {
     struct TypeRow<'a> {
         name: &'a str,
         kind: &'a str,
-        #[text] line: &'a str,
+        detail: &'a str,
     }
 }
 
@@ -38,32 +40,34 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     }
     let kinds_only = parsed.has("t");
     let mut kinds = String::new();
-    let mut rows = Rows::of::<TypeRow>(parsed.operands.len());
+    let mut rows = Rows::with_capacity(
+        Schema::of(TypeRow::COLUMNS).with_text_form(type_lines),
+        parsed.operands.len(),
+    );
     let mut missing = false;
     for &name in &parsed.operands {
         let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
-            Some(("alias", Cow::Owned(format!("{name} is aliased to `{val}'"))))
+            Some(("alias", Cow::Borrowed(val.as_str())))
         } else if let Some(function) = session.function(name) {
-            Some(("function", Cow::Owned(function_line(name, function))))
+            Some((
+                "function",
+                Cow::Borrowed(function.def.body.span.slice(&function.source)),
+            ))
         } else if lookup(name).is_some() || crate::INTERPRETER_BUILTINS.contains(&name) {
-            Some(("builtin", Cow::Owned(format!("{name} is a shell builtin"))))
+            Some(("builtin", Cow::Borrowed("")))
         } else {
-            find_executable(session, name).map(|path| {
-                (
-                    "external",
-                    Cow::Owned(format!("{name} is {}", path.display())),
-                )
-            })
+            find_executable(session, name)
+                .map(|path| ("external", Cow::Owned(path.display().to_string())))
         };
         match found {
             Some((kind, _)) if kinds_only => {
                 kinds.push_str(if kind == "external" { "file" } else { kind });
                 kinds.push('\n');
             }
-            Some((kind, line)) => rows.push(&TypeRow {
+            Some((kind, detail)) => rows.push(&TypeRow {
                 name,
                 kind,
-                line: &line,
+                detail: &detail,
             }),
             None => {
                 missing = true;
@@ -87,8 +91,24 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     Ok(Value::from_batch(rows.finish_or_empty()))
 }
 
-fn function_line(name: &str, function: &Function) -> String {
-    let body = function.def.body.span.slice(&function.source);
+fn type_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
+    for row in batch.rows() {
+        let name = row.get(0).as_str().unwrap_or_default();
+        let kind = row.get(1).as_str().unwrap_or_default();
+        let detail = row.get(2).as_str().unwrap_or_default();
+        let line = match kind {
+            "builtin" => format!("{name} is a shell builtin"),
+            "external" => format!("{name} is {detail}"),
+            "alias" => format!("{name} is aliased to `{detail}'"),
+            "function" => function_text(name, detail),
+            _ => String::new(),
+        };
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+}
+
+fn function_text(name: &str, body: &str) -> String {
     let body = body.trim();
     let body = body
         .strip_prefix('{')
