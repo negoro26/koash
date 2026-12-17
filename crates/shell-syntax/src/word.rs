@@ -213,9 +213,12 @@ fn ansi_decode(s: &[u8]) -> String {
             },
             b'0'..=b'7' => out.push(digits(&mut i, 8, 3, (u32::from(c - b'0'), 1)).0 as u8),
             b'c' => match s.get(i) {
-                Some(next) => {
-                    out.push(next & 0x1f);
+                Some(&next) => {
+                    out.push(if next == b'?' { 0x7f } else { next & 0x1f });
                     i += 1;
+                    if next == b'\\' && s.get(i) == Some(&b'\\') {
+                        i += 1;
+                    }
                 }
                 None => out.extend(b"\\c"),
             },

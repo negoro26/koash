@@ -24,7 +24,7 @@ A script can start with `#!/usr/bin/env koa`. `-e`, `-u`, `-f` and `-o pipefail`
 
 `koa -c` and `koa FILE` parse the whole text before they run anything, and `koa -n` also reads `-c STRING` or stdin. A syntax error prints `file:line:col: message (CODE)` and a hint, then exits 2 with nothing run. Piped stdin runs each complete command as it arrives. A missing script and an unknown command exit 127.
 
-The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history`. Up, Down and Ctrl-R browse it, Tab completes commands and paths, and the usual readline keys work.
+The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history`. Up, Down and Ctrl-R browse it, ghost autosuggestions appear from history (Right, End or Ctrl-E accepts the line, Alt-F one word), Tab completes commands, aliases, flags, table columns and paths, and the usual readline keys work.
 
 Before the first prompt it runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file, an empty `KOA_RC` runs none, and `--norc` skips it. `-c`, scripts and RPC never read it. A syntax error prints `file:line:`, and the rest of the file still runs.
 
