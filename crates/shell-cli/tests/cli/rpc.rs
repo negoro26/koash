@@ -475,13 +475,13 @@ fn ulimit_belongs_to_one_session_and_never_changes_the_server_or_another_session
     let second = new_session(&mut rpc)?;
     let printed = |events: &[Value]| stream(events, "stdout").trim().to_string();
     let original = printed(&rpc.exec(&second, "ulimit -n", None)?);
-    assert_ne!(original, "11");
+    assert_ne!(original, "8");
 
-    rpc.exec(&first, "ulimit -n 11", None)?;
-    assert_eq!(printed(&rpc.exec(&first, "ulimit -n", None)?), "11");
+    rpc.exec(&first, "ulimit -n 8", None)?;
+    assert_eq!(printed(&rpc.exec(&first, "ulimit -n", None)?), "8");
     assert_eq!(
         printed(&rpc.exec(&first, "sh -c 'ulimit -n'", None)?),
-        "11",
+        "8",
         "the session's own children must see its limit"
     );
 
@@ -490,7 +490,7 @@ fn ulimit_belongs_to_one_session_and_never_changes_the_server_or_another_session
         printed(&rpc.exec(&second, "sh -c 'ulimit -n'", None)?),
         original
     );
-    let many = (3..16).map(|fd| format!("exec {fd}<f")).collect::<Vec<_>>();
+    let many = (3..10).map(|fd| format!("exec {fd}<f")).collect::<Vec<_>>();
     let opens = format!("sh -c '{}; echo ok'", many.join("; "));
     assert_eq!(printed(&rpc.exec(&second, &opens, None)?), "ok");
     assert_ne!(printed(&rpc.exec(&first, &opens, None)?), "ok");
