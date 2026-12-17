@@ -1315,7 +1315,10 @@ fn check_redirections(
         }
         if !policy.writable_paths.is_empty() {
             let target =
-                expand_words_without_effects(session, std::slice::from_ref(&redir.target)).concat();
+                match expand_words_without_effects(session, std::slice::from_ref(&redir.target)) {
+                    Ok(words) => words.concat(),
+                    Err(reason) => return unexpandable(reason),
+                };
             check_path(session, &target, "write to", policy)?;
         }
     }
@@ -1327,7 +1330,10 @@ fn check_command(
     simple: &SimpleCommand,
     policy: &SandboxPolicy,
 ) -> ControlFlow<String> {
-    let args = expand_words_without_effects(session, &simple.words);
+    let args = match expand_words_without_effects(session, &simple.words) {
+        Ok(args) => args,
+        Err(reason) => return unexpandable(reason),
+    };
     let mut rest = args.as_slice();
     while let Some((first, tail)) = rest.split_first()
         && (first == "command" || first == "builtin" || first == "exec")
@@ -1357,6 +1363,10 @@ fn check_command(
         }
     }
     ControlFlow::Continue(())
+}
+
+fn unexpandable(reason: String) -> ControlFlow<String> {
+    ControlFlow::Break(format!("{reason}; policy cannot check the command"))
 }
 
 fn check_path(

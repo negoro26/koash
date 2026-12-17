@@ -1,7 +1,7 @@
 use shell_syntax::Span;
 use shell_syntax::ast::{Name, Param, ParamOp, Word, WordPart};
 
-use crate::budget::{Meter, Overrun};
+use crate::budget::{Budget, Overrun};
 
 #[derive(Clone, Copy)]
 enum Item<'a> {
@@ -12,7 +12,14 @@ enum Item<'a> {
 
 type Alternatives<'a> = Vec<Vec<Item<'a>>>;
 
-pub fn expand(word: &Word) -> Result<Option<Vec<Word>>, Overrun> {
+pub fn expand(budget: &mut Budget, word: &Word) -> Result<Option<Vec<Word>>, Overrun> {
+    let has_brace = word
+        .parts
+        .iter()
+        .any(|part| matches!(part, WordPart::Literal { text, .. } if text.contains('{')));
+    if !has_brace {
+        return Ok(None);
+    }
     let mut items = Vec::new();
     for part in &word.parts {
         match part {
@@ -20,9 +27,10 @@ pub fn expand(word: &Word) -> Result<Option<Vec<Word>>, Overrun> {
             other => items.push(Item::Part(other)),
         }
     }
-    let Some(expanded) = expand_group(&items, &mut Meter::default())? else {
+    let Some(expanded) = expand_group(&items, budget)? else {
         return Ok(None);
     };
+    budget.words(expanded.len())?;
     let words = expanded
         .into_iter()
         .map(|item| Word {
@@ -33,11 +41,11 @@ pub fn expand(word: &Word) -> Result<Option<Vec<Word>>, Overrun> {
     Ok(Some(words))
 }
 
-fn expand_items<'a>(items: &[Item<'a>], meter: &mut Meter) -> Result<Alternatives<'a>, Overrun> {
-    match expand_group(items, meter)? {
+fn expand_items<'a>(items: &[Item<'a>], budget: &mut Budget) -> Result<Alternatives<'a>, Overrun> {
+    match expand_group(items, budget)? {
         Some(words) => Ok(words),
         None => {
-            meter.word(items.len())?;
+            budget.word(items.len())?;
             Ok(vec![items.to_vec()])
         }
     }
@@ -45,18 +53,18 @@ fn expand_items<'a>(items: &[Item<'a>], meter: &mut Meter) -> Result<Alternative
 
 fn expand_group<'a>(
     items: &[Item<'a>],
-    meter: &mut Meter,
+    budget: &mut Budget,
 ) -> Result<Option<Alternatives<'a>>, Overrun> {
-    let Some((open, close, alternatives)) = find_group(items, meter)? else {
+    let Some((open, close, alternatives)) = find_group(items, budget)? else {
         return Ok(None);
     };
-    let suffixes = expand_items(&items[close + 1..], meter)?;
-    let count = meter.product(alternatives.len(), suffixes.len())?;
+    let suffixes = expand_items(&items[close + 1..], budget)?;
+    let count = budget.product(alternatives.len(), suffixes.len())?;
     let mut out = Vec::with_capacity(count);
     for alternative in &alternatives {
         for suffix in &suffixes {
             let len = open + alternative.len() + suffix.len();
-            meter.word(len)?;
+            budget.word(len)?;
             let mut word = Vec::with_capacity(len);
             word.extend_from_slice(&items[..open]);
             word.extend_from_slice(alternative);
@@ -115,10 +123,10 @@ fn is_brace(item: Item, ch: char) -> bool {
 
 fn find_group<'a>(
     items: &[Item<'a>],
-    meter: &mut Meter,
+    budget: &mut Budget,
 ) -> Result<Option<(usize, usize, Alternatives<'a>)>, Overrun> {
-    meter.scan(items.len())?;
-    let mut closes = vec![None; items.len()];
+    budget.scan(items.len())?;
+    let mut pairs = Vec::new();
     let mut stack = Vec::new();
     for (i, &item) in items.iter().enumerate() {
         if is_brace(item, '{') {
@@ -126,14 +134,12 @@ fn find_group<'a>(
         } else if is_brace(item, '}')
             && let Some(open) = stack.pop()
         {
-            closes[open] = Some(i);
+            pairs.push((open, i));
         }
     }
-    for open in (0..items.len()).filter(|&i| is_brace(items[i], '{')) {
-        let Some(close) = closes[open] else {
-            continue;
-        };
-        meter.scan(close - open)?;
+    pairs.sort_unstable();
+    for (open, close) in pairs {
+        budget.scan(close - open)?;
         let mut depth = 0usize;
         let mut commas = Vec::new();
         for (i, &item) in items.iter().enumerate().take(close).skip(open) {
@@ -147,14 +153,14 @@ fn find_group<'a>(
         }
         let inner = &items[open + 1..close];
         let alternatives = if commas.is_empty() {
-            sequence(inner, meter)?
+            sequence(inner, budget)?
         } else {
             let bounds = [open].into_iter().chain(commas).chain([close]);
             let bounds: Vec<usize> = bounds.collect();
             let mut all = Vec::new();
             for w in bounds.windows(2) {
-                let piece = expand_items(&items[w[0] + 1..w[1]], meter)?;
-                meter.list(all.len() + piece.len())?;
+                let piece = expand_items(&items[w[0] + 1..w[1]], budget)?;
+                budget.list(all.len() + piece.len())?;
                 all.extend(piece);
             }
             Some(all)
@@ -168,7 +174,7 @@ fn find_group<'a>(
 
 fn sequence<'a>(
     inner: &[Item<'a>],
-    meter: &mut Meter,
+    budget: &mut Budget,
 ) -> Result<Option<Alternatives<'a>>, Overrun> {
     let Some(text) = inner
         .iter()
@@ -197,13 +203,15 @@ fn sequence<'a>(
     }
     let step = step.unwrap_or(1) as i128;
     let strings = if is_int(from) && is_int(to) {
-        numbers(from, to, step, meter)?
+        numbers(from, to, step, budget)?
     } else {
         let (Some(a), Some(b)) = (single_char(from), single_char(to)) else {
             return Ok(None);
         };
         let (a, b) = (a as i128, b as i128);
-        meter.list(count(a, b, step))?;
+        let len = count(a, b, step);
+        budget.list(len)?;
+        budget.chars(len.saturating_mul(2))?;
         Some(
             walk(a, b, step)
                 .filter_map(|c| u32::try_from(c).ok().and_then(char::from_u32))
@@ -216,7 +224,6 @@ fn sequence<'a>(
     };
     let mut out = Vec::with_capacity(strings.len());
     for string in strings {
-        meter.word(string.len())?;
         out.push(
             string
                 .chars()
@@ -250,21 +257,39 @@ fn numbers(
     from: &str,
     to: &str,
     step: i128,
-    meter: &mut Meter,
+    budget: &mut Budget,
 ) -> Result<Option<Vec<String>>, Overrun> {
     let (Ok(a), Ok(b)) = (from.parse::<i64>(), to.parse::<i64>()) else {
         return Ok(None);
     };
     let (a, b) = (i128::from(a), i128::from(b));
-    meter.list(count(a, b, step))?;
+    let len = count(a, b, step);
+    budget.list(len)?;
     let width = if zero_padded(from) || zero_padded(to) {
         from.len().max(to.len())
     } else {
         0
     };
-    Ok(Some(
-        walk(a, b, step).map(|n| format!("{n:0width$}")).collect(),
-    ))
+    budget.chars(len.saturating_mul(width.max(widest(a, b)).saturating_add(1)))?;
+    Ok(Some(walk(a, b, step).map(|n| padded(n, width)).collect()))
+}
+
+fn widest(a: i128, b: i128) -> usize {
+    let digits = a.unsigned_abs().max(b.unsigned_abs()).max(1).ilog10() as usize + 1;
+    digits + usize::from(a < 0 || b < 0)
+}
+
+fn padded(n: i128, width: usize) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let sign = usize::from(n < 0);
+    let zeros = width.saturating_sub(digits.len() + sign);
+    let mut out = String::with_capacity(sign + zeros + digits.len());
+    if n < 0 {
+        out.push('-');
+    }
+    out.extend(std::iter::repeat_n('0', zeros));
+    out.push_str(&digits);
+    out
 }
 
 fn count(a: i128, b: i128, step: i128) -> usize {
@@ -279,7 +304,7 @@ fn walk(a: i128, b: i128, step: i128) -> impl Iterator<Item = i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::MAX_WORDS;
+    use crate::budget::MAX_ITEMS;
     use shell_syntax::ast::Command;
 
     fn argument(script: &str) -> Word {
@@ -311,23 +336,32 @@ mod tests {
         for script in [
             "echo {1..1000000}{1..1000000}",
             "echo {a,b}{1..4194304}",
+            "echo {a,b}{1..524289}",
+            "echo {1..1048577}",
             "echo {1..4194305}",
             "echo {1..9223372036854775807}",
             "echo {a..z}{a..z}{a..z}{a..z}{a..z}{a..z}{a..z}{a..z}{a..z}{a..z}",
         ] {
-            let err = expand(&argument(script)).unwrap_err();
-            assert_eq!(err.limit, MAX_WORDS, "{script}");
+            let err = expand(&mut Budget::default(), &argument(script)).unwrap_err();
+            assert!(
+                matches!(err.unit, "words" | "characters"),
+                "{script}: {err}"
+            );
         }
     }
 
     #[test]
     fn a_product_inside_the_limit_expands_in_bash_order() {
-        let words = expand(&argument("echo x{1..3}{a,b}")).unwrap().unwrap();
+        let words = expand(&mut Budget::default(), &argument("echo x{1..3}{a,b}"))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             texts(&words),
             ["x1a", "x1b", "x2a", "x2b", "x3a", "x3b"].map(String::from)
         );
-        let many = expand(&argument("echo {1..200}{1..200}")).unwrap().unwrap();
+        let many = expand(&mut Budget::default(), &argument("echo {1..200}{1..200}"))
+            .unwrap()
+            .unwrap();
         assert_eq!(many.len(), 40_000);
     }
 
@@ -337,13 +371,69 @@ mod tests {
             "echo {1..99999999999999999999}",
             "echo {1..5..99999999999999999999}",
         ] {
-            assert!(expand(&argument(script)).unwrap().is_none(), "{script}");
+            assert!(
+                expand(&mut Budget::default(), &argument(script))
+                    .unwrap()
+                    .is_none(),
+                "{script}"
+            );
         }
-        let words = expand(&argument(
-            "echo {-9223372036854775808..-9223372036854775806}",
-        ))
+        let words = expand(
+            &mut Budget::default(),
+            &argument("echo {-9223372036854775808..-9223372036854775806}"),
+        )
         .unwrap()
         .unwrap();
         assert_eq!(words.len(), 3);
+    }
+
+    #[test]
+    fn a_padded_sequence_is_charged_its_width_before_any_string_is_built() {
+        let zeros = "0".repeat(1000);
+        let word = argument(&format!("echo {{{zeros}1..100000}}"));
+        let err = expand(&mut Budget::default(), &word).unwrap_err();
+        assert_eq!(err.limit, MAX_ITEMS);
+    }
+
+    #[test]
+    fn widths_beyond_the_formatter_limit_pad_like_bash() {
+        let zeros = "0".repeat(70_000);
+        let words = expand(
+            &mut Budget::default(),
+            &argument(&format!("echo {{{zeros}1..2}}")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(texts(&words), [format!("{zeros}1"), format!("{zeros}2")]);
+        let negative = expand(&mut Budget::default(), &argument("echo {-01..01}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts(&negative), ["-01", "000", "001"].map(String::from));
+    }
+
+    #[test]
+    fn words_of_one_command_draw_on_one_allowance() {
+        let word = argument("echo {1..200000}");
+        let mut budget = Budget::default();
+        let mut refused_at = None;
+        for n in 1..=30 {
+            if expand(&mut budget, &word).is_err() {
+                refused_at = Some(n);
+                break;
+            }
+        }
+        assert!(matches!(refused_at, Some(2..=6)), "{refused_at:?}");
+        assert!(expand(&mut Budget::default(), &word).is_ok());
+    }
+
+    #[test]
+    fn a_word_without_braces_costs_nothing() {
+        let text = "a".repeat(1 << 20);
+        let word = argument(&format!("echo {text}"));
+        let mut budget = Budget::default();
+        for _ in 0..80 {
+            assert!(expand(&mut budget, &word).unwrap().is_none());
+        }
+        assert_eq!(budget.scanned(), 0);
     }
 }

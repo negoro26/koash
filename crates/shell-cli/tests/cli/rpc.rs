@@ -1840,8 +1840,10 @@ fn a_padded_brace_sequence_is_charged_its_width_before_it_is_built() -> Test {
 #[test]
 fn one_command_has_one_brace_budget_across_all_its_words() -> Test {
     let dir = Scratch::new("rpc-brace-words")?;
-    let words = "{1..200000} ".repeat(30);
-    assert_refused_cheaply(&format!("echo {words}| wc -c"), &dir)
+    for each in ["{1..200000} ".repeat(30), "{1..4194304} ".repeat(3)] {
+        assert_refused_cheaply(&format!("echo {each}| wc -c"), &dir)?;
+    }
+    Ok(())
 }
 
 #[test]

@@ -1,8 +1,9 @@
 use std::fmt;
 
-pub const MAX_WORDS: usize = 4_194_304;
-pub const MAX_ITEMS: usize = 1 << 26;
+pub const MAX_WORDS: usize = 1 << 20;
+pub const MAX_ITEMS: usize = 1 << 24;
 pub const MAX_SCAN: usize = 1 << 26;
+pub const MAX_BYTES: usize = 1 << 27;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overrun {
@@ -21,15 +22,48 @@ const WORDS: Overrun = Overrun {
     unit: "words",
 };
 
-#[derive(Default)]
-pub struct Meter {
-    items: usize,
-    scanned: usize,
+fn charge(counter: &mut usize, n: usize, limit: usize, unit: &'static str) -> Result<(), Overrun> {
+    *counter = counter.saturating_add(n);
+    if *counter > limit {
+        Err(Overrun { limit, unit })
+    } else {
+        Ok(())
+    }
 }
 
-impl Meter {
+pub struct Budget {
+    words: usize,
+    items: usize,
+    scanned: usize,
+    paths: usize,
+    bytes: usize,
+    path_limit: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::with_path_limit(MAX_WORDS)
+    }
+}
+
+impl Budget {
+    pub fn with_path_limit(path_limit: usize) -> Self {
+        Self {
+            words: 0,
+            items: 0,
+            scanned: 0,
+            paths: 0,
+            bytes: 0,
+            path_limit,
+        }
+    }
+
     pub fn list(&self, len: usize) -> Result<(), Overrun> {
-        if len > MAX_WORDS { Err(WORDS) } else { Ok(()) }
+        if self.words.saturating_add(len) > MAX_WORDS {
+            Err(WORDS)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn product(&self, a: usize, b: usize) -> Result<usize, Overrun> {
@@ -38,54 +72,28 @@ impl Meter {
         Ok(len)
     }
 
-    pub fn scan(&mut self, len: usize) -> Result<(), Overrun> {
-        self.scanned = self.scanned.saturating_add(len);
-        if self.scanned > MAX_SCAN {
-            return Err(Overrun {
-                limit: MAX_SCAN,
-                unit: "scan steps",
-            });
-        }
-        Ok(())
+    pub fn words(&mut self, n: usize) -> Result<(), Overrun> {
+        charge(&mut self.words, n, MAX_WORDS, "words")
+    }
+
+    pub fn scan(&mut self, n: usize) -> Result<(), Overrun> {
+        charge(&mut self.scanned, n, MAX_SCAN, "scan steps")
+    }
+
+    pub fn chars(&mut self, n: usize) -> Result<(), Overrun> {
+        charge(&mut self.items, n, MAX_ITEMS, "characters")
     }
 
     pub fn word(&mut self, len: usize) -> Result<(), Overrun> {
-        self.items = self.items.saturating_add(len + 1);
-        if self.items > MAX_ITEMS {
-            return Err(Overrun {
-                limit: MAX_ITEMS,
-                unit: "characters",
-            });
-        }
-        Ok(())
-    }
-}
-
-pub struct Matches {
-    seen: usize,
-    limit: usize,
-}
-
-impl Default for Matches {
-    fn default() -> Self {
-        Self::within(MAX_WORDS)
-    }
-}
-
-impl Matches {
-    pub fn within(limit: usize) -> Self {
-        Self { seen: 0, limit }
+        self.chars(len.saturating_add(1))
     }
 
-    pub fn add(&mut self, n: usize) -> Result<(), Overrun> {
-        self.seen = self.seen.saturating_add(n);
-        if self.seen > self.limit {
-            Err(Overrun {
-                limit: self.limit,
-                unit: "paths",
-            })
-        } else {
-            Ok(())
-        }
+    pub fn scanned(&self) -> usize {
+        self.scanned
+    }
+
+    pub fn path(&mut self, bytes: usize) -> Result<(), Overrun> {
+        charge(&mut self.paths, 1, self.path_limit, "paths")?;
+        charge(&mut self.bytes, bytes, MAX_BYTES, "path bytes")
     }
 }
