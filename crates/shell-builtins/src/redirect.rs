@@ -74,12 +74,29 @@ pub(crate) fn apply(
 ) -> Result<(), ExpandError> {
     for redir in redirs {
         let fd = redir.fd.unwrap_or_else(|| redir.kind.default_fd());
-        let mut target = Expander::new(session, ctx)
-            .string(&redir.target)
-            .map_err(|mut err| {
-                err.diag.span = err.diag.span.or(Some(redir.span));
-                err
-            })?;
+        let mut expander = Expander::new(session, ctx);
+        let expanded = match redir.kind {
+            RedirectKind::HereDoc
+            | RedirectKind::HereString
+            | RedirectKind::DupRead
+            | RedirectKind::DupWrite => expander.string(&redir.target),
+            _ => expander
+                .words(std::slice::from_ref(&redir.target))
+                .and_then(|fields| match <[String; 1]>::try_from(fields) {
+                    Ok([only]) => Ok(only),
+                    Err(_) => Err(error(
+                        redir,
+                        format!(
+                            "{}: ambiguous redirect",
+                            redir.target.span.slice(ctx.source)
+                        ),
+                    )),
+                }),
+        };
+        let mut target = expanded.map_err(|mut err| {
+            err.diag.span = err.diag.span.or(Some(redir.span));
+            err
+        })?;
         match redir.kind {
             RedirectKind::HereDoc | RedirectKind::HereString => {
                 if redir.kind == RedirectKind::HereString {
