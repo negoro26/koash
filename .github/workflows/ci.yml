@@ -40,7 +40,7 @@ jobs:
       - name: Undo of a file over the copy budget on btrfs
         env:
           KOA_TEST_REFLINK_DIR: /mnt/btrfs
-        run: cargo nextest run -p shell-cli --test regressions --locked a_file_over_the_copy_budget
+        run: cargo nextest run -p shell-cli --test cli --locked a_file_over_the_copy_budget
       - name: Unmount and delete the btrfs image
         if: always()
         run: |
