@@ -66,6 +66,9 @@ pub(super) fn decl_run(
                     |_| true,
                 ));
             }
+            if args.operands.is_empty() {
+                return Ok(list_variables(session));
+            }
         }
         DeclKind::Readonly if args.has("p") => {
             return Ok(if args.operands.is_empty() {
@@ -73,6 +76,11 @@ pub(super) fn decl_run(
             } else {
                 Value::Empty
             });
+        }
+        DeclKind::Readonly if args.operands.is_empty() => {
+            return Ok(list_declarations(session, "readonly", &[], |var| {
+                var.readonly
+            }));
         }
         DeclKind::Export if args.has("p") || (args.operands.is_empty() && !args.has("n")) => {
             return Ok(if args.operands.is_empty() {
@@ -522,6 +530,51 @@ fn list_declarations(
         }
     }
     join_lines(lines)
+}
+
+fn list_variables(session: &Session) -> Value {
+    let mut lines = Vec::new();
+    for (name, var) in session.vars.snapshot().vars {
+        lines.push(render_bare(&name, &var));
+    }
+    join_lines(lines)
+}
+
+fn render_bare(name: &str, var: &Variable) -> String {
+    match &var.value {
+        VarValue::Unset => format!("{name}="),
+        VarValue::Scalar(text) => format!("{name}={}", bare_value(text)),
+        VarValue::Indexed(map) => {
+            let items: Vec<String> = map
+                .iter()
+                .map(|(key, text)| format!("[{key}]={}", render_value(text)))
+                .collect();
+            format!("{name}=({})", items.join(" "))
+        }
+        VarValue::Assoc(map) => {
+            let items: Vec<String> = map
+                .iter()
+                .map(|(key, text)| format!("[{key}]={} ", render_value(text)))
+                .collect();
+            format!("{name}=({})", items.concat())
+        }
+    }
+}
+
+fn bare_value(text: &str) -> String {
+    let simple = !text.is_empty()
+        && text.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-' | '~' | '#'
+                )
+        });
+    if simple {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 fn join_lines(lines: Vec<String>) -> Value {
