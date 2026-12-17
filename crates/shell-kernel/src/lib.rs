@@ -26,4 +26,4 @@ pub use kill::KillSwitch;
 pub use pathname::{Kind, Sym};
 pub use scope::SessionSnapshot;
 pub use session::{Flow, Function, JobState, Session};
-pub use vars::{FrameKind, Key, VarError, VarValue, Variable};
+pub use vars::{CaseAttr, FrameKind, Key, VarError, VarValue, Variable};

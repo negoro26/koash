@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use shell_kernel::{Key, Session, VarValue, Variable};
+use shell_kernel::{CaseAttr, Key, Session, VarValue, Variable};
 use shell_surface::SurfaceMode;
 use shell_syntax::ast::Name;
 use shell_value::Value;
@@ -30,6 +30,8 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('x', "export"),
         Flag::short_switch('r', "read only"),
         Flag::short_switch('g', "global scope"),
+        Flag::short_switch('u', "uppercase values on assignment"),
+        Flag::short_switch('l', "lowercase values on assignment"),
         Flag::short_switch('p', "display declarations"),
         Flag::short_switch('f', "display function definitions"),
         Flag::short_switch('F', "display function names only"),
@@ -100,6 +102,7 @@ pub(super) fn decl_run(
         integer: args.has("i"),
         export: args.has("x") || kind == DeclKind::Export,
         readonly: args.has("r") || kind == DeclKind::Readonly,
+        case: case_attr(&args),
     };
     let cmd = match kind {
         DeclKind::Declare => "declare",
@@ -107,15 +110,10 @@ pub(super) fn decl_run(
         DeclKind::Readonly => "readonly",
         DeclKind::Export => "export",
     };
+    let scoped = kind == DeclKind::Local
+        || (kind == DeclKind::Declare && session.call_depth() > 0 && !args.has("g"));
     for operand in &args.operands {
-        apply_operand(
-            session,
-            cmd,
-            error_code(kind),
-            operand,
-            &flags,
-            kind == DeclKind::Local,
-        );
+        apply_operand(session, cmd, error_code(kind), operand, &flags, scoped);
     }
     Ok(Value::Empty)
 }
@@ -140,6 +138,7 @@ struct DeclFlags {
     integer: bool,
     export: bool,
     readonly: bool,
+    case: CaseAttr,
 }
 
 fn array_kind(args: &Args) -> Option<ArrayKind> {
@@ -149,6 +148,16 @@ fn array_kind(args: &Args) -> Option<ArrayKind> {
         Some(ArrayKind::Indexed)
     } else {
         None
+    }
+}
+
+fn case_attr(args: &Args) -> CaseAttr {
+    if args.has("u") {
+        CaseAttr::Upper
+    } else if args.has("l") {
+        CaseAttr::Lower
+    } else {
+        CaseAttr::Plain
     }
 }
 
@@ -301,6 +310,9 @@ fn apply_operand(
     if local && let Err(err) = session.vars.declare_local(&op.name) {
         fail(session, code, format!("{cmd}: {err}"));
         return false;
+    }
+    if flags.case != CaseAttr::Plain {
+        session.vars.set_case(&op.name, flags.case);
     }
     let existing = session
         .vars
@@ -535,6 +547,11 @@ fn render_declaration(name: &str, var: &Variable) -> String {
     }
     if var.exported {
         attrs.push('x');
+    }
+    match var.case {
+        CaseAttr::Upper => attrs.push('u'),
+        CaseAttr::Lower => attrs.push('l'),
+        CaseAttr::Plain => {}
     }
     let mut out = String::from("declare");
     if attrs.is_empty() {

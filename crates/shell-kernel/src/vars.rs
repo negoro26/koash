@@ -72,6 +72,26 @@ pub struct Variable {
     pub exported: bool,
     pub readonly: bool,
     pub integer: bool,
+    #[serde(default)]
+    pub case: CaseAttr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaseAttr {
+    #[default]
+    Plain,
+    Upper,
+    Lower,
+}
+
+impl CaseAttr {
+    pub fn apply(self, text: String) -> String {
+        match self {
+            Self::Plain => text,
+            Self::Upper => text.to_ascii_uppercase(),
+            Self::Lower => text.to_ascii_lowercase(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,14 +519,15 @@ impl Vars {
             return Ok(());
         }
         self.modify(name, |var| {
+            let case = var.case;
             match &mut var.value {
                 VarValue::Indexed(map) => {
-                    map.insert(0, value);
+                    map.insert(0, case.apply(value));
                 }
                 VarValue::Assoc(map) => {
-                    map.insert("0".to_string(), value);
+                    map.insert("0".to_string(), case.apply(value));
                 }
-                other => *other = VarValue::Scalar(value),
+                other => *other = VarValue::Scalar(case.apply(value)),
             }
             Ok(())
         })
@@ -514,11 +535,12 @@ impl Vars {
 
     pub fn append_scalar(&mut self, name: &Name, suffix: &str) -> Result<(), VarError> {
         self.modify(name, |var| {
+            let suffix = var.case.apply(suffix.to_string());
             match &mut var.value {
-                VarValue::Indexed(map) => map.entry(0).or_default().push_str(suffix),
-                VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(suffix),
-                VarValue::Scalar(s) => s.push_str(suffix),
-                other => *other = VarValue::Scalar(suffix.to_string()),
+                VarValue::Indexed(map) => map.entry(0).or_default().push_str(&suffix),
+                VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(&suffix),
+                VarValue::Scalar(s) => s.push_str(&suffix),
+                other => *other = VarValue::Scalar(suffix),
             }
             Ok(())
         })
@@ -533,6 +555,7 @@ impl Vars {
     ) -> Result<(), VarError> {
         let wrong = || VarError::WrongArrayKind(name.to_string());
         self.modify(name, |var| {
+            let value = var.case.apply(value);
             let put = |slot: &mut String| {
                 if append {
                     slot.push_str(&value);
@@ -600,6 +623,10 @@ impl Vars {
 
     pub fn set_integer(&mut self, name: &Name, on: bool) {
         self.slot(name.as_str()).integer = on;
+    }
+
+    pub fn set_case(&mut self, name: &Name, case: CaseAttr) {
+        self.slot(name.as_str()).case = case;
     }
 
     pub fn declare_local(&mut self, name: &Name) -> Result<(), VarError> {
