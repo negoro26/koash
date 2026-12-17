@@ -6,10 +6,11 @@ use shell_kernel::Session;
 use shell_value::{Code, Value};
 
 use super::common::{
-    HASHLINE_COLUMNS, ReadSeek, Window, count_newlines, hashline_rows, operands_read_stdin,
-    push_hashline_rows, resolve_path, text_lines,
+    GrepPlan, HASHLINE_COLUMNS, ReadSeek, Window, count_newlines, hashline_rows,
+    operands_read_stdin, push_hashline_rows, resolve_path, text_lines,
 };
 use super::fs_ops::fail_io;
+use super::grep::grep_files;
 use super::slice::select_lines;
 use crate::args::Args;
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
@@ -40,7 +41,8 @@ builtin!(
     &SIGNATURE,
     run,
     reads_input = reads_input,
-    windowed = read
+    windowed = read,
+    grepped = grepped
 );
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
@@ -102,6 +104,11 @@ fn read(session: &mut Session, args: &[String], window: Option<Window>, input: V
     } else {
         Value::from_batch(rows.finish())
     })
+}
+
+fn grepped(session: &mut Session, args: &[String], plan: &GrepPlan, _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    grep_files(session, &args.operands, plan)
 }
 
 fn reads_input(args: &[String]) -> bool {

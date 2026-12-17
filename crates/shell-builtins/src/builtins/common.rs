@@ -2,6 +2,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use shell_kernel::Session;
 use shell_value::{
     Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, hashline_bytes, record,
@@ -81,6 +82,37 @@ pub(crate) fn push_hashline_rows<'a>(
     for (offset, line) in lines.enumerate() {
         let text = String::from_utf8_lossy(line);
         push_hashline_row(rows, label, first + offset as u64, &text);
+    }
+}
+
+pub(crate) fn grep_matcher(
+    pattern: &str,
+    ignore_case: bool,
+    fixed: bool,
+    word: bool,
+) -> Result<RegexMatcher, StructuredDiagnostic> {
+    RegexMatcherBuilder::new()
+        .case_insensitive(ignore_case)
+        .fixed_strings(fixed)
+        .word(word)
+        .build(pattern)
+        .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))
+}
+
+#[derive(Clone, Debug)]
+pub struct GrepPlan {
+    pub pattern: String,
+    pub ignore_case: bool,
+    pub fixed: bool,
+    pub word: bool,
+    pub invert: bool,
+    pub count: bool,
+    pub window: Window,
+}
+
+impl GrepPlan {
+    pub fn matcher(&self) -> Result<RegexMatcher, StructuredDiagnostic> {
+        grep_matcher(&self.pattern, self.ignore_case, self.fixed, self.word)
     }
 }
 

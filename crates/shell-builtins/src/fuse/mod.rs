@@ -1,3 +1,4 @@
+mod grep_rule;
 mod ls_rule;
 
 use crate::builtins::common::Window;
@@ -10,7 +11,7 @@ fn count(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-fn is_plain_cat(stage: &Stage<'_>) -> bool {
+pub(super) fn is_plain_cat(stage: &Stage<'_>) -> bool {
     matches!(&stage.kind, Kind::Builtin(b) if b.signature().name == "cat")
         && stage.redirs.is_empty()
         && stage.env.is_empty()
@@ -48,19 +49,23 @@ fn window_of(stage: &Stage<'_>) -> Option<(Window, Option<&'static [&'static str
     })
 }
 
-pub(crate) fn apply(stages: &mut [Stage<'_>]) {
-    ls_rule::apply(stages);
-    let [cat, next, ..] = stages else { return };
-    if !is_plain_cat(cat) {
-        return;
-    }
-    let Some((window, rewrite)) = window_of(next) else {
-        return;
-    };
-    cat.window = Some(window);
+fn absorb(next: &mut Stage<'_>) -> Option<Window> {
+    let (window, rewrite) = window_of(next)?;
     if let Some(args) = rewrite {
         next.argv.truncate(1);
         next.argv.extend(args.iter().map(|a| (*a).to_string()));
+    }
+    Some(window)
+}
+
+pub(crate) fn apply(stages: &mut [Stage<'_>]) {
+    ls_rule::apply(stages);
+    if grep_rule::apply(stages) {
+        return;
+    }
+    let [cat, next, ..] = stages else { return };
+    if is_plain_cat(cat) {
+        cat.window = absorb(next);
     }
 }
 

@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{Searcher, SearcherBuilder, sinks::UTF8};
+use grep_regex::RegexMatcher;
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::UTF8};
 use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
@@ -13,9 +14,10 @@ use shell_value::{
 };
 
 use super::common::{
-    HASHLINE_COLUMNS, check_killed, hashline_rows, push_hashline_row, resolve_path,
+    GrepPlan, HASHLINE_COLUMNS, Window, check_killed, grep_matcher, hashline_rows,
+    push_hashline_row, resolve_path,
 };
-use super::fs_ops::{describe, fail};
+use super::fs_ops::{describe, fail, fail_io};
 use crate::args::Args;
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
@@ -166,22 +168,26 @@ static SIGNATURE: Signature = Signature {
 
 builtin!(Grep, &SIGNATURE, run, reads_input = reads_input);
 
-fn run(session: &mut Session, args: &[String], input: Value) -> Run {
-    let opts = parse_grep_opts(args)?;
-    let Some(pattern) = opts.positional.first() else {
-        return Err(StructuredDiagnostic::new(
+fn pattern_of(opts: &GrepOpts) -> Result<&String, StructuredDiagnostic> {
+    opts.positional.first().ok_or_else(|| {
+        StructuredDiagnostic::new(
             Code::Args,
             "grep requires a search pattern",
             None,
             Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
-        ));
-    };
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(opts.case_insensitive)
-        .fixed_strings(opts.fixed_strings)
-        .word(opts.word_match)
-        .build(pattern)
-        .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))?;
+        )
+    })
+}
+
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let opts = parse_grep_opts(args)?;
+    let pattern = pattern_of(&opts)?;
+    let matcher = grep_matcher(
+        pattern,
+        opts.case_insensitive,
+        opts.fixed_strings,
+        opts.word_match,
+    )?;
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
     if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
         let bytes = match input {
@@ -414,4 +420,176 @@ fn grep_table(
         return Ok(Value::from_batch(rows.finish()));
     }
     Ok(Value::from_batch(batch))
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    file: usize,
+    line: u64,
+    start: usize,
+    end: usize,
+}
+
+struct Keep {
+    window: Window,
+    seen: u64,
+    hits: VecDeque<Hit>,
+}
+
+impl Keep {
+    fn full(&self) -> bool {
+        match self.window {
+            Window::First(n) => self.hits.len() as u64 >= n,
+            Window::Last(n) => n == 0,
+            Window::From(_) => false,
+        }
+    }
+
+    fn offer(&mut self, hit: Hit) -> bool {
+        match self.window {
+            Window::First(_) => self.hits.push_back(hit),
+            Window::Last(n) => {
+                if self.hits.len() as u64 == n {
+                    self.hits.pop_front();
+                }
+                self.hits.push_back(hit);
+            }
+            Window::From(from) => {
+                self.seen += 1;
+                if self.seen >= from {
+                    self.hits.push_back(hit);
+                }
+            }
+        }
+        !self.full()
+    }
+}
+
+type Each<'a> = &'a mut dyn FnMut(u64, usize, usize) -> bool;
+
+struct Lines<'a>(Each<'a>);
+
+impl Sink for Lines<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        let bytes = found.bytes();
+        let len = bytes.strip_suffix(b"\n").unwrap_or(bytes).len();
+        let start = found.absolute_byte_offset() as usize;
+        Ok((self.0)(
+            found.line_number().unwrap_or(0),
+            start,
+            start + len,
+        ))
+    }
+}
+
+struct Scan<'a> {
+    matcher: &'a RegexMatcher,
+    searcher: Searcher,
+    invert: bool,
+}
+
+impl Scan<'_> {
+    fn run(&mut self, bytes: &[u8], each: Each<'_>) {
+        if memchr::memchr(b'\r', bytes).is_none() && std::str::from_utf8(bytes).is_ok() {
+            let _ = self.searcher.search_slice(self.matcher, bytes, Lines(each));
+        } else {
+            self.by_row(bytes, each);
+        }
+    }
+
+    fn by_row(&self, bytes: &[u8], each: Each<'_>) {
+        let mut start = 0;
+        let mut line = 0;
+        while start < bytes.len() {
+            let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |at| start + at);
+            let stop = if end > start && bytes[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            };
+            line += 1;
+            let text = String::from_utf8_lossy(&bytes[start..stop]);
+            let hit = self.matcher.is_match(text.as_bytes()).is_ok_and(|hit| hit);
+            if hit != self.invert && !each(line, start, stop) {
+                return;
+            }
+            start = end + 1;
+        }
+    }
+}
+
+pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan) -> Run {
+    let matcher = plan.matcher()?;
+    let mut scan = Scan {
+        matcher: &matcher,
+        searcher: SearcherBuilder::new()
+            .invert_match(plan.invert)
+            .line_number(!plan.count)
+            .bom_sniffing(false)
+            .build(),
+        invert: plan.invert,
+    };
+    let mut keep = Keep {
+        window: plan.window,
+        seen: 0,
+        hits: VecDeque::new(),
+    };
+    let mut total = 0u64;
+    let mut sources: Vec<(&str, Vec<u8>)> = Vec::new();
+    for &operand in files {
+        let path = resolve_path(session, operand);
+        if !plan.count && keep.full() {
+            let probe = std::fs::File::open(&path)
+                .and_then(|mut file| io::Read::read(&mut file, &mut [0u8; 1]).map(drop));
+            if let Err(e) = probe {
+                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+            }
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+                continue;
+            }
+        };
+        let file = sources.len();
+        let mut offered = false;
+        if plan.count {
+            scan.run(&bytes, &mut |_, _, _| {
+                total += 1;
+                true
+            });
+        } else {
+            scan.run(&bytes, &mut |line, start, end| {
+                offered = true;
+                keep.offer(Hit {
+                    file,
+                    line,
+                    start,
+                    end,
+                })
+            });
+        }
+        if offered {
+            sources.push((operand, bytes));
+        }
+    }
+    if plan.count {
+        let mut counts = Rows::of::<CountRow>(0);
+        counts.push(&CountRow {
+            file: "<input>",
+            count: total,
+        });
+        return Ok(Value::from_batch(counts.finish()));
+    }
+    let mut rows = hashline_rows(keep.hits.len());
+    for hit in &keep.hits {
+        let (label, bytes) = &sources[hit.file];
+        let text = String::from_utf8_lossy(&bytes[hit.start..hit.end]);
+        push_hashline_row(&mut rows, label, hit.line, &text);
+    }
+    Ok(Value::from_batch(rows.finish()))
 }

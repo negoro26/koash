@@ -1,7 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{Column, Status, StructuredDiagnostic, Value};
 
-use crate::builtins::common::Window;
+use crate::builtins::common::{GrepPlan, Window};
 use crate::sink::Sink;
 
 pub type Run = Result<Value, StructuredDiagnostic>;
@@ -131,6 +131,17 @@ macro_rules! builtin {
             input: shell_value::Value,
         ) -> $crate::builtin::Run {
             $hook(session, args, Some(window), input)
+        }
+    };
+    (@grepped $hook:path) => {
+        fn run_grepped(
+            &self,
+            session: &mut shell_kernel::Session,
+            args: &[String],
+            plan: &$crate::builtins::common::GrepPlan,
+            input: shell_value::Value,
+        ) -> $crate::builtin::Run {
+            $hook(session, args, plan, input)
         }
     };
     (@text_writes $hook:path) => {
@@ -268,6 +279,16 @@ pub trait Builtin: Sync {
         session: &mut Session,
         args: &[String],
         _window: Window,
+        input: Value,
+    ) -> Result<Value, StructuredDiagnostic> {
+        self.run(session, args, input)
+    }
+
+    fn run_grepped(
+        &self,
+        session: &mut Session,
+        args: &[String],
+        _plan: &GrepPlan,
         input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         self.run(session, args, input)
