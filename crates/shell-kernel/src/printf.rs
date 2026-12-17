@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 pub struct Printed {
     pub bytes: Vec<u8>,
     pub errors: Vec<String>,
+    pub warnings: Vec<String>,
     pub stop: bool,
 }
 
@@ -39,6 +40,7 @@ struct Spec {
 struct Scanner<'a> {
     out: Vec<u8>,
     errors: Vec<String>,
+    warnings: Vec<String>,
     args: &'a [String],
     cursor: usize,
     stop: bool,
@@ -59,6 +61,7 @@ pub fn format(fmt: &str, args: &[String]) -> Printed {
     Printed {
         bytes: sc.out,
         errors: sc.errors,
+        warnings: sc.warnings,
         stop: sc.stop,
     }
 }
@@ -462,12 +465,7 @@ impl<'a> Scanner<'a> {
             b's' | b'b' | b'c' | b'q' => self.conv_text(&spec, c),
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => self.conv_int(&spec, c),
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
-            b'(' => {
-                self.errors.push(String::from(
-                    "printf: %(...)T needs libc strftime; use date +FORMAT",
-                ));
-                self.stop = true;
-            }
+            b'(' => return self.time_conversion(fmt, start, i),
             _ => {
                 let err = format!("printf: `{}': invalid format character", c as char);
                 self.errors.push(err);
@@ -475,6 +473,34 @@ impl<'a> Scanner<'a> {
             }
         }
         i + 1
+    }
+
+    fn time_conversion(&mut self, fmt: &str, start: usize, open: usize) -> usize {
+        let mut depth = 0usize;
+        let close = fmt.as_bytes()[open..].iter().position(|&c| {
+            depth = match c {
+                b'(' => depth + 1,
+                b')' => depth - 1,
+                _ => depth,
+            };
+            depth == 0
+        });
+        let after = close.map(|at| open + at + 1);
+        if after.is_some_and(|at| fmt.as_bytes().get(at) == Some(&b'T')) {
+            self.errors.push(String::from(
+                "printf: %(...)T needs libc strftime; use date +FORMAT",
+            ));
+            self.stop = true;
+            return open + 1;
+        }
+        let shown = after
+            .and_then(|at| fmt.get(at..)?.chars().next())
+            .unwrap_or('\0');
+        self.warnings.push(format!(
+            "printf: warning: `{shown}': invalid time format specification"
+        ));
+        self.out.push(b'%');
+        start + 1
     }
 
     fn conv_text(&mut self, spec: &Spec, conv: u8) {

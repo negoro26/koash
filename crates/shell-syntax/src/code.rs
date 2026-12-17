@@ -123,6 +123,7 @@ codes! {
     Unsupported => "E_UNSUPPORTED",
     UnterminatedHeredoc => "E_UNTERMINATED_HEREDOC",
     GetoptsWarning => "W_GETOPTS",
+    PrintfWarning => "W_PRINTF",
     UnsupportedWarning => "W_UNSUPPORTED",
 }
 
@@ -131,7 +132,7 @@ impl Code {
         match self {
             Self::Args | Self::Ls | Self::Grep => Status::USAGE,
             Self::Killed => Status::KILLED,
-            Self::GetoptsWarning | Self::UnsupportedWarning => Status::OK,
+            Self::GetoptsWarning | Self::PrintfWarning | Self::UnsupportedWarning => Status::OK,
             _ => Status::FAILURE,
         }
     }

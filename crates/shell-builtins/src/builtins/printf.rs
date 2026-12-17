@@ -45,6 +45,15 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
         let message = error.strip_prefix("printf: ").unwrap_or(error);
         session.report(StructuredDiagnostic::new(Code::Printf, message, None, None));
     }
+    for warning in &printed.warnings {
+        let message = warning.strip_prefix("printf: ").unwrap_or(warning);
+        session.report(StructuredDiagnostic::new(
+            Code::PrintfWarning,
+            message,
+            None,
+            None,
+        ));
+    }
     if let Some(var) = var {
         let text = String::from_utf8_lossy(&printed.bytes);
         if let Err(err) = session.vars.set_scalar(&var, text.into_owned()) {
