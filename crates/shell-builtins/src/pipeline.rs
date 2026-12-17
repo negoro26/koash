@@ -313,7 +313,7 @@ fn run_pipeline(
             .iter()
             .any(|c| !matches!(c, Command::Simple(_)));
     let mut stages = if compound_background {
-        Vec::new()
+        Stages::Many(Vec::new())
     } else {
         match build_stages(session, pipeline, ctx, !background && single) {
             Ok(stages) => stages,
@@ -322,7 +322,7 @@ fn run_pipeline(
     };
     if compound_background
         || background
-            && stages.iter().any(|s| {
+            && stages.as_slice().iter().any(|s| {
                 matches!(
                     s.kind,
                     Kind::Builtin(_) | Kind::Assign(_) | Kind::ExecRedirs
@@ -330,7 +330,7 @@ fn run_pipeline(
             })
     {
         match whole(session) {
-            Ok(stage) => stages = vec![stage],
+            Ok(stage) => stages = Stages::One(stage),
             Err(diag) => return failure(session, ctx, &ExpandError::from(diag), false),
         }
     }
@@ -355,8 +355,8 @@ fn run_pipeline(
         return end;
     }
 
-    fuse::apply(&mut stages);
-    begin_tx(session, &stages);
+    fuse::apply(stages.as_mut_slice());
+    begin_tx(session, stages.as_slice());
     let pipefail = session.options.pipefail;
     let sink = Sink::from_fds(&session.fds, ctx.mode);
     let end = std::thread::scope(|scope| {
@@ -366,13 +366,13 @@ fn run_pipeline(
             scope,
             background,
         };
-        run_stages(session, &stages, &plan, pipefail)
+        run_stages(session, stages.as_slice(), &plan, pipefail)
     });
     if let Some(pgid) = end.tracked {
         session.kill.untrack(pgid);
     }
     session.finish_tx();
-    if stages.iter().any(|s| s.then_exit) {
+    if stages.as_slice().iter().any(|s| s.then_exit) {
         session.request_exit(end.status);
     }
     Outcome {
@@ -568,7 +568,11 @@ fn build_simple<'a>(
         let function = (!replaces && !bypass)
             .then(|| session.function(name).cloned())
             .flatten();
-        let builtin = lookup(name);
+        let builtin = if function.is_some() {
+            None
+        } else {
+            lookup(name)
+        };
         let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
         if !alone && (function.is_some() || sole) {
             let mut stage = detach::stage(session, ctx, argv_text(&env, &argv))?;
@@ -599,29 +603,63 @@ fn build_simple<'a>(
     Ok(stage)
 }
 
+enum Stages<'a> {
+    One(Stage<'a>),
+    Many(Vec<Stage<'a>>),
+}
+
+impl<'a> Stages<'a> {
+    fn as_slice(&self) -> &[Stage<'a>] {
+        match self {
+            Stages::One(stage) => std::slice::from_ref(stage),
+            Stages::Many(stages) => stages,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Stage<'a>] {
+        match self {
+            Stages::One(stage) => std::slice::from_mut(stage),
+            Stages::Many(stages) => stages,
+        }
+    }
+}
+
+fn build_stage<'a>(
+    session: &mut Session,
+    command: &'a Command,
+    ctx: &Ctx<'_>,
+    alone: bool,
+) -> Result<Stage<'a>, ExpandError> {
+    match command {
+        Command::Simple(simple) => build_simple(session, ctx, simple, alone),
+        Command::Compound(c) if alone => {
+            Ok(Stage::new(Kind::Inline(Inline::Compound(c)), Vec::new()))
+        }
+        Command::Compound(c) => {
+            detach::stage(session, ctx, c.span.slice(ctx.source).to_string()).map_err(Into::into)
+        }
+        Command::Function(def) if alone => {
+            Ok(Stage::new(Kind::Inline(Inline::Define(def)), Vec::new()))
+        }
+        Command::Function(_) => Ok(Stage::new(Kind::Assign(None), Vec::new())),
+    }
+}
+
 fn build_stages<'a>(
     session: &mut Session,
     pipeline: &'a Pipeline,
     ctx: &Ctx<'_>,
     alone: bool,
-) -> Result<Vec<Stage<'a>>, ExpandError> {
-    let mut stages = Vec::with_capacity(pipeline.commands.len());
-    for command in &pipeline.commands {
-        stages.push(match command {
-            Command::Simple(simple) => build_simple(session, ctx, simple, alone)?,
-            Command::Compound(c) if alone => {
-                Stage::new(Kind::Inline(Inline::Compound(c)), Vec::new())
-            }
-            Command::Compound(c) => {
-                detach::stage(session, ctx, c.span.slice(ctx.source).to_string())?
-            }
-            Command::Function(def) if alone => {
-                Stage::new(Kind::Inline(Inline::Define(def)), Vec::new())
-            }
-            Command::Function(_) => Stage::new(Kind::Assign(None), Vec::new()),
-        });
+) -> Result<Stages<'a>, ExpandError> {
+    if let [command] = pipeline.commands.as_slice() {
+        return build_stage(session, command, ctx, alone).map(Stages::One);
     }
-    Ok(stages)
+    pipeline
+        .commands
+        .iter()
+        .map(|command| build_stage(session, command, ctx, alone))
+        .collect::<Result<_, _>>()
+        .map(Stages::Many)
 }
 
 fn begin_tx(session: &mut Session, stages: &[Stage]) {
