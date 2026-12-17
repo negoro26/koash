@@ -64,7 +64,7 @@ dep_check() {
 }
 dep_check shell-syntax serde shell-syntax
 dep_check shell-kernel nix rustc-hash serde serde_json shell-kernel shell-syntax shell-value
-dep_check shell-value serde serde_json shell-syntax shell-value thiserror unicode-width
+dep_check shell-value serde serde_json shell-syntax shell-value unicode-width
 
 if ((bad)); then
   exit 1
