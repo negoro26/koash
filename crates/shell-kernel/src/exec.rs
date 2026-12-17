@@ -101,6 +101,7 @@ pub struct ExternalSpec<'a> {
     pub extra_fds: Vec<(i32, OwnedFd)>,
     pub group: ChildGroup,
     pub claim_terminal: bool,
+    pub koa_child: bool,
 }
 
 #[derive(Debug)]
@@ -228,6 +229,13 @@ fn prepare(
             "empty command".to_string(),
         ));
     };
+    if session.sandbox.dry_run && !spec.koa_child {
+        return Err(failure(
+            Status::NOT_EXECUTABLE,
+            Code::Policy,
+            format!("external program `{program}` blocked in dry_run mode"),
+        ));
+    }
     // A failed chdir in the child is indistinguishable from a missing program, so check up front.
     if matches!(std::fs::metadata(&session.cwd), Err(e) if e.kind() == ErrorKind::NotFound) {
         let cwd = session.cwd.display();

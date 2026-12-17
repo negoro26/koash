@@ -1039,10 +1039,13 @@ fn vet(
         .narrow_sandbox(params.policy.as_ref())
         .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
     let sandbox = session.sandbox.clone();
-    match check_policy(session, &program, &sandbox) {
-        Some(reason) => Err(Admission::Blocked(reason, held_secrets(session))),
-        None => Ok(program),
+    if let Some(reason) = check_policy(session, &program, &sandbox) {
+        return Err(Admission::Blocked(reason, held_secrets(session)));
     }
+    session
+        .install_policy(sandbox)
+        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
+    Ok(program)
 }
 
 fn admit(

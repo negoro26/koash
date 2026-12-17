@@ -605,6 +605,7 @@ impl Session {
 
     pub fn release_sandbox(&mut self) {
         self.sandbox = self.ceiling.clone();
+        self.pinned = None;
     }
 
     pub fn narrow_sandbox(
@@ -677,23 +678,32 @@ impl Session {
         Ok(roots)
     }
 
-    pub fn gate(&mut self) -> Result<Gate, StructuredDiagnostic> {
-        if self.sandbox.dry_run {
-            Ok(Gate::Dry)
-        } else if self.sandbox.writable_paths.is_empty() {
-            Ok(Gate::Open)
+    fn write_roots(&mut self) -> Result<Option<Arc<WriteRoots>>, StructuredDiagnostic> {
+        if self.sandbox.dry_run || self.sandbox.writable_paths.is_empty() {
+            Ok(None)
         } else {
-            self.pinned_roots().map(Gate::Roots)
+            self.pinned_roots().map(Some)
         }
     }
 
+    pub fn gate(&mut self) -> Result<Gate, StructuredDiagnostic> {
+        if self.sandbox.dry_run {
+            return Ok(Gate::Dry);
+        }
+        Ok(self.write_roots()?.map_or(Gate::Open, Gate::Roots))
+    }
+
     pub(crate) fn landlock_ruleset(&mut self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
-        let roots = if self.sandbox.writable_paths.is_empty() {
-            None
-        } else {
-            Some(self.pinned_roots()?)
-        };
+        let roots = self.write_roots()?;
         self.sandbox.ruleset(roots.as_deref())
+    }
+
+    pub fn install_policy(&mut self, sandbox: SandboxPolicy) -> Result<(), StructuredDiagnostic> {
+        self.pinned = None;
+        self.sandbox = sandbox;
+        self.write_roots()
+            .map(drop)
+            .inspect_err(|_| self.release_sandbox())
     }
 
     pub fn end_exec(&mut self) {

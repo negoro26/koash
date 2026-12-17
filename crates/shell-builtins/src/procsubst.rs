@@ -91,6 +91,7 @@ pub(crate) fn spawn(
         extra_fds: vec![(STATE_FD, state)],
         group: ChildGroup::Shared,
         claim_terminal: false,
+        koa_child: true,
     };
     let mut child = spawn_external(session, spec).map_err(|e| e.diag)?;
     std::thread::spawn(move || {

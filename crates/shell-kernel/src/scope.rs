@@ -171,9 +171,21 @@ impl Session {
         }
     }
 
-    pub fn adopt_handoff(&mut self, mut snapshot: SessionSnapshot) {
-        self.sandbox = snapshot.sandbox.take().unwrap_or_default();
+    pub fn adopt_handoff(
+        &mut self,
+        mut snapshot: SessionSnapshot,
+    ) -> Result<(), StructuredDiagnostic> {
+        let sandbox = snapshot.sandbox.take().ok_or_else(|| {
+            StructuredDiagnostic::new(
+                Code::State,
+                "state handoff carries no sandbox policy",
+                None,
+                None,
+            )
+        })?;
+        self.install_policy(sandbox)?;
         self.adopt(snapshot);
+        Ok(())
     }
 
     pub fn adopt(&mut self, snapshot: SessionSnapshot) {

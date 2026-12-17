@@ -231,6 +231,7 @@ pub(crate) fn launch_external(
         extra_fds,
         group,
         claim_terminal: !plan.background && session.interactive() && launched.pgid.is_none(),
+        koa_child: matches!(stage.kind, Kind::Detached(_)),
     };
     if stage.then_exit && session.owns_process && !plan.background {
         return Err(replace_process(session, spec));
