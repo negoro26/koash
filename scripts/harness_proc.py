@@ -1,4 +1,6 @@
+import ctypes
 import fcntl
+import functools
 import os
 import select
 import shutil
@@ -11,45 +13,69 @@ import time
 import uuid
 from contextlib import contextmanager
 
+PR_SET_CHILD_SUBREAPER = 36
+
+
+@functools.cache
+def subreaper():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def children():
+    pids = []
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            with open(f"/proc/self/task/{tid}/children") as fh:
+                pids.extend(map(int, fh.read().split()))
+        except OSError:
+            pass
+    return pids
+
+
+def belongs(pid, roots, marker):
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        cwd = None
+    if cwd is not None and any(cwd == root or cwd.startswith(root + os.sep) for root in roots):
+        return True
+    if marker is None:
+        return False
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            return marker in fh.read()
+    except OSError:
+        return False
+
 
 def reap_strays(roots=(), case_id=None):
-    prefixes = [root + os.sep for root in roots]
+    subreaper()
     marker = f"KOA_CASE_ID={case_id}".encode() if case_id else None
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = None
-        hit = cwd is not None and any(cwd == root or cwd.startswith(prefix) for root, prefix in zip(roots, prefixes))
-        if not hit:
-            if marker is None:
-                continue
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as fh:
-                    hit = marker in fh.read()
-            except OSError:
-                continue
-        if hit:
+    while hits := [pid for pid in children() if belongs(pid, roots, marker)]:
+        for pid in hits:
             try:
                 os.kill(pid, signal.SIGKILL)
-            except OSError:
+                os.waitpid(pid, 0)
+            except (ProcessLookupError, ChildProcessError):
                 pass
 
 
 def run_with_case_id(argv, cwd=None, env=None, timeout=30, **kw):
+    subreaper()
     case_id = uuid.uuid4().hex
     env = dict(os.environ if env is None else env, KOA_CASE_ID=case_id)
     try:
         return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, **kw)
     finally:
-        reap_strays((cwd,) if cwd else (), case_id)
+        reap_strays((), case_id)
 
 
 class CaseDir:
     def __init__(self, root):
+        subreaper()
         self.root = root
         self.case_id = uuid.uuid4().hex
 

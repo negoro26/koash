@@ -52,6 +52,7 @@ def koa_json(script, cwd=None, stdin=None):
 
 
 def spawn(argv, cwd, env_extra=None, cols=None, stdout_fd=None):
+    subreaper()
     pid, fd = pty.fork()
     if pid == 0:
         if cols is not None:
