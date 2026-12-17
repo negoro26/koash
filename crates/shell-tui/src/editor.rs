@@ -1,16 +1,16 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Once;
-use std::time::Duration;
 
 use crossterm::cursor;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{self, Clear, ClearType};
 use shell_value::{Code, StructuredDiagnostic};
 
 use crate::complete::complete_line;
 use crate::highlight::highlight_line;
+use crate::keys::{Key, KeyReader};
 use shell_kernel::History;
 
 static PANIC_HOOK_INIT: Once = Once::new();
@@ -45,12 +45,14 @@ pub enum ReadLineResult {
 
 pub struct LineEditor {
     pub history: History,
+    keys: KeyReader,
 }
 
 impl LineEditor {
     pub fn new() -> Self {
         Self {
             history: History::load_default(),
+            keys: KeyReader::default(),
         }
     }
 
@@ -70,18 +72,8 @@ impl LineEditor {
         redraw(&mut stdout, prompt, &buf, cur)?;
 
         loop {
-            if !event::poll(Duration::from_millis(16))
-                .map_err(|e| StructuredDiagnostic::from_io(Code::TermPoll, &e, None))?
-            {
-                continue;
-            }
-            let ev = event::read()
-                .map_err(|e| StructuredDiagnostic::from_io(Code::TermEvent, &e, None))?;
-            let Event::Key(KeyEvent {
-                code, modifiers, ..
-            }) = ev
-            else {
-                continue;
+            let Some(Key { code, modifiers }) = self.keys.read()? else {
+                return Ok(ReadLineResult::Eof);
             };
 
             if let Some(mut s) = search.take() {

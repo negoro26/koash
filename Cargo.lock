@@ -503,6 +503,7 @@ name = "shell-tui"
 version = "0.5.0"
 dependencies = [
  "crossterm",
+ "nix",
  "shell-builtins",
  "shell-kernel",
  "shell-syntax",
