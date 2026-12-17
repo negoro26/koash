@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
 import csv
 import io
-import json
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
 
-koa = os.path.abspath(sys.argv[1])
-bad = []
-checked = 0
+from verify_harness import *
 
 CELLS = [
     "plain", "with,comma", 'with "quote"', "line\nbreak", "crlf\r\nbreak", "tab\there", "", " lead", "trail ",
@@ -18,27 +10,6 @@ CELLS = [
     ",\n\"", "x,y\tz", "end\n", "\nstart",
 ]
 CELLS_NO_TAB = [cell for cell in CELLS if "\t" not in cell]
-
-
-def expect(ok, message):
-    global checked
-    checked += 1
-    if not ok:
-        bad.append(message)
-
-
-def run_koa(script, cwd, stdin=None):
-    return subprocess.run(
-        [koa, "-c", script], cwd=cwd, input=stdin, capture_output=True, timeout=30
-    )
-
-
-def koa_json(script, cwd, stdin=None):
-    out = run_koa(script, cwd, stdin)
-    if out.returncode != 0:
-        bad.append(f"koa -c {script!r} exited {out.returncode}: {out.stderr.decode(errors='replace').strip()}")
-        return None
-    return json.loads(out.stdout)
 
 
 def write_json(path, rows):
@@ -150,8 +121,5 @@ for data in LINE_INPUTS:
     texts = [r["line"] for r in got] if got else []
     expect(texts == want, f"from lines {data!r}: koa {texts!r}, bash mapfile {want!r}")
 
-shutil.rmtree(root)
-print(f"checked {checked} csv, tsv, md and lines conversions against python csv and bash")
-for line in bad:
-    print(line[:300])
-sys.exit(1 if bad else 0)
+dispose(root)
+finish("checked {checked} csv, tsv, md and lines conversions against python csv and bash", width=300)

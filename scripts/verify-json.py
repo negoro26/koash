@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-import json
-import os
 import random
-import subprocess
-import sys
-import tempfile
 
-koa = os.path.abspath(sys.argv[1])
+from verify_harness import *
+
 count = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
 rng = random.Random(1)
 KEYS = ["a", "b", "z", "é", "key with space", "n", "x1", "_"]
@@ -49,17 +45,12 @@ expected = [{k: v for k, v in r.items() if v is not None} for r in records]
 with tempfile.TemporaryDirectory() as root:
     with open(os.path.join(root, "in.json"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    out = subprocess.run(
-        [koa, "-c", "cat --raw in.json | from json | to json"],
-        cwd=root, capture_output=True, text=True,
-    )
-    if out.returncode != 0:
-        print(out.stderr)
-        sys.exit(1)
-    got = json.loads(out.stdout)
+    got = koa_json("cat --raw in.json | from json | to json", root)
+    if got is None:
+        finish("koa failed")
 
 bad = [i for i, (g, e) in enumerate(zip(got, expected)) if g != e]
-print(f"checked {len(lines)} records ({len(EDGES)} fixed edge cases), {len(got)} came back, {len(bad)} differ")
 for i in bad[:5]:
     print(f"record {i}\n  sent {json.dumps(records[i], ensure_ascii=False)}\n  got  {json.dumps(got[i], ensure_ascii=False)}")
-sys.exit(1 if bad or len(got) != len(lines) else 0)
+bad.extend(["count differs"] if len(got) != len(lines) else [])
+finish(f"checked {len(lines)} records ({len(EDGES)} fixed edge cases), {len(got)} came back, {len(bad)} differ", limit=0)

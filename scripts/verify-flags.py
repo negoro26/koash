@@ -1,15 +1,7 @@
 #!/usr/bin/env python3
-import json
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
+from verify_harness import *
 
-koa = os.path.abspath(sys.argv[1])
-gnu_ls = subprocess.run(["ls", "--version"], capture_output=True, text=True).stdout
-if "GNU coreutils" not in gnu_ls:
-    sys.exit(f"verify-flags.py compares koa with GNU coreutils, but ls is: {gnu_ls.splitlines()[:1]}")
+require_gnu("verify-flags.py")
 TEXT = "".join(f"line {i}\n" for i in range(1, 21))
 
 READS = [
@@ -123,11 +115,7 @@ def tree(root):
     )
 
 
-def gnu(cmd, cwd):
-    return subprocess.run(["bash", "-c", cmd], cwd=cwd, capture_output=True, text=True)
-
-
-bad = []
+gnu = sh
 
 
 def koa_run(cmd, cwd, lines, fallback_ok=False):
@@ -350,7 +338,4 @@ shutil.rmtree(root)
 checked = len(READS) + len(FAILS) + len(USAGE) + len(TREES) + len(RAW) + len(FINDS) + TABLE_FORMS
 checked += len(LS_ORDERS) + len(LS_FALLBACKS) + len(GLOB_ARGS) + len(GLOB_ASSIGNED) + len(GLOB_TREES)
 checked += len(BACKGROUND) + 4
-print(f"checked {checked} flag forms against GNU")
-for line in bad:
-    print(line)
-sys.exit(1 if bad else 0)
+finish("checked {checked} flag forms against GNU")

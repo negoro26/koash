@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 import datetime
-import json
-import os
 import random
-import subprocess
-import sys
-import tempfile
 
-koa = os.path.abspath(sys.argv[1])
+from verify_harness import *
+
 rng = random.Random(0)
 first = datetime.date(1960, 1, 1).toordinal()
 last = datetime.date(2100, 12, 31).toordinal()
@@ -24,15 +20,8 @@ def offset(day):
     return rng.randrange(86_400)
 
 
-def koa_json(directory, script):
-    out = subprocess.run([koa, "-c", f"{script} | to json"], cwd=directory, capture_output=True, text=True)
-    if out.returncode != 0:
-        sys.exit(f"koa failed on {script!r}: {out.stderr}")
-    return json.loads(out.stdout or "[]")
-
-
 def column(directory, script, key):
-    return [row.get(key, "") for row in koa_json(directory, script)]
+    return [row.get(key, "") for row in koa_json(f"{script} | to json", directory) or []]
 
 
 with tempfile.TemporaryDirectory() as root:
@@ -58,13 +47,12 @@ with tempfile.TemporaryDirectory() as root:
         open(path, "w").close()
         os.chmod(path, mode)
 
-    bad = []
-    rows = koa_json(days, "ls | select name modified")
+    rows = koa_json("ls | select name modified | to json", days)
     seen = {row["name"]: row.get("modified", "") for row in rows}
     for name, want in expected.items():
         if seen.get(name) != want:
             bad.append(f"{name}: modified {seen.get(name)!r}, expected {want!r}")
-    rows = koa_json(modes, "ls | select name permissions")
+    rows = koa_json("ls | select name permissions | to json", modes)
     for row in rows:
         want = format(int(row["name"][1:]), "o")
         if row["permissions"] != want:
@@ -77,7 +65,7 @@ with tempfile.TemporaryDirectory() as root:
         (days, "modified", ["", "1969-12-31T23:59:59Z", "1970-01-01T00:00:00Z", "2000-02-29T00:00:00Z", "2100-12-31T23:59:59Z"]),
         (modes, "permissions", ["0", "755", "4755", "7777"]),
     ]:
-        listed = koa_json(directory, f"ls | select name {key}")
+        listed = koa_json(f"ls | select name {key} | to json", directory)
         text = {row["name"]: row.get(key, "") for row in listed}
         order = [row["name"] for row in listed]
         want = sorted(order, key=lambda n: text[n])
@@ -93,7 +81,4 @@ with tempfile.TemporaryDirectory() as root:
                 if got != want:
                     bad.append(f"where {key} {op} {value!r}: {len(got)} rows, expected {len(want)}")
 
-    print(f"checked {len(expected)} days, {0o10000} modes and {filters} where/sort-by runs")
-    for line in bad[:20]:
-        print(line)
-    sys.exit(1 if bad else 0)
+    finish(f"checked {len(expected)} days, {0o10000} modes and {filters} where/sort-by runs", limit=20)
