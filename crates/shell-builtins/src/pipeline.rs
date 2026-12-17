@@ -162,7 +162,29 @@ pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32
 }
 
 pub(crate) fn run_parsed(session: &mut Session, program: &Program, mode: SurfaceMode) -> Flow {
-    run_list(session, &program.items, &Ctx::new(mode, &program.source))
+    let ctx = Ctx::new(mode, &program.source);
+    let items = &program.items;
+    let mut at = 0;
+    loop {
+        let flow = run_items(session, &items[at..], &ctx, &mut at);
+        if flow != Flow::Abort {
+            return flow;
+        }
+        let mut end = ctx.line_at(items[at].pipeline.span.end.saturating_sub(1));
+        at += 1;
+        while let Some(item) = items.get(at) {
+            let continues = matches!(items[at - 1].op, Some(ListOp::And | ListOp::Or));
+            let line = ctx.line_at(item.pipeline.span.start);
+            if !continues && line != end {
+                break;
+            }
+            end = ctx.line_at(item.pipeline.span.end.saturating_sub(1));
+            at += 1;
+        }
+        if at >= items.len() {
+            return Flow::Next;
+        }
+    }
 }
 
 pub(crate) fn run_text(
@@ -201,8 +223,14 @@ fn is_checked(pipeline: &Pipeline) -> bool {
 }
 
 pub(crate) fn run_list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Flow {
+    run_items(session, items, ctx, &mut 0)
+}
+
+fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut usize) -> Flow {
+    let base = *at;
     let mut prev_op: Option<ListOp> = None;
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        *at = base + index;
         let skip = match prev_op {
             Some(ListOp::And) => session.last_status != 0,
             Some(ListOp::Or) => session.last_status == 0,
@@ -269,7 +297,7 @@ pub(crate) fn failure(
             sink.diag(&err.diag);
             (1, single)
         }
-        Failure::Plain => {
+        Failure::Plain | Failure::Line => {
             sink.diag(&err.diag);
             (1, false)
         }
@@ -278,6 +306,8 @@ pub(crate) fn failure(
         status,
         flow: if fatal {
             stop(session, status)
+        } else if single && matches!(err.failure, Failure::Line) {
+            Flow::Abort
         } else {
             Flow::Next
         },

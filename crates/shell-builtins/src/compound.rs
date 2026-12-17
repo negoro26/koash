@@ -62,7 +62,7 @@ fn finished(session: &mut Session, status: i32) -> Outcome {
 }
 
 fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &Arith) -> Run<i64> {
-    expand(session, ctx, false, |e| e.arith(expr))
+    expand(session, ctx, true, |e| e.arith_command(expr))
 }
 
 fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcome {
@@ -210,7 +210,7 @@ fn iterate(
                     flow: Flow::Continue(n - 1),
                 };
             }
-            Flow::Return | Flow::Exit => break Outcome { status, flow },
+            Flow::Return | Flow::Exit | Flow::Abort => break Outcome { status, flow },
         }
         if let Err(out) = tail(session) {
             break out;

@@ -540,6 +540,7 @@ impl<'a> Parser<'a> {
                     span: self.sp(start, self.pos),
                 }
             }
+            b'[' => self.arith_bracket(start)?,
             b'{' => {
                 self.pos += 1;
                 self.nested(|p| p.brace_body(start, in_dq))?

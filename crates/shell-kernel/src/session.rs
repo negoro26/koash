@@ -148,6 +148,7 @@ pub enum Flow {
     Continue(u32),
     Return,
     Exit,
+    Abort,
 }
 
 #[derive(Debug, Clone)]

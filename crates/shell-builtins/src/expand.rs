@@ -16,6 +16,7 @@ use crate::pipeline::{Ctx, run_list};
 pub(crate) enum Failure {
     Unbound(String),
     Abort,
+    Line,
     Plain,
 }
 
@@ -37,7 +38,11 @@ impl From<StructuredDiagnostic> for ExpandError {
 
 impl From<VarError> for ExpandError {
     fn from(err: VarError) -> Self {
-        error("E_ASSIGN", err.to_string())
+        let mut out = error("E_ASSIGN", err.to_string());
+        if matches!(err, VarError::Readonly(_)) {
+            out.failure = Failure::Line;
+        }
+        out
     }
 }
 
@@ -237,7 +242,7 @@ fn param_name(param: &Param) -> String {
     }
 }
 
-fn unbound(name: String) -> ExpandError {
+pub(crate) fn unbound(name: String) -> ExpandError {
     ExpandError {
         diag: StructuredDiagnostic::new(
             "E_UNBOUND",

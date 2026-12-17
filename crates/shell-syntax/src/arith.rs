@@ -124,6 +124,19 @@ impl<'a> Parser<'a> {
         self.arith_expr()
     }
 
+    pub(crate) fn arith_bracket(&mut self, start: usize) -> PResult<WordPart> {
+        self.pos += 1;
+        let expr = self.nested(|p| {
+            let expr = p.arith_or_zero()?;
+            p.expect_arith_byte(b']')?;
+            Ok(expr)
+        })?;
+        Ok(WordPart::Arith {
+            expr,
+            span: self.sp(start, self.pos),
+        })
+    }
+
     pub(crate) fn arith_clause(&mut self) -> PResult<Option<Arith>> {
         self.blanks(true, false);
         if matches!(self.byte(), Some(b';' | b')')) {
@@ -188,7 +201,7 @@ impl<'a> Parser<'a> {
         if !self.eat(b"?") {
             return Ok(cond);
         }
-        let yes = self.arith_assign()?;
+        let yes = self.arith_expr()?;
         self.blanks(true, false);
         if !self.eat(b":") {
             return Err(self.arith_error("expected `:` in the conditional expression"));

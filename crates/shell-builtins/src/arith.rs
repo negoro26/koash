@@ -4,7 +4,7 @@ use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
 use shell_syntax::parse_arith;
 use shell_value::StructuredDiagnostic;
 
-use crate::expand::{ExpandError, Expanded, Expander, error};
+use crate::expand::{ExpandError, Expanded, Expander, Failure, unbound};
 
 const MAX_DEPTH: u32 = 64;
 
@@ -19,6 +19,13 @@ pub(crate) fn parse_int(text: &str) -> Option<i64> {
     }
 }
 
+fn fail(message: impl Into<String>) -> ExpandError {
+    ExpandError {
+        diag: StructuredDiagnostic::new("E_ARITH", message, None, None),
+        failure: Failure::Line,
+    }
+}
+
 fn plain_int(text: &str) -> Option<i64> {
     let text = text.trim();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
@@ -28,7 +35,7 @@ fn plain_int(text: &str) -> Option<i64> {
 
 fn pow(base: i64, exponent: i64) -> Expanded<i64> {
     let Ok(mut exp) = u64::try_from(exponent) else {
-        return Err(error("E_ARITH", "exponent less than 0"));
+        return Err(fail("exponent less than 0"));
     };
     let (mut acc, mut square) = (1i64, base);
     while exp > 0 {
@@ -61,9 +68,9 @@ fn binary(op: BinaryOp, a: i64, b: i64) -> Expanded<i64> {
         BinaryOp::Add => Ok(a.wrapping_add(b)),
         BinaryOp::Sub => Ok(a.wrapping_sub(b)),
         BinaryOp::Mul => Ok(a.wrapping_mul(b)),
-        BinaryOp::Div if b == 0 => Err(error("E_ARITH", "division by 0")),
+        BinaryOp::Div if b == 0 => Err(fail("division by 0")),
         BinaryOp::Div => Ok(a.wrapping_div(b)),
-        BinaryOp::Rem if b == 0 => Err(error("E_ARITH", "division by 0")),
+        BinaryOp::Rem if b == 0 => Err(fail("division by 0")),
         BinaryOp::Rem => Ok(a.wrapping_rem(b)),
         BinaryOp::Pow => pow(a, b),
     }
@@ -71,12 +78,28 @@ fn binary(op: BinaryOp, a: i64, b: i64) -> Expanded<i64> {
 
 impl Expander<'_> {
     pub fn arith(&mut self, expr: &Arith) -> Expanded<i64> {
+        self.operand(expr, true)
+    }
+
+    pub fn arith_command(&mut self, expr: &Arith) -> Expanded<i64> {
+        self.arith(expr).map_err(|mut err| {
+            if matches!(err.failure, Failure::Line) {
+                err.failure = Failure::Plain;
+            }
+            err
+        })
+    }
+
+    fn operand(&mut self, expr: &Arith, root: bool) -> Expanded<i64> {
         match expr {
             Arith::Number(n) => Ok(*n),
             Arith::Var(name) => {
                 let text = self.session.vars.scalar(name.as_str());
                 if let Some(n) = text.as_deref().and_then(plain_int) {
                     return Ok(n);
+                }
+                if text.is_none() && self.session.options.nounset {
+                    return Err(unbound(name.to_string()));
                 }
                 let text = text.map(std::borrow::Cow::into_owned);
                 self.value_text(text)
@@ -88,18 +111,18 @@ impl Expander<'_> {
             }
             Arith::Param(p) => {
                 let text = self.param_text(p)?;
-                self.arith_text(&text)
+                self.expanded_text(&text, root)
             }
             Arith::CommandSubst(body) => {
                 let text = self.command_subst(body)?;
-                self.arith_text(&text)
+                self.expanded_text(&text, root)
             }
             Arith::Expand(word) => {
                 let text = self.string(word)?;
-                self.arith_text(&text)
+                self.expanded_text(&text, root)
             }
             Arith::Unary(op, operand) => {
-                let v = self.arith(operand)?;
+                let v = self.operand(operand, false)?;
                 Ok(match op {
                     UnaryOp::Plus => v,
                     UnaryOp::Minus => v.wrapping_neg(),
@@ -107,32 +130,31 @@ impl Expander<'_> {
                     UnaryOp::BitNot => !v,
                 })
             }
-            Arith::Binary(BinaryOp::And, a, b) => {
-                Ok(i64::from(self.arith(a)? != 0 && self.arith(b)? != 0))
-            }
-            Arith::Binary(BinaryOp::Or, a, b) => {
-                Ok(i64::from(self.arith(a)? != 0 || self.arith(b)? != 0))
-            }
+            Arith::Binary(BinaryOp::And, a, b) => Ok(i64::from(
+                self.operand(a, false)? != 0 && self.operand(b, false)? != 0,
+            )),
+            Arith::Binary(BinaryOp::Or, a, b) => Ok(i64::from(
+                self.operand(a, false)? != 0 || self.operand(b, false)? != 0,
+            )),
             Arith::Binary(op, a, b) => {
-                let a = self.arith(a)?;
-                let b = self.arith(b)?;
+                let a = self.operand(a, false)?;
+                let b = self.operand(b, false)?;
                 binary(*op, a, b)
             }
             Arith::Ternary(cond, yes, no) => {
-                if self.arith(cond)? != 0 {
-                    self.arith(yes)
+                let branch = if self.operand(cond, false)? != 0 {
+                    yes
                 } else {
-                    self.arith(no)
-                }
+                    no
+                };
+                self.operand(branch, false)
             }
             Arith::Assign { op, target, value } => {
-                let rhs = self.arith(value)?;
-                let new = match op {
-                    Some(op) => {
-                        let current = self.arith(target)?;
-                        binary(*op, current, rhs)?
-                    }
-                    None => rhs,
+                let current = op.map(|_| self.arith(target)).transpose()?;
+                let rhs = self.operand(value, false)?;
+                let new = match (op, current) {
+                    (Some(op), Some(current)) => binary(*op, current, rhs)?,
+                    _ => rhs,
                 };
                 self.store(target, new)?;
                 Ok(new)
@@ -152,6 +174,13 @@ impl Expander<'_> {
                 Ok(if *prefix { new } else { old })
             }
         }
+    }
+
+    fn expanded_text(&mut self, text: &str, root: bool) -> Expanded<i64> {
+        if !root && text.trim().is_empty() {
+            return Err(fail("operand expected"));
+        }
+        self.arith_text(text)
     }
 
     fn value_text(&mut self, text: Option<String>) -> Expanded<i64> {
@@ -191,7 +220,7 @@ impl Expander<'_> {
                 )?;
                 Ok(())
             }
-            _ => Err(error("E_ARITH", "assignment needs a variable on the left")),
+            _ => Err(fail("assignment needs a variable on the left")),
         }
     }
 
@@ -201,13 +230,11 @@ impl Expander<'_> {
             return Ok(n);
         }
         if self.depth >= MAX_DEPTH {
-            return Err(error(
-                "E_ARITH",
-                format!("{text}: expression recursion level exceeded"),
-            ));
+            return Err(fail(format!("{text}: expression recursion level exceeded")));
         }
-        let expr = parse_arith(text).map_err(|e| {
-            ExpandError::from(StructuredDiagnostic::new(e.code, e.message, None, e.hint))
+        let expr = parse_arith(text).map_err(|e| ExpandError {
+            diag: StructuredDiagnostic::new(e.code, e.message, None, e.hint),
+            failure: Failure::Line,
         })?;
         self.depth += 1;
         let result = self.arith(&expr);
