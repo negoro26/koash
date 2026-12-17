@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use regex_automata::Input;
 use regex_automata::meta::Regex;
+use rustc_hash::FxHashMap;
 use shell_kernel::pattern::Pattern;
 use shell_kernel::test_eval::{TestContext, binary, unary};
 use shell_kernel::{Session, VarValue};
@@ -50,8 +52,28 @@ fn failed(session: &Session, ctx: &Ctx<'_>, code: &str, message: String) -> Outc
     Outcome::of(2)
 }
 
+const REGEX_CACHE: usize = 64;
+
+thread_local! {
+    static REGEXES: RefCell<FxHashMap<String, Regex>> = RefCell::default();
+}
+
+fn compiled(source: &str) -> Result<Regex, String> {
+    REGEXES.with_borrow_mut(|cache| {
+        if let Some(regex) = cache.get(source) {
+            return Ok(regex.clone());
+        }
+        let regex = Regex::new(source).map_err(|e| e.to_string())?;
+        if cache.len() >= REGEX_CACHE {
+            cache.clear();
+        }
+        cache.insert(source.to_string(), regex.clone());
+        Ok(regex)
+    })
+}
+
 fn regex_match(session: &mut Session, ctx: &Ctx<'_>, subject: &str, source: &str) -> Run<bool> {
-    let regex = Regex::new(source).map_err(|e| {
+    let regex = compiled(source).map_err(|e| {
         let message = format!("invalid regular expression `{source}`: {e}");
         failed(session, ctx, "E_REGEX", message)
     })?;
