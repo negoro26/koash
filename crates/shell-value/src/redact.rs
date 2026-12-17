@@ -181,36 +181,48 @@ impl Redactor {
         })
     }
 
-    pub fn json(&self, value: &mut serde_json::Value) {
+    pub fn json(&self, value: &mut serde_json::Value) -> bool {
         use serde_json::Value;
         match value {
-            Value::String(text) => {
-                if let Cow::Owned(clean) = self.text(text) {
+            Value::String(text) => match self.text(text) {
+                Cow::Owned(clean) => {
                     *text = clean;
+                    true
                 }
-            }
-            Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
+                Cow::Borrowed(_) => false,
+            },
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |changed, item| self.json(item) | changed),
             Value::Object(map) => {
-                let entries = std::mem::take(map);
-                for (key, mut item) in entries {
-                    self.json(&mut item);
-                    map.insert(self.text(&key).into_owned(), item);
+                let mut changed = false;
+                for (key, mut item) in std::mem::take(map) {
+                    changed |= self.json(&mut item);
+                    let clean = self.text(&key);
+                    changed |= matches!(clean, Cow::Owned(_));
+                    map.insert(clean.into_owned(), item);
                 }
+                changed
             }
             Value::Number(number) => {
-                if self.masks(&number.to_string()) {
+                let masked = self.masks(&number.to_string());
+                if masked {
                     *value = Value::String(MASK.to_string());
                 }
+                masked
             }
-            Value::Null | Value::Bool(_) => {}
+            Value::Null | Value::Bool(_) => false,
         }
     }
 
     pub fn json_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
         match serde_json::from_str::<serde_json::Value>(text) {
             Ok(mut value) => {
-                self.json(&mut value);
-                Cow::Owned(value.to_string())
+                if self.json(&mut value) || self.masks(text) {
+                    Cow::Owned(value.to_string())
+                } else {
+                    Cow::Borrowed(text)
+                }
             }
             Err(_) => self.text(text),
         }
@@ -307,6 +319,23 @@ mod tests {
             value,
             serde_json::json!(["[REDACTED]", 4815162, "[REDACTED]"])
         );
+    }
+
+    #[test]
+    fn json_without_a_secret_keeps_its_original_text() {
+        let r = redactor();
+        let original = r#"{"b":1,"a":18446744073709551617}"#;
+        assert_eq!(r.json_text(original), original);
+        assert!(matches!(r.json_text(original), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn json_whose_number_text_holds_a_secret_never_comes_back_verbatim() {
+        let r = Redactor::from_env(&BTreeMap::from([(
+            "DB_PASSWORD".into(),
+            "18446744073709551617".into(),
+        )]));
+        assert!(!r.json_text(r#"{"a":18446744073709551617}"#).contains("18446744073709551617"));
     }
 
     fn masked_when_written_as(secret: &str, written: &[&str]) {
