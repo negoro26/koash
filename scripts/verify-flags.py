@@ -181,7 +181,7 @@ for cmd in GLOB_TREES:
     shutil.rmtree(b, ignore_errors=True)
 for cmd in FINDS:
     root = scratch()
-    want = sorted(p.removeprefix("./") for p in gnu(cmd, root).stdout.splitlines() if p != ".")
+    want = sorted(gnu(cmd, root).stdout.splitlines())
     out = koa_run(f"{cmd} | select path | to json", root, False)
     got = sorted(row["path"] for row in json.loads(out.stdout or "[]"))
     if out.returncode != 0 or got != want:
@@ -239,7 +239,7 @@ def table_scratch():
     return root
 
 
-def table_case(label, root, source, case, column, sort=False, strip_dot=False):
+def table_case(label, root, source, case, column, sort=False):
     args, mode = case if isinstance(case, tuple) else (case, "")
     tail = {"count": "", "number": f" | select line {column}", "": f" | select {column}"}[mode]
     out = subprocess.run(
@@ -253,8 +253,6 @@ def table_case(label, root, source, case, column, sort=False, strip_dot=False):
         have = [f"{row['line']}:{row[column]}" for row in rows]
     else:
         have = [row[column] for row in rows]
-        if strip_dot:
-            want = [p.removeprefix("./") for p in want if p != "."]
     if sort:
         have, want = sorted(have), sorted(want)
     if out.returncode not in (0, 1) or have != want:
@@ -265,7 +263,7 @@ root = table_scratch()
 for case in LS_GREPS:
     table_case("ls", root, "ls", case, "name")
 for case in FIND_GREPS:
-    table_case("find .", root, "find .", case, "path", sort=True, strip_dot=True)
+    table_case("find .", root, "find .", case, "path", sort=True)
 for case in CAT_GREPS:
     table_case("cat t", root, "cat t", case, "text")
 shutil.rmtree(root)
