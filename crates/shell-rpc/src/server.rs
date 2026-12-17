@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -38,14 +38,53 @@ enum Slot {
     Busy(Arc<WatchFlags>),
 }
 
+struct Entry {
+    slot: Slot,
+    pending: u32,
+}
+
+#[derive(Default)]
+struct Table {
+    entries: BTreeMap<String, Entry>,
+    waiting: u32,
+}
+
 struct Registry {
-    slots: Mutex<BTreeMap<String, Slot>>,
+    slots: Mutex<Table>,
     freed: Condvar,
-    waiting: AtomicUsize,
-    queued: AtomicUsize,
+}
+
+impl Registry {
+    fn wake(&self, table: &Table) {
+        if table.waiting > 0 {
+            self.freed.notify_all();
+        }
+    }
 }
 
 type Sessions = Arc<Registry>;
+
+struct Ticket {
+    sessions: Sessions,
+    key: String,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut table = lock(&self.sessions);
+        if let Some(entry) = table.entries.get_mut(&self.key) {
+            entry.pending -= 1;
+            if entry.pending == 0 {
+                self.sessions.wake(&table);
+            }
+        }
+    }
+}
+
+struct Queued {
+    job: Job,
+    ticket: Ticket,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wire {
     Idle,
@@ -135,46 +174,38 @@ fn not_found(id: &str) -> StructuredDiagnostic {
     diag(Code::SessionNotFound, format!("session `{id}` not found"))
 }
 
-fn ready<'a>(
-    slots: &'a mut BTreeMap<String, Slot>,
-    id: &str,
-) -> Result<&'a mut Session, StructuredDiagnostic> {
-    match slots.get_mut(id) {
-        Some(Slot::Ready(session)) => Ok(session),
-        Some(Slot::Busy(_)) => Err(busy(id)),
+fn ready<'a>(table: &'a mut Table, id: &str) -> Result<&'a mut Session, StructuredDiagnostic> {
+    match table.entries.get_mut(id) {
+        Some(Entry {
+            slot: Slot::Ready(session),
+            ..
+        }) => Ok(session),
+        Some(_) => Err(busy(id)),
         None => Err(not_found(id)),
     }
 }
 
-fn lock(sessions: &Sessions) -> MutexGuard<'_, BTreeMap<String, Slot>> {
+fn lock(sessions: &Sessions) -> MutexGuard<'_, Table> {
     sessions
         .slots
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, BTreeMap<String, Slot>> {
-    let mut slots = lock(sessions);
-    while sessions.queued.load(Ordering::SeqCst) > 0
-        || matches!(
-            slots.get(key),
-            Some(Slot::Busy(watch)) if !watch.abandoned.load(Ordering::Relaxed)
-        )
-    {
-        sessions.waiting.fetch_add(1, Ordering::SeqCst);
-        slots = sessions
+fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, Table> {
+    let mut table = lock(sessions);
+    while table.entries.get(key).is_some_and(|entry| {
+        entry.pending > 0
+            || matches!(&entry.slot, Slot::Busy(watch) if !watch.abandoned.load(Ordering::Relaxed))
+    }) {
+        table.waiting += 1;
+        table = sessions
             .freed
-            .wait(slots)
+            .wait(table)
             .unwrap_or_else(PoisonError::into_inner);
-        sessions.waiting.fetch_sub(1, Ordering::SeqCst);
+        table.waiting -= 1;
     }
-    slots
-}
-
-fn wake(sessions: &Sessions) {
-    if sessions.waiting.load(Ordering::SeqCst) > 0 {
-        sessions.freed.notify_all();
-    }
+    table
 }
 
 fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
@@ -293,16 +324,11 @@ fn respond(
 
 fn restore(sessions: &Sessions, key: &str, mut session: Box<Session>) {
     session.sandbox = SandboxPolicy::default();
-    {
-        let mut slots = lock(sessions);
-        match slots.get_mut(key) {
-            Some(slot) => *slot = Slot::Ready(session),
-            None => {
-                slots.insert(key.to_string(), Slot::Ready(session));
-            }
-        }
+    let mut table = lock(sessions);
+    if let Some(entry) = table.entries.get_mut(key) {
+        entry.slot = Slot::Ready(session);
     }
-    wake(sessions);
+    sessions.wake(&table);
 }
 
 #[derive(Default)]
@@ -387,10 +413,8 @@ impl RpcServer {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Registry {
-                slots: Mutex::new(BTreeMap::new()),
+                slots: Mutex::new(Table::default()),
                 freed: Condvar::new(),
-                waiting: AtomicUsize::new(0),
-                queued: AtomicUsize::new(0),
             }),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -449,7 +473,7 @@ impl RpcServer {
     }
 
     fn dispatch(&self, rx: Receiver<Parsed>, writer: &Writer) -> Result<(), StructuredDiagnostic> {
-        let (tx, jobs) = mpsc::channel::<Job>();
+        let (tx, jobs) = mpsc::channel::<Queued>();
         let worker = {
             let sessions = Arc::clone(&self.sessions);
             let writer = Arc::clone(writer);
@@ -524,7 +548,13 @@ impl RpcServer {
 
     fn register(&self, session: Session) -> serde_json::Value {
         let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
+        lock(&self.sessions).entries.insert(
+            sid.clone(),
+            Entry {
+                slot: Slot::Ready(Box::new(session)),
+                pending: 0,
+            },
+        );
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
@@ -569,27 +599,39 @@ impl RpcServer {
         &self,
         job: Job,
         writer: &Writer,
-        tx: &Sender<Job>,
+        tx: &Sender<Queued>,
     ) -> Result<(), StructuredDiagnostic> {
-        let refused = {
-            let slots = lock(&self.sessions);
-            match slots.get(&job.params.session_id) {
-                _ if self.sessions.queued.load(Ordering::SeqCst) > 0 => None,
-                None if job.params.auto_create => None,
-                None => Some(not_found(&job.params.session_id)),
-                Some(Slot::Busy(watch)) if watch.abandoned.load(Ordering::Relaxed) => {
-                    Some(busy(&job.params.session_id))
-                }
-                Some(_) => None,
-            }
+        let ticket = match self.reserve(&job.params) {
+            Ok(ticket) => ticket,
+            Err(diag) => return respond(writer, job.id.as_ref(), Err(diag)),
         };
-        if let Some(diag) = refused {
-            return respond(writer, job.id.as_ref(), Err(diag));
+        tx.send(Queued { job, ticket })
+            .map_err(|_| diag(Code::RpcWrite, "exec worker is gone"))
+    }
+
+    fn reserve(&self, params: &ExecParams) -> Result<Ticket, StructuredDiagnostic> {
+        let key = &params.session_id;
+        let mut table = lock(&self.sessions);
+        let entry = match table.entries.entry(key.clone()) {
+            btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            btree_map::Entry::Vacant(vacant) if params.auto_create => {
+                let session = new_session(params.initial_cwd.as_deref())?;
+                vacant.insert(Entry {
+                    slot: Slot::Ready(Box::new(session)),
+                    pending: 0,
+                })
+            }
+            btree_map::Entry::Vacant(_) => return Err(not_found(key)),
+        };
+        if entry.pending == 0
+            && matches!(&entry.slot, Slot::Busy(watch) if watch.abandoned.load(Ordering::Relaxed))
+        {
+            return Err(busy(key));
         }
-        self.sessions.queued.fetch_add(1, Ordering::SeqCst);
-        tx.send(job).map_err(|_| {
-            unqueue(&self.sessions);
-            diag(Code::RpcWrite, "exec worker is gone")
+        entry.pending += 1;
+        Ok(Ticket {
+            sessions: Arc::clone(&self.sessions),
+            key: key.clone(),
         })
     }
 
@@ -602,18 +644,20 @@ impl RpcServer {
         let _ = thread::Builder::new().spawn(move || {
             loop {
                 thread::sleep(REAPER_INTERVAL);
-                let mut slots = lock(&sessions);
-                slots.retain(
-                    |_, slot| !matches!(slot, Slot::Ready(session) if session.is_expired()),
-                );
+                let mut table = lock(&sessions);
+                table.entries.retain(|_, entry| {
+                    entry.pending > 0
+                        || !matches!(&entry.slot, Slot::Ready(session) if session.is_expired())
+                });
                 loop {
-                    let before = slots.len();
-                    let active: HashSet<String> = slots.keys().cloned().collect();
-                    slots.retain(|_, slot| {
-                        !matches!(slot, Slot::Ready(session)
-                            if session.isolation.as_ref().is_some_and(|i| !active.contains(&i.parent_id)))
+                    let before = table.entries.len();
+                    let active: HashSet<String> = table.entries.keys().cloned().collect();
+                    table.entries.retain(|_, entry| {
+                        entry.pending > 0
+                            || !matches!(&entry.slot, Slot::Ready(session)
+                                if session.isolation.as_ref().is_some_and(|i| !active.contains(&i.parent_id)))
                     });
-                    if slots.len() == before {
+                    if table.entries.len() == before {
                         break;
                     }
                 }
@@ -662,13 +706,6 @@ fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), Struc
     Ok(())
 }
 
-fn unqueue(sessions: &Sessions) {
-    let _slots = lock(sessions);
-    if sessions.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
-        wake(sessions);
-    }
-}
-
 fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
     let mut session = Session::new(false)?;
     if let Some(name) = Name::parse("KOA_SOCK") {
@@ -687,20 +724,11 @@ fn admit(
     watch: &Arc<WatchFlags>,
 ) -> Admission {
     let key = &params.session_id;
-    let mut slots = lock(sessions);
-    if sessions.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
-        wake(sessions);
-    }
-    if params.auto_create && !slots.contains_key(key) {
-        match new_session(params.initial_cwd.as_deref()) {
-            Ok(session) => slots.insert(key.clone(), Slot::Ready(Box::new(session))),
-            Err(diag) => return Admission::Reject(diag),
-        };
-    }
-    let Some(slot) = slots.get_mut(key) else {
+    let mut table = lock(sessions);
+    let Some(entry) = table.entries.get_mut(key) else {
         return Admission::Reject(not_found(key));
     };
-    let Slot::Ready(session) = slot else {
+    let Slot::Ready(session) = &mut entry.slot else {
         return Admission::Reject(busy(key));
     };
     session.touch();
@@ -735,7 +763,7 @@ fn admit(
     }
     session.sandbox = sandbox;
     let kill = session.kill.clone();
-    match std::mem::replace(slot, Slot::Busy(Arc::clone(watch))) {
+    match std::mem::replace(&mut entry.slot, Slot::Busy(Arc::clone(watch))) {
         Slot::Ready(session) => Admission::Run(session, program, kill),
         Slot::Busy(_) => Admission::Reject(busy(key)),
     }
@@ -810,33 +838,41 @@ struct WatchFlags {
     abandoned: AtomicBool,
 }
 
-fn run_jobs(rx: Receiver<Job>, sessions: &Sessions, writer: &Writer) {
+fn run_jobs(rx: Receiver<Queued>, sessions: &Sessions, writer: &Writer) {
     let pid = std::process::id();
-    for job in rx {
+    let mut next = rx.recv().ok();
+    while let Some(queued) = next {
+        next = rx.try_recv().ok();
         if is_closed(writer) {
-            unqueue(sessions);
-        } else if run_job(job, sessions, writer, pid).is_err() {
+            drop(queued);
+        } else if run_job(queued, sessions, writer, pid, next.is_some()).is_err() {
             close(writer);
         }
-        if sessions.queued.load(Ordering::SeqCst) == 0 {
+        if next.is_none() {
             let _ = flush(writer);
+            next = rx.recv().ok();
         }
     }
 }
 
 fn run_job(
-    job: Job,
+    queued: Queued,
     sessions: &Sessions,
     writer: &Writer,
     pid: u32,
+    backlog: bool,
 ) -> Result<(), StructuredDiagnostic> {
-    let Job {
-        id,
-        params,
-        program,
-    } = job;
+    let Queued {
+        job: Job {
+            id,
+            params,
+            program,
+        },
+        ticket,
+    } = queued;
     let watch = Arc::new(WatchFlags::default());
     let admission = admit(sessions, &params, program, &watch);
+    drop(ticket);
     let started = Instant::now();
     let call = Call {
         writer,
@@ -868,7 +904,7 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let ran = run_captured(&mut session, &program, &params, call, pid, sessions);
+    let ran = run_captured(&mut session, &program, &params, call, pid, backlog);
     if let Some(done) = done {
         let _ = done.send(());
     }
@@ -906,7 +942,7 @@ fn run_captured(
     params: &ExecParams,
     call: Call,
     pid: u32,
-    sessions: &Sessions,
+    backlog: bool,
 ) -> Result<(Status, RunOutput), StructuredDiagnostic> {
     call.send(&RpcEvent::ProcessSpawned {
         id: call.id,
@@ -914,10 +950,10 @@ fn run_captured(
         argv: vec![params.command.clone()],
         cwd: session.cwd.to_string_lossy().to_string(),
     })?;
-    if sessions.queued.load(Ordering::SeqCst) == 0 {
-        flush(call.writer)?;
-    } else {
+    if backlog {
         arm(call.writer);
+    } else {
+        flush(call.writer)?;
     }
     let (chunks_tx, chunks_rx) = mpsc::channel::<Chunk>();
     let code = {
@@ -1148,4 +1184,54 @@ fn send_output(
         truncated,
         spill_uri,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec_params(session_id: &str) -> ExecParams {
+        serde_json::from_value(serde_json::json!({"session_id": session_id, "command": "true"}))
+            .unwrap()
+    }
+
+    fn session_in(server: &RpcServer) -> String {
+        let registered = server.register(new_session(None).unwrap());
+        registered["session_id"].as_str().unwrap().to_string()
+    }
+
+    fn reaches_ready_within(server: &RpcServer, sid: &str, wait: Duration) -> bool {
+        let (done_tx, done_rx) = mpsc::channel();
+        let (server, sid) = (server.clone(), sid.to_string());
+        thread::spawn(move || {
+            let _ = done_tx.send(server.with_session(&sid, |_| Ok(())).is_ok());
+        });
+        done_rx.recv_timeout(wait).unwrap_or(false)
+    }
+
+    #[test]
+    fn dropping_a_queued_job_releases_its_session() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let ticket = server.reserve(&exec_params(&sid)).unwrap();
+        assert!(!reaches_ready_within(
+            &server,
+            &sid,
+            Duration::from_millis(100)
+        ));
+        drop(ticket);
+        assert!(reaches_ready_within(&server, &sid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_queued_job_only_holds_its_own_session() {
+        let server = RpcServer::new();
+        let (queued, other) = (session_in(&server), session_in(&server));
+        let _ticket = server.reserve(&exec_params(&queued)).unwrap();
+        assert!(reaches_ready_within(
+            &server,
+            &other,
+            Duration::from_secs(5)
+        ));
+    }
 }
