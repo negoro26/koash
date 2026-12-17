@@ -1,4 +1,5 @@
 use shell_kernel::Key;
+use shell_kernel::io::decimal;
 use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
 use shell_syntax::parse_arith;
 use shell_value::StructuredDiagnostic;
@@ -177,12 +178,17 @@ impl Expander<'_> {
             return Ok(());
         }
         match target {
-            Arith::Var(name) => self.assign_scalar(name, value.to_string(), false),
+            Arith::Var(name) => {
+                self.assign_scalar(name, decimal(value, &mut [0; 20]).to_owned(), false)
+            }
             Arith::Element { name, index } => {
                 let key = self.arith_key(name, index)?;
-                self.session
-                    .vars
-                    .set_element(name, key, value.to_string(), false)?;
+                self.session.vars.set_element(
+                    name,
+                    key,
+                    decimal(value, &mut [0; 20]).to_owned(),
+                    false,
+                )?;
                 Ok(())
             }
             _ => Err(error("E_ARITH", "assignment needs a variable on the left")),

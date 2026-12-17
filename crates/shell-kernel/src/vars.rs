@@ -1,7 +1,7 @@
 use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -282,7 +282,7 @@ impl Vars {
             VarValue::Indexed(map) if map.len() == codes.len() => {
                 for (text, code) in map.values_mut().zip(codes) {
                     text.clear();
-                    let _ = write!(text, "{code}");
+                    text.push_str(crate::io::decimal(i64::from(*code), &mut [0; 20]));
                 }
             }
             value => {

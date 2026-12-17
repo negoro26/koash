@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use shell_kernel::io::decimal;
 use shell_kernel::pathname::{expand as pathname_expand, has_meta};
 use shell_kernel::pattern::Pattern;
 use shell_kernel::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue, brace};
@@ -303,28 +304,51 @@ impl<'a> Expander<'a> {
         self.escaped(word, "\\.+*?()|[]{}^$")
     }
 
+    fn sole_value(&mut self, parts: &[WordPart]) -> Expanded<Option<String>> {
+        match parts {
+            [WordPart::CommandSubst { body, .. }] => self.command_subst(body).map(Some),
+            [WordPart::Param(p)] if scalar_param(p) => {
+                let mut text = String::new();
+                self.param(p, false, &mut text)?;
+                Ok(Some(text))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
-        let mut shape = Shape::default();
-        if single_field(&word.parts, false, &mut shape)
-            && !(shape.arith && shape.may_bail)
-            && !(shape.arith
-                && self
-                    .session
-                    .vars
-                    .ifs()
-                    .contains(|c: char| c == '-' || c.is_ascii_digit()))
-        {
-            let mut text = String::new();
-            let mut anchored = false;
-            if self.one_field(&word.parts, false, &mut text, &mut anchored)? {
-                if !text.is_empty() || anchored {
-                    out.push(text);
-                }
+        let mut syms = Vec::new();
+        if let Some(value) = self.sole_value(&word.parts)? {
+            if self.session.noglob || !value.contains(['*', '?', '[']) {
+                split_value(&value, self.session.vars.ifs(), out);
                 return Ok(());
             }
+            syms.extend(value.chars().map(|ch| Sym {
+                ch,
+                kind: Kind::Value,
+            }));
+        } else {
+            let mut shape = Shape::default();
+            if single_field(&word.parts, false, &mut shape)
+                && !(shape.arith && shape.may_bail)
+                && !(shape.arith
+                    && self
+                        .session
+                        .vars
+                        .ifs()
+                        .contains(|c: char| c == '-' || c.is_ascii_digit()))
+            {
+                let mut text = String::new();
+                let mut anchored = false;
+                if self.one_field(&word.parts, false, &mut text, &mut anchored)? {
+                    if !text.is_empty() || anchored {
+                        out.push(text);
+                    }
+                    return Ok(());
+                }
+            }
+            self.parts(&word.parts, false, &mut syms)?;
         }
-        let mut syms = Vec::new();
-        self.parts(&word.parts, false, &mut syms)?;
         for braced in brace::expand(&syms) {
             for field in split_fields(&braced, self.session.vars.ifs()) {
                 if !self.session.options.noglob && has_meta(&field.syms) {
@@ -385,7 +409,7 @@ impl<'a> Expander<'a> {
                 }
                 WordPart::Arith { expr, .. } => {
                     let n = self.arith(expr)?;
-                    let _ = write!(text, "{n}");
+                    text.push_str(decimal(n, &mut [0; 20]));
                 }
                 _ => return Ok(false),
             }
@@ -421,7 +445,7 @@ impl<'a> Expander<'a> {
                 }
                 WordPart::Arith { expr, .. } => {
                     let n = self.arith(expr)?;
-                    out.text(&n.to_string(), value);
+                    out.text(decimal(n, &mut [0; 20]), value);
                 }
                 WordPart::ProcessSubst { .. } => return Err(unsupported("process substitution")),
                 WordPart::Array { .. } => {
@@ -469,7 +493,10 @@ impl<'a> Expander<'a> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let mut text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(bad) => String::from_utf8_lossy(bad.as_bytes()).into_owned(),
+        };
         text.truncate(text.trim_end_matches('\n').len());
         Ok(text)
     }
@@ -1043,6 +1070,29 @@ pub(crate) fn split_fields(syms: &[Sym], ifs: &str) -> Vec<Field> {
     fields
 }
 
+fn split_value(value: &str, ifs: &str, out: &mut Vec<String>) {
+    let mut current = String::new();
+    let mut ws_ended_field = false;
+    for ch in value.chars() {
+        if !ifs.contains(ch) {
+            ws_ended_field = false;
+            current.push(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+                ws_ended_field = true;
+            }
+        } else if ws_ended_field && current.is_empty() {
+            ws_ended_field = false;
+        } else {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+}
+
 pub fn expand_words_without_effects(session: &mut Session, words: &[Word]) -> Vec<String> {
     let ctx = Ctx::new(shell_surface::SurfaceMode::Plain, "");
     let expanded = Expander::without_effects(session, &ctx)
@@ -1050,4 +1100,45 @@ pub fn expand_words_without_effects(session: &mut Session, words: &[Word]) -> Ve
         .unwrap_or_default();
     session.take_reports();
     expanded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(alphabet: &[char], max: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..max {
+            layer = layer
+                .iter()
+                .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                .collect();
+            all.extend(layer.iter().cloned());
+        }
+        all
+    }
+
+    #[test]
+    fn split_value_matches_split_fields() {
+        for ifs in [" \t\n", ":", ": ", " :\n", ""] {
+            for value in strings(&['a', ' ', ':', '\n'], 6) {
+                let syms: Vec<Sym> = value
+                    .chars()
+                    .map(|ch| Sym {
+                        ch,
+                        kind: Kind::Value,
+                    })
+                    .collect();
+                let expected: Vec<String> = split_fields(&syms, ifs)
+                    .into_iter()
+                    .filter(|f| !f.syms.is_empty() || f.keep)
+                    .map(|f| f.syms.iter().map(|s| s.ch).collect())
+                    .collect();
+                let mut got = Vec::new();
+                split_value(&value, ifs, &mut got);
+                assert_eq!(got, expected, "ifs {ifs:?} value {value:?}");
+            }
+        }
+    }
 }
