@@ -160,7 +160,7 @@ pub static REGISTRY: &[&dyn Builtin] = &[
 ];
 
 static INDEX: LazyLock<FxHashMap<&'static str, &'static dyn Builtin>> = LazyLock::new(|| {
-    let mut index = FxHashMap::default();
+    let mut index = FxHashMap::with_capacity_and_hasher(REGISTRY.len() * 2, Default::default());
     for &builtin in REGISTRY {
         let sig = builtin.signature();
         for key in std::iter::once(sig.name).chain(sig.aliases.iter().copied()) {
