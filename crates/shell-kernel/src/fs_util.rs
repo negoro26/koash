@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const FICLONE: nix::libc::c_ulong = 0x4004_9409;
 
@@ -69,7 +69,7 @@ pub(crate) fn sweep_unleased_dirs(parent: &Path) -> usize {
             Err(_) => std::fs::metadata(path)
                 .and_then(|m| m.modified())
                 .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age > LEASE_GRACE),
         }
     };
@@ -102,12 +102,11 @@ pub fn sweep_stale_spills(max_age: Duration) -> usize {
     };
     let stale = |entry: &std::fs::DirEntry| {
         let age = entry.metadata().and_then(|m| m.modified()).ok();
-        let age = age.and_then(|modified| SystemTime::now().duration_since(modified).ok());
         entry
             .file_name()
             .to_string_lossy()
             .starts_with("koa-spill-")
-            && age.is_some_and(|age| age > max_age)
+            && age.and_then(|modified| modified.elapsed().ok()) > Some(max_age)
     };
     entries
         .flatten()

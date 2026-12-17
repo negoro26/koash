@@ -23,9 +23,15 @@ fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io("E_ROLLBACK", &e, None)
 }
 
-fn next_session_uid() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+fn tx_error(code: &str, message: String) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(code, message, None, None)
+}
+
+fn push_capped<T>(log: &mut Vec<T>, item: T) {
+    if log.len() >= LEDGER_MAX_RECORDS {
+        log.remove(0);
+    }
+    log.push(item);
 }
 
 const CAPTURE_LIMIT: &str = "capture limit exceeded";
@@ -174,7 +180,7 @@ const TX_CAPTURE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const TX_CAPTURE_MAX_ENTRIES: usize = 10_000;
 const LEDGER_MAX_RECORDS: usize = 50;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TxRecord {
     pub id: String,
     pub command: String,
@@ -189,10 +195,7 @@ impl TxRecord {
         Self {
             id,
             command,
-            preimages: Vec::new(),
-            opaque_after: None,
-            index: HashMap::new(),
-            copied_bytes: 0,
+            ..Self::default()
         }
     }
 
@@ -270,7 +273,6 @@ pub struct Session {
     pub idle_ttl: Duration,
     pub parent_id: Option<String>,
     pub kill: KillSwitch,
-    pub uid: u64,
     reports: Vec<StructuredDiagnostic>,
     fallback_noticed: HashSet<String>,
     pub aliases: BTreeMap<String, String>,
@@ -280,7 +282,8 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn blank(cwd: PathBuf, vars: Vars) -> Self {
-        let uid = next_session_uid();
+        static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+        let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
         Self {
             undo_store: UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id())),
             cwd,
@@ -313,7 +316,6 @@ impl Session {
             idle_ttl: Duration::from_secs(900),
             parent_id: None,
             kill: KillSwitch::default(),
-            uid,
             reports: Vec::new(),
             fallback_noticed: HashSet::new(),
             aliases: BTreeMap::new(),
@@ -325,59 +327,41 @@ impl Session {
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
         let cwd = std::env::current_dir()
             .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None))?;
-
-        let stdin = std::io::stdin();
-        let is_tty = isatty(0).unwrap_or(false);
-        let interactive_tty = interactive && is_tty;
-        let tty = if interactive_tty {
-            Some(
-                stdin
-                    .as_fd()
-                    .try_clone_to_owned()
-                    .map_err(|e| StructuredDiagnostic::from_io("E_TTY", &e, None))?,
-            )
-        } else {
-            None
-        };
-
-        let mut shell_pgid = getpgrp();
-        let mut saved_termios = None;
-
-        if interactive_tty {
-            loop {
-                let fg_pgid = tcgetpgrp(&stdin).unwrap_or(shell_pgid);
-                if fg_pgid == shell_pgid {
-                    break;
-                }
-                let _ = nix::sys::signal::killpg(shell_pgid, Some(Signal::SIGTTIN));
-            }
-
-            for sig in [
-                Signal::SIGINT,
-                Signal::SIGQUIT,
-                Signal::SIGTSTP,
-                Signal::SIGTTIN,
-                Signal::SIGTTOU,
-            ] {
-                let _ = unsafe { signal(sig, SigHandler::SigIgn) };
-            }
-
-            let my_pid = nix::unistd::getpid();
-            if shell_pgid != my_pid {
-                let _ = setpgid(my_pid, my_pid);
-                shell_pgid = my_pid;
-            }
-            let _ = tcsetpgrp(&stdin, shell_pgid);
-            saved_termios = tcgetattr(&stdin).ok();
+        let mut session = Self::blank(cwd, Vars::from_process_env());
+        if interactive && isatty(0).unwrap_or(false) {
+            session.claim_terminal()?;
         }
+        Ok(session)
+    }
 
-        Ok(Self {
-            interactive: interactive_tty,
-            shell_pgid,
-            saved_termios: Mutex::new(saved_termios),
-            tty,
-            ..Self::blank(cwd, Vars::from_process_env())
-        })
+    fn claim_terminal(&mut self) -> Result<(), StructuredDiagnostic> {
+        let stdin = std::io::stdin();
+        let tty = stdin
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| StructuredDiagnostic::from_io("E_TTY", &e, None))?;
+        while tcgetpgrp(&stdin).unwrap_or(self.shell_pgid) != self.shell_pgid {
+            let _ = nix::sys::signal::killpg(self.shell_pgid, Some(Signal::SIGTTIN));
+        }
+        for sig in [
+            Signal::SIGINT,
+            Signal::SIGQUIT,
+            Signal::SIGTSTP,
+            Signal::SIGTTIN,
+            Signal::SIGTTOU,
+        ] {
+            let _ = unsafe { signal(sig, SigHandler::SigIgn) };
+        }
+        let my_pid = nix::unistd::getpid();
+        if self.shell_pgid != my_pid {
+            let _ = setpgid(my_pid, my_pid);
+            self.shell_pgid = my_pid;
+        }
+        let _ = tcsetpgrp(&stdin, self.shell_pgid);
+        self.saved_termios = Mutex::new(tcgetattr(&stdin).ok());
+        self.tty = Some(tty);
+        self.interactive = true;
+        Ok(())
     }
 
     pub fn request_exit(&mut self, status: i32) {
@@ -508,12 +492,9 @@ impl Session {
 
     pub fn begin_tx(&mut self, command: impl Into<String>) -> String {
         self.finish_tx();
-        if self.tx_log.len() >= LEDGER_MAX_RECORDS {
-            self.tx_log.remove(0);
-        }
         let id = format!("tx_{:03}", self.next_tx_id);
         self.next_tx_id += 1;
-        self.tx_log.push(TxRecord::new(id.clone(), command.into()));
+        push_capped(&mut self.tx_log, TxRecord::new(id.clone(), command.into()));
         id
     }
 
@@ -554,28 +535,18 @@ impl Session {
     }
 
     fn mark_capture_failed(&mut self, reason: &str) {
-        let command = self
-            .tx_log
-            .last()
-            .map(|t| t.command.clone())
-            .unwrap_or_default();
-        self.mark_opaque(format!("{command}: {reason}"));
+        let command = self.tx_log.last().map_or("", |t| &t.command);
+        let what = format!("{command}: {reason}");
+        self.mark_opaque(what);
     }
 
     pub fn mark_opaque(&mut self, what: String) {
         self.redo_log.clear();
-        match self.tx_log.last_mut() {
-            Some(tx) => {
-                if tx.opaque_after.is_none() {
-                    tx.opaque_after = Some(what);
-                }
-            }
-            None => {
-                if self.opaque_floor.is_none() {
-                    self.opaque_floor = Some(what);
-                }
-            }
-        }
+        let slot = match self.tx_log.last_mut() {
+            Some(tx) => &mut tx.opaque_after,
+            None => &mut self.opaque_floor,
+        };
+        slot.get_or_insert(what);
     }
 
     pub fn finish_tx(&mut self) {
@@ -593,12 +564,7 @@ impl Session {
             .iter()
             .position(|t| t.id == tx_id)
             .ok_or_else(|| {
-                StructuredDiagnostic::new(
-                    "E_TX_NOT_FOUND",
-                    format!("transaction `{tx_id}` not found"),
-                    None,
-                    None,
-                )
+                tx_error("E_TX_NOT_FOUND", format!("transaction `{tx_id}` not found"))
             })?;
         let drained: Vec<TxRecord> = self.tx_log.drain(pos..).collect();
         // Rollback does not undo what an external did after these records, so the marker keeps guarding the new top.
@@ -606,21 +572,16 @@ impl Session {
             self.mark_opaque(what);
         }
         let replaced = self.save_replaced(&drained);
-        let mut restored = 0usize;
-        for tx in drained.iter().rev() {
-            for (path, pre) in tx.preimages.iter().rev() {
-                restore_state(path, pre)?;
-                restored += 1;
-            }
+        let restored = drained.iter().map(|t| t.preimages.len()).sum();
+        for (path, pre) in drained.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
+            restore_state(path, pre)?;
         }
         if let Some(replaced) = replaced {
-            if self.redo_log.len() >= LEDGER_MAX_RECORDS {
-                self.redo_log.remove(0);
-            }
-            self.redo_log.push(RedoRecord {
+            let record = RedoRecord {
                 txs: drained,
                 replaced,
-            });
+            };
+            push_capped(&mut self.redo_log, record);
         }
         Ok(restored)
     }
@@ -650,11 +611,10 @@ impl Session {
         let Some(record) = self.redo_log.pop() else {
             return Ok(None);
         };
-        let mut restored = 0usize;
         for (path, state) in record.replaced.iter().rev() {
             restore_state(path, state)?;
-            restored += 1;
         }
+        let restored = record.replaced.len();
         let first = record.txs.first().map(|t| t.id.clone()).unwrap_or_default();
         self.tx_log.extend(record.txs);
         if self.tx_log.len() > LEDGER_MAX_RECORDS {
@@ -669,15 +629,13 @@ impl Session {
 
     pub fn undo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
-        let opaque =
-            |message: String| StructuredDiagnostic::new("E_TX_OPAQUE", message, None, None);
+        let opaque = |message: String| tx_error("E_TX_OPAQUE", message);
         let Some(last) = self.tx_log.last() else {
-            return match &self.opaque_floor {
-                Some(cmd) => Err(opaque(format!(
+            return self.opaque_floor.as_ref().map_or(Ok(None), |cmd| {
+                Err(opaque(format!(
                     "\"{cmd}\" ran and is not undoable; nothing is recorded before it"
-                ))),
-                None => Ok(None),
-            };
+                )))
+            });
         };
         if let Some(cmd) = &last.opaque_after {
             let id = &last.id;

@@ -215,9 +215,7 @@ impl RpcServer {
 
     pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
         self.sweep();
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(socket_path);
-        }
+        let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path).map_err(io_err("E_SOCKET_BIND"))?;
         for stream in listener.incoming() {
             let stream = stream.map_err(io_err("E_SOCKET_ACCEPT"))?;
