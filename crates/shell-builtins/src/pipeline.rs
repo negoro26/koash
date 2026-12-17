@@ -22,6 +22,7 @@ use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
 use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
+use crate::fuse;
 use crate::redirect;
 use crate::sink::{Sink, diag_status, is_status_only};
 use crate::traps;
@@ -354,6 +355,7 @@ fn run_pipeline(
         return end;
     }
 
+    fuse::apply(&mut stages);
     begin_tx(session, &stages);
     let pipefail = session.options.pipefail;
     let sink = Sink::from_fds(&session.fds, ctx.mode);

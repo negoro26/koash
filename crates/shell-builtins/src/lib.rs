@@ -7,6 +7,7 @@ mod cond;
 mod detach;
 pub mod diagnostics;
 mod expand;
+mod fuse;
 pub mod pipeline;
 mod redirect;
 pub mod sink;

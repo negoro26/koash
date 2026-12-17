@@ -1,15 +1,17 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Cursor, Read, SeekFrom};
 
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::common::{hashline_rows, push_hashline_rows, resolve_path, text_lines, usage_error};
+use super::common::{
+    ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
+    resolve_path, skip_lines, text_lines, usage_error,
+};
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
 use crate::builtin::{Flag, Signature};
 
-const CHUNK: usize = 64 * 1024;
 const DEFAULT_LINES: u64 = 10;
 
 pub(super) const FLAGS: [Flag; 5] = [
@@ -30,13 +32,6 @@ pub(super) enum End {
 enum Unit {
     Lines,
     Bytes,
-}
-
-#[derive(Clone, Copy)]
-enum Window {
-    First(u64),
-    Last(u64),
-    From(u64),
 }
 
 fn parse_window(
@@ -244,9 +239,6 @@ impl Source {
     }
 }
 
-trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
-
 fn select(
     s: &mut dyn ReadSeek,
     len: u64,
@@ -281,65 +273,10 @@ fn select(
     Ok((start, bytes))
 }
 
-fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Result<u64> {
-    if n == 0 {
-        return Ok(len);
-    }
-    let mut buf = vec![0u8; CHUNK];
-    let mut pos = len;
-    let mut seen = 0u64;
-    let mut at_end = true;
-    while pos > 0 {
-        let take = pos.min(CHUNK as u64) as usize;
-        pos -= take as u64;
-        s.seek(SeekFrom::Start(pos))?;
-        s.read_exact(&mut buf[..take])?;
-        let mut chunk = &buf[..take];
-        if at_end {
-            // The newline that ends the last line separates nothing.
-            if chunk.last() == Some(&b'\n') {
-                chunk = &chunk[..take - 1];
-            }
-            at_end = false;
-        }
-        let mut limit = chunk.len();
-        while let Some(at) = memchr::memrchr(b'\n', &chunk[..limit]) {
-            seen += 1;
-            if seen == n {
-                return Ok(pos + at as u64 + 1);
-            }
-            limit = at;
-        }
-    }
-    Ok(0)
-}
-
-fn skip_lines(s: &mut dyn ReadSeek, lines: u64) -> io::Result<u64> {
-    let mut reader = BufReader::new(s);
-    let mut offset = 0u64;
-    let mut scratch = Vec::new();
-    for _ in 0..lines {
-        scratch.clear();
-        let read = reader.read_until(b'\n', &mut scratch)?;
-        if read == 0 {
-            break;
-        }
-        offset += read as u64;
-    }
-    Ok(offset)
-}
-
-fn count_newlines(s: &mut dyn ReadSeek, before: u64) -> io::Result<u64> {
-    s.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::with_capacity(CHUNK, s.take(before));
-    let mut count = 0u64;
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            return Ok(count);
-        }
-        count += memchr::memchr_iter(b'\n', chunk).count() as u64;
-        let used = chunk.len();
-        reader.consume(used);
-    }
+pub(super) fn select_lines(
+    s: &mut dyn ReadSeek,
+    len: u64,
+    window: Window,
+) -> io::Result<(u64, Vec<u8>)> {
+    select(s, len, Unit::Lines, window)
 }

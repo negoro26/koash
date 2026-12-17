@@ -1,3 +1,4 @@
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -119,4 +120,79 @@ pub(crate) fn sole_stage_only(sig: &Signature) -> StructuredDiagnostic {
         None,
         None,
     )
+}
+
+const CHUNK: usize = 64 * 1024;
+
+pub(crate) trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+pub(crate) fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Result<u64> {
+    if n == 0 {
+        return Ok(len);
+    }
+    let mut buf = vec![0u8; CHUNK];
+    let mut pos = len;
+    let mut seen = 0u64;
+    let mut at_end = true;
+    while pos > 0 {
+        let take = pos.min(CHUNK as u64) as usize;
+        pos -= take as u64;
+        s.seek(SeekFrom::Start(pos))?;
+        s.read_exact(&mut buf[..take])?;
+        let mut chunk = &buf[..take];
+        if at_end {
+            // The newline that ends the last line separates nothing.
+            if chunk.last() == Some(&b'\n') {
+                chunk = &chunk[..take - 1];
+            }
+            at_end = false;
+        }
+        let mut limit = chunk.len();
+        while let Some(at) = memchr::memrchr(b'\n', &chunk[..limit]) {
+            seen += 1;
+            if seen == n {
+                return Ok(pos + at as u64 + 1);
+            }
+            limit = at;
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) fn skip_lines(s: &mut dyn ReadSeek, lines: u64) -> io::Result<u64> {
+    let mut reader = BufReader::new(s);
+    let mut offset = 0u64;
+    let mut scratch = Vec::new();
+    for _ in 0..lines {
+        scratch.clear();
+        let read = reader.read_until(b'\n', &mut scratch)?;
+        if read == 0 {
+            break;
+        }
+        offset += read as u64;
+    }
+    Ok(offset)
+}
+
+pub(crate) fn count_newlines(s: &mut dyn ReadSeek, before: u64) -> io::Result<u64> {
+    s.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(CHUNK, s.take(before));
+    let mut count = 0u64;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(count);
+        }
+        count += memchr::memchr_iter(b'\n', chunk).count() as u64;
+        let used = chunk.len();
+        reader.consume(used);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    First(u64),
+    Last(u64),
+    From(u64),
 }
