@@ -526,9 +526,8 @@ impl<'a> Expander<'a> {
         Ok(match param {
             Param::Named(name) => session
                 .vars
-                .get(name.as_str())
-                .and_then(|v| v.value.first())
-                .map_or(Val::Unset, |s| Val::One(s.to_string())),
+                .scalar(name.as_str())
+                .map_or(Val::Unset, |s| Val::One(s.into_owned())),
             Param::Positional(0) | Param::Special(Special::ShellName) => {
                 Val::One(session.vars.script_name().to_string())
             }

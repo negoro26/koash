@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -40,11 +41,30 @@ pub const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rs
 pub struct Ctx<'a> {
     pub mode: SurfaceMode,
     pub source: &'a str,
+    cursor: Cell<(usize, u32)>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(mode: SurfaceMode, source: &'a str) -> Self {
-        Self { mode, source }
+        Self {
+            mode,
+            source,
+            cursor: Cell::new((0, 1)),
+        }
+    }
+
+    fn line_at(&self, offset: usize) -> u32 {
+        let bytes = self.source.as_bytes();
+        let (from, line) = self.cursor.get();
+        let target = offset.min(bytes.len());
+        let newlines = |span: &[u8]| span.iter().filter(|&&b| b == b'\n').count() as u32;
+        let line = if target >= from {
+            line + newlines(&bytes[from..target])
+        } else {
+            line - newlines(&bytes[target..from])
+        };
+        self.cursor.set((target, line));
+        line
     }
 }
 
@@ -195,6 +215,9 @@ pub(crate) fn run_list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>)
         if killed(session) {
             return Flow::Exit;
         }
+        session
+            .vars
+            .set_lineno(ctx.line_at(item.pipeline.span.start));
         let background = matches!(item.op, Some(ListOp::Background));
         let guarded = matches!(item.op, Some(ListOp::And | ListOp::Or)) || item.pipeline.negated;
         if guarded {

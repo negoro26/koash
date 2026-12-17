@@ -1,8 +1,10 @@
-use std::cell::LazyCell;
+use std::borrow::Cow;
+use std::cell::{Cell, LazyCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -152,6 +154,69 @@ impl Store {
     }
 }
 
+#[derive(Debug, Clone)]
+struct Dynamic {
+    random: Cell<Option<u64>>,
+    started: Instant,
+    seconds_offset: i64,
+    lineno: u32,
+}
+
+impl Default for Dynamic {
+    fn default() -> Self {
+        Self {
+            random: Cell::new(None),
+            started: Instant::now(),
+            seconds_offset: 0,
+            lineno: 0,
+        }
+    }
+}
+
+impl Dynamic {
+    fn next_random(&self) -> u64 {
+        let seed = self.random.get().unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            nanos ^ (u64::from(std::process::id()) << 32)
+        });
+        let state = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.random.set(Some(state));
+        (state >> 33) & 0x7fff
+    }
+
+    fn assign(&mut self, name: &str, text: &str) -> bool {
+        let number = text.trim().parse::<i64>().unwrap_or(0);
+        match name {
+            "RANDOM" => self.random.set(Some(number as u64)),
+            "SECONDS" => {
+                self.started = Instant::now();
+                self.seconds_offset = number;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        Some(match name {
+            "RANDOM" => self.next_random().to_string(),
+            "SECONDS" => {
+                (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
+            }
+            "LINENO" => self.lineno.to_string(),
+            "BASHPID" => std::process::id().to_string(),
+            "PPID" => nix::unistd::getppid().to_string(),
+            "UID" => nix::unistd::getuid().to_string(),
+            "EUID" => nix::unistd::geteuid().to_string(),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Vars {
     store: LazyCell<Store>,
@@ -162,6 +227,7 @@ pub struct Vars {
     last_background: Option<i32>,
     pristine: bool,
     cache: Option<EnvPairs>,
+    dynamic: Dynamic,
 }
 
 impl Clone for Vars {
@@ -175,6 +241,7 @@ impl Clone for Vars {
             last_background: self.last_background,
             pristine: self.pristine,
             cache: self.cache.clone(),
+            dynamic: self.dynamic.clone(),
         };
         *LazyCell::force_mut(&mut vars.store) = Store::clone(&self.store);
         vars
@@ -204,6 +271,7 @@ impl Vars {
             last_background: None,
             pristine: false,
             cache: None,
+            dynamic: Dynamic::default(),
         }
     }
 
@@ -224,6 +292,17 @@ impl Vars {
             return self.pipestatus.value.is_set().then_some(&self.pipestatus);
         }
         self.store.table.get(name)
+    }
+
+    pub fn scalar(&self, name: &str) -> Option<Cow<'_, str>> {
+        self.dynamic
+            .read(name)
+            .map(Cow::Owned)
+            .or_else(|| self.get_scalar(name).map(Cow::Borrowed))
+    }
+
+    pub fn set_lineno(&mut self, line: u32) {
+        self.dynamic.lineno = line;
     }
 
     pub fn get_scalar(&self, name: &str) -> Option<&str> {
@@ -335,6 +414,9 @@ impl Vars {
         f: impl FnOnce(&mut Variable) -> Result<R, VarError>,
     ) -> Result<R, VarError> {
         let key = name.as_str();
+        if matches!(key, "UID" | "EUID" | "PPID") {
+            return Err(VarError::Readonly(name.to_string()));
+        }
         self.journal(key, FrameKind::Isolated);
         let table = self.table_mut();
         let (result, exported) = if let Some(var) = table.get_mut(key) {
@@ -374,6 +456,9 @@ impl Vars {
     }
 
     pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {
+        if self.dynamic.assign(name.as_str(), &value) {
+            return Ok(());
+        }
         self.modify(name, |var| {
             match &mut var.value {
                 VarValue::Indexed(map) => {

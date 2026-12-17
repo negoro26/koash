@@ -390,10 +390,7 @@ fn apply_kind(
 }
 
 fn apply_scalar(session: &mut Session, op: &Operand, text: &str) -> bool {
-    let ctx = Ctx {
-        mode: SurfaceMode::Plain,
-        source: "",
-    };
+    let ctx = Ctx::new(SurfaceMode::Plain, "");
     let mut expander = Expander::new(session, &ctx);
     match expander.assign_scalar(&op.name, text.to_string(), op.append) {
         Ok(()) => true,
@@ -456,10 +453,7 @@ fn apply_element(
 }
 
 fn arith(session: &mut Session, text: &str) -> Result<i64, ExpandError> {
-    let ctx = Ctx {
-        mode: SurfaceMode::Plain,
-        source: "",
-    };
+    let ctx = Ctx::new(SurfaceMode::Plain, "");
     let mut expander = Expander::new(session, &ctx);
     expander.arith_text(text)
 }

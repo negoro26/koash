@@ -74,11 +74,11 @@ impl Expander<'_> {
         match expr {
             Arith::Number(n) => Ok(*n),
             Arith::Var(name) => {
-                let text = self.session.vars.get_scalar(name.as_str());
-                if let Some(n) = text.and_then(plain_int) {
+                let text = self.session.vars.scalar(name.as_str());
+                if let Some(n) = text.as_deref().and_then(plain_int) {
                     return Ok(n);
                 }
-                let text = text.map(str::to_string);
+                let text = text.map(std::borrow::Cow::into_owned);
                 self.value_text(text)
             }
             Arith::Element { name, index } => {

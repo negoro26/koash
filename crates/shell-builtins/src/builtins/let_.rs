@@ -20,10 +20,7 @@ fn run_let(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
         sink.stderr_line("koa: let: expression expected");
         return 1;
     }
-    let ctx = Ctx {
-        mode: sink.mode(),
-        source: "",
-    };
+    let ctx = Ctx::new(sink.mode(), "");
     let mut expander = Expander::new(session, &ctx);
     let mut last = 0;
     for arg in args {
