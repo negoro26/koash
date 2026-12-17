@@ -1,0 +1,10 @@
+name = "glob"
+version = "0.1.0"
+defaultTargets = ["Glob", "globref"]
+
+[[lean_lib]]
+name = "Glob"
+
+[[lean_exe]]
+name = "globref"
+root = "Main"
