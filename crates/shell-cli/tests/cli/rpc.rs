@@ -186,30 +186,41 @@ fn dry_run_refuses_externals_the_name_check_cannot_vouch_for() -> Test {
     let dir = Scratch::new("rpc-dry-externals")?;
     let victim = dir.join("victim.txt");
     std::fs::write(&victim, "keep me\n")?;
-    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600))?;
-    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let mutate = dir.join("mutate");
+    std::fs::write(&mutate, "#!/bin/sh\n/usr/bin/chmod 777 \"$1\"\n")?;
+    std::fs::set_permissions(&mutate, std::fs::Permissions::from_mode(0o755))?;
+    let chmod = "/usr/bin/chmod 777 victim.txt";
     for command in [
-        "/usr/bin/chmod 777 victim.txt",
-        "python3 -c 'import os; os.chmod(\"victim.txt\", 0o777)'",
-        "$(echo chmod) 777 victim.txt",
-        "env chmod 777 victim.txt",
-        "find . -name victim.txt -exec chmod 777 {} +",
+        chmod.to_string(),
+        "python3 -c 'import os; os.chmod(\"victim.txt\", 0o777)'".to_string(),
+        "$(echo chmod) 777 victim.txt".to_string(),
+        "env chmod 777 victim.txt".to_string(),
+        "find . -name victim.txt -exec chmod 777 {} +".to_string(),
+        "mutate victim.txt; mutate() { :; }".to_string(),
+        "mutate() { :; }; command mutate victim.txt".to_string(),
+        "mutate() { :; }; exec mutate victim.txt".to_string(),
+        format!("trap '{chmod}' ERR; false"),
+        format!("trap '{chmod}' EXIT"),
+        format!("x='$({chmod})'; echo $((x))"),
+        format!("x='$({chmod})'; echo $((x + 1))"),
     ] {
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600))?;
+        let (mut rpc, sid) = RpcClient::session(&dir)?;
+        rpc.exec(&sid, &format!("export PATH={}:$PATH", dir.display()), None)?;
         let events = rpc.request(
             "exec",
             json!({"session_id": sid, "command": command, "policy": {"dry_run": true}}),
         )?;
         let mode = std::fs::metadata(&victim)?.permissions().mode() & 0o777;
-        assert!(
-            mentions(&events, "policy_blocked") || mode == 0o600,
-            "`{command}`: {events:?}"
-        );
-        assert_eq!(mode, 0o600, "`{command}` changed the mode");
+        assert_eq!(mode, 0o600, "`{command}` changed the mode: {events:?}");
     }
-    let builtin = rpc.request(
-        "exec",
-        json!({"session_id": sid, "command": "g() { echo from-g; }; g; ls", "policy": {"dry_run": true}}),
-    )?;
+    let builtin = {
+        let (mut rpc, sid) = RpcClient::session(&dir)?;
+        rpc.request(
+            "exec",
+            json!({"session_id": sid, "command": "g() { echo from-g; }; g; ls", "policy": {"dry_run": true}}),
+        )?
+    };
     assert!(
         !mentions(&builtin, "policy_blocked") && mentions(&builtin, "from-g"),
         "{builtin:?}"
@@ -581,6 +592,43 @@ fn a_relative_writable_root_stays_the_creation_directory_after_cd_into_it() -> T
     let up = exec_with_policy(&mut rpc, &sid, "echo x > ../top", policy)?;
     assert!(!mentions(&up, "policy_blocked"), "{up:?}");
     assert!(home.join("top").exists());
+    Ok(())
+}
+
+#[test]
+fn the_writable_root_itself_and_dotdot_inside_it_resolve_under_confinement() -> Test {
+    let home = Scratch::new("rpc-root-self")?;
+    let source = Scratch::new("rpc-root-self-src")?;
+    std::fs::create_dir_all(source.join("tree/deep"))?;
+    std::fs::write(source.join("tree/deep/leaf"), "leaf\n")?;
+    let (mut rpc, sid) = RpcClient::session(&home)?;
+    let policy = json!({"writable_paths": [home.display().to_string()]});
+    let root = home.display();
+    for command in [
+        format!("mkdir -p {root}"),
+        format!("mkdir -p {root}/x/../y"),
+        format!("mkdir -p {root}/p/q/../../r"),
+        format!("cp -rp {}/tree {root}", source.display()),
+        format!("cp -r {}/tree {root}/.", source.display()),
+    ] {
+        let events = exec_with_policy(&mut rpc, &sid, &command, policy.clone())?;
+        let done = completed(&events)?;
+        assert!(
+            done["exit_code"] == 0 && stream(&events, "stderr").is_empty(),
+            "`{command}`: {events:?}"
+        );
+    }
+    for made in ["x", "y", "p/q", "r", "tree/deep/leaf"] {
+        assert!(home.join(made).exists(), "{made} was not created");
+    }
+    let escape = exec_with_policy(
+        &mut rpc,
+        &sid,
+        &format!("mkdir -p {root}/x/../../escaped-by-dotdot"),
+        policy,
+    )?;
+    assert_ne!(completed(&escape)?["exit_code"], 0, "{escape:?}");
+    assert!(!home.join("../escaped-by-dotdot").exists());
     Ok(())
 }
 

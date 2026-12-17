@@ -2,7 +2,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use nix::fcntl::OFlag;
-use shell_kernel::{SandboxPolicy, Session};
+use shell_kernel::{ChildGroup, ExternalSpec, SandboxPolicy, Session, spawn_external};
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("koa-sandbox-{tag}-{}", std::process::id()));
@@ -182,5 +182,35 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
     let restored =
         Session::restore(shell_kernel::SessionSnapshot::read_from(forged.as_slice()).unwrap());
     assert!(!restored.sandbox.restricted());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn creates_through_an_external(session: &mut Session, target: &Path) -> bool {
+    use std::process::Stdio;
+    let argv = ["/usr/bin/touch".to_string(), target.display().to_string()];
+    let spec = ExternalSpec {
+        argv: &argv,
+        env: &[],
+        stdin: Stdio::null(),
+        stdout: Stdio::null(),
+        stderr: Stdio::null(),
+        extra_fds: Vec::new(),
+        group: ChildGroup::Shared,
+        claim_terminal: false,
+    };
+    if let Ok(mut child) = spawn_external(session, spec) {
+        let _ = child.wait();
+    }
+    target.exists()
+}
+
+#[test]
+fn dry_run_with_a_writable_root_lets_no_external_create_a_file_in_it() {
+    let root = scratch("dry-root");
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&root, true);
+    assert!(!creates_through_an_external(&mut session, &root.join("made")));
+    session.sandbox = confined(&root, false);
+    assert!(creates_through_an_external(&mut session, &root.join("made")));
     std::fs::remove_dir_all(&root).unwrap();
 }

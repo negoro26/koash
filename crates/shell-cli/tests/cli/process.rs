@@ -309,3 +309,42 @@ fn last_argument_starts_as_the_invoking_path() -> Test {
     assert_eq!(run.stdout, format!("{KOA}\n/bin/sh\n"));
     Ok(())
 }
+
+#[test]
+fn a_state_handoff_without_a_sandbox_policy_is_refused_not_read_as_unrestricted() -> Test {
+    let dir = Scratch::new("handoff-nosandbox")?;
+    let session = shell_kernel::Session::new(false)?;
+    let run_with = |file: &str| -> Result<Run, std::io::Error> {
+        Ok(Command::new("bash")
+            .args([
+                "-c",
+                &format!("exec 63<{file}; exec \"$0\" --state-fd 63 -c 'echo reached'"),
+                KOA,
+            ])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()?
+            .into())
+    };
+    session
+        .snapshot()
+        .write_to(std::fs::File::create(dir.join("client.json"))?)?;
+    session
+        .handoff()
+        .write_to(std::fs::File::create(dir.join("handoff.json"))?)?;
+    let forged = run_with("client.json")?;
+    assert!(
+        forged.code != 0 && !forged.stdout.contains("reached"),
+        "{}: {}",
+        forged.stdout,
+        forged.stderr
+    );
+    let genuine = run_with("handoff.json")?;
+    assert_eq!(
+        (genuine.stdout.as_str(), genuine.code),
+        ("reached\n", 0),
+        "{}",
+        genuine.stderr
+    );
+    Ok(())
+}
