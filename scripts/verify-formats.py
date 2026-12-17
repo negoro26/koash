@@ -102,6 +102,11 @@ expect(
     got == [{"id": "12345678901234567890123", "n": "-98765432109876543210"}],
     f"integers too long for 64 bits stay text: koa {got!r}",
 )
+got = koa_json("from csv | to json", root, b"id,n,x\n007654321,+5,1.50\n")
+expect(
+    got == [{"id": "007654321", "n": "+5", "x": "1.50"}],
+    f"numbers that do not print back as written stay text: koa {got!r}",
+)
 got = koa_json("from csv | select a | to json", root, b"\xef\xbb\xbfa,b\n1,2\n")
 expect(got == [{"a": 1}], f"a UTF-8 BOM is not part of the first column name: koa {got!r}")
 got = run_koa("from json | to md", root, b'[{"c":"x\\\\|y"}]').stdout.decode()

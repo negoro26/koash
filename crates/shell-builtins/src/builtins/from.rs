@@ -93,18 +93,34 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnos
     Ok(Value::from_batch(rows.finish()))
 }
 
+struct Prints<'a>(&'a str);
+
+impl std::fmt::Write for Prints<'_> {
+    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+        self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+        Ok(())
+    }
+}
+
+fn prints_as(raw: &str, number: impl std::fmt::Display) -> bool {
+    let mut rest = Prints(raw);
+    std::fmt::write(&mut rest, format_args!("{number}")).is_ok() && rest.0.is_empty()
+}
+
 fn put_inferred(sink: &mut shell_value::RowSink<'_>, raw: &str) {
     if raw == "true" {
         sink.put(Datum::Bool(true));
     } else if raw == "false" {
         sink.put(Datum::Bool(false));
-    } else if let Ok(u) = raw.parse::<u64>() {
+    } else if let Some(u) = raw.parse::<u64>().ok().filter(|u| prints_as(raw, u)) {
         sink.put(Datum::UInt(u));
-    } else if let Ok(i) = raw.parse::<i64>() {
+    } else if let Some(i) = raw.parse::<i64>().ok().filter(|i| prints_as(raw, i)) {
         sink.put(Datum::Int(i));
     } else if raw.contains(['.', 'e', 'E'])
-        && let Ok(f) = raw.parse::<f64>()
-        && f.is_finite()
+        && let Some(f) = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && prints_as(raw, f))
     {
         sink.put(Datum::Float(f));
     } else {

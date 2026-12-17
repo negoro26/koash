@@ -1659,3 +1659,30 @@ fn a_secret_is_redacted_in_the_quoting_the_builtins_write_it_in() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn a_numeric_secret_that_does_not_print_back_as_written_is_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-lossy-number")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export DB_PASSWORD=007654321")?;
+    for (secret, stripped) in [
+        ("007654321", "7654321"),
+        ("+12345678", "12345678"),
+        ("1234.5000", "1234.5"),
+    ] {
+        rpc.exec(&sid, &format!("export DB_PASSWORD={secret}"), None)?;
+        for format in ["json", "text", "compact"] {
+            let table = exec_with(
+                &mut rpc,
+                &sid,
+                "printf 'a\\n%s\\n' \"$DB_PASSWORD\" | from csv",
+                json!({"format": format}),
+            )?;
+            assert!(!mentions(&table, stripped), "{secret} {format}: {table:?}");
+            assert!(
+                mentions(&table, "[REDACTED]"),
+                "{secret} {format}: {table:?}"
+            );
+        }
+    }
+    Ok(())
+}
