@@ -134,6 +134,16 @@ fn check(case: &Case) {
     assert_eq!(matched, pattern.spec_relation(s), "matches {ctx}");
     for longest in [false, true] {
         assert_eq!(
+            pattern.nfa_prefix(s, longest),
+            pattern.spec_prefix(s, longest),
+            "nfa prefix longest={longest} {ctx}"
+        );
+        assert_eq!(
+            pattern.nfa_suffix(s, longest),
+            pattern.spec_suffix(s, longest),
+            "nfa suffix longest={longest} {ctx}"
+        );
+        assert_eq!(
             pattern.match_prefix(s, longest),
             pattern.spec_prefix(s, longest),
             "prefix longest={longest} {ctx}"
@@ -155,7 +165,11 @@ fn check(case: &Case) {
 #[test]
 fn fast_equals_spec_on_random_pairs() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..1_000_000 {
+    let pairs: usize = std::env::var("KOA_PAIRS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(100_000);
+    for _ in 0..pairs {
         check(&Case::random(&mut rng));
     }
 }

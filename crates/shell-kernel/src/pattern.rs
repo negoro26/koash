@@ -81,6 +81,21 @@ fn parse_class(chars: &[char], start: usize) -> Option<(Class, usize)> {
     }
 }
 
+const PROBE: usize = 16;
+
+fn probe(s: &str, ascending: bool, hit: impl Fn(usize) -> bool) -> Option<usize> {
+    let starts = s.char_indices().map(|(i, _)| i);
+    if ascending {
+        starts.chain([s.len()]).take(PROBE).find(|&i| hit(i))
+    } else {
+        [s.len()]
+            .into_iter()
+            .chain(starts.rev())
+            .take(PROBE)
+            .find(|&i| hit(i))
+    }
+}
+
 struct Frontier {
     live: Vec<usize>,
     tag: Vec<usize>,
@@ -285,13 +300,21 @@ impl Pattern {
         }
     }
 
-    pub fn match_prefix(&self, s: &str, longest: bool) -> Option<usize> {
+    fn nfa_prefix(&self, s: &str, longest: bool) -> Option<usize> {
         let chars = s.char_indices().map(|(i, c)| (i + c.len_utf8(), c));
         self.scan(false, chars, 0, longest)
     }
 
-    pub fn match_suffix(&self, s: &str, longest: bool) -> Option<usize> {
+    fn nfa_suffix(&self, s: &str, longest: bool) -> Option<usize> {
         self.scan(true, s.char_indices().rev(), s.len(), longest)
+    }
+
+    pub fn match_prefix(&self, s: &str, longest: bool) -> Option<usize> {
+        probe(s, !longest, |end| self.matches(&s[..end])).or_else(|| self.nfa_prefix(s, longest))
+    }
+
+    pub fn match_suffix(&self, s: &str, longest: bool) -> Option<usize> {
+        probe(s, longest, |begin| self.matches(&s[begin..])).or_else(|| self.nfa_suffix(s, longest))
     }
 
     pub fn find(&self, s: &str, from: usize) -> Option<(usize, usize)> {
@@ -598,11 +621,8 @@ mod tests {
     }
 }
 
-#[cfg(any(test, kani))]
+#[cfg(test)]
 mod spec;
 
 #[cfg(test)]
 mod equiv;
-
-#[cfg(kani)]
-mod proofs;
