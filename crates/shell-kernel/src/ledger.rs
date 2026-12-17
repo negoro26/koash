@@ -366,7 +366,6 @@ impl Ledger {
             sandbox.check_write(path)?;
         }
         let drained: Vec<TxRecord> = self.log.drain(pos..).collect();
-        // Rollback does not undo what an external did after these records, so the marker keeps guarding the new top.
         if let Some(marked) = drained.iter().rev().find(|t| t.opaque_after.is_some()) {
             let what = marked.opaque_after.clone().unwrap_or_default();
             self.carry_opaque(what, marked.postimages.is_unverifiable());
@@ -388,8 +387,6 @@ impl Ledger {
 
     fn save_replaced(&mut self, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
         let mut saved = TxRecord::new(String::new(), String::new());
-        // Restoring an absent path deletes whatever is there, including a whole tree. Those roots
-        // go first so a plain visit of the same path from another record cannot hide its children.
         let mut roots: Vec<(&PathBuf, bool)> = txs
             .iter()
             .flat_map(|t| &t.preimages)
