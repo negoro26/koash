@@ -25,6 +25,12 @@ echo keep > k.txt; rm nonexistent.txt; undo | /usr/bin/cut -f2; [ -e k.txt ] || 
 tx_001
 reverted
 
+#### ids stay contiguous over commands that capture nothing
+echo a > f; echo x; ls > /dev/null; /bin/true; echo b > f; undo | /usr/bin/cut -f2
+---
+x
+tx_002
+
 #### undo restores permission bits
 ## setup: printf '#!/bin/sh\n' > script.sh; echo secret > private; mkdir tree; echo x > tree/inner; chmod 755 script.sh; chmod 600 private; chmod 640 tree/inner; chmod 750 tree
 rm script.sh; rm private; rm -r tree; undo > /dev/null; undo > /dev/null; undo > /dev/null; /usr/bin/stat -c '%n %a' script.sh private tree tree/inner
@@ -122,7 +128,7 @@ for i in $(seq 1 60); do echo $i > f; done
 find .koa/undo -type f | where path =~ snap- | count | to compact; undo > /dev/null; cat --raw f
 ---
 @schema:count
-49
+50
 59
 
 #### undo refuses after an external ran with nothing recorded before it

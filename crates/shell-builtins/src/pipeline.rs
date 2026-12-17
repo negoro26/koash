@@ -691,8 +691,8 @@ fn begin_tx(session: &mut Session, stages: &[Stage]) {
     let Some(first) = stages.first() else { return };
     let summary = match &first.kind {
         Kind::Builtin(b) if b.signature().tx == TxPolicy::Skip => return,
-        Kind::Builtin(_) | Kind::External(_) => first.label().to_string(),
-        _ => "pipeline".to_string(),
+        Kind::Builtin(_) | Kind::External(_) => first.label(),
+        _ => "pipeline",
     };
     session.begin_tx(summary);
 }

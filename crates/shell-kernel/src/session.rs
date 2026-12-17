@@ -310,6 +310,9 @@ pub struct Session {
     opaque_floor: Option<String>,
     undo_store: UndoStore,
     pub next_tx_id: usize,
+    tx_open: bool,
+    tx_command: String,
+    tx_pending_opaque: Option<String>,
     pub taint: TaintLevel,
     pub protected_root: Option<PathBuf>,
     pub last_active_at: Instant,
@@ -354,6 +357,9 @@ impl Session {
             redo_log: Vec::new(),
             opaque_floor: None,
             next_tx_id: 1,
+            tx_open: false,
+            tx_command: String::new(),
+            tx_pending_opaque: None,
             taint: TaintLevel::TrustedLocal,
             protected_root: None,
             last_active_at: Instant::now(),
@@ -565,12 +571,22 @@ impl Session {
         self.jobs.is_empty() && self.last_active_at.elapsed() > self.idle_ttl
     }
 
-    pub fn begin_tx(&mut self, command: impl Into<String>) -> String {
+    pub fn begin_tx(&mut self, command: &str) {
         self.finish_tx();
-        let id = format!("tx_{:03}", self.next_tx_id);
-        self.next_tx_id += 1;
-        push_capped(&mut self.tx_log, TxRecord::new(id.clone(), command.into()));
-        id
+        self.tx_open = true;
+        self.tx_command.clear();
+        self.tx_command.push_str(command);
+    }
+
+    fn materialize_tx(&mut self) {
+        if self.tx_open {
+            self.tx_open = false;
+            let id = format!("tx_{:03}", self.next_tx_id);
+            self.next_tx_id += 1;
+            let mut tx = TxRecord::new(id, self.tx_command.clone());
+            tx.opaque_after = self.tx_pending_opaque.take();
+            push_capped(&mut self.tx_log, tx);
+        }
     }
 
     pub fn record_preimage(&mut self, path: &Path) -> bool {
@@ -590,6 +606,7 @@ impl Session {
     }
 
     fn capture_one(&mut self, path: &Path) -> Result<bool, String> {
+        self.materialize_tx();
         let Some(tx) = self.tx_log.last_mut() else {
             return Ok(false);
         };
@@ -610,26 +627,41 @@ impl Session {
     }
 
     fn mark_capture_failed(&mut self, reason: &str) {
-        let command = self.tx_log.last().map_or("", |t| &t.command);
+        let command = if self.tx_open {
+            &self.tx_command
+        } else {
+            self.tx_log.last().map_or("", |t| &t.command)
+        };
         let what = format!("{command}: {reason}");
         self.mark_opaque(what);
     }
 
     pub fn mark_opaque(&mut self, what: String) {
         self.redo_log.clear();
-        let slot = match self.tx_log.last_mut() {
-            Some(tx) => &mut tx.opaque_after,
-            None => &mut self.opaque_floor,
+        let slot = if self.tx_open {
+            &mut self.tx_pending_opaque
+        } else {
+            match self.tx_log.last_mut() {
+                Some(tx) => &mut tx.opaque_after,
+                None => &mut self.opaque_floor,
+            }
         };
         slot.get_or_insert(what);
     }
 
     pub fn finish_tx(&mut self) {
-        if self.tx_log.last().is_some_and(|t| t.preimages.is_empty())
+        if self.tx_open {
+            self.tx_open = false;
+            if let Some(what) = self.tx_pending_opaque.take() {
+                self.mark_opaque(what);
+            }
+        } else if self.tx_log.last().is_some_and(|t| t.preimages.is_empty())
             && let Some(empty) = self.tx_log.pop()
-            && let Some(what) = empty.opaque_after
         {
-            self.mark_opaque(what);
+            self.next_tx_id -= 1;
+            if let Some(what) = empty.opaque_after {
+                self.mark_opaque(what);
+            }
         }
     }
 
