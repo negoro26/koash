@@ -55,17 +55,18 @@ while IFS= read -r hit; do
   fail "banned dependency in Cargo.lock: $hit; tokio/rusqlite/tree-sitter/thiserror were removed on purpose - drop it from the Cargo.toml that needs it and run cargo check to refresh the lock"
 done < <(grep -E '^name = "(tokio|rusqlite|tree-sitter|thiserror)' Cargo.lock || true)
 
+metadata=$(cargo metadata --no-deps --format-version 1 --offline)
 dep_check() {
   local pkg=$1 want got
   want=$(printf '%s\n' "${@:2}" | sort)
-  got=$(cargo tree -p "$pkg" -e normal --prefix none --depth 1 --offline | awk '{print $1}' | sort -u || true)
+  got=$(jq -r --arg p "$pkg" '.packages[] | select(.name == $p) | .dependencies[] | select(.kind == null) | .name' <<<"$metadata" | sort -u)
   if [[ "$got" != "$want" ]]; then
     fail "$pkg direct deps drifted: want [${want//$'\n'/ }] got [${got//$'\n'/ }]; core crates stay lean - drop the added dependency or move it to a non-core crate"
   fi
 }
-dep_check shell-syntax serde shell-syntax
-dep_check shell-kernel nix rustc-hash serde serde_json shell-kernel shell-syntax shell-value
-dep_check shell-value serde serde_json shell-syntax shell-value unicode-width
+dep_check shell-syntax serde
+dep_check shell-kernel nix rustc-hash serde serde_json shell-syntax shell-value
+dep_check shell-value serde serde_json shell-syntax unicode-width
 
 if ((bad)); then
   exit 1
