@@ -258,7 +258,7 @@ pushd a > /dev/null; pushd ../b > /dev/null; rm -r ../a; pushd > /dev/null 2>&1 
 failed
 $PWD/b|$PWD/a
 $PWD/b
-$PWD/b $PWD/a $PWD
+~/b ~/a ~
 
 #### exec with only redirections keeps descriptors for later commands
 ## stderr: Bad file descriptor

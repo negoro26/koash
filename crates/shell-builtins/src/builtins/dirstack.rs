@@ -121,10 +121,19 @@ fn run_dirs(session: &mut Session, args: &[String]) -> Run {
     if !parsed.operands.is_empty() {
         return Err(usage_error("dirs takes no arguments", "dirs"));
     }
-    let mut text = session.cwd.to_string_lossy().into_owned();
+    let home = session.vars.get_scalar("HOME").map(str::to_string);
+    let abbreviate = |path: &str| -> String {
+        match &home {
+            Some(home) if !home.is_empty() => path
+                .strip_prefix(home.as_str())
+                .map_or_else(|| path.to_string(), |rest| format!("~{rest}")),
+            _ => path.to_string(),
+        }
+    };
+    let mut text = abbreviate(&session.cwd.to_string_lossy());
     for dir in session.dir_stack.iter().rev() {
         text.push(' ');
-        text.push_str(&dir.to_string_lossy());
+        text.push_str(&abbreviate(&dir.to_string_lossy()));
     }
     text.push('\n');
     Ok(Value::from_bytes(text.into_bytes()))
