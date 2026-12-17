@@ -32,23 +32,12 @@ impl Class {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Token {
     Star,
     Any,
     Lit(char),
-    Class(Class),
-}
-
-impl Token {
-    fn matches(&self, c: char) -> bool {
-        match self {
-            Token::Star => false,
-            Token::Any => true,
-            Token::Lit(letter) => *letter == c,
-            Token::Class(class) => class.contains(c),
-        }
-    }
+    Class(usize),
 }
 
 fn parse_class(chars: &[char], start: usize) -> Option<(Class, usize)> {
@@ -92,23 +81,98 @@ fn parse_class(chars: &[char], start: usize) -> Option<(Class, usize)> {
     }
 }
 
-fn cut(s: &str, from_start: bool, hit: impl Fn(usize) -> bool) -> Option<usize> {
-    let mut cuts = s.char_indices().map(|(i, _)| i).chain([s.len()]);
-    if from_start {
-        cuts.find(|&i| hit(i))
-    } else {
-        cuts.rfind(|&i| hit(i))
+struct Frontier {
+    live: Vec<usize>,
+    tag: Vec<usize>,
+}
+
+impl Frontier {
+    fn new(states: usize) -> Frontier {
+        Frontier {
+            live: Vec::with_capacity(states),
+            tag: vec![usize::MAX; states],
+        }
+    }
+
+    fn insert(&mut self, state: usize, tag: usize) {
+        if self.tag[state] == usize::MAX {
+            self.live.push(state);
+        }
+        self.tag[state] = self.tag[state].min(tag);
+    }
+
+    fn tag_of(&self, state: usize) -> Option<usize> {
+        Some(self.tag[state]).filter(|&tag| tag != usize::MAX)
+    }
+
+    fn clear(&mut self) {
+        for &state in &self.live {
+            self.tag[state] = usize::MAX;
+        }
+        self.live.clear();
+    }
+
+    fn retain_upto(&mut self, bound: usize) {
+        let tags = &mut self.tag;
+        self.live.retain(|&state| {
+            let keep = tags[state] <= bound;
+            if !keep {
+                tags[state] = usize::MAX;
+            }
+            keep
+        });
+    }
+}
+
+struct Walk<'a> {
+    pattern: &'a Pattern,
+    reverse: bool,
+}
+
+impl Walk<'_> {
+    fn token(&self, state: usize) -> Option<Token> {
+        let tokens = &self.pattern.tokens;
+        if self.reverse {
+            let last = tokens.len().checked_sub(state + 1)?;
+            tokens.get(last).copied()
+        } else {
+            tokens.get(state).copied()
+        }
+    }
+
+    fn close(&self, out: &mut Frontier, mut state: usize, tag: usize) {
+        loop {
+            out.insert(state, tag);
+            if !matches!(self.token(state), Some(Token::Star)) {
+                return;
+            }
+            state += 1;
+        }
+    }
+
+    fn step(&self, from: &Frontier, c: char, to: &mut Frontier) {
+        to.clear();
+        for &state in &from.live {
+            let tag = from.tag[state];
+            match self.token(state) {
+                Some(Token::Star) => self.close(to, state, tag),
+                Some(token) if self.pattern.accepts(token, c) => self.close(to, state + 1, tag),
+                _ => {}
+            }
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
     tokens: Vec<Token>,
+    classes: Vec<Class>,
 }
 
 impl Pattern {
     pub fn compile(segments: &[(&str, bool)]) -> Pattern {
         let mut tokens: Vec<Token> = Vec::new();
+        let mut classes: Vec<Class> = Vec::new();
         for (text, quoted) in segments {
             if *quoted {
                 tokens.extend(text.chars().map(Token::Lit));
@@ -128,7 +192,8 @@ impl Pattern {
                     '[' => match parse_class(&chars, i) {
                         Some((class, next)) => {
                             taken = next - i;
-                            Token::Class(class)
+                            classes.push(class);
+                            Token::Class(classes.len() - 1)
                         }
                         None => Token::Lit('['),
                     },
@@ -142,7 +207,16 @@ impl Pattern {
                 i += taken;
             }
         }
-        Pattern { tokens }
+        Pattern { tokens, classes }
+    }
+
+    fn accepts(&self, token: Token, c: char) -> bool {
+        match token {
+            Token::Star => false,
+            Token::Any => true,
+            Token::Lit(letter) => letter == c,
+            Token::Class(class) => self.classes[class].contains(c),
+        }
     }
 
     pub fn matches(&self, s: &str) -> bool {
@@ -159,7 +233,7 @@ impl Pattern {
                     p += 1;
                     continue;
                 }
-                Some(token) if token.matches(c) => {
+                Some(&token) if self.accepts(token, c) => {
                     p += 1;
                     si += c.len_utf8();
                     continue;
@@ -175,20 +249,93 @@ impl Pattern {
         }
     }
 
+    fn scan(
+        &self,
+        reverse: bool,
+        mut chars: impl Iterator<Item = (usize, char)>,
+        origin: usize,
+        longest: bool,
+    ) -> Option<usize> {
+        let walk = Walk {
+            pattern: self,
+            reverse,
+        };
+        let accept = self.tokens.len();
+        let mut cur = Frontier::new(accept + 1);
+        let mut next = Frontier::new(accept + 1);
+        walk.close(&mut cur, 0, 0);
+        let mut at = origin;
+        let mut best = None;
+        loop {
+            if cur.tag_of(accept).is_some() {
+                best = Some(at);
+                if !longest {
+                    return best;
+                }
+            }
+            if cur.live.is_empty() {
+                return best;
+            }
+            let Some((offset, c)) = chars.next() else {
+                return best;
+            };
+            walk.step(&cur, c, &mut next);
+            std::mem::swap(&mut cur, &mut next);
+            at = offset;
+        }
+    }
+
     pub fn match_prefix(&self, s: &str, longest: bool) -> Option<usize> {
-        cut(s, !longest, |end| self.matches(&s[..end]))
+        let chars = s.char_indices().map(|(i, c)| (i + c.len_utf8(), c));
+        self.scan(false, chars, 0, longest)
     }
 
     pub fn match_suffix(&self, s: &str, longest: bool) -> Option<usize> {
-        cut(s, longest, |begin| self.matches(&s[begin..]))
+        self.scan(true, s.char_indices().rev(), s.len(), longest)
     }
 
     pub fn find(&self, s: &str, from: usize) -> Option<(usize, usize)> {
-        let mut starts = (from..=s.len()).filter(|&i| s.is_char_boundary(i));
-        starts.find_map(|start| {
-            let end = self.match_prefix(&s[start..], true)?;
-            Some((start, start + end))
-        })
+        let mut at = from;
+        if at > s.len() {
+            return None;
+        }
+        while !s.is_char_boundary(at) {
+            at += 1;
+        }
+        let walk = Walk {
+            pattern: self,
+            reverse: false,
+        };
+        let accept = self.tokens.len();
+        let mut cur = Frontier::new(accept + 1);
+        let mut next = Frontier::new(accept + 1);
+        let mut best: Option<(usize, usize)> = None;
+        let origin = at;
+        let mut chars = s[origin..]
+            .char_indices()
+            .map(|(i, c)| (origin + i + c.len_utf8(), c));
+        loop {
+            if best.is_none() {
+                walk.close(&mut cur, 0, at);
+            }
+            if let Some(tag) = cur.tag_of(accept)
+                && best.is_none_or(|(first, _)| tag <= first)
+            {
+                best = Some((tag, at));
+            }
+            if let Some((first, _)) = best {
+                cur.retain_upto(first);
+            }
+            if cur.live.is_empty() {
+                return best;
+            }
+            let Some((offset, c)) = chars.next() else {
+                return best;
+            };
+            walk.step(&cur, c, &mut next);
+            std::mem::swap(&mut cur, &mut next);
+            at = offset;
+        }
     }
 }
 
@@ -450,3 +597,12 @@ mod tests {
         assert!(elapsed.as_millis() < 50, "matches took {elapsed:?}");
     }
 }
+
+#[cfg(any(test, kani))]
+mod spec;
+
+#[cfg(test)]
+mod equiv;
+
+#[cfg(kani)]
+mod proofs;

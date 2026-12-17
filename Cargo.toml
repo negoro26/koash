@@ -48,6 +48,9 @@ globset = "0.4"
 rustc-hash = "2"
 memchr = "2"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
