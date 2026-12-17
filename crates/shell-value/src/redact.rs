@@ -339,8 +339,8 @@ mod tests {
             ],
         );
         masked_when_written_as(
-            "caf\u{e9}-\u{1f600}-secret",
-            &["caf\\u00e9-\\ud83d\\ude00-secret"],
+            "stra\u{df}e-\u{1f600}-secret",
+            &["stra\\u00dfe-\\ud83d\\ude00-secret"],
         );
         masked_when_written_as("line-one\nline-two\\x", &["line-one\\nline-two\\x"]);
     }
