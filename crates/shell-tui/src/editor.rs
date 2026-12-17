@@ -304,7 +304,7 @@ impl Default for LineEditor {
     }
 }
 
-fn term_write(e: std::io::Error) -> StructuredDiagnostic {
+fn term_write(e: io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::TermWrite, &e, None)
 }
 

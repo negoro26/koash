@@ -22,4 +22,4 @@ globset.workspace = true
 nix = { workspace = true, features = ["user"] }
 rustc-hash.workspace = true
 memchr.workspace = true
-regex-automata = "0.4"
+regex-automata.workspace = true
