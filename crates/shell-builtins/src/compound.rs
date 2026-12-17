@@ -296,7 +296,9 @@ pub(crate) fn call(
     session.vars.push_function(function.def.name.as_str());
     session.begin_call();
     let ctx = Ctx::new(mode, &function.source);
+    let inherited = traps::enter_function(session);
     let out = run(session, &function.def.body, &ctx);
+    traps::leave_function(session, inherited, out.flow, mode);
     session.end_call();
     session.vars.pop_frame();
     session.vars.set_positional(saved);

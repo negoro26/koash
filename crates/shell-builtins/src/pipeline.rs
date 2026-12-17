@@ -263,6 +263,7 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
             session.end_condition();
         }
         session.last_status = end.status;
+        traps::fire_pending(session, ctx.mode);
         if end.flow != Flow::Next {
             return end.flow;
         }

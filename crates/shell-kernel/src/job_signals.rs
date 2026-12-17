@@ -1,11 +1,22 @@
 use nix::libc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 const SLOTS: usize = 64;
 
 static GROUPS: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+pub fn queue_signal(sig: i32) {
+    PENDING.fetch_or(1 << sig, Ordering::Relaxed);
+}
+
+pub fn take_pending_signals() -> impl Iterator<Item = i32> {
+    let bits = PENDING.swap(0, Ordering::Relaxed);
+    (1..64).filter(move |sig| bits >> sig & 1 == 1)
+}
 
 pub(crate) fn publish(pgids: impl Iterator<Item = i32>) {
     let mut pgids = pgids;

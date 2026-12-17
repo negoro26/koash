@@ -21,7 +21,7 @@ pub use exec::{
 pub use fs_util::{sweep_orphans, sweep_stale_spills};
 pub use history::History;
 pub use io::{ByteSource, Chunk, Endpoint, Fds, Stream};
-pub use job_signals::forward_to_jobs;
+pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
 pub use kill::KillSwitch;
 pub use pathname::{Kind, Sym};
 pub use scope::SessionSnapshot;
