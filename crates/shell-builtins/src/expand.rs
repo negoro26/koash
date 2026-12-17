@@ -157,10 +157,10 @@ fn sole_list(parts: &[WordPart]) -> bool {
 }
 
 fn is_glob(text: &str) -> bool {
-    text.contains(['{', '*', '?'])
-        || text
-            .split_once('[')
-            .is_some_and(|(_, rest)| rest.contains(']'))
+    let bytes = text.as_bytes();
+    memchr::memchr3(b'{', b'*', b'?', bytes).is_some()
+        || memchr::memchr(b'[', bytes)
+            .is_some_and(|at| memchr::memchr(b']', &bytes[at..]).is_some())
 }
 
 fn pure_word(word: &Word) -> bool {
@@ -279,6 +279,9 @@ impl<'a> Expander<'a> {
     }
 
     fn escaped(&mut self, word: &Word, special: &str) -> Expanded<String> {
+        if let [WordPart::Literal { text, .. }] = word.parts.as_slice() {
+            return Ok(text.clone());
+        }
         let mut syms = Vec::new();
         self.parts(&word.parts, false, &mut syms)?;
         let mut text = String::with_capacity(syms.len());
@@ -317,6 +320,12 @@ impl<'a> Expander<'a> {
     }
 
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
+        if let [WordPart::Literal { text, .. }] = word.parts.as_slice()
+            && !is_glob(text)
+        {
+            out.push(text.clone());
+            return Ok(());
+        }
         let mut syms = Vec::new();
         if let Some(value) = self.sole_value(&word.parts)? {
             if self.session.noglob || !value.contains(['*', '?', '[']) {
@@ -621,6 +630,24 @@ impl<'a> Expander<'a> {
                 None if !self.session.nounset => return Ok(()),
                 None => {}
             }
+        }
+        if let Param::Named(name) = &p.param
+            && let ParamOp::TrimPrefix { longest, pattern }
+            | ParamOp::TrimSuffix { longest, pattern } = &p.op
+            && self.session.vars.get_scalar(name.as_str()).is_some()
+        {
+            let (_, pat) = self.compile(pattern)?;
+            if let Some(value) = self.session.vars.get_scalar(name.as_str()) {
+                let kept = if matches!(p.op, ParamOp::TrimPrefix { .. }) {
+                    pat.match_prefix(value, *longest)
+                        .map_or(value, |end| &value[end..])
+                } else {
+                    pat.match_suffix(value, *longest)
+                        .map_or(value, |start| &value[..start])
+                };
+                out.text(kept, if quoted { Kind::Quoted } else { Kind::Value });
+            }
+            return Ok(());
         }
         let val = match (&p.op, &p.param) {
             (ParamOp::Indirect, param) => {
