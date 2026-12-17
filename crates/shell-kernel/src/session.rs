@@ -169,6 +169,8 @@ pub struct Options {
     pub pipefail: bool,
     pub noglob: bool,
     pub nullglob: bool,
+    #[serde(default)]
+    pub dotglob: bool,
     pub nounset: bool,
     pub unbound_status: i32,
     #[serde(default)]
@@ -182,6 +184,7 @@ impl Default for Options {
             pipefail: false,
             noglob: false,
             nullglob: false,
+            dotglob: false,
             nounset: false,
             unbound_status: 1,
             command: false,

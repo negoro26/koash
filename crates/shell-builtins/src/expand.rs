@@ -392,7 +392,8 @@ impl<'a> Expander<'a> {
         }
         for field in split_fields(&syms, self.session.vars.ifs()) {
             if !self.session.options.noglob && has_meta(&field.syms) {
-                let matches = pathname_expand(&field.syms, &self.session.cwd);
+                let matches =
+                    pathname_expand(&field.syms, &self.session.cwd, self.session.options.dotglob);
                 if !matches.is_empty() {
                     out.extend(matches);
                     continue;

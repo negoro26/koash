@@ -26,7 +26,7 @@ fn is_meta(sym: Sym) -> bool {
     sym.kind != Kind::Quoted && matches!(sym.ch, '*' | '?' | '[')
 }
 
-pub fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
+pub fn expand(syms: &[Sym], cwd: &Path, dotglob: bool) -> Vec<String> {
     let absolute = syms.first().is_some_and(|s| s.ch == '/');
     let mut segments: Vec<&[Sym]> = syms.split(|s| s.ch == '/').collect();
     if absolute {
@@ -41,7 +41,7 @@ pub fn expand(syms: &[Sym], cwd: &Path) -> Vec<String> {
     let mut tail_is_literal = false;
     let last = segments.len().saturating_sub(1);
     for (i, segment) in segments.iter().enumerate() {
-        let Some(pattern) = compile(segment) else {
+        let Some(pattern) = compile(segment, dotglob) else {
             let literal: String = segment.iter().map(|s| s.ch).collect();
             for candidate in &mut candidates {
                 *candidate = join(candidate, &literal);
@@ -123,7 +123,7 @@ impl Compiled {
     }
 }
 
-fn compile(segment: &[Sym]) -> Option<Compiled> {
+fn compile(segment: &[Sym], dotglob: bool) -> Option<Compiled> {
     if !has_meta(segment) {
         return None;
     }
@@ -138,6 +138,6 @@ fn compile(segment: &[Sym]) -> Option<Compiled> {
     let runs: Vec<(&str, bool)> = runs.iter().map(|(t, q)| (t.as_str(), *q)).collect();
     Some(Compiled {
         pattern: Pattern::compile(&runs),
-        dot_first: segment.first().is_some_and(|s| s.ch == '.'),
+        dot_first: dotglob || segment.first().is_some_and(|s| s.ch == '.'),
     })
 }
