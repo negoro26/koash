@@ -38,6 +38,7 @@ time echo timed 2>/dev/null
 echo "rc=$?"
 
 #### printf-strftime-conversion
+## koa-divergence: printf %(...)T needs libc strftime; use date +FORMAT
 printf '%(%Y)T\n' 0
 
 #### umask-prints-and-sets-mask
