@@ -1139,106 +1139,154 @@ struct OutputSummary {
     spill_uri: Option<String>,
 }
 
+impl OutputSummary {
+    fn spill(&mut self, write: impl FnOnce() -> Option<String>) {
+        self.truncated = true;
+        if self.spill_uri.is_none() {
+            self.spill_uri = write();
+        }
+    }
+}
+
+enum Budget {
+    Within { used: usize, kept: usize },
+    Spilling { kept: usize, buf: String },
+}
+
+impl Budget {
+    fn kept(&self) -> usize {
+        match self {
+            Self::Within { kept, .. } | Self::Spilling { kept, .. } => *kept,
+        }
+    }
+
+    fn admit(&mut self, records: &Records, line: &str, max: usize) {
+        if let Self::Within { used, kept } = *self
+            && used + line.len() + 1 > max
+        {
+            let mut buf = String::new();
+            for earlier in records.json_lines().take(kept) {
+                buf.push_str(&earlier);
+                buf.push('\n');
+            }
+            *self = Self::Spilling { kept, buf };
+        }
+        match self {
+            Self::Within { used, kept } => {
+                *used += line.len() + 1;
+                *kept += 1;
+            }
+            Self::Spilling { buf, .. } => {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+    }
+}
+
 fn send_output(
     call: Call,
     params: &ExecParams,
     out: RunOutput,
     redact_env: Option<&BTreeMap<String, String>>,
-    mut exit_code: Status,
+    exit_code: Status,
 ) -> Result<OutputSummary, StructuredDiagnostic> {
-    let mut truncated = false;
-    let mut spill_uri: Option<String> = None;
-    let max_bytes = params.max_output_bytes.unwrap_or(usize::MAX);
-
-    let records = Records::of(&out.batches);
-    if !records.is_empty() {
-        let (mut total_bytes, mut kept, mut spill_buf) = (0usize, 0usize, String::new());
-        for serialized in records.json_lines() {
-            if fire_rule(call, &params.stream_rules, &serialized)? {
-                exit_code = Status::FAILURE;
-                break;
-            }
-            if !truncated && total_bytes + serialized.len() + 1 > max_bytes {
-                truncated = true;
-                for existing in records.json_lines().take(kept) {
-                    spill_buf.push_str(&existing);
-                    spill_buf.push('\n');
-                }
-            }
-            if truncated {
-                spill_buf.push_str(&serialized);
-                spill_buf.push('\n');
-            } else {
-                total_bytes += serialized.len() + 1;
-                kept += 1;
-            }
-        }
-        if truncated {
-            spill_uri = write_spill_file(spill_buf.as_bytes(), "ndjson");
-        }
-        if kept > 0 {
-            let event = match params.format {
-                OutputFormat::Compact => {
-                    let sigil = batch_to_compact_sigil(&RecordBatch::merged(&out.batches, kept));
-                    call.chunk(Payload::Compact(redact(sigil, redact_env)))
-                }
-                OutputFormat::Text => {
-                    let mut text = Vec::new();
-                    let mut left = kept;
-                    for batch in &out.batches {
-                        if left == 0 {
-                            break;
-                        }
-                        let mut batch = batch.clone();
-                        batch.truncate_rows(left);
-                        left -= batch.nrows();
-                        Value::from_batch(batch).render_tty(&mut text, false, None);
-                    }
-                    let text = String::from_utf8_lossy(&text).into_owned();
-                    call.chunk(Payload::Stdout(redact(text, redact_env)))
-                }
-                OutputFormat::Json => call.chunk(Payload::Records(records.take(kept))),
-            };
-            call.send(&event)?;
-        }
-    }
-
+    let mut summary = OutputSummary {
+        exit_code,
+        truncated: false,
+        spill_uri: None,
+    };
+    let max = params.max_output_bytes.unwrap_or(usize::MAX);
+    send_records(call, params, &out.batches, max, redact_env, &mut summary)?;
     // Chunks are merged per kind, so notices like "running the real ls" must be sent before the output they announce.
     if !out.stderr.is_empty() {
         let text = redact(out.stderr, redact_env);
         call.send(&call.chunk(Payload::Stderr(text)))?;
     }
+    send_stdout(call, params, &out.stdout, max, redact_env, &mut summary)?;
+    Ok(summary)
+}
 
-    if !out.stdout.is_empty() {
-        let bytes = out.stdout;
-        let mut aborted = false;
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            aborted = fire_rule(call, &params.stream_rules, line)?;
-            if aborted {
-                exit_code = Status::FAILURE;
-                break;
-            }
+fn send_records(
+    call: Call,
+    params: &ExecParams,
+    batches: &[RecordBatch],
+    max: usize,
+    redact_env: Option<&BTreeMap<String, String>>,
+    summary: &mut OutputSummary,
+) -> Result<(), StructuredDiagnostic> {
+    let records = Records::of(batches);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut budget = Budget::Within { used: 0, kept: 0 };
+    for line in records.json_lines() {
+        if fire_rule(call, &params.stream_rules, &line)? {
+            summary.exit_code = Status::FAILURE;
+            break;
         }
-        if !aborted {
-            let slice = if bytes.len() > max_bytes {
-                truncated = true;
-                spill_uri = spill_uri.or_else(|| write_spill_file(&bytes, "log"));
-                &bytes[..max_bytes]
-            } else {
-                &bytes[..]
-            };
-            if !slice.is_empty() {
-                let text = redact(String::from_utf8_lossy(slice).to_string(), redact_env);
-                call.send(&call.chunk(Payload::Stdout(text)))?;
+        budget.admit(&records, &line, max);
+    }
+    let kept = budget.kept();
+    if let Budget::Spilling { buf, .. } = &budget {
+        summary.spill(|| write_spill_file(buf.as_bytes(), "ndjson"));
+    }
+    if kept == 0 {
+        return Ok(());
+    }
+    let payload = match params.format {
+        OutputFormat::Compact => {
+            let sigil = batch_to_compact_sigil(&RecordBatch::merged(batches, kept));
+            Payload::Compact(redact(sigil, redact_env))
+        }
+        OutputFormat::Text => {
+            let mut text = Vec::new();
+            let mut left = kept;
+            for batch in batches {
+                if left == 0 {
+                    break;
+                }
+                let mut batch = batch.clone();
+                batch.truncate_rows(left);
+                left -= batch.nrows();
+                Value::from_batch(batch).render_tty(&mut text, false, None);
             }
+            let text = String::from_utf8_lossy(&text).into_owned();
+            Payload::Stdout(redact(text, redact_env))
+        }
+        OutputFormat::Json => Payload::Records(records.take(kept)),
+    };
+    call.send(&call.chunk(payload))
+}
+
+fn send_stdout(
+    call: Call,
+    params: &ExecParams,
+    bytes: &[u8],
+    max: usize,
+    redact_env: Option<&BTreeMap<String, String>>,
+    summary: &mut OutputSummary,
+) -> Result<(), StructuredDiagnostic> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    for line in String::from_utf8_lossy(bytes).lines() {
+        if fire_rule(call, &params.stream_rules, line)? {
+            summary.exit_code = Status::FAILURE;
+            return Ok(());
         }
     }
-
-    Ok(OutputSummary {
-        exit_code,
-        truncated,
-        spill_uri,
-    })
+    let kept = if bytes.len() > max {
+        summary.spill(|| write_spill_file(bytes, "log"));
+        &bytes[..max]
+    } else {
+        bytes
+    };
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let text = redact(String::from_utf8_lossy(kept).into_owned(), redact_env);
+    call.send(&call.chunk(Payload::Stdout(text)))
 }
 
 #[cfg(test)]

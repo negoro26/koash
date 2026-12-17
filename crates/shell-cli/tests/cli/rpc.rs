@@ -566,3 +566,90 @@ fn ulimit_belongs_to_one_session_and_never_changes_the_server_or_another_session
     assert_ne!(printed(&rpc.exec(&first, &opens, None)?), "ok");
     Ok(())
 }
+
+fn exec_with(
+    rpc: &mut RpcClient,
+    sid: &str,
+    command: &str,
+    extra: Value,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut params = json!({"session_id": sid, "command": command});
+    if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+        params.extend(extra.clone());
+    }
+    rpc.request("exec", params)
+}
+
+fn record_rows(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter_map(|e| e["records"].as_array())
+        .map(Vec::len)
+        .sum()
+}
+
+#[test]
+fn an_output_limit_spills_everything_and_sends_only_what_fits() -> Test {
+    let dir = Scratch::new("rpc-limit")?;
+    for n in 1..=10 {
+        std::fs::write(dir.join(format!("f{n:02}")), "")?;
+    }
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let all = exec_with(&mut rpc, &sid, "ls", json!({}))?;
+    assert_eq!(record_rows(&all), 10, "{all:?}");
+    assert_eq!(completed(&all)?["truncated"], false);
+    assert!(completed(&all)?.get("spill_uri").is_none());
+
+    let cut = exec_with(&mut rpc, &sid, "ls", json!({"max_output_bytes": 300}))?;
+    let sent = record_rows(&cut);
+    assert!((1..10).contains(&sent), "{sent} rows: {cut:?}");
+    let done = completed(&cut)?;
+    assert_eq!(done["truncated"], true, "{cut:?}");
+    let uri = done["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spilled = std::fs::read_to_string(uri.trim_start_matches("spill://"))?;
+    assert_eq!(spilled.lines().count(), 10, "{spilled}");
+
+    let text = exec_with(
+        &mut rpc,
+        &sid,
+        "echo 0123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    assert_eq!(stream(&text, "stdout"), "0123", "{text:?}");
+    let done = completed(&text)?;
+    assert_eq!(done["truncated"], true, "{text:?}");
+    let uri = done["spill_uri"].as_str().ok_or("spill_uri")?;
+    assert!(uri.ends_with(".log"), "{uri}");
+    assert_eq!(
+        std::fs::read_to_string(uri.trim_start_matches("spill://"))?,
+        "0123456789\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stream_rule_stops_output_where_it_matches_and_fails_the_exec() -> Test {
+    let dir = Scratch::new("rpc-rules")?;
+    for n in 1..=10 {
+        std::fs::write(dir.join(format!("f{n:02}")), "")?;
+    }
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let rule = json!({"stream_rules": [{"name": "stop", "pattern": "f05"}]});
+    let rows = exec_with(&mut rpc, &sid, "ls", rule.clone())?;
+    assert!(mentions(&rows, "rule_triggered"), "{rows:?}");
+    assert_eq!(record_rows(&rows), 4, "{rows:?}");
+    assert_eq!(completed(&rows)?["exit_code"], 1, "{rows:?}");
+
+    let lines = exec_with(&mut rpc, &sid, "echo a; echo f05; echo b", rule)?;
+    assert!(mentions(&lines, "rule_triggered"), "{lines:?}");
+    assert_eq!(stream(&lines, "stdout"), "", "{lines:?}");
+    assert_eq!(completed(&lines)?["exit_code"], 1, "{lines:?}");
+
+    let keep =
+        json!({"stream_rules": [{"name": "note", "pattern": "f05", "abort_on_match": false}]});
+    let rows = exec_with(&mut rpc, &sid, "ls", keep)?;
+    assert!(mentions(&rows, "rule_triggered"), "{rows:?}");
+    assert_eq!(record_rows(&rows), 10, "{rows:?}");
+    assert_eq!(completed(&rows)?["exit_code"], 0, "{rows:?}");
+    Ok(())
+}
