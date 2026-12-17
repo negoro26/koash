@@ -3,12 +3,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
+use globset::{Glob, GlobMatcher};
 use shell_kernel::Session;
 use shell_value::{
-    Code, Datum, FileMode, OrBlank, RecordBatch, RowOrder, Rows, UnixTime, Value, record,
+    Code, Datum, FileMode, OrBlank, RecordBatch, RowOrder, Rows, StructuredDiagnostic, UnixTime,
+    Value, record,
 };
 
-use super::common::{kind_of, resolve_path};
+use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
 use super::{sort_by, where_};
 use crate::args::Args;
@@ -60,6 +62,54 @@ fn extension(name: &[u8]) -> &str {
     }
 }
 
+struct Options {
+    show_all: bool,
+    recurse: bool,
+    max_depth: Option<usize>,
+    only_files: bool,
+    only_dirs: bool,
+    filter: Option<GlobMatcher>,
+}
+
+impl Options {
+    fn parse(args: &Args<'_>) -> Result<Self, StructuredDiagnostic> {
+        let usage = "ls [-aARl1tSrh] [--force] [--recurse] [--depth N] [--file] [--dir] [--filter GLOB] [--name] [PATH]...";
+        let max_depth = args
+            .value("depth")
+            .map(|raw| {
+                raw.parse::<usize>()
+                    .map_err(|_| usage_error(format!("ls: invalid depth: '{raw}'"), usage))
+            })
+            .transpose()?;
+        let filter = args
+            .value("filter")
+            .map(|raw| {
+                Glob::new(raw)
+                    .map(|glob| glob.compile_matcher())
+                    .map_err(|e| usage_error(format!("ls: invalid filter '{raw}': {e}"), usage))
+            })
+            .transpose()?;
+        Ok(Self {
+            show_all: shows_hidden(args),
+            recurse: args.has("recurse") || max_depth.is_some(),
+            max_depth,
+            only_files: args.has("file"),
+            only_dirs: args.has("dir"),
+            filter,
+        })
+    }
+
+    fn accepts(&self, base_name: &str, meta: &Metadata) -> bool {
+        (!self.only_files || !meta.is_dir())
+            && (!self.only_dirs || meta.is_dir())
+            && self.filter.as_ref().is_none_or(|m| m.is_match(base_name))
+    }
+}
+
+fn shows_hidden(args: &Args<'_>) -> bool {
+    args.has("all") || args.has("almost-all") || args.has("force")
+}
+
 struct Listing {
     rows: Rows,
     keys: Vec<i128>,
@@ -85,7 +135,8 @@ impl Listing {
 
 static SIGNATURE: Signature = Signature {
     name: "ls",
-    description: "List directory entries as structured records",
+    aliases: &["dir", "gci"],
+    description: "List directory entries as structured PowerShell-style records",
     flags: &[
         Flag::switch('a', "all", "include entries whose name starts with a dot"),
         Flag::switch(
@@ -93,6 +144,13 @@ static SIGNATURE: Signature = Signature {
             "almost-all",
             "same as -a; `.` and `..` are never listed",
         ),
+        Flag::long_switch("force", "include hidden entries (same as -a)"),
+        Flag::switch('R', "recurse", "list subdirectories recursively"),
+        Flag::long_valued("depth", "maximum recursion depth with -R/--recurse"),
+        Flag::long_switch("file", "list only files"),
+        Flag::long_switch("dir", "list only directories"),
+        Flag::long_valued("filter", "filter entry names by glob pattern"),
+        Flag::long_switch("name", "emit only entry names as plain lines"),
         Flag::short_switch(
             'l',
             "long listing; every record already carries size, time, and mode",
@@ -104,7 +162,7 @@ static SIGNATURE: Signature = Signature {
         Flag::switch(
             'h',
             "human-readable",
-            "accepted; size stays a number of bytes so it can be sorted and compared",
+            "accepted; size stays bytes in data and formats human-readably in tables",
         ),
     ],
     columns: crate::builtin::columns!["name", "ext", "kind", "size", "modified", "permissions"],
@@ -116,7 +174,7 @@ builtin!(Ls, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let show_all = args.has("all") || args.has("almost-all");
+    let opts = Options::parse(&args)?;
     let targets: Vec<&str> = if args.operands.is_empty() {
         vec!["."]
     } else {
@@ -136,13 +194,16 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         let resolved = resolve_path(session, target);
         if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
             session.record_read(&resolved);
-            list_dir(session, &resolved, target, show_all, &mut listing);
+            list_dir(session, &resolved, (target, ""), 0, &opts, &mut listing);
             continue;
         }
         match std::fs::symlink_metadata(&resolved) {
             Ok(meta) => {
                 session.record_read(&resolved);
-                listing.push(target, &resolved, &meta);
+                let base = resolved.file_name().and_then(|n| n.to_str());
+                if opts.accepts(base.unwrap_or(target), &meta) {
+                    listing.push(target, &resolved, &meta);
+                }
             }
             Err(e) => {
                 fail_io(session, Code::Ls, format!("cannot access '{target}'"), &e);
@@ -160,6 +221,11 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         order = order.reverse();
     }
     batch.take_rows(order);
+    if args.has("name") {
+        let mut lines = Vec::new();
+        batch.write_lines(&mut lines);
+        return Ok(Value::from_bytes(lines));
+    }
     Ok(Value::from_batch(batch))
 }
 
@@ -168,7 +234,14 @@ fn name_order(batch: &RecordBatch) -> RowOrder {
     batch.order_by_index(|_, row| row.get(name).as_str().unwrap_or(""))
 }
 
-fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, listing: &mut Listing) {
+fn list_dir(
+    session: &mut Session,
+    dir: &Path,
+    (label, prefix): (&str, &str),
+    depth: usize,
+    opts: &Options,
+    listing: &mut Listing,
+) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -195,17 +268,32 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
             }
         };
         let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if !show_all && name.starts_with('.') {
+        let base = file_name.to_string_lossy();
+        if !opts.show_all && base.starts_with('.') {
             continue;
         }
+        let shown = if prefix.is_empty() {
+            base.to_string()
+        } else {
+            format!("{prefix}/{base}")
+        };
         match entry.metadata() {
-            Ok(meta) => listing.push(&name, Path::new(&file_name), &meta),
+            Ok(meta) => {
+                if opts.accepts(&base, &meta) {
+                    listing.push(&shown, Path::new(&file_name), &meta);
+                }
+                if opts.recurse && meta.is_dir() && opts.max_depth.is_none_or(|limit| depth < limit)
+                {
+                    let sub_label = format!("{label}/{base}");
+                    let sub = (sub_label.as_str(), shown.as_str());
+                    list_dir(session, &entry.path(), sub, depth + 1, opts, listing);
+                }
+            }
             Err(e) => {
                 fail_io(
                     session,
                     Code::Ls,
-                    format!("cannot access '{label}/{name}'"),
+                    format!("cannot access '{label}/{shown}'"),
                     &e,
                 );
             }
@@ -226,8 +314,12 @@ fn kind_name(file_type: FileType) -> &'static str {
 }
 
 pub(crate) fn fuses_args(args: &[String]) -> bool {
-    Args::parse(&SIGNATURE, args)
-        .is_ok_and(|a| a.operands.len() <= 1 && a.last_of(&["t", "S"]).is_none())
+    const PLAIN_LISTING: [&str; 6] = ["recurse", "depth", "file", "dir", "filter", "name"];
+    Args::parse(&SIGNATURE, args).is_ok_and(|a| {
+        a.operands.len() <= 1
+            && a.last_of(&["t", "S"]).is_none()
+            && !PLAIN_LISTING.iter().any(|flag| a.has(flag))
+    })
 }
 
 fn digits(args: &[String]) -> bool {
@@ -262,7 +354,7 @@ struct Catalog {
 
 fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
     let args = Args::parse(&SIGNATURE, args).ok()?;
-    let show_all = args.has("all") || args.has("almost-all");
+    let show_all = shows_hidden(&args);
     let dir = resolve_path(session, args.operands.first().copied().unwrap_or("."));
     if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return None;

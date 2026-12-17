@@ -186,7 +186,7 @@ pub fn execute(run: Run) -> ExitCode {
             Flag::Pipefail => session.options.pipefail = true,
         }
     }
-    let sink = Sink::tty(SurfaceMode::detect(run.tsp, false));
+    let sink = Sink::tty(SurfaceMode::detect(run.tsp));
     let failed = match run.input {
         Input::Stdin => run_stdin(&mut session, &text, &label, &sink),
         _ => run_whole(&mut session, &text, &label, &sink),

@@ -9,6 +9,16 @@ impl UnixTime {
         let since = time.ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(UnixTime(since.as_secs()))
     }
+
+    pub(crate) fn human_datetime(self) -> String {
+        let (days, rem) = (self.0 / 86_400, self.0 % 86_400);
+        let (year, month, day) = civil_from_days(days as i64);
+        format!(
+            "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+            rem / 3600,
+            rem % 3600 / 60
+        )
+    }
 }
 
 impl fmt::Display for UnixTime {
@@ -27,6 +37,35 @@ impl fmt::Display for UnixTime {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileMode(pub u32);
+
+impl FileMode {
+    pub(crate) fn unix_mode(self, kind: &str) -> String {
+        let bits = self.0;
+        let triplet = |shift: u32, special: u32, set: char| {
+            let has = |bit: u32| bits & (bit << shift) != 0;
+            [
+                if has(0o4) { 'r' } else { '-' },
+                if has(0o2) { 'w' } else { '-' },
+                match (has(0o1), bits & special != 0) {
+                    (true, true) => set,
+                    (false, true) => set.to_ascii_uppercase(),
+                    (true, false) => 'x',
+                    (false, false) => '-',
+                },
+            ]
+        };
+        let mut text = String::with_capacity(10);
+        text.push(match kind {
+            "dir" => 'd',
+            "symlink" => 'l',
+            _ => '-',
+        });
+        text.extend(triplet(6, 0o4000, 's'));
+        text.extend(triplet(3, 0o2000, 's'));
+        text.extend(triplet(0, 0o1000, 't'));
+        text
+    }
+}
 
 impl fmt::Display for FileMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

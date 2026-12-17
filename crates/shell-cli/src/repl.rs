@@ -33,7 +33,7 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
     shell_kernel::forward_to_jobs(session.interactive);
 
     let mut editor = LineEditor::new();
-    let sink = Sink::tty(SurfaceMode::detect(force_tsp, true));
+    let sink = Sink::tty(SurfaceMode::detect(force_tsp));
     if read_rc && let Some(code) = crate::rc::run_startup_file(&mut session, &sink) {
         return ExitCode::from(code);
     }

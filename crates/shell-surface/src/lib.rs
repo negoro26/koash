@@ -12,7 +12,8 @@ pub enum SurfaceMode {
 }
 
 impl SurfaceMode {
-    pub fn detect(force_tsp: bool, color: bool) -> Self {
+    pub fn detect(force_tsp: bool) -> Self {
+        let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         if force_tsp || std::env::var("TERM_PROGRAM").as_deref() == Ok("Tern") {
             Self::TernSurfaceProtocol
         } else if color {
