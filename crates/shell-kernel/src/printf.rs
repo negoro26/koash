@@ -12,6 +12,7 @@ const INV_OCT: &str = "invalid octal number";
 const INV_HEX: &str = "invalid hex number";
 const TOO_LARGE: &str = "Result too large";
 const WIDTH_CAP: usize = 1 << 30;
+const EXACT_DIGITS: usize = 1100;
 const QUOTE_ESCAPES: [(char, &str); 10] = [
     ('\n', "\\n"),
     ('\r', "\\r"),
@@ -326,10 +327,24 @@ fn sign(negative: bool, spec: &Spec) -> &'static str {
     }
 }
 
+fn zeros_after(mut text: String, shown: usize, wanted: usize) -> String {
+    text.extend(std::iter::repeat_n('0', wanted - shown));
+    text
+}
+
+fn fixed(value: f64, frac: usize) -> String {
+    let shown = frac.min(EXACT_DIGITS);
+    zeros_after(format!("{value:.shown$}"), shown, frac)
+}
+
 fn sci(value: f64, frac: usize) -> (String, i32) {
-    let s = format!("{value:.frac$e}");
+    let shown = frac.min(EXACT_DIGITS);
+    let s = format!("{value:.shown$e}");
     let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    (mant.to_string(), exp.parse().unwrap_or(0))
+    (
+        zeros_after(mant.to_string(), shown, frac),
+        exp.parse().unwrap_or(0),
+    )
 }
 
 fn exp_text(exp: i32) -> String {
@@ -343,7 +358,7 @@ fn g_form(value: f64, prec: usize, alt: bool) -> String {
         (mant, exp_text(exp))
     } else {
         let frac = (p as i32 - 1 - exp).max(0) as usize;
-        (format!("{value:.frac$}"), String::new())
+        (fixed(value, frac), String::new())
     };
     let trimmed = if alt || !text.contains('.') {
         text.as_str()
@@ -573,7 +588,7 @@ impl<'a> Scanner<'a> {
                 let (mant, exp) = sci(abs, prec);
                 mant + &exp_text(exp)
             }
-            b'f' => format!("{abs:.prec$}"),
+            b'f' => fixed(abs, prec),
             _ => g_form(abs, prec, spec.alt),
         };
         if conv.is_ascii_uppercase() {
@@ -1280,5 +1295,25 @@ mod tests {
             (b"\xF0\x9F\x98\x80".to_vec(), false)
         );
         assert_eq!(decode_escapes("plain", true), (b"plain".to_vec(), false));
+    }
+
+    #[test]
+    fn precision_beyond_the_formatter_limit_pads_the_exact_expansion_with_zeros() {
+        let long = |fmt: &str, arg: &str| String::from_utf8(run(fmt, &[arg]).bytes).unwrap();
+        let wide = long("%.70000f", "1");
+        assert_eq!(wide.len(), 70_002);
+        assert!(wide.starts_with("1.0") && wide.ends_with('0'));
+        let tenth = long("%.70000f", "0.1");
+        assert!(tenth.starts_with("0.1000000000000000055511151231257827"));
+        assert_eq!(tenth.len(), 70_002);
+        assert_eq!(
+            long("%.70000f", "0.1"),
+            format!("{}{}", &tenth[..1102], "0".repeat(70_000 - 1100))
+        );
+        let sci = long("%.70000e", "1");
+        assert_eq!(sci.len(), 70_006);
+        assert!(sci.ends_with("0e+00"));
+        assert_eq!(long("%.70000g", "1"), "1");
+        assert_eq!(long("%#.70000g", "1").len(), 70_001);
     }
 }

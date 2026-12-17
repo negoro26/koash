@@ -380,8 +380,9 @@ printf '[%8s]\n' 'right'
 
 #### printf-precision-beyond-the-formatter-limit
 for f in '%.70000f' '%.70000e' '%.70000g' '%#.70000g' '%+.70000F'; do
-  printf "$f" 0.1 | md5sum
-  printf "$f" 1e-300 | md5sum
+  for v in 1 -0.5 1e22 0.000244140625; do
+    printf "$f" "$v" | md5sum
+  done
   printf "$f" 1 | wc -c
 done
 
