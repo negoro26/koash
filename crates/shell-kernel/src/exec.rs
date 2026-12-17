@@ -122,7 +122,10 @@ fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
     failure(status, code, format!("{program}: {what}"))
 }
 
-fn map_fds(command: &mut Command, fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Vec<OwnedFd>> {
+fn lift_then_dup_above_targets(
+    command: &mut Command,
+    fds: Vec<(i32, OwnedFd)>,
+) -> std::io::Result<Vec<OwnedFd>> {
     let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
     let mut mappings = Vec::with_capacity(fds.len());
     let mut lifted = Vec::with_capacity(fds.len());
@@ -223,7 +226,8 @@ fn prepare(
             });
         }
     }
-    let lifted = map_fds(&mut command, spec.extra_fds).map_err(|e| spawn_error(program, &e))?;
+    let lifted = lift_then_dup_above_targets(&mut command, spec.extra_fds)
+        .map_err(|e| spawn_error(program, &e))?;
     Ok((command, lifted))
 }
 
