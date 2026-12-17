@@ -144,8 +144,9 @@ impl Value {
     }
 }
 
+const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
 pub fn hashline_bytes(line: &[u8]) -> [u8; 3] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
     let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
     let mut h: u32 = 0x811c_9dc5;
@@ -153,14 +154,46 @@ pub fn hashline_bytes(line: &[u8]) -> [u8; 3] {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
+    let folded = (h & 0x7fff) ^ ((h >> 15) & 0x7fff) ^ (h >> 30);
     [
-        HEX[((h >> 8) & 0xf) as usize],
-        HEX[((h >> 4) & 0xf) as usize],
-        HEX[(h & 0xf) as usize],
+        CROCKFORD[(folded >> 10) as usize],
+        CROCKFORD[((folded >> 5) & 0x1f) as usize],
+        CROCKFORD[(folded & 0x1f) as usize],
     ]
 }
 
 pub fn hashline_tag(line: &str) -> String {
     let bytes = hashline_bytes(line.as_bytes());
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hashline_tag;
+
+    #[test]
+    fn tags_match_independently_computed_vectors() {
+        let vectors = [
+            ("", "7zy"),
+            ("alpha", "nnw"),
+            ("fn main() {", "127"),
+            ("    let x = 1;", "x6k"),
+            ("\u{e9}t\u{e9} \u{20ac} \u{1f980}", "yf7"),
+            ("trailing", "1dz"),
+            ("trailing   ", "vp9"),
+            ("\t", "w1w"),
+        ];
+        for (line, tag) in vectors {
+            assert_eq!(hashline_tag(line), tag, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn line_terminators_do_not_change_the_tag() {
+        assert_eq!(hashline_tag("line\r\n"), "ech");
+        assert_eq!(hashline_tag("line\n"), "ech");
+        assert_eq!(hashline_tag("line"), "ech");
+        assert_eq!(hashline_tag("\n"), hashline_tag(""));
+        assert_eq!(hashline_tag("a\r\r\n"), "znt");
+    }
 }

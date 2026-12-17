@@ -618,7 +618,7 @@ l3
 l1
 l2
 @schema:file|line|hash|text
-f¦3¦b28¦l3
+f¦3¦nta¦l3
 
 #### cat -L rejects an empty or backwards range
 ## stderr: invalid line range
