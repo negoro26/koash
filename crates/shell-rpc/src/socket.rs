@@ -1,9 +1,13 @@
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::geteuid;
 use shell_value::{Code, StructuredDiagnostic};
@@ -16,8 +20,7 @@ fn io(error: &std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::SocketBind, error, None)
 }
 
-fn require_private_dir(dir: &Path) -> Result<(), StructuredDiagnostic> {
-    let meta = fs::metadata(dir).map_err(|e| io(&e))?;
+fn require_private_dir(dir: &Path, meta: &fs::Metadata) -> Result<(), StructuredDiagnostic> {
     if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(refuse(format!(
             "socket directory `{}` must be a directory you own with mode 0700",
@@ -27,8 +30,8 @@ fn require_private_dir(dir: &Path) -> Result<(), StructuredDiagnostic> {
     Ok(())
 }
 
-fn reclaim(path: &Path) -> Result<(), StructuredDiagnostic> {
-    let meta = match fs::symlink_metadata(path) {
+fn reclaim(at: &Path, shown: &Path) -> Result<(), StructuredDiagnostic> {
+    let meta = match fs::symlink_metadata(at) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io(&e)),
@@ -36,31 +39,68 @@ fn reclaim(path: &Path) -> Result<(), StructuredDiagnostic> {
     if !meta.file_type().is_socket() {
         return Err(refuse(format!(
             "`{}` exists and is not a socket; refusing to replace it",
-            path.display()
+            shown.display()
         )));
     }
-    match UnixStream::connect(path) {
+    match UnixStream::connect(at) {
         Ok(_) => Err(refuse(format!(
             "a server is already listening on `{}`",
-            path.display()
+            shown.display()
         ))),
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-            fs::remove_file(path).map_err(|e| io(&e))
+            fs::remove_file(at).map_err(|e| io(&e))
         }
         Err(e) => Err(io(&e)),
     }
 }
 
-pub(crate) fn bind_private(path: &Path) -> Result<UnixListener, StructuredDiagnostic> {
+fn claim(anchor: &Path, name: &OsStr, shown: &Path) -> Result<Flock<File>, StructuredDiagnostic> {
+    let mut lock_name = name.to_os_string();
+    lock_name.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .open(anchor.join(lock_name))
+        .map_err(|e| io(&e))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| {
+        if errno == Errno::EWOULDBLOCK {
+            refuse(format!(
+                "another server already claims `{}`",
+                shown.display()
+            ))
+        } else {
+            io(&std::io::Error::from(errno))
+        }
+    })
+}
+
+pub(crate) struct Bound {
+    pub(crate) listener: UnixListener,
+    _claim: Flock<File>,
+}
+
+pub(crate) fn bind_private(path: &Path) -> Result<Bound, StructuredDiagnostic> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    require_private_dir(dir)?;
-    reclaim(path)?;
-    let listener = UnixListener::bind(path).map_err(|e| io(&e))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| io(&e))?;
-    Ok(listener)
+    let name = path
+        .file_name()
+        .ok_or_else(|| refuse(format!("`{}` does not name a socket file", path.display())))?;
+    let held = File::open(dir).map_err(|e| io(&e))?;
+    require_private_dir(dir, &held.metadata().map_err(|e| io(&e))?)?;
+    let anchor = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    let claim = claim(&anchor, name, path)?;
+    let at = anchor.join(name);
+    reclaim(&at, path)?;
+    let listener = UnixListener::bind(&at).map_err(|e| io(&e))?;
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).map_err(|e| io(&e))?;
+    Ok(Bound {
+        listener,
+        _claim: claim,
+    })
 }
 
 fn peer_uid(stream: &UnixStream) -> Option<u32> {

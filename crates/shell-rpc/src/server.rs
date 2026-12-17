@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -32,6 +32,8 @@ const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
 const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONNECTIONS: usize = 64;
 
 enum Slot {
     Ready(Box<Session>),
@@ -462,6 +464,40 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
     Some(format!("spill://{}", path.display()))
 }
 
+struct Seat(Arc<AtomicUsize>);
+
+impl Seat {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        open.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONNECTIONS).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Self(Arc::clone(open)))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn transient_accept(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(
+            Errno::EMFILE
+                | Errno::ENFILE
+                | Errno::ENOMEM
+                | Errno::ENOBUFS
+                | Errno::ECONNABORTED
+                | Errno::EINTR
+                | Errno::EPROTO
+        )
+    )
+}
+
 #[derive(Clone)]
 pub struct RpcServer {
     sessions: Sessions,
@@ -493,21 +529,35 @@ impl RpcServer {
 
     pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
         self.sweep();
-        let listener = socket::bind_private(socket_path)?;
-        for stream in listener.incoming() {
-            let stream = stream.map_err(io_err(Code::SocketAccept))?;
+        let bound = socket::bind_private(socket_path)?;
+        let open = Arc::new(AtomicUsize::new(0));
+        for stream in bound.listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) if transient_accept(&e) => {
+                    eprintln!("koa: accept failed, continuing: {e}");
+                    thread::sleep(ACCEPT_BACKOFF);
+                    continue;
+                }
+                Err(e) => return Err(io_err(Code::SocketAccept)(e)),
+            };
             if !socket::same_user(&stream) {
                 continue;
             }
+            let Some(seat) = Seat::take(&open) else {
+                continue;
+            };
             let server = self.clone();
-            thread::Builder::new()
-                .stack_size(STACK)
-                .spawn(move || {
-                    if let Ok(peer) = stream.try_clone() {
-                        let _ = server.serve_stream(BufReader::new(peer), stream);
-                    }
-                })
-                .map_err(io_err(Code::SocketThread))?;
+            let spawned = thread::Builder::new().stack_size(STACK).spawn(move || {
+                let _seat = seat;
+                if let Ok(peer) = stream.try_clone() {
+                    let _ = server.serve_stream(BufReader::new(peer), stream);
+                }
+            });
+            if let Err(e) = spawned {
+                eprintln!("koa: cannot start a connection thread, dropping the connection: {e}");
+                thread::sleep(ACCEPT_BACKOFF);
+            }
         }
         Ok(())
     }

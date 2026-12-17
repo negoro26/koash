@@ -84,7 +84,7 @@ End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `ki
 
 ## For agents
 
-`koa --rpc` reads one JSON request per line on stdin and answers on stdout. `koa --socket PATH` speaks the same protocol on a Unix socket. The socket's directory must be yours with mode 0700, the socket is created with mode 0600, only your own user may connect, and a second server refuses to start over a live socket or any file that is not a socket. The methods are `session.create`, `session.fork`, `session.snapshot`, `session.restore`, `session.schemas` and `exec`.
+`koa --rpc` reads one JSON request per line on stdin and answers on stdout. `koa --socket PATH` speaks the same protocol on a Unix socket. The socket's directory must be yours with mode 0700, the socket is created with mode 0600, only your own user may connect, and a second server refuses to start over a live socket, a socket another server claims through its `.lock` file, or any file that is not a socket. A server serves at most 64 connections at once and closes the rest. The methods are `session.create`, `session.fork`, `session.snapshot`, `session.restore`, `session.schemas` and `exec`.
 
 Each session keeps its own directory, variables, functions, aliases and undo ledger, and expires after 15 idle minutes (5 for a fork). `session.fork` copies those into a new session whose changes stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent.
 
@@ -92,12 +92,12 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 
 - `timeout_ms` stops the command, including its child processes, and completes with exit code 124.
 - `max_output_bytes` cuts the output. `completed` then has `truncated: true` and a `spill_uri` that points at a file in the temp directory with the full output. A server start removes spill files older than an hour.
-- `policy` takes `allow_network`, `writable_paths` and `dry_run`; unknown fields are an error. A session's first policy, from `session.create` or from the `exec` that creates it, is its ceiling, and forks keep it. Later execs can only narrow it: an exec without a policy gets the ceiling, and a writable path outside it blocks the exec. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. A confined child does not get `KOA_SOCK`.
+- `policy` takes `allow_network`, `writable_paths` and `dry_run`; unknown fields are an error. A session's first policy, from `session.create`, `session.restore` or the `exec` that creates it, is its ceiling, and forks keep it. A writable path that does not exist is an error. Later execs can only narrow it: an exec without a policy gets the ceiling, and a writable path outside it blocks the exec. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. A confined child does not get `KOA_SOCK`.
 - `stream_rules` take a `name`, a `pattern` and `abort_on_match`. A line that contains the pattern sends `rule_triggered` and can end the run with exit code 1.
 - `completed` lists the files builtins changed in `mutated_files_manifest`.
 - After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, values of 8 bytes or more of variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in the output.
 
-`koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, `koa -c` never runs the command itself: an unreachable or busy server, or an unparsable value, ends with exit code 2 and nothing runs. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
+`koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, koa never runs a command itself: an unreachable or busy server, a server run by another user, an unparsable or empty value, `KOA_WRITABLE_PATHS` without a directory, or any invocation that cannot attach (`-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name or stdin) ends with exit code 2 and nothing runs. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
 
 ## Limits
 
