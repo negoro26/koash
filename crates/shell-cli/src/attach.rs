@@ -1,7 +1,7 @@
 use std::ffi::OsString;
-use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -133,17 +133,14 @@ impl Settings {
     }
 }
 
-fn log_completion(script: &str, completed: &Value) {
-    let Some(path) = env_text("KOA_META_LOG") else {
-        return;
-    };
+fn log_completion(path: &str, script: &str, completed: &Value) {
     let mut entry = completed.clone();
     if let Some(map) = entry.as_object_mut() {
         map.remove("event");
         map.remove("id");
         map.insert("command".to_string(), json!(script));
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = shell_kernel::open_private_append(Path::new(path)) {
         let _ = writeln!(file, "{entry}");
     }
 }
@@ -220,7 +217,9 @@ fn attach(script: &str, settings: &Settings, sock: Option<OsString>) -> Result<E
                 );
             }
             Some("completed") => {
-                log_completion(script, &message);
+                if let Some(path) = env_text("KOA_META_LOG") {
+                    log_completion(&path, script, &message);
+                }
                 let _ = out.flush();
                 let code = message
                     .get("exit_code")
@@ -266,5 +265,32 @@ pub(crate) fn try_attach_socket(script: &str) -> Option<ExitCode> {
             eprintln!("koa: {why}");
             Some(ExitCode::FAILURE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn the_meta_log_is_private_and_never_written_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("koa-metalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let done = json!({"event": "completed", "id": 1, "exit_code": 0});
+
+        let log = dir.join("log");
+        log_completion(log.to_str().unwrap(), "echo hi", &done);
+        assert_eq!(std::fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(&log).unwrap().contains("echo hi"));
+
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "precious\n").unwrap();
+        let link = dir.join("link");
+        symlink(&victim, &link).unwrap();
+        log_completion(link.to_str().unwrap(), "echo leak", &done);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

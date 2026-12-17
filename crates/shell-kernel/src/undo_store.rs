@@ -1,8 +1,9 @@
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::fs_util::{Lease, reflink, state_dir};
+use crate::fs_util::{
+    Lease, create_private_file, open_unfollowed, private_dir, reflink, state_dir,
+};
 
 #[derive(Debug)]
 pub struct Snapshot {
@@ -56,17 +57,17 @@ impl UndoStore {
     ) -> Result<Snapshot, SnapshotError> {
         self.next += 1;
         let name = format!("snap-{}", self.next);
-        let mut snap = Snapshot {
-            path: self.dir().map_err(SnapshotError::Io)?.join(name),
-            copied: 0,
-        };
-        if reflink(src, &snap.path).is_ok() {
+        let path = self.dir().map_err(SnapshotError::Io)?.join(name);
+        let mut to = create_private_file(&path).map_err(SnapshotError::Io)?;
+        let mut snap = Snapshot { path, copied: 0 };
+        let mut from = open_unfollowed(src).map_err(SnapshotError::Io)?;
+        if reflink(&from, &to).is_ok() {
             return Ok(snap);
         }
         if len > copy_budget {
             return Err(SnapshotError::OverBudget);
         }
-        snap.copied = std::fs::copy(src, &snap.path).map_err(SnapshotError::Io)?;
+        snap.copied = io::copy(&mut from, &mut to).map_err(SnapshotError::Io)?;
         Ok(snap)
     }
 
@@ -80,11 +81,10 @@ impl UndoStore {
 }
 
 fn create_dir(root: &Path, session_id: &str) -> io::Result<(PathBuf, Lease)> {
-    let dir = state_dir(root)?.join("undo").join(session_id);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    let undo = state_dir(root)?.join("undo");
+    private_dir(&undo)?;
+    let dir = undo.join(session_id);
+    private_dir(&dir)?;
     let lease = Lease::acquire(&dir)?;
     Ok((dir, lease))
 }

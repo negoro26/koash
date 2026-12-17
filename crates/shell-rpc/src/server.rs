@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
@@ -17,8 +17,8 @@ use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_lan
 use shell_syntax::ast::{Name, Redirection, SimpleCommand};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
-    Code, RecordBatch, Records, Status, StructuredDiagnostic, TaintLevel, Value,
-    batch_to_compact_sigil, redact_secrets,
+    Code, RecordBatch, Records, Redactor, Status, StructuredDiagnostic, TaintLevel, Value,
+    batch_to_compact_sigil,
 };
 
 use crate::protocol::{
@@ -447,20 +447,15 @@ fn fire_rule(call: Call, rules: &[StreamRule], text: &str) -> Result<bool, Struc
     Ok(rule.abort_on_match)
 }
 
-fn redact(text: String, env: Option<&BTreeMap<String, String>>) -> String {
-    match env {
-        Some(env) => redact_secrets(&text, env),
-        None => text,
+fn redactor_for(session: &Session) -> Redactor {
+    match session.taint {
+        TaintLevel::UntrustedExternal => Redactor::from_env(&session.vars.environment()),
+        TaintLevel::TrustedLocal => Redactor::default(),
     }
 }
 
 fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("koa-spill-{}-{ts}.{ext}", std::process::id()));
-    std::fs::write(&path, bytes).ok()?;
+    let path = shell_kernel::spill::write(bytes, ext).ok()?;
     Some(format!("spill://{}", path.display()))
 }
 
@@ -692,10 +687,13 @@ impl RpcServer {
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let snapshot = self.with_session(&params.session_id, |session| Ok(session.snapshot()))?;
-        let json =
-            serde_json::to_string(&snapshot).map_err(|e| diag(Code::Snapshot, e.to_string()))?;
-        Ok(serde_json::json!({ "snapshot": json }))
+        let (snapshot, redactor) = self.with_session(&params.session_id, |session| {
+            Ok((session.snapshot(), redactor_for(session)))
+        })?;
+        let mut value =
+            serde_json::to_value(&snapshot).map_err(|e| diag(Code::Snapshot, e.to_string()))?;
+        redactor.json(&mut value);
+        Ok(serde_json::json!({ "snapshot": value.to_string() }))
     }
 
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -755,7 +753,7 @@ impl RpcServer {
         if let Ok(cwd) = std::env::current_dir() {
             let _ = shell_kernel::sweep_orphans(&cwd);
         }
-        let _ = shell_kernel::sweep_stale_spills(Duration::from_secs(3600));
+        let _ = shell_kernel::spill::sweep_stale(Duration::from_secs(3600));
         let sessions = Arc::clone(&self.sessions);
         let _ = thread::Builder::new().spawn(move || {
             loop {
@@ -881,7 +879,6 @@ fn vet(
     session.touch();
     session.mutated_files.clear();
     session.read_files.clear();
-    session.taint = TaintLevel::TrustedLocal;
     session.clear_exit();
     session.kill.reset();
     let parsed = if session.aliases.is_empty() {
@@ -1059,14 +1056,13 @@ fn run_job(
         }
     };
     let touched = Touched::take(&mut session);
-    let redact_env =
-        (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
+    let redactor = redactor_for(&session);
     let exit_code = match lease.finish(session) {
         Phase::Abandoned => return Ok(()),
         Phase::Killing => Status::KILLED,
         Phase::Running => code,
     };
-    let summary = send_output(call, &params, out, redact_env.as_ref(), exit_code)?;
+    let summary = send_output(call, &params, out, &redactor, exit_code)?;
     call.send(&completed_event(
         call.id,
         summary.exit_code,
@@ -1219,6 +1215,17 @@ struct RunOutput {
     stderr: String,
 }
 
+impl RunOutput {
+    fn redact(&mut self, redactor: &Redactor) {
+        if redactor.is_empty() {
+            return;
+        }
+        self.batches.iter_mut().for_each(|b| b.redact(redactor));
+        self.stdout = redactor.bytes(std::mem::take(&mut self.stdout));
+        self.stderr = redactor.text(&self.stderr).into_owned();
+    }
+}
+
 struct OutputSummary {
     exit_code: Status,
     truncated: bool,
@@ -1273,23 +1280,23 @@ impl Budget {
 fn send_output(
     call: Call,
     params: &ExecParams,
-    out: RunOutput,
-    redact_env: Option<&BTreeMap<String, String>>,
+    mut out: RunOutput,
+    redactor: &Redactor,
     exit_code: Status,
 ) -> Result<OutputSummary, StructuredDiagnostic> {
+    out.redact(redactor);
     let mut summary = OutputSummary {
         exit_code,
         truncated: false,
         spill_uri: None,
     };
     let max = params.max_output_bytes.unwrap_or(usize::MAX);
-    send_records(call, params, &out.batches, max, redact_env, &mut summary)?;
+    send_records(call, params, &out.batches, max, &mut summary)?;
     // Chunks are merged per kind, so notices like "running the real ls" must be sent before the output they announce.
     if !out.stderr.is_empty() {
-        let text = redact(out.stderr, redact_env);
-        call.send(&call.chunk(Payload::Stderr(text)))?;
+        call.send(&call.chunk(Payload::Stderr(out.stderr)))?;
     }
-    send_stdout(call, params, &out.stdout, max, redact_env, &mut summary)?;
+    send_stdout(call, params, &out.stdout, max, &mut summary)?;
     Ok(summary)
 }
 
@@ -1298,7 +1305,6 @@ fn send_records(
     params: &ExecParams,
     batches: &[RecordBatch],
     max: usize,
-    redact_env: Option<&BTreeMap<String, String>>,
     summary: &mut OutputSummary,
 ) -> Result<(), StructuredDiagnostic> {
     let records = Records::of(batches);
@@ -1323,7 +1329,7 @@ fn send_records(
     let payload = match params.format {
         OutputFormat::Compact => {
             let sigil = batch_to_compact_sigil(&RecordBatch::merged(batches, kept));
-            Payload::Compact(redact(sigil, redact_env))
+            Payload::Compact(sigil)
         }
         OutputFormat::Text => {
             let mut text = Vec::new();
@@ -1337,8 +1343,7 @@ fn send_records(
                 left -= batch.nrows();
                 Value::from_batch(batch).render_tty(&mut text, false, None);
             }
-            let text = String::from_utf8_lossy(&text).into_owned();
-            Payload::Stdout(redact(text, redact_env))
+            Payload::Stdout(String::from_utf8_lossy(&text).into_owned())
         }
         OutputFormat::Json => Payload::Records(records.take(kept)),
     };
@@ -1350,7 +1355,6 @@ fn send_stdout(
     params: &ExecParams,
     bytes: &[u8],
     max: usize,
-    redact_env: Option<&BTreeMap<String, String>>,
     summary: &mut OutputSummary,
 ) -> Result<(), StructuredDiagnostic> {
     if bytes.is_empty() {
@@ -1371,8 +1375,7 @@ fn send_stdout(
     if kept.is_empty() {
         return Ok(());
     }
-    let text = redact(String::from_utf8_lossy(kept).into_owned(), redact_env);
-    call.send(&call.chunk(Payload::Stdout(text)))
+    call.send(&call.chunk(Payload::Stdout(String::from_utf8_lossy(kept).into_owned())))
 }
 
 #[cfg(test)]

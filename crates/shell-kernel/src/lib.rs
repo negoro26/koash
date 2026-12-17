@@ -14,6 +14,7 @@ mod postimage;
 pub mod printf;
 pub mod scope;
 pub mod session;
+pub mod spill;
 pub mod test_eval;
 mod undo_store;
 pub mod vars;
@@ -22,7 +23,7 @@ pub use exec::{
     ChildGroup, ExternalSpec, SpawnError, close_inherited, find_executable, group_stopped,
     reap_background_jobs, replace_process, resume_group, spawn_external, wait_foreground,
 };
-pub use fs_util::{sweep_orphans, sweep_stale_spills};
+pub use fs_util::{open_private_append, open_private_read, sweep_orphans};
 pub use history::History;
 pub use io::{ByteSource, Chunk, Endpoint, Fds, Stream};
 pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};

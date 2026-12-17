@@ -1,9 +1,10 @@
-use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::fs_util::{open_private_append, open_private_read};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -21,8 +22,11 @@ pub struct History {
 impl History {
     pub fn load_default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let path = PathBuf::from(home).join(".koa_history");
-        let entries = File::open(&path)
+        Self::at(PathBuf::from(home).join(".koa_history"))
+    }
+
+    pub fn at(path: PathBuf) -> Self {
+        let entries = open_private_read(&path)
             .map(|file| {
                 BufReader::new(file)
                     .lines()
@@ -47,10 +51,7 @@ impl History {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
         };
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path);
+        let file = open_private_append(&self.path);
         if let (Ok(mut file), Ok(json)) = (file, serde_json::to_string(&entry)) {
             let _ = writeln!(file, "{json}");
         }

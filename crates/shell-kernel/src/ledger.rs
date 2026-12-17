@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use shell_value::{Code, StructuredDiagnostic};
 
-use crate::fs_util::reflink_or_copy;
+use crate::fs_util::restore_file;
 use crate::landlock::SandboxPolicy;
 use crate::postimage::Postimages;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
@@ -66,7 +66,7 @@ fn restore_state(path: &Path, state: &Preimage) -> Result<(), StructuredDiagnost
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            reflink_or_copy(snapshot.path(), path).map_err(rollback_error)?;
+            restore_file(snapshot.path(), path, *mode).map_err(rollback_error)?;
             *mode
         }
         Preimage::Dir { mode } => {

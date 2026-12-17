@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::cell::Cell;
-use crate::{Column, Datum, Rows, Schema, StructuredRecord, json};
+use crate::cell::{Cell, span};
+use crate::{Column, Datum, Redactor, Rows, Schema, StructuredRecord, json};
 
 #[derive(Debug, Clone)]
 pub struct RecordBatch {
@@ -94,6 +95,34 @@ impl RecordBatch {
 
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.schema.index_of(name)
+    }
+
+    pub fn redact(&mut self, redactor: &Redactor) {
+        if redactor.is_empty() {
+            return;
+        }
+        let mut text = String::with_capacity(self.text.len());
+        for cell in &mut self.cells {
+            let (len, off, is_json) = match *cell {
+                Cell::Str { len, off } => (len, off, false),
+                Cell::Json { len, off } => (len, off, true),
+                _ => continue,
+            };
+            let source = span(&self.text, len, off);
+            let clean: Cow<str> = if is_json {
+                redactor.json_text(source)
+            } else {
+                redactor.text(source)
+            };
+            let (len, off) = (clean.len() as u32, text.len() as u64);
+            text.push_str(&clean);
+            *cell = if is_json {
+                Cell::Json { len, off }
+            } else {
+                Cell::Str { len, off }
+            };
+        }
+        self.text = text;
     }
 
     pub fn truncate_rows(&mut self, n: usize) {

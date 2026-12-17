@@ -744,6 +744,31 @@ fn an_exec_without_a_policy_inherits_the_ceiling_and_can_only_narrow_it() -> Tes
     Ok(())
 }
 
+const SECRET: &str = "sk-live-0123456789abcdef";
+
+fn tainted_session(
+    dir: &std::path::Path,
+) -> Result<(RpcClient, String), Box<dyn std::error::Error>> {
+    let (mut rpc, sid) = RpcClient::session(dir)?;
+    let setup = format!("export API_TOKEN={SECRET}; curl --version >/dev/null 2>&1");
+    rpc.exec(&sid, &setup, None)?;
+    Ok((rpc, sid))
+}
+
+#[test]
+fn a_secret_stays_redacted_in_every_later_exec_of_the_session() -> Test {
+    let dir = Scratch::new("rpc-taint")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    for format in ["json", "text", "compact"] {
+        let env = exec_with(&mut rpc, &sid, "env", json!({"format": format}))?;
+        assert!(!mentions(&env, SECRET), "{format}: {env:?}");
+        assert!(mentions(&env, "[REDACTED]"), "{format}: {env:?}");
+    }
+    let echoed = rpc.exec(&sid, "echo $API_TOKEN; echo $API_TOKEN >&2", None)?;
+    assert!(!mentions(&echoed, SECRET), "{echoed:?}");
+    Ok(())
+}
+
 #[test]
 fn a_session_created_with_a_policy_and_its_forks_keep_that_ceiling() -> Test {
     let dir = Scratch::new("rpc-ceiling-create")?;
@@ -773,6 +798,22 @@ fn a_session_created_with_a_policy_and_its_forks_keep_that_ceiling() -> Test {
             assert!(!outside.exists());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_rule_match_and_a_snapshot_do_not_carry_the_secret() -> Test {
+    let dir = Scratch::new("rpc-rule-secret")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let rule =
+        json!({"stream_rules": [{"name": "t", "pattern": "token=", "abort_on_match": false}]});
+    let events = exec_with(&mut rpc, &sid, "echo token=$API_TOKEN", rule)?;
+    assert!(mentions(&events, "rule_triggered"), "{events:?}");
+    assert!(!mentions(&events, SECRET), "{events:?}");
+
+    let snapshot = rpc.request("session.snapshot", json!({"session_id": sid}))?;
+    assert!(mentions(&snapshot, "snapshot"), "{snapshot:?}");
+    assert!(!mentions(&snapshot, SECRET), "{snapshot:?}");
     Ok(())
 }
 
@@ -1413,5 +1454,61 @@ fn attach_refuses_a_socket_served_by_another_user() -> Test {
     )?;
     assert_eq!(run.code, 2, "{}", run.stderr);
     assert!(run.stderr.contains("uid"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_redacted_before_the_output_is_cut_and_before_it_spills() -> Test {
+    let dir = Scratch::new("rpc-cut-secret")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let cut = exec_with(
+        &mut rpc,
+        &sid,
+        "echo $API_TOKEN",
+        json!({"max_output_bytes": 8}),
+    )?;
+    assert!(!mentions(&cut, "sk-live"), "{cut:?}");
+    let spill = completed(&cut)?["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spilled = std::fs::read_to_string(spill.trim_start_matches("spill://"))?;
+    assert_eq!(spilled, "[REDACTED]\n");
+
+    let rows = exec_with(&mut rpc, &sid, "env", json!({"max_output_bytes": 100}))?;
+    let spill = completed(&rows)?["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spilled = std::fs::read_to_string(spill.trim_start_matches("spill://"))?;
+    assert!(!spilled.contains(SECRET), "{spilled}");
+    assert!(spilled.contains("[REDACTED]"), "{spilled}");
+    Ok(())
+}
+
+#[test]
+fn a_spill_is_private_to_its_owner() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let dir = Scratch::new("rpc-spill-mode")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = exec_with(
+        &mut rpc,
+        &sid,
+        "echo 0123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    let uri = completed(&events)?["spill_uri"]
+        .as_str()
+        .ok_or("spill_uri")?;
+    let path = std::path::Path::new(uri.trim_start_matches("spill://"));
+    assert_eq!(std::fs::metadata(path)?.mode() & 0o777, 0o600, "{uri}");
+    let parent = std::fs::metadata(path.parent().ok_or("parent")?)?;
+    assert_eq!(parent.mode() & 0o777, 0o700, "{uri}");
+    assert_eq!(parent.uid(), std::fs::metadata(path)?.uid());
+    let umask_zero = exec_with(
+        &mut rpc,
+        &sid,
+        "umask 0; echo 0123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    let uri = completed(&umask_zero)?["spill_uri"]
+        .as_str()
+        .ok_or("spill_uri")?;
+    let path = std::path::Path::new(uri.trim_start_matches("spill://"));
+    assert_eq!(std::fs::metadata(path)?.mode() & 0o777, 0o600, "{uri}");
     Ok(())
 }
