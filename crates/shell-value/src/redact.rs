@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 const SECRET_SUFFIXES: [&str; 4] = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"];
 const MIN_SECRET_LEN: usize = 8;
@@ -35,18 +36,101 @@ fn tsv_escaped(secret: &str) -> String {
         .replace('\r', "\\r")
 }
 
+fn compact_escaped(secret: &str) -> String {
+    secret.replace('\n', "\\n")
+}
+
+fn json_ascii(secret: &str) -> String {
+    json_escaped(secret)
+        .chars()
+        .fold(String::new(), |mut out, ch| {
+            if ch.is_ascii() {
+                out.push(ch);
+            } else {
+                let mut units = [0; 2];
+                for unit in ch.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+            out
+        })
+}
+
+fn double_quoted(secret: &str) -> String {
+    secret.chars().fold(String::new(), |mut out, ch| {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+        out
+    })
+}
+
+fn single_quoted(secret: &str) -> String {
+    secret.replace('\'', "'\\''")
+}
+
+fn ansi_c(secret: &str, escaped: fn(char) -> bool) -> String {
+    secret.chars().fold(String::new(), |mut out, ch| {
+        match ch {
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x1b' => out.push_str("\\E"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            ch if escaped(ch) => {
+                for byte in ch.to_string().bytes() {
+                    let _ = write!(out, "\\{byte:03o}");
+                }
+            }
+            ch => out.push(ch),
+        }
+        out
+    })
+}
+
+fn ansi_c_ascii(secret: &str) -> String {
+    ansi_c(secret, |ch| ch.is_ascii_control())
+}
+
+fn ansi_c_printf(secret: &str) -> String {
+    ansi_c(secret, char::is_control)
+}
+
+fn printf_quoted(secret: &str) -> String {
+    secret.chars().fold(String::new(), |mut out, ch| {
+        if ch.is_ascii() && !ch.is_ascii_alphanumeric() && !"#%+-./:=@_~".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+        out
+    })
+}
+
 impl Redactor {
     pub fn from_env(env: &BTreeMap<String, String>) -> Self {
         let secrets = env.iter().filter(|(name, value)| {
             let upper = name.to_ascii_uppercase();
             value.len() >= MIN_SECRET_LEN && SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
         });
-        let forms: [fn(&str) -> String; 5] = [
+        let forms: [fn(&str) -> String; 12] = [
             str::to_string,
             json_escaped,
+            json_ascii,
             csv_quoted,
             markdown_escaped,
             tsv_escaped,
+            compact_escaped,
+            double_quoted,
+            single_quoted,
+            ansi_c_ascii,
+            ansi_c_printf,
+            printf_quoted,
         ];
         let needles = secrets
             .flat_map(|(_, value)| forms.iter().map(|form| form(value)))
@@ -223,6 +307,42 @@ mod tests {
             value,
             serde_json::json!(["[REDACTED]", 4815162, "[REDACTED]"])
         );
+    }
+
+    fn masked_when_written_as(secret: &str, written: &[&str]) {
+        let r = Redactor::from_env(&BTreeMap::from([("K_KEY".into(), secret.into())]));
+        for form in written {
+            assert_eq!(r.text(&format!("x={form};")), "x=[REDACTED];", "{form}");
+            assert_eq!(
+                r.bytes(format!("x={form};").into_bytes()),
+                b"x=[REDACTED];",
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_is_masked_in_the_quoting_the_shell_writes_it_in() {
+        masked_when_written_as(
+            "ab$cd`ef\"gh!ij'kl mn\\op",
+            &[
+                r#"ab\$cd\`ef\"gh!ij'kl mn\\op"#,
+                r#"ab$cd`ef"gh!ij'\''kl mn\op"#,
+                r#"ab\$cd\`ef\"gh\!ij\'kl\ mn\\op"#,
+            ],
+        );
+        masked_when_written_as(
+            "ab\tcd'ef\\gh\u{1}ij\u{80}k",
+            &[
+                "ab\\tcd\\'ef\\\\gh\\001ij\u{80}k",
+                "ab\\tcd\\'ef\\\\gh\\001ij\\302\\200k",
+            ],
+        );
+        masked_when_written_as(
+            "caf\u{e9}-\u{1f600}-secret",
+            &["caf\\u00e9-\\ud83d\\ude00-secret"],
+        );
+        masked_when_written_as("line-one\nline-two\\x", &["line-one\\nline-two\\x"]);
     }
 
     #[test]
