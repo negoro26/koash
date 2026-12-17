@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s\n' "$*"; }
 
+bash scripts/hard-constraints.sh
 step "rustfmt"
 cargo fmt --all --check
 step "taplo"
