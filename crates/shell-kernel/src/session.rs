@@ -432,7 +432,7 @@ impl Session {
         if self.functions.is_empty() {
             return None;
         }
-        self.functions.get(&Name::parse(name)?)
+        self.functions.get(name)
     }
 
     pub fn report(&mut self, diag: StructuredDiagnostic) {
