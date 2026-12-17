@@ -4,11 +4,10 @@ import glob
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
-import uuid
+
+from harness_proc import case_dir
 
 CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posix-cases")
 TIMEOUT = 5
@@ -52,48 +51,18 @@ def parse_cases(path):
     return cases
 
 
-def reap_strays(root, case_id):
-    prefix = root + os.sep
-    marker = f"KOA_CASE_ID={case_id}".encode()
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = None
-        if cwd is None or not (cwd == root or cwd.startswith(prefix)):
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as fh:
-                    if marker not in fh.read():
-                        continue
-            except OSError:
-                continue
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-
 def run_case(argv, body, stdin):
-    root = tempfile.mkdtemp(prefix="koa-posix-")
-    script = os.path.join(root, "case.sh")
-    case_id = uuid.uuid4().hex
-    env = dict(ENV, HOME=root, PWD=root, KOA_CASE_ID=case_id)
-    try:
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        if stdin:
-            proc = subprocess.run(argv, input=body.encode(), cwd=root, env=env, capture_output=True, timeout=TIMEOUT)
-        else:
-            proc = subprocess.run(argv + [script], cwd=root, env=env, capture_output=True, timeout=TIMEOUT)
-        return {"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr, "timeout": False}
-    except subprocess.TimeoutExpired:
-        return {"rc": None, "out": b"", "err": b"", "timeout": True}
-    finally:
-        reap_strays(root, case_id)
-        shutil.rmtree(root, ignore_errors=True)
+    with case_dir("koa-posix-") as case:
+        script = case.write(body)
+        env = case.env(ENV, HOME=case.root, PWD=case.root)
+        try:
+            if stdin:
+                proc = subprocess.run(argv, input=body.encode(), cwd=case.root, env=env, capture_output=True, timeout=TIMEOUT)
+            else:
+                proc = subprocess.run(argv + [script], cwd=case.root, env=env, capture_output=True, timeout=TIMEOUT)
+            return {"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr, "timeout": False}
+        except subprocess.TimeoutExpired:
+            return {"rc": None, "out": b"", "err": b"", "timeout": True}
 
 
 def differences(want, got):

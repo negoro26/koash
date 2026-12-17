@@ -19,35 +19,21 @@ def width(text):
 
 def on_tty(script, cols, cwd, env_extra=None):
     pid, fd = spawn([koa, "-c", script], cwd, env_extra, cols)
-    out = drain(fd, 5, 30)
+    out = pump(fd, quiet=5, limit=30)
     reap(pid)
     return clean(out)
 
 
 def on_split_tty(script, control_cols, stdout_cols, cwd):
     master, slave = os.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, stdout_cols, 0, 0))
+    set_winsize(slave, stdout_cols)
     pid, fd = spawn([koa, "-c", script], cwd, cols=control_cols, stdout_fd=slave)
     os.close(slave)
-    out = drain(master, 5, 30)
+    out = pump(master, quiet=5, limit=30)
     reap(pid)
     os.close(master)
     os.close(fd)
     return clean(out)
-
-
-def read_until(fd, buf, ready, limit=60):
-    end = time.time() + limit
-    while time.time() < end and not ready(buf):
-        if select.select([fd], [], [], 0.5)[0]:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-    return buf
 
 
 def synced(fd, buf, line, mark):
@@ -59,16 +45,16 @@ def synced(fd, buf, line, mark):
         found = pattern.search(data, start)
         return found is not None and b"koa> " in data[found.end() :]
 
-    return read_until(fd, buf, done), start
+    return pump(fd, buf, until=done), start
 
 
 def on_tty_repl(script, cols, cwd, env_extra=None, before=(), resize=None):
     pid, fd = spawn([koa], cwd, env_extra, cols)
-    buf = read_until(fd, b"", lambda data: b"koa> " in data)
+    buf = pump(fd, until=lambda data: b"koa> " in data)
     for n, line in enumerate(before):
         buf, _ = synced(fd, buf, line, f"before{n}")
     if resize:
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, resize, 0, 0))
+        set_winsize(fd, resize)
     buf, start = synced(fd, buf, script, "after")
     reap(pid)
     lines = clean(buf[start:]).split("\n")

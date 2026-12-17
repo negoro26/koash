@@ -1,18 +1,13 @@
-import fcntl
 import json
 import os
 import pty
 import re
-import select
 import shutil
-import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
-import time
-import uuid
+
+from harness_proc import *
 
 koa = os.path.abspath(sys.argv[1])
 bad = []
@@ -40,51 +35,12 @@ def require_gnu(script):
         sys.exit(f"{script} compares koa with GNU coreutils, but ls is: {version.splitlines()[:1]}")
 
 
-def reap_strays(roots=(), case_id=None):
-    prefixes = [root + os.sep for root in roots]
-    marker = f"KOA_CASE_ID={case_id}".encode() if case_id else None
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = None
-        hit = cwd is not None and any(cwd == root or cwd.startswith(prefix) for root, prefix in zip(roots, prefixes))
-        if not hit:
-            if marker is None:
-                continue
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as fh:
-                    hit = marker in fh.read()
-            except OSError:
-                continue
-        if hit:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-
 def sh(script, cwd=None, argv0="bash", **kw):
-    case_id = uuid.uuid4().hex
-    base = kw.pop("env", None)
-    env = dict(os.environ if base is None else base, KOA_CASE_ID=case_id)
-    try:
-        return subprocess.run([argv0, "-c", script], cwd=cwd, capture_output=True, text=True, timeout=30, env=env, **kw)
-    finally:
-        reap_strays((cwd,) if cwd else (), case_id)
+    return run_with_case_id([argv0, "-c", script], cwd, capture_output=True, text=True, **kw)
 
 
 def run_koa(script, cwd=None, stdin=None, **kw):
-    case_id = uuid.uuid4().hex
-    base = kw.pop("env", None)
-    env = dict(os.environ if base is None else base, KOA_CASE_ID=case_id)
-    try:
-        return subprocess.run([koa, "-c", script], cwd=cwd, input=stdin, capture_output=True, timeout=30, env=env, **kw)
-    finally:
-        reap_strays((cwd,) if cwd else (), case_id)
+    return run_with_case_id([koa, "-c", script], cwd, input=stdin, capture_output=True, **kw)
 
 
 def koa_json(script, cwd=None, stdin=None):
@@ -99,7 +55,7 @@ def spawn(argv, cwd, env_extra=None, cols=None, stdout_fd=None):
     pid, fd = pty.fork()
     if pid == 0:
         if cols is not None:
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, cols, 0, 0))
+            set_winsize(0, cols)
         os.chdir(cwd)
         if stdout_fd is not None:
             os.dup2(stdout_fd, 1)
@@ -109,42 +65,18 @@ def spawn(argv, cwd, env_extra=None, cols=None, stdout_fd=None):
     return pid, fd
 
 
-def drain(fd, quiet, limit):
-    out = b""
-    end = time.time() + limit
-    while time.time() < end:
-        if not select.select([fd], [], [], quiet)[0]:
-            return out
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError:
-            return out
-        if not chunk:
-            return out
-        out += chunk
-    return out
-
-
-def reap(pid):
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    os.waitpid(pid, 0)
-
-
 def clean(raw):
     return ANSI.sub("", raw.decode(errors="replace").replace("\r\n", "\n"))
 
 
 def repl(cwd, steps, env_extra=None, settle=1.0):
     pid, fd = spawn([koa], cwd, env_extra)
-    out = drain(fd, settle, settle)
+    out = pump(fd, quiet=settle, limit=settle)
     for data, wait in steps:
         os.write(fd, data)
-        out += drain(fd, wait, wait)
+        out = pump(fd, out, quiet=wait, limit=wait)
     os.write(fd, b"exit\r")
-    out += drain(fd, 0.3, 1.0)
+    out = pump(fd, out, quiet=0.3, limit=1.0)
     reap(pid)
     os.close(fd)
     return clean(out)

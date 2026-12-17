@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-import fcntl
 import fnmatch
 import json
 import os
 import pty
 import re
-import select
 import shutil
-import signal
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
-import time
+
+from harness_proc import pump, reap, set_winsize
 
 koa = os.path.abspath(sys.argv[1])
 bash = shutil.which("bash")
@@ -31,28 +27,12 @@ def run(argv, cwd):
 def run_tty(script, cwd, cols=100, extra_env=None):
     pid, fd = pty.fork()
     if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, cols, 0, 0))
+        set_winsize(0, cols, 40)
         os.chdir(cwd)
         env = {**ENV, "TERM": "xterm-256color", **(extra_env or {})}
         os.execve(koa, [koa, "-c", script], env)
-    out = b""
-    end = time.time() + 10
-    while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.5)
-        if not r:
-            break
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError:
-            break
-        if not chunk:
-            break
-        out += chunk
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    os.waitpid(pid, 0)
+    out = pump(fd, quiet=0.5, limit=10)
+    reap(pid)
     os.close(fd)
     return out.decode(errors="replace").replace("\r\n", "\n")
 

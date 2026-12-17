@@ -9,9 +9,9 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
-import uuid
 from concurrent.futures import ThreadPoolExecutor
+
+from harness_proc import case_dir
 
 TIMEOUT = 5
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"}
@@ -1211,42 +1211,13 @@ def gen_snippet(seed, index):
     return kinds, "\n".join(lines) + "\n"
 
 
-def reap_strays(root, case_id):
-    prefix = root + os.sep
-    marker = f"KOA_CASE_ID={case_id}".encode()
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = None
-        if cwd is None or not (cwd == root or cwd.startswith(prefix)):
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as fh:
-                    if marker not in fh.read():
-                        continue
-            except OSError:
-                continue
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-
 def run_case(argv, body):
-    root = tempfile.mkdtemp(prefix="koa-fuzz-")
-    script = os.path.join(root, "case.sh")
-    case_id = uuid.uuid4().hex
-    env = dict(ENV, HOME=root, KOA_CASE_ID=case_id)
-    try:
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(body)
+    with case_dir("koa-fuzz-") as case:
+        script = case.write(body)
         proc = subprocess.Popen(
             argv + [script],
-            cwd=root,
-            env=env,
+            cwd=case.root,
+            env=case.env(ENV, HOME=case.root),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1256,18 +1227,15 @@ def run_case(argv, body):
             out, err = proc.communicate(timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
-            reap_strays(root, case_id)
+            case.reap()
             proc.communicate()
             return {"rc": None, "out": b"", "err": b"", "timeout": True}
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        norm = root.encode()
+        norm = case.root.encode()
         return {"rc": proc.returncode, "out": out.replace(norm, b"@ROOT@"), "err": err.replace(norm, b"@ROOT@"), "timeout": False}
-    finally:
-        reap_strays(root, case_id)
-        shutil.rmtree(root, ignore_errors=True)
 
 
 def differences(want, got):
@@ -1288,14 +1256,8 @@ def differences(want, got):
 
 
 def bash_rejects(body):
-    root = tempfile.mkdtemp(prefix="koa-fuzz-")
-    try:
-        script = os.path.join(root, "case.sh")
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        return subprocess.run(["bash", "-n", script], env=ENV, capture_output=True, timeout=TIMEOUT, check=False).returncode != 0
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    with case_dir("koa-fuzz-") as case:
+        return subprocess.run(["bash", "-n", case.write(body)], env=ENV, capture_output=True, timeout=TIMEOUT, check=False).returncode != 0
 
 
 def compare(koa, body):

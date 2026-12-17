@@ -27,10 +27,7 @@ def close_terminal(line):
     time.sleep(1.0)
     os.close(fd)
     time.sleep(1.0)
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    reap(pid, kill=False)
 
 
 def sigterm(line):
@@ -50,10 +47,7 @@ def leader_ctrl_c(line):
     os.write(fd, b"\x03")
     time.sleep(0.5)
     os.close(fd)
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    reap(pid, kill=False)
     time.sleep(0.5)
 
 
