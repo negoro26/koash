@@ -8,9 +8,9 @@ use shell_value::{
     Code, Datum, FileMode, OrBlank, RecordBatch, RowOrder, Rows, UnixTime, Value, record,
 };
 
-use super::common::{kind_of, resolve_path, usage_error};
+use super::common::{kind_of, resolve_path};
 use super::fs_ops::fail_io;
-use super::{lookup, sort_by, where_};
+use super::{sort_by, where_};
 use crate::args::Args;
 use crate::builtin::{Builtin, Flag, Run, Signature, builtin};
 
@@ -247,7 +247,9 @@ pub(crate) fn narrows(name: &str) -> bool {
     matches!(name, "where" | "first" | "last" | "skip")
 }
 
-pub(crate) const STAGE_BREAK: &str = "\0";
+pub(crate) struct LsPlan {
+    pub chain: Vec<(&'static dyn Builtin, Vec<String>)>,
+}
 
 struct Catalog {
     entries: Vec<DirEntry>,
@@ -287,14 +289,10 @@ fn catalog(session: &Session, args: &[String]) -> Option<Catalog> {
     Some(Catalog { entries, base })
 }
 
-fn narrow<'a>(
-    session: &mut Session,
-    base: RecordBatch,
-    chain: &[(&'a str, &'a [String])],
-) -> Option<RecordBatch> {
+fn narrow(session: &mut Session, base: RecordBatch, plan: &LsPlan) -> Option<RecordBatch> {
     let mut value = Value::from_batch(base);
-    for (name, args) in chain {
-        value = lookup(name)?.run(session, args, value).ok()?;
+    for (builtin, args) in &plan.chain {
+        value = builtin.run(session, args, value).ok()?;
     }
     Some(value.into_batch())
 }
@@ -321,42 +319,28 @@ fn materialize(entries: &[DirEntry], survivors: &RecordBatch) -> Option<Value> {
     Some(Value::from_batch(listing.rows.finish()))
 }
 
-fn stat_survivors_only(
-    session: &mut Session,
-    args: &[String],
-    chain: &[(&str, &[String])],
-) -> Option<Value> {
+fn stat_survivors_only(session: &mut Session, args: &[String], plan: &LsPlan) -> Option<Value> {
     let Catalog { entries, base } = catalog(session, args)?;
     if base.is_empty() {
         return Some(Value::from_batch(base));
     }
     entries.first()?.metadata().ok()?;
-    let survivors = narrow(session, base, chain)?;
+    let survivors = narrow(session, base, plan)?;
     materialize(&entries, &survivors)
 }
 
-pub(crate) struct FusedLs;
-
-impl Builtin for FusedLs {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+pub(crate) fn run_fused(
+    session: &mut Session,
+    args: &[String],
+    plan: &LsPlan,
+    input: Value,
+) -> Run {
+    if let Some(value) = stat_survivors_only(session, args, plan) {
+        return Ok(value);
     }
-
-    fn run(&self, session: &mut Session, args: &[String], input: Value) -> Run {
-        let mut parts = args.split(|a| a == STAGE_BREAK);
-        let ls_args = parts.next().unwrap_or_default();
-        let chain: Vec<(&str, &[String])> = parts
-            .filter_map(|part| Some((part.first()?.as_str(), &part[1..])))
-            .collect();
-        if let Some(value) = stat_survivors_only(session, ls_args, &chain) {
-            return Ok(value);
-        }
-        let mut value = run(session, ls_args, input)?;
-        for (name, stage_args) in chain {
-            let builtin =
-                lookup(name).ok_or_else(|| usage_error("ls: fused stage vanished", "ls"))?;
-            value = builtin.run(session, stage_args, value)?;
-        }
-        Ok(value)
+    let mut value = run(session, args, input)?;
+    for (builtin, stage_args) in &plan.chain {
+        value = builtin.run(session, stage_args, value)?;
     }
+    Ok(value)
 }

@@ -1,4 +1,4 @@
-use super::{absorb, is_plain_cat};
+use super::{Fused, absorb, is_plain_cat};
 use crate::builtins::common::{GrepPlan, Window};
 use crate::pipeline::{Kind, Stage};
 
@@ -72,7 +72,7 @@ pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
     }
     grep.kind = Kind::Builtin(*identity);
     grep.argv = vec![cat.argv[0].clone()];
-    cat.grep = Some(plan);
+    cat.fused = Some(Fused::Grep(plan));
     true
 }
 
@@ -88,7 +88,7 @@ mod tests {
 
     fn fuses(grep: &[&str]) -> Option<bool> {
         let mut stages = [stage(&["cat", "a"])?, stage(grep)?];
-        Some(apply(&mut stages) && stages[0].grep.is_some())
+        Some(apply(&mut stages) && matches!(stages[0].fused, Some(Fused::Grep(_))))
     }
 
     #[test]
@@ -123,7 +123,10 @@ mod tests {
                 stage(&words[1..])?,
             ];
             apply(&mut stages);
-            stages[0].grep.as_ref().map(|plan| plan.window)
+            match stages[0].fused.as_ref()? {
+                Fused::Grep(plan) => Some(plan.window),
+                _ => None,
+            }
         };
         assert_eq!(window(&["x", "first", "3"]), Some(Window::First(3)));
         assert_eq!(window(&["x", "skip", "2"]), Some(Window::From(3)));

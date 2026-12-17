@@ -6,7 +6,7 @@ mod source;
 mod alias;
 mod bg;
 mod builtin;
-mod cat;
+pub(crate) mod cat;
 mod cd;
 mod command;
 mod count;

@@ -18,12 +18,12 @@ use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
 use crate::builtin::{Builtin, Placement, TxPolicy};
-use crate::builtins::common::{GrepPlan, Window, is_hashline, resolve_path};
+use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
 use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
-use crate::fuse;
+use crate::fuse::{self, Fused};
 use crate::redirect;
 use crate::sink::Sink;
 use crate::timing;
@@ -90,8 +90,7 @@ pub(crate) struct Stage<'a> {
     pub assigns: &'a [Assignment],
     pub arrays: Vec<Assignment>,
     pub then_exit: bool,
-    pub window: Option<Window>,
-    pub grep: Option<GrepPlan>,
+    pub fused: Option<Fused>,
 }
 
 impl<'a> Stage<'a> {
@@ -104,8 +103,7 @@ impl<'a> Stage<'a> {
             assigns: &[],
             arrays: Vec::new(),
             then_exit: false,
-            window: None,
-            grep: None,
+            fused: None,
         }
     }
 
@@ -871,10 +869,9 @@ fn run_native(
     }
     let outer = std::mem::replace(&mut session.fds, fds.clone());
     let args = &stage.argv[1..];
-    let result = match (&stage.grep, stage.window) {
-        (Some(plan), _) => builtin.run_grepped(session, args, plan, value),
-        (None, Some(window)) => builtin.run_windowed(session, args, window, value),
-        (None, None) => builtin.run(session, args, value),
+    let result = match &stage.fused {
+        Some(fused) => fuse::run(session, fused, args, value),
+        None => builtin.run(session, args, value),
     };
     session.fds = outer;
     if !before {

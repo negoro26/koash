@@ -1,8 +1,28 @@
 mod grep_rule;
 mod ls_rule;
 
-use crate::builtins::common::Window;
+use shell_kernel::Session;
+use shell_value::Value;
+
+use crate::builtin::Run;
+use crate::builtins::cat;
+use crate::builtins::common::{GrepPlan, Window};
+use crate::builtins::ls::{self, LsPlan};
 use crate::pipeline::{Kind, Stage};
+
+pub(crate) enum Fused {
+    Window(Window),
+    Grep(GrepPlan),
+    Ls(LsPlan),
+}
+
+pub(crate) fn run(session: &mut Session, fused: &Fused, args: &[String], input: Value) -> Run {
+    match fused {
+        Fused::Window(window) => cat::read(session, args, Some(*window), input),
+        Fused::Grep(plan) => cat::grepped(session, args, plan),
+        Fused::Ls(plan) => ls::run_fused(session, args, plan, input),
+    }
+}
 
 fn count(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -65,7 +85,7 @@ pub(crate) fn apply(stages: &mut [Stage<'_>]) {
     }
     let [cat, next, ..] = stages else { return };
     if is_plain_cat(cat) {
-        cat.window = absorb(next);
+        cat.fused = absorb(next).map(Fused::Window);
     }
 }
 
@@ -86,9 +106,16 @@ mod tests {
         Some((a, b))
     }
 
+    fn carried(stage: &Stage<'_>) -> Option<Window> {
+        match stage.fused {
+            Some(Fused::Window(window)) => Some(window),
+            _ => None,
+        }
+    }
+
     fn unchanged(first: &[&str], second: &[&str]) -> bool {
         fused(first, second).is_some_and(|(a, b)| {
-            a.window.is_none() && a.argv.iter().eq(first.iter()) && b.argv.iter().eq(second.iter())
+            a.fused.is_none() && a.argv.iter().eq(first.iter()) && b.argv.iter().eq(second.iter())
         })
     }
 
@@ -105,7 +132,7 @@ mod tests {
             (&["tail", "-n", "+5"], Window::From(5)),
         ];
         for (verb, window) in cases {
-            let cat = fused(&["cat", "a", "b"], verb).map(|(cat, _)| (cat.window, cat.argv));
+            let cat = fused(&["cat", "a", "b"], verb).map(|(cat, _)| (carried(&cat), cat.argv));
             let argv = ["cat", "a", "b"].map(String::from).to_vec();
             assert_eq!(cat, Some((Some(window), argv)), "{verb:?}");
         }

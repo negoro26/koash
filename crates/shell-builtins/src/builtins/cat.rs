@@ -36,20 +36,18 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(
-    Cat,
-    &SIGNATURE,
-    run,
-    reads_input = reads_input,
-    windowed = read,
-    grepped = grepped
-);
+builtin!(Cat, &SIGNATURE, run, reads_input = reads_input);
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     read(session, args, None, input)
 }
 
-fn read(session: &mut Session, args: &[String], window: Option<Window>, input: Value) -> Run {
+pub(crate) fn read(
+    session: &mut Session,
+    args: &[String],
+    window: Option<Window>,
+    input: Value,
+) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let raw = args.has("raw");
     let number = args.has("number") && raw;
@@ -106,7 +104,7 @@ fn read(session: &mut Session, args: &[String], window: Option<Window>, input: V
     })
 }
 
-fn grepped(session: &mut Session, args: &[String], plan: &GrepPlan, _input: Value) -> Run {
+pub(crate) fn grepped(session: &mut Session, args: &[String], plan: &GrepPlan) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     grep_files(session, &args.operands, plan)
 }
@@ -264,24 +262,4 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
         push_hashline_rows(&mut rows, part.label, part.first, text_lines(&part.bytes));
     }
     Value::from_batch(rows.finish())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn former_window_tag_text_is_an_ordinary_operand() {
-        let dir = std::env::temp_dir().join(format!("koa-cat-tag-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("f");
-        std::fs::write(&file, "a\nb\nc\n").unwrap();
-        let mut session = Session::new(false).unwrap();
-        let args: Vec<String> = ["-r", "\0window:first:1", file.to_str().unwrap()]
-            .map(String::from)
-            .to_vec();
-        let out = run(&mut session, &args, Value::from_bytes(Vec::new())).unwrap();
-        assert_eq!(out.into_raw_bytes(), b"a\nb\nc\n");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }
