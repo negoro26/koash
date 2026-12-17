@@ -72,3 +72,9 @@ echo $((0x)) $((0X + 1)) $((0x,1))
 x=0x
 echo $((x + 1))
 echo $((0x$undefined_name))
+
+#### arith-expansions-substitute-as-text
+x=3 v=1+2
+echo $(($n + $x)) $(($n - $x))
+echo $((3 * $v))
+echo $(( 0 ? 1 : $(echo untaken-branch-still-expands >&2; echo 5) ))

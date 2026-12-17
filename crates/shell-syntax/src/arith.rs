@@ -118,23 +118,19 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn arith_group(&mut self, what: &str) -> PResult<Arith> {
         let start = self.pos;
-        let incomplete = self.incomplete;
         let bytes = self.bytes;
-        let parsed = self.arith_or_zero().and_then(|expr| {
-            self.arith_close(what)?;
-            Ok(expr)
-        });
-        let close = scan::skip(bytes, start, b')', 1, 0)
+        let expanding = scan::skip(bytes, start, b')', 1, 0)
             .map(|end| end - 1)
             .filter(|&at| {
                 bytes
                     .get(start..at)
                     .is_some_and(|text| text.iter().any(|b| matches!(b, b'$' | b'`')))
             });
-        let (Err(_), Some(close)) = (&parsed, close) else {
-            return parsed;
+        let Some(close) = expanding else {
+            let expr = self.arith_or_zero()?;
+            self.arith_close(what)?;
+            return Ok(expr);
         };
-        self.incomplete = incomplete;
         let mut child = self.child(self.slice(start, close), self.coords.sub(start, close));
         let word = child.word(Mode::Heredoc)?;
         self.incomplete |= child.incomplete;
