@@ -1,5 +1,6 @@
 pub mod brace;
 pub mod budget;
+pub mod confine;
 pub mod exec;
 mod fs_util;
 pub mod history;
@@ -20,6 +21,7 @@ pub mod test_eval;
 mod undo_store;
 pub mod vars;
 
+pub use confine::{Gate, Place, Removal};
 pub use exec::{
     ChildGroup, ExternalSpec, SpawnError, close_inherited, find_executable, group_stopped,
     reap_background_jobs, replace_process, resume_group, spawn_external, wait_foreground,

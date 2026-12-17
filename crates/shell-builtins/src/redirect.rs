@@ -1,8 +1,8 @@
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
+use nix::fcntl::OFlag;
 use shell_kernel::{ByteSource, Endpoint, Fds, Session};
 use shell_syntax::ast::{RedirectKind, Redirection};
 use shell_value::{Code, StructuredDiagnostic};
@@ -42,23 +42,22 @@ fn endpoint(
         ));
     }
     let mode = session.creation_mode(0o666);
-    let mut options = OpenOptions::new();
-    match kind {
-        RedirectKind::Read => options.read(true),
-        RedirectKind::ReadWrite => options.read(true).write(true).create(true).mode(mode),
-        RedirectKind::Append | RedirectKind::AppendBoth => {
-            options.append(true).create(true).mode(mode)
-        }
-        _ => options.write(true).create(true).truncate(true).mode(mode),
-    };
     let writes = kind != RedirectKind::Read;
-    if writes {
-        session.check_write_allowed(&path)?;
+    let file = if writes {
+        let place = session.gate()?.at(&path)?;
         session.record_output_target(&path);
+        let flags = match kind {
+            RedirectKind::ReadWrite => OFlag::O_RDWR | OFlag::O_CREAT,
+            RedirectKind::Append | RedirectKind::AppendBoth => {
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_APPEND
+            }
+            _ => OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC,
+        };
+        place.open(flags, mode)
+    } else {
+        OpenOptions::new().read(true).open(&path)
     }
-    let file = options
-        .open(&path)
-        .map_err(|e| error(redir, format!("{}: {e}", path.display())))?;
+    .map_err(|e| error(redir, format!("{}: {e}", path.display())))?;
     if writes {
         session.record_mutation(path.to_string_lossy().to_string());
     } else {

@@ -1,6 +1,7 @@
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use nix::fcntl::OFlag;
 use shell_kernel::{SandboxPolicy, Session};
 
 fn scratch(tag: &str) -> PathBuf {
@@ -18,6 +19,13 @@ fn confined(root: &Path, dry_run: bool) -> SandboxPolicy {
     }
 }
 
+fn create(session: &mut Session, path: &Path) -> bool {
+    session
+        .gate()
+        .and_then(|gate| gate.at(path))
+        .is_ok_and(|place| place.open(OFlag::O_WRONLY | OFlag::O_CREAT, 0o644).is_ok())
+}
+
 #[test]
 fn writes_cannot_escape_the_writable_root_through_links_or_dotdot() {
     let root = scratch("escape");
@@ -29,38 +37,81 @@ fn writes_cannot_escape_the_writable_root_through_links_or_dotdot() {
     symlink(&outside, inside.join("link_out")).unwrap();
     symlink(outside.join("newfile"), inside.join("dangling")).unwrap();
     symlink("../../outside/rel_new", sub.join("rel_dangling")).unwrap();
-    symlink(&sub, inside.join("link_in")).unwrap();
+    symlink("sub", inside.join("link_in")).unwrap();
+    symlink(&sub, inside.join("abs_in")).unwrap();
     symlink(inside.join("loop_b"), inside.join("loop_a")).unwrap();
     symlink(inside.join("loop_a"), inside.join("loop_b")).unwrap();
-    let policy = confined(&inside, false);
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&inside, false);
 
-    assert!(
-        policy
-            .check_write(&inside.join("link_out/ghost/../pwned"))
-            .is_err()
-    );
-    assert!(policy.check_write(&inside.join("dangling")).is_err());
-    assert!(policy.check_write(&sub.join("rel_dangling")).is_err());
-    assert!(
-        policy
-            .check_write(&inside.join("ghost/../dangling"))
-            .is_err()
-    );
-    assert!(policy.check_write(&inside.join("../outside/x")).is_err());
-    assert!(policy.check_write(&inside.join("loop_a")).is_err());
+    assert!(!create(&mut session, &inside.join("link_out/pwned")));
+    assert!(!create(&mut session, &inside.join("dangling")));
+    assert!(!create(&mut session, &sub.join("rel_dangling")));
+    assert!(!create(&mut session, &inside.join("../outside/x")));
+    assert!(!create(&mut session, &inside.join("abs_in/refused.txt")));
+    assert!(!create(&mut session, &inside.join("loop_a")));
+    assert!(!create(&mut session, &outside.join("direct")));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
-    assert!(
-        policy
-            .check_write(&inside.join("link_in/ghost/../ok.txt"))
-            .is_ok()
-    );
-    assert!(policy.check_write(&sub.join("new.txt")).is_ok());
-    assert!(
-        confined(&inside, true)
-            .check_write(&sub.join("new.txt"))
-            .is_err()
-    );
+    assert!(create(&mut session, &inside.join("link_in/ok.txt")));
+    assert!(create(&mut session, &sub.join("new.txt")));
+    assert!(create(&mut session, &inside.join("sub/../fresh.txt")));
+    assert!(sub.join("ok.txt").exists() && inside.join("fresh.txt").exists());
+
+    session.sandbox = confined(&inside, true);
+    assert!(!create(&mut session, &sub.join("again.txt")));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_root_held_open_for_the_exec_keeps_pointing_at_the_same_directory() {
+    let root = scratch("pinned");
+    let (first, other) = (root.join("first"), root.join("other"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&first, false);
+    let gate = session.gate().unwrap();
+    std::fs::rename(&first, root.join("moved")).unwrap();
+    symlink(&other, &first).unwrap();
+    let place = gate.at(&first.join("f")).unwrap();
+    assert!(place.open(OFlag::O_WRONLY | OFlag::O_CREAT, 0o644).is_ok());
+    assert!(root.join("moved/f").exists());
+    assert!(!other.join("f").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_missing_writable_root_refuses_the_exec_instead_of_being_ignored() {
+    let root = scratch("missing");
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&root.join("nope"), false);
+    assert!(session.gate().is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn only_confinement_the_kernel_cannot_give_is_refused() {
+    let writes = SandboxPolicy {
+        writable_paths: vec![PathBuf::from("/tmp")],
+        ..SandboxPolicy::default()
+    };
+    let network = SandboxPolicy {
+        allow_network: false,
+        ..SandboxPolicy::default()
+    };
+    let unrestricted = SandboxPolicy::default();
+    assert!(unrestricted.enforceable_at(None).is_ok());
+    assert!(writes.enforceable_at(None).is_err());
+    assert!(
+        writes
+            .enforceable_at(Some(2))
+            .unwrap_err()
+            .contains("truncate")
+    );
+    assert!(writes.enforceable_at(Some(3)).is_ok());
+    assert!(network.enforceable_at(Some(3)).unwrap_err().contains("allow_network"));
+    assert!(network.enforceable_at(Some(4)).is_ok());
 }
 
 #[test]

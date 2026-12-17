@@ -179,6 +179,13 @@ pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
     INDEX.get(name).copied()
 }
 
+pub fn would_defer(name: &str, args: &[String]) -> bool {
+    lookup(name).is_some_and(|builtin| {
+        let sig = builtin.signature();
+        sig.strict_options && crate::args::Args::unknown_option(sig, args).is_some()
+    })
+}
+
 pub fn catalog() -> impl Iterator<Item = &'static Signature> {
     REGISTRY
         .iter()

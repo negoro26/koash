@@ -181,6 +181,37 @@ fn dry_run_blocks_every_construct_that_would_mutate() -> Test {
 }
 
 #[test]
+fn dry_run_refuses_externals_the_name_check_cannot_vouch_for() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("rpc-dry-externals")?;
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "keep me\n")?;
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600))?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for command in [
+        "/usr/bin/chmod 777 victim.txt",
+        "python3 -c 'import os; os.chmod(\"victim.txt\", 0o777)'",
+        "$(echo chmod) 777 victim.txt",
+        "env chmod 777 victim.txt",
+        "find . -name victim.txt -exec chmod 777 {} +",
+    ] {
+        let events = rpc.request(
+            "exec",
+            json!({"session_id": sid, "command": command, "policy": {"dry_run": true}}),
+        )?;
+        let mode = std::fs::metadata(&victim)?.permissions().mode() & 0o777;
+        assert!(mentions(&events, "policy_blocked") || mode == 0o600, "`{command}`: {events:?}");
+        assert_eq!(mode, 0o600, "`{command}` changed the mode");
+    }
+    let builtin = rpc.request(
+        "exec",
+        json!({"session_id": sid, "command": "g() { echo from-g; }; g; ls", "policy": {"dry_run": true}}),
+    )?;
+    assert!(!mentions(&builtin, "policy_blocked") && mentions(&builtin, "from-g"), "{builtin:?}");
+    Ok(())
+}
+
+#[test]
 fn a_child_cannot_read_the_protocol_stdin_and_exit_ends_only_its_exec() -> Test {
     let dir = Scratch::new("rpc-stdin")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;

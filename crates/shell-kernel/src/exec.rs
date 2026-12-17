@@ -266,11 +266,14 @@ fn prepare(
     if session.sandbox.restricted() {
         command.env_remove("KOA_SOCK");
     }
+    let sandbox = session.landlock_ruleset().map_err(|diag| SpawnError {
+        status: Status::FAILURE,
+        diag,
+    })?;
     let tty = spec
         .claim_terminal
         .then(|| session.terminal.as_ref().map(|t| t.fd.as_fd()))
         .flatten();
-    let (sandbox, _) = session.sandbox.build_ruleset();
     let setup = ChildSetup {
         group: spec.group,
         tty,

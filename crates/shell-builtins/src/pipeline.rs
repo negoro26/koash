@@ -164,6 +164,7 @@ pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> Sta
     }
     run_parsed(session, program, sink.mode());
     session.fds.retire_run();
+    session.end_exec();
     session.last_status
 }
 

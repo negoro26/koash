@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
     Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
-    flag_spellings, run_program, writes_file,
+    flag_spellings, lookup, run_program, would_defer, writes_file,
 };
 use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
-use shell_syntax::ast::{Name, Redirection, SimpleCommand};
+use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
     Code, RecordBatch, Records, Redactor, SeenSecrets, Status, StructuredDiagnostic, TaintLevel,
@@ -420,7 +420,7 @@ impl Touched {
         Self {
             mutated: std::mem::take(&mut session.mutated_files),
             read: std::mem::take(&mut session.read_files),
-            landlock: session.sandbox.build_ruleset().1,
+            landlock: session.sandbox.landlock_status(),
         }
     }
 
@@ -1287,6 +1287,7 @@ fn collect_chunks(rx: Receiver<Chunk>) -> RunOutput {
 const MUTATING_COMMANDS: [&str; 8] = [
     "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
 ];
+const RUNS_PROGRAMS: [&str; 2] = ["find", "env"];
 const DYNAMIC_COMMANDS: [&str; 3] = ["eval", "source", "."];
 
 fn check_policy(
@@ -1297,8 +1298,12 @@ fn check_policy(
     if !policy.restricted() {
         return None;
     }
+    if let Err(reason) = policy.enforceable() {
+        return Some(reason);
+    }
+    let defined = defined_functions(program);
     walk_items(&program.items, &mut |node| match node {
-        Node::Command(simple) => check_command(session, simple, policy),
+        Node::Command(simple) => check_command(session, simple, policy, &defined),
         Node::Redirections(redirs) => check_redirections(session, redirs, policy),
     })
     .break_value()
@@ -1325,11 +1330,89 @@ fn check_redirections(
     ControlFlow::Continue(())
 }
 
+fn defined_functions(program: &Program) -> HashSet<String> {
+    program
+        .items
+        .iter()
+        .flat_map(|item| &item.pipeline.commands)
+        .filter_map(|command| match command {
+            Command::Function(def) => Some(def.name.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn static_text(word: &Word) -> Option<String> {
+    fn part(piece: &WordPart, out: &mut String) -> bool {
+        match piece {
+            WordPart::Literal { text, .. } | WordPart::SingleQuoted { text, .. } => {
+                out.push_str(text);
+                true
+            }
+            WordPart::Escaped { ch, .. } => {
+                out.push(*ch);
+                true
+            }
+            WordPart::DoubleQuoted { parts, .. } => parts.iter().all(|p| part(p, out)),
+            _ => false,
+        }
+    }
+    let mut text = String::new();
+    word.parts
+        .iter()
+        .all(|p| part(p, &mut text))
+        .then_some(text)
+}
+
+fn unvouched_command(
+    session: &Session,
+    simple: &SimpleCommand,
+    defined: &HashSet<String>,
+) -> Option<String> {
+    let mut words = simple.words.iter();
+    loop {
+        let word = words.next()?;
+        let Some(name) = static_text(word) else {
+            return Some("a command whose name is only known at run time".to_string());
+        };
+        match name.as_str() {
+            "command" | "builtin" | "exec" | "-p" => continue,
+            _ => {
+                let known = lookup(&name).is_some()
+                    || defined.contains(&name)
+                    || session.function(&name).is_some();
+                if !known {
+                    return Some(format!("external program `{name}`"));
+                }
+                let rest: Option<Vec<String>> = words.map(static_text).collect();
+                let runs_programs = RUNS_PROGRAMS.contains(&name.as_str());
+                return match rest {
+                    Some(args) if would_defer(&name, &args) => Some(format!(
+                        "`{name}` with an option koa leaves to the real program"
+                    )),
+                    None if runs_programs => {
+                        Some(format!("`{name}` with arguments only known at run time"))
+                    }
+                    _ => None,
+                };
+            }
+        }
+    }
+}
+
 fn check_command(
     session: &mut Session,
     simple: &SimpleCommand,
     policy: &SandboxPolicy,
+    defined: &HashSet<String>,
 ) -> ControlFlow<String> {
+    if policy.dry_run
+        && let Some(what) = unvouched_command(session, simple, defined)
+    {
+        return ControlFlow::Break(format!(
+            "{what} cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
+        ));
+    }
     let args = match expand_words_without_effects(session, &simple.words) {
         Ok(args) => args,
         Err(reason) => return unexpandable(reason),

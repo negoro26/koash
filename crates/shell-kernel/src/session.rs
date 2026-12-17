@@ -15,6 +15,7 @@ use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use shell_value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 
 use crate::budget::Pool;
+use crate::confine::{Gate, WriteRoots};
 use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::landlock::SandboxPolicy;
@@ -158,6 +159,11 @@ pub(crate) struct Terminal {
     saved: Option<Termios>,
 }
 
+struct Pinned {
+    paths: Vec<PathBuf>,
+    roots: Arc<WriteRoots>,
+}
+
 pub struct Isolation {
     pub parent_id: String,
     pub protected_root: PathBuf,
@@ -188,6 +194,7 @@ pub struct Session {
     pub read_files: Vec<String>,
     pub sandbox: SandboxPolicy,
     ceiling: SandboxPolicy,
+    pinned: Option<Pinned>,
     pub ledger: Ledger,
     pub taint: TaintLevel,
     pub seen_secrets: Arc<SeenSecrets>,
@@ -234,6 +241,7 @@ impl Session {
             read_files: Vec::new(),
             sandbox: SandboxPolicy::default(),
             ceiling: SandboxPolicy::default(),
+            pinned: None,
             ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
             seen_secrets: Arc::default(),
@@ -540,18 +548,21 @@ impl Session {
     }
 
     pub fn rollback_tx(&mut self, tx_id: &str) -> Result<usize, StructuredDiagnostic> {
-        self.ledger.rollback(&self.sandbox, tx_id)
+        let gate = self.gate()?;
+        self.ledger.rollback(&gate, tx_id)
     }
 
     pub fn undo_last(
         &mut self,
         force: bool,
     ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
-        self.ledger.undo_last(&self.sandbox, force)
+        let gate = self.gate()?;
+        self.ledger.undo_last(&gate, force)
     }
 
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
-        self.ledger.redo_last(&self.sandbox)
+        let gate = self.gate()?;
+        self.ledger.redo_last(&gate)
     }
 
     pub fn fork_isolated(&self, parent_id: String) -> Self {
@@ -650,8 +661,43 @@ impl Session {
         }
     }
 
-    pub fn check_write_allowed(&self, path: &Path) -> Result<(), StructuredDiagnostic> {
-        self.sandbox.check_write(path)
+    fn pinned_roots(&mut self) -> Result<Arc<WriteRoots>, StructuredDiagnostic> {
+        if let Some(pinned) = self
+            .pinned
+            .as_ref()
+            .filter(|pinned| pinned.paths == self.sandbox.writable_paths)
+        {
+            return Ok(Arc::clone(&pinned.roots));
+        }
+        let roots = Arc::new(WriteRoots::open(&self.sandbox.writable_paths)?);
+        self.pinned = Some(Pinned {
+            paths: self.sandbox.writable_paths.clone(),
+            roots: Arc::clone(&roots),
+        });
+        Ok(roots)
+    }
+
+    pub fn gate(&mut self) -> Result<Gate, StructuredDiagnostic> {
+        if self.sandbox.dry_run {
+            Ok(Gate::Dry)
+        } else if self.sandbox.writable_paths.is_empty() {
+            Ok(Gate::Open)
+        } else {
+            self.pinned_roots().map(Gate::Roots)
+        }
+    }
+
+    pub(crate) fn landlock_ruleset(&mut self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
+        let roots = if self.sandbox.writable_paths.is_empty() {
+            None
+        } else {
+            Some(self.pinned_roots()?)
+        };
+        self.sandbox.ruleset(roots.as_deref())
+    }
+
+    pub fn end_exec(&mut self) {
+        self.pinned = None;
     }
 
     pub fn record_mutation(&mut self, path: impl Into<String>) {

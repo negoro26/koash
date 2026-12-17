@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
-use std::ffi::{CString, OsString};
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use nix::libc;
 use serde::{Deserialize, Serialize};
 use shell_value::{Code, StructuredDiagnostic};
+
+use crate::confine::WriteRoots;
 
 const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: u32 = 1;
@@ -25,12 +26,21 @@ const NET_CONNECT_TCP: u64 = 1 << 1;
 
 const READ_EXEC: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
 const WRITE_ONLY: u64 = FS_WRITE_FILE | FS_TRUNCATE;
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const SCOPE_SIGNAL: u64 = 1 << 1;
+
+const ABI_WRITE_ROOTS: i32 = 1;
+const ABI_TRUNCATE: i32 = 3;
+const ABI_NETWORK: i32 = 4;
+const ABI_SCOPES: i32 = 6;
+const ABI_RESOLVE_UNIX: i32 = 9;
 const MAX_SYMLINKS: usize = 40;
 
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
+    scoped: u64,
 }
 
 #[repr(C, packed)]
@@ -45,11 +55,10 @@ pub enum LandlockStatus {
     #[default]
     NotRequested,
     FullyEnforced,
-    PartiallyEnforced,
     NotEnforced,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxPolicy {
     #[serde(default = "allow")]
@@ -85,6 +94,11 @@ pub fn probe_landlock_abi() -> Option<i32> {
         )
     };
     (version >= 1).then_some(version as i32)
+}
+
+pub(crate) fn own_fd(raw: RawFd) -> OwnedFd {
+    // SAFETY: callers pass the descriptor a successful open returned, which nothing else owns.
+    unsafe { OwnedFd::from_raw_fd(raw) }
 }
 
 fn own(raw: libc::c_long) -> Option<OwnedFd> {
@@ -131,7 +145,11 @@ fn resolved(path: &Path) -> Option<PathBuf> {
 
 impl SandboxPolicy {
     pub fn restricted(&self) -> bool {
-        self.dry_run || !self.allow_network || !self.writable_paths.is_empty()
+        self.confines_writes() || !self.allow_network
+    }
+
+    fn confines_writes(&self) -> bool {
+        self.dry_run || !self.writable_paths.is_empty()
     }
 
     pub fn permits_write(&self, target: &Path) -> bool {
@@ -150,48 +168,96 @@ impl SandboxPolicy {
             .any(|root| target.starts_with(root))
     }
 
-    pub fn check_write(&self, target: &Path) -> Result<(), StructuredDiagnostic> {
-        if self.permits_write(target) {
-            return Ok(());
+    fn requirements(&self) -> Vec<(&'static str, i32)> {
+        let mut needs = Vec::new();
+        if self.confines_writes() {
+            needs.push(("write confinement", ABI_WRITE_ROOTS));
+            needs.push(("truncate confinement", ABI_TRUNCATE));
         }
-        let message = if self.dry_run {
-            format!("write to `{}` blocked in dry_run mode", target.display())
-        } else {
-            format!("write to `{}` outside writable_paths", target.display())
-        };
-        Err(StructuredDiagnostic::new(Code::Policy, message, None, None))
+        if !self.allow_network {
+            needs.push(("allow_network: false", ABI_NETWORK));
+        }
+        needs
     }
 
-    pub fn build_ruleset(&self) -> (Option<OwnedFd>, LandlockStatus) {
-        if !self.restricted() {
-            return (None, LandlockStatus::NotRequested);
+    pub fn enforceable_at(&self, abi: Option<i32>) -> Result<(), String> {
+        let have = abi.unwrap_or(0);
+        let unmet: Vec<String> = self
+            .requirements()
+            .into_iter()
+            .filter(|&(_, need)| have < need)
+            .map(|(what, need)| format!("{what} needs Landlock ABI {need}"))
+            .collect();
+        if unmet.is_empty() {
+            return Ok(());
         }
-        let Some(abi) = probe_landlock_abi() else {
-            return (None, LandlockStatus::NotEnforced);
-        };
+        let found = abi.map_or("no Landlock".to_string(), |v| format!("ABI {v}"));
+        Err(format!(
+            "this kernel cannot enforce the requested confinement ({found}): {}",
+            unmet.join(", ")
+        ))
+    }
+
+    pub fn enforceable(&self) -> Result<(), String> {
+        self.enforceable_at(probe_landlock_abi())
+    }
+
+    pub fn landlock_status(&self) -> LandlockStatus {
+        if !self.restricted() {
+            LandlockStatus::NotRequested
+        } else if self.enforceable().is_ok() {
+            LandlockStatus::FullyEnforced
+        } else {
+            LandlockStatus::NotEnforced
+        }
+    }
+
+    pub(crate) fn ruleset(
+        &self,
+        roots: Option<&WriteRoots>,
+    ) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
+        self.ruleset_at(probe_landlock_abi(), roots)
+    }
+
+    pub(crate) fn ruleset_at(
+        &self,
+        abi: Option<i32>,
+        roots: Option<&WriteRoots>,
+    ) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
+        if !self.restricted() {
+            return Ok(None);
+        }
+        let refuse = |message: String| StructuredDiagnostic::new(Code::Policy, message, None, None);
+        self.enforceable_at(abi).map_err(refuse)?;
+        let abi = abi.unwrap_or(0);
         let mut handled_fs = FS_V1;
         if abi >= 2 {
             handled_fs |= FS_REFER;
         }
-        if abi >= 3 {
+        if abi >= ABI_TRUNCATE {
             handled_fs |= FS_TRUNCATE;
         }
-        if abi >= 9 {
+        if abi >= ABI_RESOLVE_UNIX {
             handled_fs |= FS_RESOLVE_UNIX;
         }
-        let restrict_net = !self.allow_network && abi >= 4;
+        let grantable = handled_fs & !FS_RESOLVE_UNIX;
         let attr = RulesetAttr {
             handled_access_fs: handled_fs,
-            handled_access_net: if restrict_net {
+            handled_access_net: if self.allow_network {
+                0
+            } else {
                 NET_BIND_TCP | NET_CONNECT_TCP
+            },
+            scoped: if abi >= ABI_SCOPES {
+                SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
             } else {
                 0
             },
         };
-        let attr_size = if abi >= 4 {
-            size_of::<RulesetAttr>()
-        } else {
-            size_of::<u64>()
+        let attr_size = match abi {
+            ABI_SCOPES.. => size_of::<RulesetAttr>(),
+            ABI_NETWORK.. => 2 * size_of::<u64>(),
+            _ => size_of::<u64>(),
         };
         // SAFETY: attr outlives the call and attr_size does not exceed its size.
         let raw_fd = unsafe {
@@ -202,67 +268,73 @@ impl SandboxPolicy {
                 0u32,
             )
         };
-        let Some(ruleset) = own(raw_fd) else {
-            return (None, LandlockStatus::NotEnforced);
+        let ruleset = own(raw_fd).ok_or_else(|| {
+            refuse(format!(
+                "landlock_create_ruleset: {}",
+                std::io::Error::last_os_error()
+            ))
+        })?;
+        let add = |fd: BorrowedFd<'_>, label: &Path, access: u64| {
+            add_rule(&ruleset, fd, access & handled_fs, handled_fs)
+                .map_err(|e| refuse(format!("landlock rule for `{}`: {e}", label.display())))
         };
-        let confine_writes = self.dry_run || !self.writable_paths.is_empty();
-        let rules: Vec<(&Path, u64)> = if confine_writes {
-            let mut rules = vec![
-                (Path::new("/"), READ_EXEC),
-                (Path::new("/dev/null"), READ_EXEC | WRITE_ONLY),
-            ];
-            if !self.dry_run {
-                rules.extend(
-                    self.writable_paths
-                        .iter()
-                        .map(|p| (p.as_path(), handled_fs)),
-                );
+        if self.confines_writes() {
+            add(
+                open_path("/")?.as_fd(),
+                Path::new("/"),
+                READ_EXEC & grantable,
+            )?;
+            add(
+                open_path("/dev/null")?.as_fd(),
+                Path::new("/dev/null"),
+                (READ_EXEC | WRITE_ONLY) & grantable,
+            )?;
+            for fd in roots.into_iter().flat_map(WriteRoots::fds) {
+                add(fd, Path::new("(writable root)"), grantable)?;
             }
-            rules
         } else {
-            vec![(Path::new("/"), handled_fs)]
-        };
-        for (index, (path, access)) in rules.into_iter().enumerate() {
-            if !add_rule(
-                &ruleset,
-                path,
-                access & handled_fs & !FS_RESOLVE_UNIX,
-                handled_fs,
-            ) && index == 0
-            {
-                return (None, LandlockStatus::NotEnforced);
-            }
+            add(open_path("/")?.as_fd(), Path::new("/"), grantable)?;
         }
-        let status = if !self.allow_network && !restrict_net {
-            LandlockStatus::PartiallyEnforced
-        } else {
-            LandlockStatus::FullyEnforced
-        };
-        (Some(ruleset), status)
+        Ok(Some(ruleset))
     }
 }
 
-fn add_rule(ruleset: &OwnedFd, path: &Path, desired: u64, handled_fs: u64) -> bool {
-    use std::os::fd::AsRawFd;
+fn open_path(path: &str) -> Result<OwnedFd, StructuredDiagnostic> {
+    nix::fcntl::openat(
+        None,
+        path,
+        nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map(own_fd)
+    .map_err(|e| {
+        StructuredDiagnostic::new(
+            Code::Policy,
+            format!("cannot open `{path}`: {e}"),
+            None,
+            None,
+        )
+    })
+}
 
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: c_path is a valid NUL-terminated string.
-    let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    let Some(parent) = own(raw.into()) else {
-        return false;
-    };
-    let allowed = if meta.is_dir() {
+fn add_rule(
+    ruleset: &OwnedFd,
+    parent: BorrowedFd<'_>,
+    desired: u64,
+    handled_fs: u64,
+) -> std::io::Result<()> {
+    let is_dir = nix::sys::stat::fstat(parent.as_raw_fd())
+        .map_err(std::io::Error::from)?
+        .st_mode
+        & libc::S_IFMT
+        == libc::S_IFDIR;
+    let allowed = if is_dir {
         desired
     } else {
         desired & (FS_EXECUTE | FS_READ_FILE | WRITE_ONLY) & handled_fs
     };
     if allowed == 0 {
-        return true;
+        return Ok(());
     }
     let attr = PathBeneathAttr {
         allowed_access: allowed,
@@ -278,5 +350,9 @@ fn add_rule(ruleset: &OwnedFd, path: &Path, desired: u64, handled_fs: u64) -> bo
             0u32,
         )
     };
-    rc == 0
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }

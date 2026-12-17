@@ -19,7 +19,7 @@ pub mod walk;
 pub mod wiring;
 
 pub use builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy, flag_spellings};
-pub use builtins::{REGISTRY, catalog, lookup};
+pub use builtins::{REGISTRY, catalog, lookup, would_defer};
 pub use detach::STATE_FD;
 pub use expand::expand_words_without_effects;
 pub use pipeline::{Ctx, Flow, NETWORK_COMMANDS, run_program};

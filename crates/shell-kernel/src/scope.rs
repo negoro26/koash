@@ -6,6 +6,7 @@ use shell_syntax::ast::{Command, FunctionName};
 use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::io::Fds;
+use crate::landlock::SandboxPolicy;
 use crate::options::Options;
 use crate::session::{Flow, Function, Session};
 use crate::vars::{FrameKind, Vars, VarsSnapshot};
@@ -71,6 +72,8 @@ pub struct SessionSnapshot {
     #[serde(flatten)]
     state: SessionState,
     vars: VarsSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox: Option<SandboxPolicy>,
 }
 
 impl SessionSnapshot {
@@ -157,7 +160,20 @@ impl Session {
         SessionSnapshot {
             state: self.state(),
             vars: self.vars.snapshot(),
+            sandbox: None,
         }
+    }
+
+    pub fn handoff(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            sandbox: Some(self.sandbox.clone()),
+            ..self.snapshot()
+        }
+    }
+
+    pub fn adopt_handoff(&mut self, mut snapshot: SessionSnapshot) {
+        self.sandbox = snapshot.sandbox.take().unwrap_or_default();
+        self.adopt(snapshot);
     }
 
     pub fn adopt(&mut self, snapshot: SessionSnapshot) {

@@ -175,7 +175,7 @@ pub fn execute(run: Run) -> ExitCode {
         Some(fd) => {
             debug_assert_eq!(fd, STATE_FD);
             match load_state(fd) {
-                Ok(snapshot) => session.adopt(snapshot),
+                Ok(snapshot) => session.adopt_handoff(snapshot),
                 Err(message) => {
                     eprintln!("koa: {message}");
                     return ExitCode::from(1);
