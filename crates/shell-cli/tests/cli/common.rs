@@ -102,9 +102,14 @@ pub struct RpcClient {
 
 impl RpcClient {
     pub fn start(cwd: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::start_with(cwd, &[])
+    }
+
+    pub fn start_with(cwd: &Path, env: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
         let mut child = Command::new(KOA)
             .arg("--rpc")
             .current_dir(cwd)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

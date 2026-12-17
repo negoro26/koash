@@ -136,6 +136,7 @@ pub(crate) fn invoked_path(session: &Session) -> String {
 
 pub fn execute(run: Run) -> ExitCode {
     if !run.noexec
+        && run.state_fd.is_none()
         && run.attachable_command().is_none()
         && let Some(code) = attach::refuse_unattachable()
     {

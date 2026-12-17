@@ -61,6 +61,16 @@ fn a_timeout_kills_the_whole_process_group_and_frees_the_session() -> Test {
 }
 
 #[test]
+fn a_server_with_policy_variables_in_its_environment_still_runs_its_detached_children() -> Test {
+    let dir = Scratch::new("rpc-env-policy")?;
+    let mut rpc = RpcClient::start_with(&dir, &[("KOA_DRY_RUN", "1")])?;
+    let sid = new_session(&mut rpc)?;
+    let out = rpc.exec(&sid, "cat <(echo detached)", None)?;
+    assert_eq!(stream(&out, "stdout"), "detached\n", "{out:?}");
+    Ok(())
+}
+
+#[test]
 fn a_session_stays_busy_until_a_detached_child_releases_it() -> Test {
     let dir = Scratch::new("rpc-busy")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;
