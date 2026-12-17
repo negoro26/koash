@@ -493,6 +493,8 @@ fn test_command_table() {
             "[[ $a =~ ^(a|b)+[0-9]$ ]] => R(P(a|get),L(^(a|b)+[0-9]$))",
             "[[ $a =~ a\\.b ]] => R(P(a|get),L(a)E(.)L(b))",
             "[[ $a =~ (a b) ]] => R(P(a|get),L((a b)))",
+            "[[ $a =~ foo\\\nbar ]] => R(P(a|get),L(foobar))",
+            "[[ $a =~ \\\n \"x y\" ]] => R(P(a|get),D[L(x y)])",
             "[[ 1 -eq 2 ]] => B-eq(L(1),L(2))",
             "[[ ! -d x ]] => !U-d(L(x))",
             "[[ -n a && -z b || c ]] => ((U-n(L(a)) && U-z(L(b))) || N(L(c)))",
