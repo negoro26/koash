@@ -2,14 +2,12 @@ use std::fs::OpenOptions;
 use std::io::Write;
 
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::resolve_path;
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Tee;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "tee",
@@ -27,52 +25,43 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Tee {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Tee, &SIGNATURE, run, text_writes = text_writes);
 
-    fn text_writes(&self, args: &[String]) -> Option<Vec<String>> {
-        let operands = Args::parse(&SIGNATURE, args).ok()?.operands;
-        Some(operands.into_iter().map(str::to_string).collect())
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let parsed = Args::parse(&SIGNATURE, args)?;
+    let append = parsed.has("append");
+    if parsed.operands.is_empty() {
+        return Ok(input);
     }
-
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&SIGNATURE, args)?;
-        let append = parsed.has("append");
-        if parsed.operands.is_empty() {
-            return Ok(input);
+    let bytes = match &input {
+        Value::Empty => Vec::new(),
+        Value::Bytes(b) => b.clone(),
+        Value::Batch(batch) => {
+            let mut buf = Vec::new();
+            batch.write_lines(&mut buf);
+            buf
         }
-        let bytes = match &input {
-            Value::Empty => Vec::new(),
-            Value::Bytes(b) => b.clone(),
-            Value::Batch(batch) => {
-                let mut buf = Vec::new();
-                batch.write_lines(&mut buf);
-                buf
+    };
+    for raw in parsed.operands {
+        let path = resolve_path(session, raw);
+        session.record_output_target(&path);
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(!append)
+            .append(append)
+            .open(&path);
+        match file.and_then(|mut f| f.write_all(&bytes)) {
+            Ok(()) => session.record_mutation(path.to_string_lossy().to_string()),
+            Err(e) => {
+                fail_io(session, "E_TEE", format!("tee: {raw}"), &e);
             }
         };
-        for raw in parsed.operands {
-            let path = resolve_path(session, raw);
-            session.record_output_target(&path);
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(!append)
-                .append(append)
-                .open(&path);
-            match file.and_then(|mut f| f.write_all(&bytes)) {
-                Ok(()) => session.record_mutation(path.to_string_lossy().to_string()),
-                Err(e) => {
-                    fail_io(session, "E_TEE", format!("tee: {raw}"), &e);
-                }
-            };
-        }
-        Ok(input)
     }
+    Ok(input)
+}
+
+fn text_writes(args: &[String]) -> Option<Vec<String>> {
+    let operands = Args::parse(&SIGNATURE, args).ok()?.operands;
+    Some(operands.into_iter().map(str::to_string).collect())
 }

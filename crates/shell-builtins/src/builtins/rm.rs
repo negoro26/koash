@@ -1,14 +1,12 @@
 use std::fs;
 
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::{resolve_path, usage_error};
 use super::fs_ops::{fail, fail_io, protected_root, remove};
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Rm;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "rm",
@@ -28,36 +26,27 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Rm {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Rm, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        if args.operands.is_empty() {
-            if args.has("f") {
-                return Ok(Value::Empty);
-            }
-            return Err(usage_error("rm: missing operand", "rm [-rfdv] FILE..."));
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    if args.operands.is_empty() {
+        if args.has("f") {
+            return Ok(Value::Empty);
         }
-        let opts = Opts {
-            recursive: args.has("r") || args.has("R"),
-            force: args.has("f"),
-            dir: args.has("d"),
-            verbose: args.has("v"),
-        };
-        let mut out = Vec::new();
-        for operand in &args.operands {
-            remove_operand(session, operand, opts, &mut out);
-        }
-        Ok(Value::from_bytes(out))
+        return Err(usage_error("rm: missing operand", "rm [-rfdv] FILE..."));
     }
+    let opts = Opts {
+        recursive: args.has("r") || args.has("R"),
+        force: args.has("f"),
+        dir: args.has("d"),
+        verbose: args.has("v"),
+    };
+    let mut out = Vec::new();
+    for operand in &args.operands {
+        remove_operand(session, operand, opts, &mut out);
+    }
+    Ok(Value::from_bytes(out))
 }
 
 #[derive(Clone, Copy)]

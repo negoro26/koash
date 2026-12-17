@@ -1,9 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value, batch_to_compact_sigil};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct ToFormat;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "to",
@@ -17,44 +15,35 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for ToFormat {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(ToFormat, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
-        let batch = input.into_batch();
-        match fmt {
-            "json" => {
-                let mut json = serde_json::to_string_pretty(&batch.records())
-                    .map_err(|e| StructuredDiagnostic::new("E_JSON", e.to_string(), None, None))?;
-                json.push('\n');
-                Ok(Value::from_bytes(json.into_bytes()))
-            }
-            "compact" => {
-                let sigil = batch_to_compact_sigil(&batch);
-                Ok(Value::from_bytes(sigil.into_bytes()))
-            }
-            "csv" => Ok(Value::from_bytes(
-                format_delimited(&batch, ',').into_bytes(),
-            )),
-            "tsv" => Ok(Value::from_bytes(
-                format_delimited(&batch, '\t').into_bytes(),
-            )),
-            "md" => Ok(Value::from_bytes(format_markdown(&batch).into_bytes())),
-            other => Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                format!("unsupported `to` format `{other}`"),
-                None,
-                Some("formats: json, compact, csv, tsv, md".to_string()),
-            )),
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
+    let batch = input.into_batch();
+    match fmt {
+        "json" => {
+            let mut json = serde_json::to_string_pretty(&batch.records())
+                .map_err(|e| StructuredDiagnostic::new("E_JSON", e.to_string(), None, None))?;
+            json.push('\n');
+            Ok(Value::from_bytes(json.into_bytes()))
         }
+        "compact" => {
+            let sigil = batch_to_compact_sigil(&batch);
+            Ok(Value::from_bytes(sigil.into_bytes()))
+        }
+        "csv" => Ok(Value::from_bytes(
+            format_delimited(&batch, ',').into_bytes(),
+        )),
+        "tsv" => Ok(Value::from_bytes(
+            format_delimited(&batch, '\t').into_bytes(),
+        )),
+        "md" => Ok(Value::from_bytes(format_markdown(&batch).into_bytes())),
+        other => Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            format!("unsupported `to` format `{other}`"),
+            None,
+            Some("formats: json, compact, csv, tsv, md".to_string()),
+        )),
     }
 }
 

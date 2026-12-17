@@ -2,9 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
 use super::common::resolve_path;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Patch;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! {
     struct PatchRow<'a> {
@@ -31,102 +29,93 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Patch {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Patch, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let anchor_error =
-            |message: String| StructuredDiagnostic::new("E_INVALID_ANCHOR", message, None, None);
-        if args.len() < 2 {
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let anchor_error =
+        |message: String| StructuredDiagnostic::new("E_INVALID_ANCHOR", message, None, None);
+    if args.len() < 2 {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            "patch requires <file> <line:hash> [<new_text> | --delete]",
+            None,
+            Some("example: patch src/main.rs 42:a9f \"let x = 1;\"".to_string()),
+        ));
+    }
+    let file_arg = &args[0];
+    let anchor = &args[1];
+    let Some((line_str, expected_hash)) = anchor.split_once(':') else {
+        return Err(anchor_error(format!(
+            "invalid anchor `{anchor}`, expected `line:hash`"
+        )));
+    };
+    let line_num = line_str
+        .parse::<usize>()
+        .map_err(|_| anchor_error("line number must be positive integer".to_string()))?;
+    if line_num == 0 {
+        return Err(anchor_error("line numbers are 1-indexed".to_string()));
+    }
+    let (is_delete, new_text) = match args.get(2) {
+        Some(t) if t == "--delete" => (true, String::new()),
+        Some(t) => (false, t.clone()),
+        None => {
             return Err(StructuredDiagnostic::new(
                 "E_ARGS",
-                "patch requires <file> <line:hash> [<new_text> | --delete]",
+                "patch requires replacement text or --delete",
                 None,
-                Some("example: patch src/main.rs 42:a9f \"let x = 1;\"".to_string()),
+                None,
             ));
         }
-        let file_arg = &args[0];
-        let anchor = &args[1];
-        let Some((line_str, expected_hash)) = anchor.split_once(':') else {
-            return Err(anchor_error(format!(
-                "invalid anchor `{anchor}`, expected `line:hash`"
-            )));
-        };
-        let line_num = line_str
-            .parse::<usize>()
-            .map_err(|_| anchor_error("line number must be positive integer".to_string()))?;
-        if line_num == 0 {
-            return Err(anchor_error("line numbers are 1-indexed".to_string()));
-        }
-        let (is_delete, new_text) = match args.get(2) {
-            Some(t) if t == "--delete" => (true, String::new()),
-            Some(t) => (false, t.clone()),
-            None => {
-                return Err(StructuredDiagnostic::new(
-                    "E_ARGS",
-                    "patch requires replacement text or --delete",
-                    None,
-                    None,
-                ));
-            }
-        };
-        let path = resolve_path(session, file_arg);
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_READ", &e, None))?;
-        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-        if line_num > lines.len() {
-            return Err(StructuredDiagnostic::new(
-                "E_HASH_MISMATCH",
-                format!(
-                    "line {line_num} out of bounds (file has {} lines)",
-                    lines.len()
-                ),
-                None,
-                Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
-            ));
-        }
-        let actual_hash = hashline_tag(&lines[line_num - 1]);
-        if actual_hash != expected_hash {
-            return Err(StructuredDiagnostic::new(
-                "E_HASH_MISMATCH",
-                format!(
-                    "hash mismatch at {file_arg}:{line_num}: expected `{expected_hash}`, found `{actual_hash}`"
-                ),
-                None,
-                Some("file changed since last read; re-read with `cat` or `grep`".to_string()),
-            ));
-        }
-        let new_hash = if is_delete {
-            lines.remove(line_num - 1);
-            String::new()
-        } else {
-            let h = hashline_tag(&new_text);
-            lines[line_num - 1] = new_text;
-            h
-        };
-        let mut updated = lines.join("\n");
-        if content.ends_with('\n') && !updated.is_empty() {
-            updated.push('\n');
-        }
-        session.record_preimage(&path);
-        std::fs::write(&path, updated)
-            .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_WRITE", &e, None))?;
-        session.record_mutation(path.to_string_lossy().to_string());
-        let mut rows = Rows::of::<PatchRow>(1);
-        rows.push(&PatchRow {
-            file: file_arg,
-            line: line_num as u64,
-            new_hash: &new_hash,
-            old_hash: &actual_hash,
-            status: if is_delete { "deleted" } else { "patched" },
-        });
-        Ok(Value::from_batch(rows.finish()))
+    };
+    let path = resolve_path(session, file_arg);
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_READ", &e, None))?;
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    if line_num > lines.len() {
+        return Err(StructuredDiagnostic::new(
+            "E_HASH_MISMATCH",
+            format!(
+                "line {line_num} out of bounds (file has {} lines)",
+                lines.len()
+            ),
+            None,
+            Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
+        ));
     }
+    let actual_hash = hashline_tag(&lines[line_num - 1]);
+    if actual_hash != expected_hash {
+        return Err(StructuredDiagnostic::new(
+            "E_HASH_MISMATCH",
+            format!(
+                "hash mismatch at {file_arg}:{line_num}: expected `{expected_hash}`, found `{actual_hash}`"
+            ),
+            None,
+            Some("file changed since last read; re-read with `cat` or `grep`".to_string()),
+        ));
+    }
+    let new_hash = if is_delete {
+        lines.remove(line_num - 1);
+        String::new()
+    } else {
+        let h = hashline_tag(&new_text);
+        lines[line_num - 1] = new_text;
+        h
+    };
+    let mut updated = lines.join("\n");
+    if content.ends_with('\n') && !updated.is_empty() {
+        updated.push('\n');
+    }
+    session.record_preimage(&path);
+    std::fs::write(&path, updated)
+        .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_WRITE", &e, None))?;
+    session.record_mutation(path.to_string_lossy().to_string());
+    let mut rows = Rows::of::<PatchRow>(1);
+    rows.push(&PatchRow {
+        file: file_arg,
+        line: line_num as u64,
+        new_hash: &new_hash,
+        old_hash: &actual_hash,
+        status: if is_delete { "deleted" } else { "patched" },
+    });
+    Ok(Value::from_batch(rows.finish()))
 }

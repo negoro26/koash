@@ -2,13 +2,11 @@ use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 
 use shell_kernel::Session;
-use shell_value::{Datum, StructuredDiagnostic, Value};
+use shell_value::{Datum, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct SortBy;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "sort-by",
@@ -22,42 +20,33 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for SortBy {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(SortBy, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let desc = args.has("desc");
-        let col = match args.operands.as_slice() {
-            [col] => (*col).to_string(),
-            operands => {
-                let problem = if operands.is_empty() {
-                    "sort-by requires a column name"
-                } else {
-                    "sort-by takes one column name"
-                };
-                return Err(usage_error(problem, "sort-by [--desc] <column>"));
-            }
-        };
-        let mut batch = input.into_batch();
-        let Some(col_idx) = batch.col_index(&col) else {
-            return Ok(Value::from_batch(batch));
-        };
-        let order = if desc {
-            batch.order_by(|row| Reverse(SortKey::of(row.get(col_idx))))
-        } else {
-            batch.order_by(|row| SortKey::of(row.get(col_idx)))
-        };
-        batch.take_rows(order);
-        Ok(Value::from_batch(batch))
-    }
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let desc = args.has("desc");
+    let col = match args.operands.as_slice() {
+        [col] => (*col).to_string(),
+        operands => {
+            let problem = if operands.is_empty() {
+                "sort-by requires a column name"
+            } else {
+                "sort-by takes one column name"
+            };
+            return Err(usage_error(problem, "sort-by [--desc] <column>"));
+        }
+    };
+    let mut batch = input.into_batch();
+    let Some(col_idx) = batch.col_index(&col) else {
+        return Ok(Value::from_batch(batch));
+    };
+    let order = if desc {
+        batch.order_by(|row| Reverse(SortKey::of(row.get(col_idx))))
+    } else {
+        batch.order_by(|row| SortKey::of(row.get(col_idx)))
+    };
+    batch.take_rows(order);
+    Ok(Value::from_batch(batch))
 }
 
 struct SortKey<'a> {

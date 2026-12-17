@@ -7,9 +7,7 @@ use shell_value::{StructuredDiagnostic, Value};
 use super::common::resolve_path;
 use super::fs_ops::{fail, fail_io};
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Mkdir;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "mkdir",
@@ -30,70 +28,61 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Mkdir {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Mkdir, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        if args.operands.is_empty() {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "mkdir: missing operand",
-                None,
-                Some("usage: mkdir [-pv] DIRECTORY...".to_string()),
-            ));
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    if args.operands.is_empty() {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            "mkdir: missing operand",
+            None,
+            Some("usage: mkdir [-pv] DIRECTORY...".to_string()),
+        ));
+    }
+    let parents = args.has("p");
+    let verbose = args.has("v");
+    let mut out = Vec::new();
+    for operand in &args.operands {
+        if operand.is_empty() {
+            fail(
+                session,
+                "E_MKDIR",
+                "cannot create directory '': No such file or directory".to_string(),
+            );
+            continue;
         }
-        let parents = args.has("p");
-        let verbose = args.has("v");
-        let mut out = Vec::new();
-        for operand in &args.operands {
-            if operand.is_empty() {
-                fail(
+        let path = resolve_path(session, operand);
+        let missing: Vec<&Path> = path
+            .ancestors()
+            .take_while(|a| fs::symlink_metadata(a).is_err())
+            .collect();
+        if let Some(top) = missing.last() {
+            session.record_preimage(top);
+        }
+        let created = if parents {
+            fs::create_dir_all(&path)
+        } else {
+            fs::create_dir(&path)
+        };
+        match created {
+            Ok(()) => {
+                session.record_mutation(path.to_string_lossy().to_string());
+                if verbose {
+                    announce(&mut out, operand, &path, &missing);
+                }
+            }
+            Err(e) => {
+                fail_io(
                     session,
                     "E_MKDIR",
-                    "cannot create directory '': No such file or directory".to_string(),
+                    format!("cannot create directory '{operand}'"),
+                    &e,
                 );
-                continue;
             }
-            let path = resolve_path(session, operand);
-            let missing: Vec<&Path> = path
-                .ancestors()
-                .take_while(|a| fs::symlink_metadata(a).is_err())
-                .collect();
-            if let Some(top) = missing.last() {
-                session.record_preimage(top);
-            }
-            let created = if parents {
-                fs::create_dir_all(&path)
-            } else {
-                fs::create_dir(&path)
-            };
-            match created {
-                Ok(()) => {
-                    session.record_mutation(path.to_string_lossy().to_string());
-                    if verbose {
-                        announce(&mut out, operand, &path, &missing);
-                    }
-                }
-                Err(e) => {
-                    fail_io(
-                        session,
-                        "E_MKDIR",
-                        format!("cannot create directory '{operand}'"),
-                        &e,
-                    );
-                }
-            };
-        }
-        Ok(Value::from_bytes(out))
+        };
     }
+    Ok(Value::from_bytes(out))
 }
 
 fn announce(out: &mut Vec<u8>, operand: &str, path: &Path, missing: &[&Path]) {

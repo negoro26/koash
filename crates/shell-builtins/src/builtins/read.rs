@@ -4,14 +4,12 @@ use std::io::{Read as _, Seek, SeekFrom};
 
 use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
 use shell_syntax::ast::Name;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, Placement, Signature, TxPolicy};
+use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, builtin};
 use crate::sink::write_endpoint;
-
-pub(super) struct Read;
 
 static SIGNATURE: Signature = Signature::new(
     "read",
@@ -337,140 +335,131 @@ impl<'a> Splitter<'a> {
     }
 }
 
-impl Builtin for Read {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Read, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let raw = args.has("raw");
-        let silent = args.has("silent");
-        let delim_spec = args.value("delim");
-        let delim = match delim_spec {
-            None => Some(b'\n'),
-            Some(d) => d.bytes().next(),
-        };
-        let whole = delim_spec.is_some_and(|d| d.is_empty());
-        let max_chars = match args.value("chars") {
-            None => None,
-            Some(v) => match v.parse::<usize>() {
-                Ok(n) => Some(n),
-                Err(_) => {
-                    fail(session, "E_READ", format!("read: {v}: invalid number"));
-                    return Ok(Value::Empty);
-                }
-            },
-        };
-
-        let tty_in = matches!(session.fds.get(0), Some(Endpoint::Tty(Stream::In)))
-            && nix::unistd::isatty(0).unwrap_or(false);
-        if let Some(prompt) = args.value("prompt")
-            && tty_in
-        {
-            let err_fd = session.fds.get(2).cloned().unwrap_or(Endpoint::Closed);
-            let _ = write_endpoint(&err_fd, prompt.as_bytes().to_vec());
-        }
-
-        let stdin = std::io::stdin();
-        let mut saved_termios = None;
-        if silent
-            && tty_in
-            && let Ok(termios) = nix::sys::termios::tcgetattr(&stdin)
-        {
-            let mut quiet = termios.clone();
-            quiet.local_flags &= !nix::sys::termios::LocalFlags::ECHO;
-            if nix::sys::termios::tcsetattr(&stdin, nix::sys::termios::SetArg::TCSADRAIN, &quiet)
-                .is_ok()
-            {
-                saved_termios = Some(termios);
-            }
-        }
-
-        let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
-        let owned = owned_input(input);
-        let mut source = match &owned {
-            Some(bytes) => Source::Slice(bytes, 0),
-            None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
-        };
-        let scanned = scan_record(&mut source, delim, max_chars, raw);
-        let mut record = match scanned {
-            Ok(record) => record,
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let raw = args.has("raw");
+    let silent = args.has("silent");
+    let delim_spec = args.value("delim");
+    let delim = match delim_spec {
+        None => Some(b'\n'),
+        Some(d) => d.bytes().next(),
+    };
+    let whole = delim_spec.is_some_and(|d| d.is_empty());
+    let max_chars = match args.value("chars") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
             Err(_) => {
-                restore_echo(&stdin, saved_termios);
-                fail(session, "E_READ", "read: input error".to_string());
+                fail(session, "E_READ", format!("read: {v}: invalid number"));
                 return Ok(Value::Empty);
             }
-        };
-        let _ = source.rewind();
-        restore_echo(&stdin, saved_termios);
+        },
+    };
 
-        if whole && record.end == ScanEnd::Eof && record.bytes.last() == Some(&b'\n') {
-            record.bytes.pop();
+    let tty_in = matches!(session.fds.get(0), Some(Endpoint::Tty(Stream::In)))
+        && nix::unistd::isatty(0).unwrap_or(false);
+    if let Some(prompt) = args.value("prompt")
+        && tty_in
+    {
+        let err_fd = session.fds.get(2).cloned().unwrap_or(Endpoint::Closed);
+        let _ = write_endpoint(&err_fd, prompt.as_bytes().to_vec());
+    }
+
+    let stdin = std::io::stdin();
+    let mut saved_termios = None;
+    if silent
+        && tty_in
+        && let Ok(termios) = nix::sys::termios::tcgetattr(&stdin)
+    {
+        let mut quiet = termios.clone();
+        quiet.local_flags &= !nix::sys::termios::LocalFlags::ECHO;
+        if nix::sys::termios::tcsetattr(&stdin, nix::sys::termios::SetArg::TCSADRAIN, &quiet)
+            .is_ok()
+        {
+            saved_termios = Some(termios);
         }
+    }
 
-        if let Some(arr) = args.value("array") {
-            let Some(name) = indexed_name(session, "read", "E_READ", arr) else {
+    let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
+    let owned = owned_input(input);
+    let mut source = match &owned {
+        Some(bytes) => Source::Slice(bytes, 0),
+        None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
+    };
+    let scanned = scan_record(&mut source, delim, max_chars, raw);
+    let mut record = match scanned {
+        Ok(record) => record,
+        Err(_) => {
+            restore_echo(&stdin, saved_termios);
+            fail(session, "E_READ", "read: input error".to_string());
+            return Ok(Value::Empty);
+        }
+    };
+    let _ = source.rewind();
+    restore_echo(&stdin, saved_termios);
+
+    if whole && record.end == ScanEnd::Eof && record.bytes.last() == Some(&b'\n') {
+        record.bytes.pop();
+    }
+
+    if let Some(arr) = args.value("array") {
+        let Some(name) = indexed_name(session, "read", "E_READ", arr) else {
+            return Ok(Value::Empty);
+        };
+        let ifs = session.vars.ifs().to_string();
+        let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
+        let words = splitter.all_words();
+        let map: BTreeMap<u64, String> = words
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| (i as u64, String::from_utf8_lossy(&w).into_owned()))
+            .collect();
+        if let Err(err) = session.vars.assign(&name, VarValue::Indexed(map)) {
+            fail(session, "E_READ", err.to_string());
+        }
+    } else if args.operands.is_empty() {
+        let value = String::from_utf8_lossy(&record.bytes).into_owned();
+        if let Some(name) = Name::parse("REPLY")
+            && let Err(err) = session.vars.set_scalar(&name, value)
+        {
+            fail(session, "E_READ", err.to_string());
+        }
+    } else {
+        let mut names = Vec::with_capacity(args.operands.len());
+        for operand in &args.operands {
+            let Some(name) = Name::parse(operand) else {
+                fail(
+                    session,
+                    "E_READ",
+                    format!("read: `{operand}': not a valid identifier"),
+                );
                 return Ok(Value::Empty);
             };
-            let ifs = session.vars.ifs().to_string();
-            let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
-            let words = splitter.all_words();
-            let map: BTreeMap<u64, String> = words
-                .into_iter()
-                .enumerate()
-                .map(|(i, w)| (i as u64, String::from_utf8_lossy(&w).into_owned()))
-                .collect();
-            if let Err(err) = session.vars.assign(&name, VarValue::Indexed(map)) {
+            names.push(name);
+        }
+        let ifs = session.vars.ifs().to_string();
+        let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
+        let last = names.len() - 1;
+        for (i, name) in names.iter().enumerate() {
+            let word = if i < last {
+                splitter.next_word().unwrap_or_default()
+            } else {
+                splitter.last_word()
+            };
+            let value = String::from_utf8_lossy(&word).into_owned();
+            if let Err(err) = session.vars.set_scalar(name, value) {
                 fail(session, "E_READ", err.to_string());
-            }
-        } else if args.operands.is_empty() {
-            let value = String::from_utf8_lossy(&record.bytes).into_owned();
-            if let Some(name) = Name::parse("REPLY")
-                && let Err(err) = session.vars.set_scalar(&name, value)
-            {
-                fail(session, "E_READ", err.to_string());
-            }
-        } else {
-            let mut names = Vec::with_capacity(args.operands.len());
-            for operand in &args.operands {
-                let Some(name) = Name::parse(operand) else {
-                    fail(
-                        session,
-                        "E_READ",
-                        format!("read: `{operand}': not a valid identifier"),
-                    );
-                    return Ok(Value::Empty);
-                };
-                names.push(name);
-            }
-            let ifs = session.vars.ifs().to_string();
-            let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
-            let last = names.len() - 1;
-            for (i, name) in names.iter().enumerate() {
-                let word = if i < last {
-                    splitter.next_word().unwrap_or_default()
-                } else {
-                    splitter.last_word()
-                };
-                let value = String::from_utf8_lossy(&word).into_owned();
-                if let Err(err) = session.vars.set_scalar(name, value) {
-                    fail(session, "E_READ", err.to_string());
-                    return Ok(Value::Empty);
-                }
+                return Ok(Value::Empty);
             }
         }
-
-        if record.end == ScanEnd::Eof {
-            fail(session, "E_READ_EOF", "read: end of input".to_string());
-        }
-        Ok(Value::Empty)
     }
+
+    if record.end == ScanEnd::Eof {
+        fail(session, "E_READ_EOF", "read: end of input".to_string());
+    }
+    Ok(Value::Empty)
 }
 
 fn restore_echo(stdin: &std::io::Stdin, saved: Option<nix::sys::termios::Termios>) {

@@ -115,6 +115,40 @@ macro_rules! columns {
 }
 pub(crate) use columns;
 
+macro_rules! builtin {
+    (@reads_input $hook:path) => {
+        fn reads_input(&self, args: &[String]) -> bool {
+            $hook(args)
+        }
+    };
+    (@text_writes $hook:path) => {
+        fn text_writes(&self, args: &[String]) -> Option<Vec<String>> {
+            $hook(args)
+        }
+    };
+    ($struct:ident, $sig:expr, $run:path $(, $hook:ident = $path:path)*) => {
+        pub(super) struct $struct;
+
+        impl $crate::builtin::Builtin for $struct {
+            fn signature(&self) -> &'static $crate::builtin::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                session: &mut shell_kernel::Session,
+                args: &[String],
+                input: shell_value::Value,
+            ) -> $crate::builtin::Run {
+                $run(session, args, input)
+            }
+
+            $($crate::builtin::builtin!(@$hook $path);)*
+        }
+    };
+}
+pub(crate) use builtin;
+
 macro_rules! simple {
     ($struct:ident, $sig:expr, $run:path) => {
         pub(super) struct $struct;

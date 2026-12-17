@@ -1,12 +1,12 @@
 use std::os::unix::fs::PermissionsExt;
 
 use shell_kernel::Session;
-use shell_value::{FileMode, OrBlank, Rows, StructuredDiagnostic, UnixTime, Value, record};
+use shell_value::{FileMode, OrBlank, Rows, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! {
     struct StatRow<'a> {
@@ -18,8 +18,6 @@ record! {
         size: u64,
     }
 }
-
-pub(super) struct Stat;
 
 static SIGNATURE: Signature = Signature {
     name: "stat",
@@ -33,44 +31,35 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Stat {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Stat, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        if args.operands.is_empty() {
-            return Err(usage_error(
-                "stat requires at least one path",
-                "stat <path>...",
-            ));
-        }
-        let mut rows = Rows::of::<StatRow>(0);
-        for arg in &args.operands {
-            let p = resolve_path(session, arg);
-            let meta = match std::fs::symlink_metadata(&p) {
-                Ok(meta) => meta,
-                Err(e) => {
-                    fail_io(session, "E_STAT", format!("cannot stat '{arg}'"), &e);
-                    continue;
-                }
-            };
-            let perms = meta.permissions();
-            rows.push(&StatRow {
-                kind: kind_of(&meta),
-                mode: FileMode(perms.mode() & 0o7777),
-                modified: OrBlank(UnixTime::from_system(meta.modified())),
-                path: arg,
-                readonly: perms.readonly(),
-                size: meta.len(),
-            });
-        }
-        Ok(Value::from_batch(rows.finish_or_empty()))
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    if args.operands.is_empty() {
+        return Err(usage_error(
+            "stat requires at least one path",
+            "stat <path>...",
+        ));
     }
+    let mut rows = Rows::of::<StatRow>(0);
+    for arg in &args.operands {
+        let p = resolve_path(session, arg);
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(meta) => meta,
+            Err(e) => {
+                fail_io(session, "E_STAT", format!("cannot stat '{arg}'"), &e);
+                continue;
+            }
+        };
+        let perms = meta.permissions();
+        rows.push(&StatRow {
+            kind: kind_of(&meta),
+            mode: FileMode(perms.mode() & 0o7777),
+            modified: OrBlank(UnixTime::from_system(meta.modified())),
+            path: arg,
+            readonly: perms.readonly(),
+            size: meta.len(),
+        });
+    }
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }

@@ -1,9 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Select;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "select",
@@ -17,31 +15,22 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Select {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Select, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        if args.is_empty() {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "select requires at least one column name",
-                None,
-                Some("example: ls | select name size".to_string()),
-            ));
-        }
-        let mut batch = input.into_batch();
-        let keep: Vec<usize> = args.iter().filter_map(|col| batch.col_index(col)).collect();
-        if keep.is_empty() {
-            return Ok(Value::from_batch(RecordBatch::empty()));
-        }
-        batch.select_columns(&keep);
-        Ok(Value::from_batch(batch))
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    if args.is_empty() {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            "select requires at least one column name",
+            None,
+            Some("example: ls | select name size".to_string()),
+        ));
     }
+    let mut batch = input.into_batch();
+    let keep: Vec<usize> = args.iter().filter_map(|col| batch.col_index(col)).collect();
+    if keep.is_empty() {
+        return Ok(Value::from_batch(RecordBatch::empty()));
+    }
+    batch.select_columns(&keep);
+    Ok(Value::from_batch(batch))
 }

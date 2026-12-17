@@ -1,11 +1,9 @@
 use shell_kernel::Session;
-use shell_value::{ColType, Datum, Record, RecordBatch, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{ColType, Datum, Record, RecordBatch, Rows, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct SchemaCmd;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! {
     struct SchemaRow<'a> {
@@ -28,65 +26,56 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for SchemaCmd {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
+builtin!(SchemaCmd, &SIGNATURE, run);
+
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let parsed = Args::parse(&SIGNATURE, args)?;
+    if !parsed.operands.is_empty() {
+        return Err(usage_error("schema takes no arguments", "schema"));
+    }
+    let batch = input.into_batch();
+    if batch.ncols() == 0 {
+        return Ok(Value::from_batch(RecordBatch::empty()));
     }
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&SIGNATURE, args)?;
-        if !parsed.operands.is_empty() {
-            return Err(usage_error("schema takes no arguments", "schema"));
-        }
-        let batch = input.into_batch();
-        if batch.ncols() == 0 {
-            return Ok(Value::from_batch(RecordBatch::empty()));
-        }
-
-        let total = batch.nrows() as u64;
-        let mut rows = Rows::of::<SchemaRow>(batch.ncols());
-        for (col_idx, col) in batch.schema().columns().iter().enumerate() {
-            let mut non_null = 0u64;
-            let mut observed: Option<&'static str> = match col.ty() {
-                ColType::Timestamp => Some("timestamp"),
-                ColType::Mode => Some("mode"),
-                _ => None,
-            };
-            let mut mixed = false;
-            for row in batch.rows() {
-                let d = row.get(col_idx);
-                if d.is_null() {
-                    continue;
-                }
-                non_null += 1;
-                if col.ty() == ColType::Any {
-                    let k = datum_kind(d);
-                    match observed {
-                        None => observed = Some(k),
-                        Some(prev) if prev != k => mixed = true,
-                        _ => {}
-                    }
+    let total = batch.nrows() as u64;
+    let mut rows = Rows::of::<SchemaRow>(batch.ncols());
+    for (col_idx, col) in batch.schema().columns().iter().enumerate() {
+        let mut non_null = 0u64;
+        let mut observed: Option<&'static str> = match col.ty() {
+            ColType::Timestamp => Some("timestamp"),
+            ColType::Mode => Some("mode"),
+            _ => None,
+        };
+        let mut mixed = false;
+        for row in batch.rows() {
+            let d = row.get(col_idx);
+            if d.is_null() {
+                continue;
+            }
+            non_null += 1;
+            if col.ty() == ColType::Any {
+                let k = datum_kind(d);
+                match observed {
+                    None => observed = Some(k),
+                    Some(prev) if prev != k => mixed = true,
+                    _ => {}
                 }
             }
-            let kind = if mixed {
-                "mixed"
-            } else {
-                observed.unwrap_or("null")
-            };
-            rows.push(&SchemaRow {
-                column: col.name(),
-                kind,
-                non_null,
-                rows: total,
-            });
         }
-        Ok(Value::from_batch(rows.finish_or_empty()))
+        let kind = if mixed {
+            "mixed"
+        } else {
+            observed.unwrap_or("null")
+        };
+        rows.push(&SchemaRow {
+            column: col.name(),
+            kind,
+            non_null,
+            rows: total,
+        });
     }
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }
 
 fn datum_kind(d: Datum<'_>) -> &'static str {

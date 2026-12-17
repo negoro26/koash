@@ -6,9 +6,7 @@ use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
 use super::common::usage_error;
 use super::lookup;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct TypeCmd;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! {
     struct TypeRow<'a> {
@@ -33,58 +31,49 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for TypeCmd {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(TypeCmd, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let parsed = Args::parse(&SIGNATURE, args)?;
-        if parsed.operands.is_empty() {
-            return Err(usage_error("type requires a command name", "type NAME..."));
-        }
-        let kinds_only = parsed.has("t");
-        let mut kinds = String::new();
-        let mut rows = Rows::of::<TypeRow>(parsed.operands.len());
-        for &name in &parsed.operands {
-            let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
-                Some(("alias", Cow::Borrowed(val.as_str())))
-            } else if let Some(function) = session.function(name) {
-                Some(("function", Cow::Owned(function.text().to_string())))
-            } else if let Some(b) = lookup(name) {
-                Some(("builtin", Cow::Borrowed(b.signature().description)))
-            } else if crate::INTERPRETER_BUILTINS.contains(&name) {
-                Some(("builtin", Cow::Borrowed("Replace the shell with a command")))
-            } else {
-                find_executable(session, name)
-                    .map(|path| ("external", Cow::Owned(path.to_string_lossy().into_owned())))
-            };
-            match found {
-                Some((kind, _)) if kinds_only => {
-                    kinds.push_str(if kind == "external" { "file" } else { kind });
-                    kinds.push('\n');
-                }
-                Some((kind, detail)) => rows.push(&TypeRow {
-                    name,
-                    kind,
-                    detail: &detail,
-                }),
-                None => session.report(StructuredDiagnostic::new(
-                    "E_NOT_FOUND",
-                    format!("type: {name}: not found"),
-                    None,
-                    None,
-                )),
-            }
-        }
-        if kinds_only {
-            return Ok(Value::from_bytes(kinds.into_bytes()));
-        }
-        Ok(Value::from_batch(rows.finish_or_empty()))
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let parsed = Args::parse(&SIGNATURE, args)?;
+    if parsed.operands.is_empty() {
+        return Err(usage_error("type requires a command name", "type NAME..."));
     }
+    let kinds_only = parsed.has("t");
+    let mut kinds = String::new();
+    let mut rows = Rows::of::<TypeRow>(parsed.operands.len());
+    for &name in &parsed.operands {
+        let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
+            Some(("alias", Cow::Borrowed(val.as_str())))
+        } else if let Some(function) = session.function(name) {
+            Some(("function", Cow::Owned(function.text().to_string())))
+        } else if let Some(b) = lookup(name) {
+            Some(("builtin", Cow::Borrowed(b.signature().description)))
+        } else if crate::INTERPRETER_BUILTINS.contains(&name) {
+            Some(("builtin", Cow::Borrowed("Replace the shell with a command")))
+        } else {
+            find_executable(session, name)
+                .map(|path| ("external", Cow::Owned(path.to_string_lossy().into_owned())))
+        };
+        match found {
+            Some((kind, _)) if kinds_only => {
+                kinds.push_str(if kind == "external" { "file" } else { kind });
+                kinds.push('\n');
+            }
+            Some((kind, detail)) => rows.push(&TypeRow {
+                name,
+                kind,
+                detail: &detail,
+            }),
+            None => session.report(StructuredDiagnostic::new(
+                "E_NOT_FOUND",
+                format!("type: {name}: not found"),
+                None,
+                None,
+            )),
+        }
+    }
+    if kinds_only {
+        return Ok(Value::from_bytes(kinds.into_bytes()));
+    }
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }

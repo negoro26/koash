@@ -3,9 +3,7 @@ use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Undo;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! { struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
 
@@ -21,19 +19,10 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Undo {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Undo, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        ledger_step(session, &SIGNATURE, args, Session::undo_last)
-    }
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    ledger_step(session, &SIGNATURE, args, Session::undo_last)
 }
 
 type LedgerStep = fn(&mut Session) -> Result<Option<(String, usize)>, StructuredDiagnostic>;

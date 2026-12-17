@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::{
     HASHLINE_COLUMNS, hashline_rows, operands_read_stdin, push_hashline_rows, resolve_path,
@@ -7,9 +7,7 @@ use super::common::{
 };
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Cat;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "cat",
@@ -34,71 +32,62 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Cat {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Cat, &SIGNATURE, run, reads_input = reads_input);
 
-    fn reads_input(&self, args: &[String]) -> bool {
-        operands_read_stdin(&SIGNATURE, args)
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let raw = args.has("raw");
+    let number = args.has("number") && raw;
+    if args.operands.is_empty() && !number {
+        return Ok(input);
     }
-
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let raw = args.has("raw");
-        let number = args.has("number") && raw;
-        if args.operands.is_empty() && !number {
-            return Ok(input);
-        }
-        let operands: &[&str] = if args.operands.is_empty() {
-            &["-"]
+    let operands: &[&str] = if args.operands.is_empty() {
+        &["-"]
+    } else {
+        &args.operands
+    };
+    let mut stdin = Some(input);
+    let mut out = Vec::new();
+    let mut sources: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut total = 0usize;
+    for operand in operands {
+        let (label, bytes) = if *operand == "-" {
+            let bytes = stdin.take().map(Value::into_raw_bytes).unwrap_or_default();
+            ("<stdin>", bytes)
         } else {
-            &args.operands
-        };
-        let mut stdin = Some(input);
-        let mut out = Vec::new();
-        let mut sources: Vec<(&str, Vec<u8>)> = Vec::new();
-        let mut total = 0usize;
-        for operand in operands {
-            let (label, bytes) = if *operand == "-" {
-                let bytes = stdin.take().map(Value::into_raw_bytes).unwrap_or_default();
-                ("<stdin>", bytes)
-            } else {
-                match std::fs::read(resolve_path(session, operand)) {
-                    Ok(bytes) => (*operand, bytes),
-                    Err(e) => {
-                        fail_io(session, "E_CAT", format!("cat: {operand}"), &e);
-                        continue;
-                    }
+            match std::fs::read(resolve_path(session, operand)) {
+                Ok(bytes) => (*operand, bytes),
+                Err(e) => {
+                    fail_io(session, "E_CAT", format!("cat: {operand}"), &e);
+                    continue;
                 }
-            };
-            total += bytes.len();
-            sources.push((label, bytes));
-        }
-        let mut rows = hashline_rows(total / 16 + 16);
-        let mut numbered = 0u64;
-        for (label, bytes) in sources {
-            if !raw {
-                push_hashline_rows(&mut rows, label, 1, text_lines(&bytes));
-            } else if number {
-                for line in bytes.split_inclusive(|b| *b == b'\n') {
-                    numbered += 1;
-                    out.extend_from_slice(format!("{numbered:>6}\t").as_bytes());
-                    out.extend_from_slice(line);
-                }
-            } else {
-                out.extend_from_slice(&bytes);
             }
-        }
-        Ok(if raw {
-            Value::from_bytes(out)
-        } else {
-            Value::from_batch(rows.finish())
-        })
+        };
+        total += bytes.len();
+        sources.push((label, bytes));
     }
+    let mut rows = hashline_rows(total / 16 + 16);
+    let mut numbered = 0u64;
+    for (label, bytes) in sources {
+        if !raw {
+            push_hashline_rows(&mut rows, label, 1, text_lines(&bytes));
+        } else if number {
+            for line in bytes.split_inclusive(|b| *b == b'\n') {
+                numbered += 1;
+                out.extend_from_slice(format!("{numbered:>6}\t").as_bytes());
+                out.extend_from_slice(line);
+            }
+        } else {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    Ok(if raw {
+        Value::from_bytes(out)
+    } else {
+        Value::from_batch(rows.finish())
+    })
+}
+
+fn reads_input(args: &[String]) -> bool {
+    operands_read_stdin(&SIGNATURE, args)
 }

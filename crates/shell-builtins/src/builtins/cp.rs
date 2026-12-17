@@ -1,11 +1,9 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::fs_ops::{CopyOpts, copy_operand, plan_transfers};
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Cp;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "cp",
@@ -28,43 +26,34 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Cp {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Cp, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let transfers = plan_transfers(session, "cp", "E_CP", &args.operands)?;
-        let recursive = args.has("r") || args.has("R");
-        let deref = args.last_of(&["L", "P"]);
-        let nf = args.last_of(&["n", "f"]);
-        let opts = CopyOpts {
-            recursive,
-            no_clobber: nf == Some("n"),
-            force: nf == Some("f"),
-            preserve: args.has("p"),
-            dereference: deref == Some("L"),
-            follow_operands: deref == Some("L") || (deref.is_none() && !recursive),
-            verbose: args.has("v"),
-        };
-        let mut out = Vec::new();
-        for t in &transfers {
-            copy_operand(
-                session,
-                "E_CP",
-                &t.src,
-                &t.dest,
-                (&t.src_label, &t.dest_label),
-                opts,
-                &mut out,
-            );
-        }
-        Ok(Value::from_bytes(out))
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let transfers = plan_transfers(session, "cp", "E_CP", &args.operands)?;
+    let recursive = args.has("r") || args.has("R");
+    let deref = args.last_of(&["L", "P"]);
+    let nf = args.last_of(&["n", "f"]);
+    let opts = CopyOpts {
+        recursive,
+        no_clobber: nf == Some("n"),
+        force: nf == Some("f"),
+        preserve: args.has("p"),
+        dereference: deref == Some("L"),
+        follow_operands: deref == Some("L") || (deref.is_none() && !recursive),
+        verbose: args.has("v"),
+    };
+    let mut out = Vec::new();
+    for t in &transfers {
+        copy_operand(
+            session,
+            "E_CP",
+            &t.src,
+            &t.dest,
+            (&t.src_label, &t.dest_label),
+            opts,
+            &mut out,
+        );
     }
+    Ok(Value::from_bytes(out))
 }

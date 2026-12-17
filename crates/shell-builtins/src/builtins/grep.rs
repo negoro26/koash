@@ -15,7 +15,7 @@ use super::common::{
 };
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! { struct FileRow<'a> { file: &'a str } }
 record! { struct CountRow<'a> { file: &'a str, count: u64 } }
@@ -104,8 +104,6 @@ fn search_target_file(
     }
 }
 
-pub(super) struct Grep;
-
 static SIGNATURE: Signature = Signature {
     name: "grep",
     aliases: &[],
@@ -157,94 +155,85 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Grep {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Grep, &SIGNATURE, run, reads_input = reads_input);
 
-    fn reads_input(&self, args: &[String]) -> bool {
-        !parse_grep_opts(args).is_ok_and(|o| o.positional.len() > 1 || o.recursive)
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let opts = parse_grep_opts(args)?;
+    let Some(pattern) = opts.positional.first() else {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            "grep requires a search pattern",
+            None,
+            Some("usage: grep [-irnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
+        ));
+    };
+    let matcher = RegexMatcherBuilder::new()
+        .case_insensitive(opts.case_insensitive)
+        .fixed_strings(opts.fixed_strings)
+        .word(opts.word_match)
+        .build(pattern)
+        .map_err(|e| StructuredDiagnostic::new("E_REGEX", e.to_string(), None, None))?;
+    let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
+    if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
+        if let Value::Batch(batch) = input {
+            return grep_table(&opts, &matcher, batch);
+        }
+        let bytes = input.into_raw_bytes();
+        let mut found = Found::new(&opts);
+        search_target_file(
+            &mut searcher,
+            &matcher,
+            Source::Bytes(&bytes),
+            "<stdin>",
+            &mut found,
+        );
+        return Ok(Value::from_batch(found.finish()));
     }
-
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let opts = parse_grep_opts(args)?;
-        let Some(pattern) = opts.positional.first() else {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "grep requires a search pattern",
-                None,
-                Some("usage: grep [-irnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
-            ));
+    let paths: Vec<&str> = if opts.positional.len() > 1 {
+        opts.positional[1..].iter().map(String::as_str).collect()
+    } else {
+        vec!["."]
+    };
+    let mut found = Found::new(&opts);
+    for path_arg in paths {
+        let target = resolve_path(session, path_arg);
+        let unusable = match std::fs::metadata(&target) {
+            Err(e) => Some(describe(&e)),
+            Ok(meta) if meta.is_dir() && !opts.recursive => Some("Is a directory".to_string()),
+            Ok(_) => None,
         };
-        let matcher = RegexMatcherBuilder::new()
-            .case_insensitive(opts.case_insensitive)
-            .fixed_strings(opts.fixed_strings)
-            .word(opts.word_match)
-            .build(pattern)
-            .map_err(|e| StructuredDiagnostic::new("E_REGEX", e.to_string(), None, None))?;
-        let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
-        if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
-            if let Value::Batch(batch) = input {
-                return grep_table(&opts, &matcher, batch);
+        if let Some(reason) = unusable {
+            if !opts.no_messages {
+                fail(session, "E_GREP", format!("grep: {path_arg}: {reason}"));
             }
-            let bytes = input.into_raw_bytes();
-            let mut found = Found::new(&opts);
+            continue;
+        }
+        for entry_res in WalkBuilder::new(&target).build() {
+            check_killed(session)?;
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file())
+                || !path_matches_filters(&opts, entry.path())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let label = path.to_string_lossy();
             search_target_file(
                 &mut searcher,
                 &matcher,
-                Source::Bytes(&bytes),
-                "<stdin>",
+                Source::Path(path),
+                &label,
                 &mut found,
             );
-            return Ok(Value::from_batch(found.finish()));
         }
-        let paths: Vec<&str> = if opts.positional.len() > 1 {
-            opts.positional[1..].iter().map(String::as_str).collect()
-        } else {
-            vec!["."]
-        };
-        let mut found = Found::new(&opts);
-        for path_arg in paths {
-            let target = resolve_path(session, path_arg);
-            let unusable = match std::fs::metadata(&target) {
-                Err(e) => Some(describe(&e)),
-                Ok(meta) if meta.is_dir() && !opts.recursive => Some("Is a directory".to_string()),
-                Ok(_) => None,
-            };
-            if let Some(reason) = unusable {
-                if !opts.no_messages {
-                    fail(session, "E_GREP", format!("grep: {path_arg}: {reason}"));
-                }
-                continue;
-            }
-            for entry_res in WalkBuilder::new(&target).build() {
-                check_killed(session)?;
-                let Ok(entry) = entry_res else {
-                    continue;
-                };
-                if !entry.file_type().is_some_and(|ft| ft.is_file())
-                    || !path_matches_filters(&opts, entry.path())
-                {
-                    continue;
-                }
-                let path = entry.path();
-                let label = path.to_string_lossy();
-                search_target_file(
-                    &mut searcher,
-                    &matcher,
-                    Source::Path(path),
-                    &label,
-                    &mut found,
-                );
-            }
-        }
-        Ok(Value::from_batch(found.finish()))
     }
+    Ok(Value::from_batch(found.finish()))
+}
+
+fn reads_input(args: &[String]) -> bool {
+    !parse_grep_opts(args).is_ok_and(|o| o.positional.len() > 1 || o.recursive)
 }
 
 struct GrepOpts {

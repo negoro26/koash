@@ -4,12 +4,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use shell_kernel::Session;
-use shell_value::{FileMode, OrBlank, Rows, StructuredDiagnostic, UnixTime, Value, record};
+use shell_value::{FileMode, OrBlank, Rows, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path};
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 record! {
     struct LsRow<'a> {
@@ -71,8 +71,6 @@ impl Listing {
     }
 }
 
-pub(super) struct Ls;
-
 static SIGNATURE: Signature = Signature {
     name: "ls",
     aliases: &[],
@@ -105,60 +103,51 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Ls {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Ls, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let show_all = args.has("all") || args.has("almost-all");
-        let targets: Vec<&str> = if args.operands.is_empty() {
-            vec!["."]
-        } else {
-            args.operands.clone()
-        };
-        let sort = match args.last_of(&["t", "S"]) {
-            Some("t") => SortBy::Time,
-            Some("S") => SortBy::Size,
-            _ => SortBy::Name,
-        };
-        let mut listing = Listing {
-            rows: Rows::of::<LsRow>(0),
-            keys: Vec::new(),
-            sort,
-        };
-        for target in targets {
-            let resolved = resolve_path(session, target);
-            if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
-                list_dir(session, &resolved, target, show_all, &mut listing);
-                continue;
-            }
-            match std::fs::symlink_metadata(&resolved) {
-                Ok(meta) => listing.push(target, &resolved, &meta),
-                Err(e) => {
-                    fail_io(session, "E_LS", format!("cannot access '{target}'"), &e);
-                }
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let show_all = args.has("all") || args.has("almost-all");
+    let targets: Vec<&str> = if args.operands.is_empty() {
+        vec!["."]
+    } else {
+        args.operands.clone()
+    };
+    let sort = match args.last_of(&["t", "S"]) {
+        Some("t") => SortBy::Time,
+        Some("S") => SortBy::Size,
+        _ => SortBy::Name,
+    };
+    let mut listing = Listing {
+        rows: Rows::of::<LsRow>(0),
+        keys: Vec::new(),
+        sort,
+    };
+    for target in targets {
+        let resolved = resolve_path(session, target);
+        if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+            list_dir(session, &resolved, target, show_all, &mut listing);
+            continue;
+        }
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) => listing.push(target, &resolved, &meta),
+            Err(e) => {
+                fail_io(session, "E_LS", format!("cannot access '{target}'"), &e);
             }
         }
-        let Listing { rows, keys, sort } = listing;
-        let mut batch = rows.finish_or_empty();
-        let name = batch.col_index("name").unwrap_or_default();
-        let mut order = match sort {
-            SortBy::Name => batch.order_by_index(|_, row| row.get(name).as_str().unwrap_or("")),
-            _ => batch.order_by_index(|i, row| (keys[i], row.get(name).as_str().unwrap_or(""))),
-        };
-        if args.has("reverse") {
-            order = order.reverse();
-        }
-        batch.take_rows(order);
-        Ok(Value::from_batch(batch))
     }
+    let Listing { rows, keys, sort } = listing;
+    let mut batch = rows.finish_or_empty();
+    let name = batch.col_index("name").unwrap_or_default();
+    let mut order = match sort {
+        SortBy::Name => batch.order_by_index(|_, row| row.get(name).as_str().unwrap_or("")),
+        _ => batch.order_by_index(|i, row| (keys[i], row.get(name).as_str().unwrap_or(""))),
+    };
+    if args.has("reverse") {
+        order = order.reverse();
+    }
+    batch.take_rows(order);
+    Ok(Value::from_batch(batch))
 }
 
 fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, listing: &mut Listing) {

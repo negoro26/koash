@@ -1,9 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{Datum, StructuredDiagnostic, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Where;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "where",
@@ -55,44 +53,35 @@ impl Cmp {
     }
 }
 
-impl Builtin for Where {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Where, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let [field, op, rhs_raw] = args else {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "where requires `<field> <op> <value>`",
-                None,
-                Some("example: ls | where size > 10kb".to_string()),
-            ));
-        };
-        let Some(cmp) = Cmp::parse(op) else {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                format!("where: unknown operator `{op}`"),
-                None,
-                Some("operators: == != < <= > >= =~".to_string()),
-            ));
-        };
-        let mut batch = input.into_batch();
-        let Some(col_idx) = batch.col_index(field) else {
-            batch.truncate_rows(0);
-            return Ok(Value::from_batch(batch));
-        };
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let [field, op, rhs_raw] = args else {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            "where requires `<field> <op> <value>`",
+            None,
+            Some("example: ls | where size > 10kb".to_string()),
+        ));
+    };
+    let Some(cmp) = Cmp::parse(op) else {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            format!("where: unknown operator `{op}`"),
+            None,
+            Some("operators: == != < <= > >= =~".to_string()),
+        ));
+    };
+    let mut batch = input.into_batch();
+    let Some(col_idx) = batch.col_index(field) else {
+        batch.truncate_rows(0);
+        return Ok(Value::from_batch(batch));
+    };
 
-        let predicate = Predicate::new(cmp, rhs_raw);
-        let mut scratch = String::new();
-        batch.retain_rows(|row| predicate.matches(row.get(col_idx), &mut scratch));
-        Ok(Value::from_batch(batch))
-    }
+    let predicate = Predicate::new(cmp, rhs_raw);
+    let mut scratch = String::new();
+    batch.retain_rows(|row| predicate.matches(row.get(col_idx), &mut scratch));
+    Ok(Value::from_batch(batch))
 }
 
 struct Predicate<'a> {

@@ -5,9 +5,7 @@ use shell_value::{
 };
 
 use super::common::text_lines;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct FromFormat;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "from",
@@ -21,31 +19,22 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for FromFormat {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(FromFormat, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
-        let bytes = input.into_raw_bytes();
-        match fmt {
-            "json" => parse_json(&bytes),
-            "csv" => parse_delimited(&bytes, ','),
-            "tsv" => parse_delimited(&bytes, '\t'),
-            "lines" => parse_lines(&bytes),
-            other => Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                format!("unsupported `from` format `{other}`"),
-                None,
-                Some("formats: json, csv, tsv, lines".to_string()),
-            )),
-        }
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
+    let bytes = input.into_raw_bytes();
+    match fmt {
+        "json" => parse_json(&bytes),
+        "csv" => parse_delimited(&bytes, ','),
+        "tsv" => parse_delimited(&bytes, '\t'),
+        "lines" => parse_lines(&bytes),
+        other => Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            format!("unsupported `from` format `{other}`"),
+            None,
+            Some("formats: json, csv, tsv, lines".to_string()),
+        )),
     }
 }
 

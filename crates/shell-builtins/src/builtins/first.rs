@@ -1,9 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct First;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 pub(super) const fn slice_sig(
     name: &'static str,
@@ -39,17 +37,8 @@ pub(super) fn run_take(
 
 static SIGNATURE: Signature = slice_sig("first", "Take first N records", false);
 
-impl Builtin for First {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(First, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        run_take(args, input, RecordBatch::truncate_rows)
-    }
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    run_take(args, input, RecordBatch::truncate_rows)
 }

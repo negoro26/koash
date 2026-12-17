@@ -1,11 +1,9 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::fs_ops::{MoveOpts, move_operand, plan_transfers};
 use crate::args::Args;
-use crate::builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Mv;
+use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "mv",
@@ -27,27 +25,18 @@ static SIGNATURE: Signature = Signature {
     strict_options: true,
 };
 
-impl Builtin for Mv {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Mv, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let transfers = plan_transfers(session, "mv", "E_MV", &args.operands)?;
-        let opts = MoveOpts {
-            no_clobber: args.last_of(&["n", "f"]) == Some("n"),
-            verbose: args.has("v"),
-        };
-        let mut out = Vec::new();
-        for t in &transfers {
-            move_operand(session, "E_MV", t, opts, &mut out);
-        }
-        Ok(Value::from_bytes(out))
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let transfers = plan_transfers(session, "mv", "E_MV", &args.operands)?;
+    let opts = MoveOpts {
+        no_clobber: args.last_of(&["n", "f"]) == Some("n"),
+        verbose: args.has("v"),
+    };
+    let mut out = Vec::new();
+    for t in &transfers {
+        move_operand(session, "E_MV", t, opts, &mut out);
     }
+    Ok(Value::from_bytes(out))
 }

@@ -1,12 +1,10 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::common::usage_error;
 use super::undo::tx_result;
 use crate::args::Args;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Rollback;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "rollback",
@@ -20,25 +18,16 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Rollback {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Rollback, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        let args = Args::parse(&SIGNATURE, args)?;
-        let [tx_id] = args.operands.as_slice() else {
-            return Err(usage_error(
-                "rollback takes exactly one transaction ID (e.g. tx_001)",
-                "rollback TX_ID",
-            ));
-        };
-        let count = session.rollback_tx(tx_id)?;
-        tx_result(Some(((*tx_id).to_string(), count)))
-    }
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let [tx_id] = args.operands.as_slice() else {
+        return Err(usage_error(
+            "rollback takes exactly one transaction ID (e.g. tx_001)",
+            "rollback TX_ID",
+        ));
+    };
+    let count = session.rollback_tx(tx_id)?;
+    tx_result(Some(((*tx_id).to_string(), count)))
 }

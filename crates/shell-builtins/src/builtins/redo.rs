@@ -1,10 +1,8 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::Value;
 
 use super::undo::ledger_step;
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Redo;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "redo",
@@ -18,17 +16,8 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Redo {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Redo, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        session: &mut Session,
-        args: &[String],
-        _input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        ledger_step(session, &SIGNATURE, args, Session::redo_last)
-    }
+fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
+    ledger_step(session, &SIGNATURE, args, Session::redo_last)
 }

@@ -1,9 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
-
-pub(super) struct Reject;
+use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "reject",
@@ -17,36 +15,27 @@ static SIGNATURE: Signature = Signature {
     strict_options: false,
 };
 
-impl Builtin for Reject {
-    fn signature(&self) -> &'static Signature {
-        &SIGNATURE
-    }
+builtin!(Reject, &SIGNATURE, run);
 
-    fn run(
-        &self,
-        _session: &mut Session,
-        args: &[String],
-        input: Value,
-    ) -> Result<Value, StructuredDiagnostic> {
-        if args.is_empty() {
-            return Err(StructuredDiagnostic::new(
-                "E_ARGS",
-                "reject requires at least one column name",
-                None,
-                Some("example: ls | reject mode mtime".to_string()),
-            ));
-        }
-        let mut batch = input.into_batch();
-        let keep: Vec<usize> = batch
-            .schema()
-            .names()
-            .enumerate()
-            .filter_map(|(idx, name)| (!args.iter().any(|drop| drop == name)).then_some(idx))
-            .collect();
-        if keep.is_empty() {
-            return Ok(Value::from_batch(RecordBatch::empty()));
-        }
-        batch.select_columns(&keep);
-        Ok(Value::from_batch(batch))
+fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+    if args.is_empty() {
+        return Err(StructuredDiagnostic::new(
+            "E_ARGS",
+            "reject requires at least one column name",
+            None,
+            Some("example: ls | reject mode mtime".to_string()),
+        ));
     }
+    let mut batch = input.into_batch();
+    let keep: Vec<usize> = batch
+        .schema()
+        .names()
+        .enumerate()
+        .filter_map(|(idx, name)| (!args.iter().any(|drop| drop == name)).then_some(idx))
+        .collect();
+    if keep.is_empty() {
+        return Ok(Value::from_batch(RecordBatch::empty()));
+    }
+    batch.select_columns(&keep);
+    Ok(Value::from_batch(batch))
 }
