@@ -50,6 +50,7 @@ impl Redactor {
         ];
         let needles = secrets
             .flat_map(|(_, value)| forms.iter().map(|form| form(value)))
+            .filter(|needle| needle.len() >= MIN_SECRET_LEN)
             .collect();
         Self { needles }.ordered()
     }
@@ -222,6 +223,19 @@ mod tests {
             value,
             serde_json::json!(["[REDACTED]", 4815162, "[REDACTED]"])
         );
+    }
+
+    #[test]
+    fn a_form_that_shrinks_below_the_minimum_is_not_a_needle() {
+        let carriage_returns =
+            Redactor::from_env(&BTreeMap::from([("X_TOKEN".into(), "\r".repeat(8))]));
+        assert_eq!(carriage_returns.bytes(b"plain".to_vec()), b"plain");
+        assert_eq!(carriage_returns.text("plain"), "plain");
+        let padded = Redactor::from_env(&BTreeMap::from([(
+            "X_TOKEN".into(),
+            "ab\r\r\r\r\r\r".into(),
+        )]));
+        assert_eq!(padded.text("ab cab"), "ab cab");
     }
 
     #[test]
