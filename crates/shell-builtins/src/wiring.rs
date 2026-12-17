@@ -216,7 +216,7 @@ pub(crate) fn launch_external(
             Some(Endpoint::Rpc(_) | Endpoint::Buffer(_))
         )
     });
-    let grouped = session.interactive || captured || plan.background;
+    let grouped = session.interactive() || captured || plan.background;
     let group = match (grouped, launched.pgid) {
         (false, _) => ChildGroup::Shared,
         (true, None) => ChildGroup::Leader,
@@ -230,7 +230,7 @@ pub(crate) fn launch_external(
         stderr,
         extra_fds,
         group,
-        claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
+        claim_terminal: !plan.background && session.interactive() && launched.pgid.is_none(),
     };
     if stage.then_exit && session.owns_process && !plan.background {
         return Err(replace_process(session, spec));

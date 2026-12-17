@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nix::sys::resource::Resource;
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
-use nix::sys::termios::{Termios, tcgetattr};
+use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel};
@@ -283,6 +283,11 @@ struct RedoRecord {
     replaced: Vec<(PathBuf, Preimage)>,
 }
 
+pub(crate) struct Terminal {
+    pub(crate) fd: OwnedFd,
+    saved: Option<Termios>,
+}
+
 pub struct Session {
     pub cwd: PathBuf,
     origin: PathBuf,
@@ -292,10 +297,8 @@ pub struct Session {
     pub functions: Arc<BTreeMap<FunctionName, Function>>,
     pub traps: BTreeMap<String, String>,
     pub last_status: Status,
-    pub interactive: bool,
     pub shell_pgid: Pid,
-    pub saved_termios: Mutex<Option<Termios>>,
-    pub tty: Option<OwnedFd>,
+    pub(crate) terminal: Option<Terminal>,
     pub jobs: Vec<Job>,
     pub finished_jobs: Vec<(usize, Pid, Status)>,
     pub next_job_id: usize,
@@ -346,10 +349,8 @@ impl Session {
             functions: Arc::default(),
             traps: BTreeMap::new(),
             last_status: Status::OK,
-            interactive: false,
             shell_pgid: getpgrp(),
-            saved_termios: Mutex::new(None),
-            tty: None,
+            terminal: None,
             jobs: Vec::new(),
             finished_jobs: Vec::new(),
             next_job_id: 1,
@@ -415,7 +416,7 @@ impl Session {
             (o.errexit, 'e'),
             (o.noglob, 'f'),
             (true, 'h'),
-            (self.interactive, 'i'),
+            (self.interactive(), 'i'),
             (o.nounset, 'u'),
             (true, 'B'),
             (o.command, 'c'),
@@ -476,10 +477,15 @@ impl Session {
             self.shell_pgid = my_pid;
         }
         let _ = tcsetpgrp(&stdin, self.shell_pgid);
-        self.saved_termios = Mutex::new(tcgetattr(&stdin).ok());
-        self.tty = Some(tty);
-        self.interactive = true;
+        self.terminal = Some(Terminal {
+            fd: tty,
+            saved: tcgetattr(&stdin).ok(),
+        });
         Ok(())
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.terminal.is_some()
     }
 
     pub fn set_umask(&mut self, mask: u32) {
@@ -958,21 +964,18 @@ impl Session {
     }
 
     pub fn give_terminal(&self, pgid: Pid) {
-        if let Some(tty) = &self.tty {
-            let _ = tcsetpgrp(tty, pgid);
+        if let Some(terminal) = &self.terminal {
+            let _ = tcsetpgrp(&terminal.fd, pgid);
         }
     }
 
     pub fn restore_terminal(&self) {
-        let Some(tty) = &self.tty else {
+        let Some(terminal) = &self.terminal else {
             return;
         };
-        let _ = tcsetpgrp(tty, self.shell_pgid);
-        if let Ok(guard) = self.saved_termios.lock()
-            && let Some(termios) = &*guard
-        {
-            let _ =
-                nix::sys::termios::tcsetattr(tty, nix::sys::termios::SetArg::TCSADRAIN, termios);
+        let _ = tcsetpgrp(&terminal.fd, self.shell_pgid);
+        if let Some(saved) = &terminal.saved {
+            let _ = tcsetattr(&terminal.fd, SetArg::TCSADRAIN, saved);
         }
     }
 }

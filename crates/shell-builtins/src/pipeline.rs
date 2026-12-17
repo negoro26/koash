@@ -196,7 +196,7 @@ pub(crate) fn run_text(
 }
 
 pub(crate) fn stop(session: &mut Session, status: Status) -> Flow {
-    if !session.interactive {
+    if !session.interactive() {
         session.request_exit(status);
     }
     Flow::Exit
@@ -534,7 +534,7 @@ fn defers_to_executable(
     }
     let option = Args::unknown_option(sig, &argv[1..])?;
     let path = find_executable(session, &argv[0])?;
-    if !session.interactive {
+    if !session.interactive() {
         return Some(None);
     }
     Some(session.first_fallback(&argv[0]).then(|| {
@@ -997,7 +997,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             Kind::Inline(_) => settle(&mut exits, &mut link, Status::OK),
             Kind::Builtin(builtin) if native => {
                 let sink = Sink::from_fds(&fds, plan.ctx.mode);
-                let watch = launched.pgid.filter(|_| session.interactive);
+                let watch = launched.pgid.filter(|_| session.interactive());
                 let result = builtin_input(*builtin, stage, input, &fds, &ambient, watch, plan)
                     .and_then(|value| {
                         isolated(session, !single, Ok(Value::Empty), |session| {
@@ -1126,7 +1126,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             summary,
             JobState::Running,
         );
-        if session.interactive || !session.owns_process {
+        if session.interactive() || !session.owns_process {
             plan.sink.stderr_line(&format!("[{id}] {last}"));
         }
         return StagesEnd {

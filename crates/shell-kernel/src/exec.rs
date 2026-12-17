@@ -263,14 +263,14 @@ fn prepare(
     command.envs(spec.env.iter().map(|(k, v)| (k, v)));
     let tty = spec
         .claim_terminal
-        .then(|| session.tty.as_ref().map(AsFd::as_fd))
+        .then(|| session.terminal.as_ref().map(|t| t.fd.as_fd()))
         .flatten();
     let (sandbox, _) = session.sandbox.build_ruleset();
     let setup = ChildSetup {
         group: spec.group,
         tty,
         die_with_parent: false,
-        reset_signals: session.interactive,
+        reset_signals: session.interactive(),
         landlock: sandbox.as_ref().map(AsFd::as_fd),
     };
     prepare_child(&mut command, setup);

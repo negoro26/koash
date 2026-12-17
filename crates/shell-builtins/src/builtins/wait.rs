@@ -66,7 +66,7 @@ static SIGNATURE: Signature = Signature {
 alone!(Wait, &SIGNATURE, wait_alone);
 
 fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
-    let _guard = InterruptGuard::install(session.interactive);
+    let _guard = InterruptGuard::install(session.interactive());
     let mut status = Status::OK;
     if args.is_empty() {
         let running: Vec<usize> = session
