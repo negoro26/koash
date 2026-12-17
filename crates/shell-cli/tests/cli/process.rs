@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::common::{KOA, Run, Scratch, Test, koa, koa_cmd};
+use crate::common::{KOA, Run, Scratch, Test, koa, koa_cmd, piped};
 
 fn feed(cwd: &Path, script: &str, input: &[u8], hold_open: bool) -> Result<Run, std::io::Error> {
     let mut child = koa_cmd(cwd, script).stdin(Stdio::piped()).spawn()?;
@@ -17,12 +17,7 @@ fn feed(cwd: &Path, script: &str, input: &[u8], hold_open: bool) -> Result<Run, 
             std::thread::sleep(Duration::from_secs(20));
         }
     });
-    let out = child.wait_with_output()?;
-    Ok(Run {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    Ok(child.wait_with_output()?.into())
 }
 
 #[test]
@@ -60,13 +55,9 @@ fn dash_c_children_stay_in_the_shells_process_group() -> Test {
     )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     for command in ["./pgrp.sh", "echo hi | ./pgrp.sh"] {
-        let child = Command::new(KOA)
+        let child = piped(KOA, &dir)
             .args(["-c", command])
-            .current_dir(&dir)
             .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()?;
         let pid = child.id();
         let out = child.wait_with_output()?;
@@ -89,10 +80,8 @@ fn undo_snapshots_vanish_with_the_process_and_the_next_koa_sweeps_a_killed_ones(
     std::fs::write(dir.join("f"), "original\n")?;
     koa(&dir, "echo changed > f")?;
     assert_eq!(undo_stores(&dir), 0);
-    let mut doomed = Command::new(KOA)
+    let mut doomed = piped(KOA, &dir)
         .args(["-c", "echo killed > f; sleep 5"])
-        .current_dir(&dir)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
@@ -193,27 +182,16 @@ fn run(
     args: &[&str],
     stdin: Option<&str>,
 ) -> Result<Run, std::io::Error> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(dir)
-        .env("PATH", "/usr/bin:/bin")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = piped(program, dir);
+    cmd.args(args).env("PATH", "/usr/bin:/bin");
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn()?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(text.as_bytes())?;
     }
-    let out = child.wait_with_output()?;
-    Ok(Run {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    Ok(child.wait_with_output()?.into())
 }
 
 #[test]

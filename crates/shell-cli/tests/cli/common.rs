@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,34 @@ pub struct Run {
     pub stderr: String,
 }
 
+impl From<Output> for Run {
+    fn from(out: Output) -> Self {
+        Self {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+}
+
+pub struct KillOnDrop(pub Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn piped(program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 pub fn koa_cmd(cwd: &Path, script: &str) -> Command {
     let mut cmd = Command::new("timeout");
     cmd.args(["30", KOA, "-c", script])
@@ -62,16 +90,11 @@ pub fn koa_cmd(cwd: &Path, script: &str) -> Command {
 }
 
 pub fn koa(cwd: &Path, script: &str) -> Result<Run, Box<dyn Error>> {
-    let out = koa_cmd(cwd, script).output()?;
-    Ok(Run {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    Ok(koa_cmd(cwd, script).output()?.into())
 }
 
 pub struct RpcClient {
-    child: Child,
+    child: KillOnDrop,
     lines: mpsc::Receiver<String>,
     next_id: u64,
 }
@@ -95,7 +118,7 @@ impl RpcClient {
             }
         });
         Ok(Self {
-            child,
+            child: KillOnDrop(child),
             lines,
             next_id: 1,
         })
@@ -115,7 +138,7 @@ impl RpcClient {
     pub fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
         let id = self.next_id;
         self.next_id += 1;
-        let stdin = self.child.stdin.as_mut().ok_or("rpc stdin")?;
+        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
         writeln!(
             stdin,
             "{}",
@@ -129,10 +152,7 @@ impl RpcClient {
                 break;
             };
             let event: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
-            let done = event["id"] == id
-                && (event["event"] == "completed"
-                    || event.get("error").is_some()
-                    || event.get("result").is_some());
+            let done = is_final(&event, id);
             out.push(event);
             if done {
                 break;
@@ -154,11 +174,11 @@ impl RpcClient {
     }
 }
 
-impl Drop for RpcClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+pub fn is_final(event: &Value, id: u64) -> bool {
+    event["id"] == id
+        && (event["event"] == "completed"
+            || event.get("error").is_some()
+            || event.get("result").is_some())
 }
 
 pub fn stream(events: &[Value], key: &str) -> String {

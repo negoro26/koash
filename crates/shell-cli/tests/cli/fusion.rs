@@ -1,42 +1,16 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Command, Output};
 
-const KOA: &str = env!("CARGO_BIN_EXE_koa");
+use crate::common::{KOA, RpcClient, Scratch, Test as Check, koa_cmd, piped};
 
-struct ScratchDir(PathBuf);
-
-impl std::ops::Deref for ScratchDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-type Check = Result<(), Box<dyn std::error::Error>>;
-
-fn scratch(name: &str) -> io::Result<ScratchDir> {
-    let dir = std::env::temp_dir().join(format!("koa-fusion-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    Ok(ScratchDir(dir))
+fn scratch(name: &str) -> Result<Scratch, Box<dyn std::error::Error>> {
+    Scratch::new(&format!("fusion-{name}"))
 }
 
 fn koa(cwd: &Path, script: &str) -> io::Result<Output> {
-    Command::new(KOA)
-        .args(["-c", script])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    koa_cmd(cwd, script).output()
 }
 
 fn numbered(count: usize, newline: &str, width: usize) -> Vec<u8> {
@@ -353,11 +327,9 @@ fn ls_script(ls: &str, chains: &[String], tail: &str, twin: bool) -> String {
 
 fn assert_ls_same(dir: &Path, flags: &[&str], ls: &str, chains: &[String], tail: &str) -> Check {
     let run = |twin: bool| -> io::Result<Output> {
-        Command::new(KOA)
+        piped(KOA, dir)
             .args(flags)
             .args(["-c", &ls_script(ls, chains, tail, twin)])
-            .current_dir(dir)
-            .stdin(Stdio::null())
             .output()
     };
     let (fused, plain) = (run(false)?, run(true)?);
@@ -406,61 +378,25 @@ fn late_materialized_ls_matches_unfused_tables_and_json() -> Check {
 
 #[test]
 fn late_materialized_ls_matches_unfused_rpc() -> Check {
-    use std::io::{BufRead, BufReader, Write};
     let dir = scratch("ls-rpc")?;
     ls_fixtures(&dir)?;
     let chains: Vec<String> = ls_chains(true).into_iter().step_by(7).collect();
     let run = |twin: bool| -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
-        let mut child = Command::new(KOA)
-            .arg("--rpc")
-            .current_dir(&*dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut stdin = child.stdin.take().ok_or("stdin")?;
-        let mut lines = BufReader::new(child.stdout.take().ok_or("stdout")?).lines();
-        let mut ask = |id: u64, method: &str, params: serde_json::Value| {
-            writeln!(
-                stdin,
-                "{}",
-                serde_json::json!({"id": id, "method": method, "params": params})
-            )?;
-            stdin.flush()?;
-            let mut events = Vec::new();
-            for line in lines.by_ref() {
-                let event: serde_json::Value = serde_json::from_str(&line?)?;
-                let done = event["event"] == "completed"
-                    || event.get("error").is_some()
-                    || event.get("result").is_some();
-                if event["event"] != "process_spawned" {
-                    events.push(event);
-                }
-                if done {
-                    break;
-                }
-            }
-            Ok::<_, Box<dyn std::error::Error>>(events)
-        };
-        ask(1, "session.create", serde_json::json!({}))?;
+        let (mut rpc, sid) = RpcClient::session(&dir)?;
+        let marker = if twin { "KOA_TWIN=1 " } else { "" };
         let mut all = Vec::new();
-        for (id, ls) in (2u64..).zip(["ls", "ls -a sub", "ls missing"]) {
-            for (n, chain) in chains.iter().enumerate() {
-                let marker = if twin { "KOA_TWIN=1 " } else { "" };
-                let params = serde_json::json!({
-                    "session_id": "sess-1",
-                    "command": format!("{marker}{ls}{chain}"),
-                    "timeout_ms": null,
-                });
-                for mut event in ask(id * 10_000 + n as u64, "exec", params)? {
+        for ls in ["ls", "ls -a sub", "ls missing"] {
+            for chain in &chains {
+                for mut event in rpc.exec(&sid, &format!("{marker}{ls}{chain}"), None)? {
+                    if event["event"] == "process_spawned" {
+                        continue;
+                    }
                     event["duration_ms"] = serde_json::Value::Null;
                     event["id"] = serde_json::Value::Null;
                     all.push(event);
                 }
             }
         }
-        child.kill()?;
-        child.wait()?;
         Ok(all)
     };
     let (fused, plain) = (run(false)?, run(true)?);
