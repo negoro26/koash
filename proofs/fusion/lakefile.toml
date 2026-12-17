@@ -3,3 +3,7 @@ defaultTargets = ["Fusion"]
 
 [[lean_lib]]
 name = "Fusion"
+
+[[lean_exe]]
+name = "fusion-ref"
+root = "Ref"
