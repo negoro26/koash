@@ -700,11 +700,15 @@ impl Session {
         self.sandbox.ruleset(roots.as_deref())
     }
 
-    pub fn install_policy(&mut self, sandbox: SandboxPolicy) -> Result<(), StructuredDiagnostic> {
-        if !self.fds_opened_under.same_write_scope(&sandbox) {
+    pub fn reconcile_descriptors(&mut self, sandbox: &SandboxPolicy) {
+        if !self.fds_opened_under.same_write_scope(sandbox) {
             self.fds.drop_files();
             self.fds_opened_under = sandbox.clone();
         }
+    }
+
+    pub fn install_policy(&mut self, sandbox: SandboxPolicy) -> Result<(), StructuredDiagnostic> {
+        self.reconcile_descriptors(&sandbox);
         self.pinned = None;
         self.sandbox = sandbox;
         self.write_roots()

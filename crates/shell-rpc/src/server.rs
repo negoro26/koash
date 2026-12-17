@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
-    Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
-    flag_spellings, lookup, run_program, runs_system_program_on_text, would_defer, writes_file,
+    Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, dry_run_read_refusal,
+    expand_words_without_effects, flag_spellings, lookup, run_program, runs_system_program_on_text,
+    would_defer, writes_file,
 };
 use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
 use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
@@ -1039,6 +1040,7 @@ fn vet(
         .narrow_sandbox(params.policy.as_ref())
         .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
     let sandbox = session.sandbox.clone();
+    session.reconcile_descriptors(&sandbox);
     if let Some(reason) = check_policy(session, &program, &sandbox) {
         return Err(Admission::Blocked(reason, held_secrets(session)));
     }
@@ -1434,6 +1436,9 @@ fn check_command(
             return ControlFlow::Break(format!(
                 "`{prog}` with an option koa leaves to the real program cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
             ));
+        }
+        if let Some(refusal) = dry_run_read_refusal(session, prog, operands) {
+            return ControlFlow::Break(format!("{refusal}; blocked by dry_run"));
         }
         if runs_system_program_on_text(prog, operands) {
             return ControlFlow::Break(format!(

@@ -1,4 +1,5 @@
 pub(crate) mod common;
+mod dry_read;
 mod fs_ops;
 mod slice;
 mod source;
@@ -174,6 +175,8 @@ static INDEX: LazyLock<FxHashMap<&'static str, &'static dyn Builtin>> = LazyLock
     }
     index
 });
+
+pub use dry_read::dry_run_read_refusal;
 
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
     INDEX.get(name).copied()
