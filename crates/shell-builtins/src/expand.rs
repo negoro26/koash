@@ -328,7 +328,7 @@ impl<'a> Expander<'a> {
         }
         let mut syms = Vec::new();
         if let Some(value) = self.sole_value(&word.parts)? {
-            if self.session.noglob || !value.contains(['*', '?', '[']) {
+            if self.session.options.noglob || !value.contains(['*', '?', '[']) {
                 split_value(&value, self.session.vars.ifs(), out);
                 return Ok(());
             }
@@ -627,7 +627,7 @@ impl<'a> Expander<'a> {
                     out.text(text, if quoted { Kind::Quoted } else { Kind::Value });
                     return Ok(());
                 }
-                None if !self.session.nounset => return Ok(()),
+                None if !self.session.options.nounset => return Ok(()),
                 None => {}
             }
         }
