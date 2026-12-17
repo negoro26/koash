@@ -49,7 +49,7 @@ const LETTERS: &[char] = &[
 struct Case {
     segments: Vec<(String, bool)>,
     subject: String,
-    froms: Vec<usize>,
+    starts: Vec<usize>,
 }
 
 impl Case {
@@ -67,11 +67,11 @@ impl Case {
         let subject: String = (0..len)
             .map(|_| LETTERS[rng.below(LETTERS.len())])
             .collect();
-        let froms = (0..2).map(|_| rng.below(subject.len() + 3)).collect();
+        let starts = (0..2).map(|_| rng.below(subject.len() + 3)).collect();
         Case {
             segments,
             subject,
-            froms,
+            starts,
         }
     }
 
@@ -154,7 +154,7 @@ fn check(case: &Case) {
             "suffix longest={longest} {ctx}"
         );
     }
-    let from = case.froms[0];
+    let from = case.starts[0];
     assert_eq!(
         pattern.find(s, from),
         pattern.spec_find(s, from),
@@ -201,7 +201,7 @@ fn lean_reference_agrees_when_available() {
         push("pl", 0, show(pattern.match_prefix(s, true)));
         push("ss", 0, show(pattern.match_suffix(s, false)));
         push("sl", 0, show(pattern.match_suffix(s, true)));
-        for &from in &case.froms {
+        for &from in &case.starts {
             push("f", from, show_pair(pattern.find(s, from)));
         }
     }
