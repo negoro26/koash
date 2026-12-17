@@ -105,7 +105,10 @@ impl Expander<'_> {
                 self.value_text(text)
             }
             Arith::Element { name, index } => {
-                let key = self.arith_key(name, index)?;
+                let key = self.arith_key(name, index);
+                let Some(key) = self.readable(key)? else {
+                    return Ok(0);
+                };
                 let text = self.element(name.as_str(), &key);
                 self.value_text(text)
             }

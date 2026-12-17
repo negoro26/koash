@@ -610,7 +610,10 @@ impl<'a> Expander<'a> {
             index: Subscript::Key(word),
         } = param
         {
-            let key = self.element_key(name, word)?;
+            let key = self.element_key(name, word);
+            let Some(key) = self.readable(key)? else {
+                return Ok(Val::Unset);
+            };
             return Ok(self
                 .element(name.as_str(), &key)
                 .map_or(Val::Unset, Val::One));
@@ -678,6 +681,16 @@ impl<'a> Expander<'a> {
         }
         let n = self.arith_text(&text)?;
         self.index_key(name, n)
+    }
+
+    pub(crate) fn readable(&mut self, key: Expanded<Key>) -> Expanded<Option<Key>> {
+        match key {
+            Err(err) if err.diag.code == "E_SUBSCRIPT" => {
+                crate::pipeline::report(self.session, self.ctx, &err.diag);
+                Ok(None)
+            }
+            key => key.map(Some),
+        }
     }
 
     pub(crate) fn index_key(&self, name: &Name, n: i64) -> Expanded<Key> {

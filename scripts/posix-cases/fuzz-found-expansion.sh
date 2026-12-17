@@ -134,3 +134,8 @@ echo next-line
 #### bad-substitution-in-command-word-sets-status
 "${s:}"echo
 echo "rc=$?"
+
+#### unresolvable-negative-subscript-reads-as-empty
+a=(1 2)
+printf '<%s>' "${emp[-2]}" "${a[-3]}" $((a[-3])) "${a[-1]}"
+echo "rc=$?"
