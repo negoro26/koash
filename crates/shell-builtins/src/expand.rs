@@ -162,21 +162,63 @@ fn is_glob(text: &str) -> bool {
             .is_some_and(|(_, rest)| rest.contains(']'))
 }
 
-fn plain_text(parts: &[WordPart], text: &mut String, globbable: bool) -> bool {
+fn pure_word(word: &Word) -> bool {
+    word.parts.iter().all(|part| match part {
+        WordPart::Literal { .. } | WordPart::Escaped { .. } | WordPart::SingleQuoted { .. } => true,
+        WordPart::DoubleQuoted { parts, .. } => parts.iter().all(|p| {
+            matches!(
+                p,
+                WordPart::Literal { .. } | WordPart::Escaped { .. } | WordPart::SingleQuoted { .. }
+            )
+        }),
+        _ => false,
+    })
+}
+
+fn scalar_param(p: &ParamExpansion) -> bool {
+    let scalar = match &p.param {
+        Param::Named(_) | Param::Positional(_) => true,
+        Param::Special(special) => !matches!(special, Special::All | Special::Joined),
+        Param::Element { .. } => false,
+    };
+    scalar
+        && match &p.op {
+            ParamOp::Get | ParamOp::Length | ParamOp::Case { .. } | ParamOp::Quote => true,
+            ParamOp::Default { word, .. } => pure_word(word),
+            ParamOp::TrimPrefix { pattern, .. } | ParamOp::TrimSuffix { pattern, .. } => {
+                pure_word(pattern)
+            }
+            ParamOp::Replace {
+                pattern,
+                replacement,
+                ..
+            } => pure_word(pattern) && pure_word(replacement),
+            ParamOp::Indirect | ParamOp::Keys | ParamOp::Slice { .. } => false,
+        }
+}
+
+#[derive(Default)]
+struct Shape {
+    arith: bool,
+    may_bail: bool,
+}
+
+fn single_field(parts: &[WordPart], quoted: bool, shape: &mut Shape) -> bool {
     parts.iter().all(|part| match part {
-        WordPart::Literal { text: t, .. } => {
-            text.push_str(t);
-            !(globbable && is_glob(t))
-        }
-        WordPart::SingleQuoted { text: t, .. } => {
-            text.push_str(t);
+        WordPart::Literal { text, .. } => {
+            shape.may_bail |= !quoted && is_glob(text);
             true
         }
-        WordPart::Escaped { ch, .. } => {
-            text.push(*ch);
+        WordPart::Escaped { .. } | WordPart::SingleQuoted { .. } => true,
+        WordPart::DoubleQuoted { parts, .. } => single_field(parts, true, shape),
+        WordPart::Param(p) => {
+            shape.may_bail |= !quoted;
+            scalar_param(p)
+        }
+        WordPart::Arith { .. } => {
+            shape.arith = true;
             true
         }
-        WordPart::DoubleQuoted { parts, .. } => plain_text(parts, text, false),
         _ => false,
     })
 }
@@ -262,10 +304,24 @@ impl<'a> Expander<'a> {
     }
 
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
-        let mut text = String::new();
-        if plain_text(&word.parts, &mut text, true) {
-            out.push(text);
-            return Ok(());
+        let mut shape = Shape::default();
+        if single_field(&word.parts, false, &mut shape)
+            && !(shape.arith && shape.may_bail)
+            && !(shape.arith
+                && self
+                    .session
+                    .vars
+                    .ifs()
+                    .contains(|c: char| c == '-' || c.is_ascii_digit()))
+        {
+            let mut text = String::new();
+            let mut anchored = false;
+            if self.one_field(&word.parts, false, &mut text, &mut anchored)? {
+                if !text.is_empty() || anchored {
+                    out.push(text);
+                }
+                return Ok(());
+            }
         }
         let mut syms = Vec::new();
         self.parts(&word.parts, false, &mut syms)?;
@@ -288,6 +344,53 @@ impl<'a> Expander<'a> {
             }
         }
         Ok(())
+    }
+
+    fn one_field(
+        &mut self,
+        parts: &[WordPart],
+        quoted: bool,
+        text: &mut String,
+        anchored: &mut bool,
+    ) -> Expanded<bool> {
+        for part in parts {
+            match part {
+                WordPart::Literal { text: t, .. } => {
+                    if !quoted && is_glob(t) {
+                        return Ok(false);
+                    }
+                    text.push_str(t);
+                }
+                WordPart::Escaped { ch, .. } => text.push(*ch),
+                WordPart::SingleQuoted { text: t, .. } => {
+                    *anchored = true;
+                    text.push_str(t);
+                }
+                WordPart::DoubleQuoted { parts, .. } => {
+                    *anchored = true;
+                    if !self.one_field(parts, true, text, anchored)? {
+                        return Ok(false);
+                    }
+                }
+                WordPart::Param(p) => {
+                    let start = text.len();
+                    self.param(p, quoted, text)?;
+                    let ifs = self.session.vars.ifs();
+                    if !quoted
+                        && text[start..]
+                            .contains(|c: char| ifs.contains(c) || matches!(c, '*' | '?' | '['))
+                    {
+                        return Ok(false);
+                    }
+                }
+                WordPart::Arith { expr, .. } => {
+                    let n = self.arith(expr)?;
+                    let _ = write!(text, "{n}");
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn parts(&mut self, parts: &[WordPart], quoted: bool, out: &mut dyn Out) -> Expanded<()> {
@@ -482,6 +585,16 @@ impl<'a> Expander<'a> {
     }
 
     fn param(&mut self, p: &ParamExpansion, quoted: bool, out: &mut dyn Out) -> Expanded<()> {
+        if let (ParamOp::Get, Param::Named(name)) = (&p.op, &p.param) {
+            match self.session.vars.get_scalar(name.as_str()) {
+                Some(text) => {
+                    out.text(text, if quoted { Kind::Quoted } else { Kind::Value });
+                    return Ok(());
+                }
+                None if !self.session.nounset => return Ok(()),
+                None => {}
+            }
+        }
         let val = match (&p.op, &p.param) {
             (ParamOp::Indirect, param) => {
                 return self.indirect(param).and_then(|v| self.emit(v, quoted, out));

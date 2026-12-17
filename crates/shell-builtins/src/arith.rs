@@ -18,6 +18,13 @@ pub(crate) fn parse_int(text: &str) -> Option<i64> {
     }
 }
 
+fn plain_int(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let n = text.parse::<i64>().ok()?;
+    (digits.len() == 1 || !digits.starts_with('0')).then_some(n)
+}
+
 fn pow(base: i64, exponent: i64) -> Expanded<i64> {
     let Ok(mut exp) = u64::try_from(exponent) else {
         return Err(error("E_ARITH", "exponent less than 0"));
@@ -66,11 +73,11 @@ impl Expander<'_> {
         match expr {
             Arith::Number(n) => Ok(*n),
             Arith::Var(name) => {
-                let text = self
-                    .session
-                    .vars
-                    .get_scalar(name.as_str())
-                    .map(str::to_string);
+                let text = self.session.vars.get_scalar(name.as_str());
+                if let Some(n) = text.and_then(plain_int) {
+                    return Ok(n);
+                }
+                let text = text.map(str::to_string);
                 self.value_text(text)
             }
             Arith::Element { name, index } => {
@@ -184,10 +191,7 @@ impl Expander<'_> {
 
     pub fn arith_text(&mut self, text: &str) -> Expanded<i64> {
         let text = text.trim();
-        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-        if let Ok(n) = text.parse::<i64>()
-            && (digits.len() == 1 || !digits.starts_with('0'))
-        {
+        if let Some(n) = plain_int(text) {
             return Ok(n);
         }
         if self.depth >= MAX_DEPTH {
