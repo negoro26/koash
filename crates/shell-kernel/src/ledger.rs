@@ -66,7 +66,10 @@ fn restore_state(path: &Path, state: &Preimage) -> Result<(), StructuredDiagnost
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            restore_file(snapshot.path(), path, *mode).map_err(rollback_error)?;
+            snapshot
+                .open()
+                .and_then(|from| restore_file(from, path, *mode))
+                .map_err(rollback_error)?;
             *mode
         }
         Preimage::Dir { mode } => {

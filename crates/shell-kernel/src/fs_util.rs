@@ -1,13 +1,20 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
+
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, OFlag, fcntl, openat};
+use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 
 const FICLONE: nix::libc::c_ulong = 0x4004_9409;
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
+const LEASE_FILE: &str = "lease.lock";
 
 /// A directory with no lease file this young may still be under construction by its owner.
 const LEASE_GRACE: Duration = Duration::from_secs(60);
@@ -19,57 +26,165 @@ fn refused(path: &Path, why: &str) -> io::Error {
     )
 }
 
-fn ours(meta: &std::fs::Metadata) -> bool {
-    meta.uid() == nix::unistd::geteuid().as_raw()
+fn owned_by_us(uid: u32) -> bool {
+    uid == nix::unistd::geteuid().as_raw()
 }
 
-/// Creates the directory 0700, or adopts an existing one only if it is a real directory owned by this user, tightening its mode.
-pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
-    match std::fs::DirBuilder::new().mode(PRIVATE_DIR).create(path) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_dir() {
-        return Err(refused(path, "is not a real directory"));
-    }
-    if !ours(&meta) {
-        return Err(refused(path, "is owned by another user"));
-    }
-    if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_DIR))?;
-    }
-    Ok(())
+fn opened(fd: nix::Result<RawFd>) -> io::Result<OwnedFd> {
+    Ok(unsafe { OwnedFd::from_raw_fd(fd?) })
 }
 
-fn exclusive_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options
-        .write(true)
-        .create_new(true)
-        .mode(PRIVATE_FILE)
-        .custom_flags(nix::libc::O_NOFOLLOW);
-    options
+fn directory_flags() -> OFlag {
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC
 }
 
-/// Creates a new 0600 file that is never a link; a leftover entry of that name is unlinked first.
-pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
-    match exclusive_options().open(path) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(path)?;
-            exclusive_options().open(path)
+#[derive(Debug)]
+pub(crate) struct DirFd(OwnedFd);
+
+impl DirFd {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        opened(openat(None, path, directory_flags(), Mode::empty())).map(Self)
+    }
+
+    fn raw(&self) -> Option<RawFd> {
+        Some(self.0.as_raw_fd())
+    }
+
+    pub(crate) fn child(&self, name: impl AsRef<Path>, create: bool) -> io::Result<Self> {
+        let name = name.as_ref();
+        if create {
+            match mkdirat(self.raw(), name, Mode::from_bits_truncate(PRIVATE_DIR)) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        other => other,
+        let flags = directory_flags() | OFlag::O_NOFOLLOW;
+        let fd = opened(openat(self.raw(), name, flags, Mode::empty())).map_err(|e| {
+            match e.raw_os_error().map(Errno::from_raw) {
+                Some(Errno::ELOOP | Errno::ENOTDIR) => refused(name, "is not a real directory"),
+                _ => e,
+            }
+        })?;
+        let stat = fstat(fd.as_raw_fd())?;
+        if !owned_by_us(stat.st_uid) {
+            return Err(refused(name, "is owned by another user"));
+        }
+        if stat.st_mode & 0o077 != 0 {
+            fchmod(fd.as_raw_fd(), Mode::from_bits_truncate(PRIVATE_DIR))?;
+        }
+        Ok(Self(fd))
     }
+
+    pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
+        let stat = fstat(self.0.as_raw_fd())?;
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    fn file(&self, name: impl AsRef<Path>, access: OFlag) -> io::Result<File> {
+        let name = name.as_ref();
+        let flags = access | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let mode = Mode::from_bits_truncate(PRIVATE_FILE);
+        let file = File::from(opened(openat(self.raw(), name, flags, mode))?);
+        if !file.metadata()?.is_file() {
+            return Err(refused(name, "is not a regular file"));
+        }
+        let status = OFlag::from_bits_truncate(fcntl(file.as_raw_fd(), FcntlArg::F_GETFL)?);
+        fcntl(
+            file.as_raw_fd(),
+            FcntlArg::F_SETFL(status - OFlag::O_NONBLOCK),
+        )?;
+        Ok(file)
+    }
+
+    pub(crate) fn create_new(&self, name: impl AsRef<Path>) -> io::Result<File> {
+        self.file(name, OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL)
+    }
+
+    pub(crate) fn create_private_file(&self, name: &str) -> io::Result<File> {
+        match self.create_new(name) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                self.remove_file(name)?;
+                self.create_new(name)
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn open_file(&self, name: &str) -> io::Result<File> {
+        self.file(name, OFlag::O_RDONLY)
+    }
+
+    pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
+        Ok(unlinkat(self.raw(), name, UnlinkatFlags::NoRemoveDir)?)
+    }
+
+    pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
+        Ok(unlinkat(self.raw(), name, UnlinkatFlags::RemoveDir)?)
+    }
+
+    fn names(&self) -> Vec<String> {
+        let Ok(mut dir) = Dir::openat(self.raw(), ".", directory_flags(), Mode::empty()) else {
+            return Vec::new();
+        };
+        dir.iter()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().ok().map(str::to_string))
+            .filter(|name| name != "." && name != "..")
+            .collect()
+    }
+
+    pub(crate) fn clear(&self) {
+        for name in self.names() {
+            let _ = self.remove_file(&name);
+        }
+    }
+
+    fn untouched_for(&self) -> Option<Duration> {
+        let file = File::from(self.0.try_clone().ok()?);
+        file.metadata().ok()?.modified().ok()?.elapsed().ok()
+    }
+
+    fn sweep_unleased(&self) -> usize {
+        let reapable = |dir: &Self| match dir.file(LEASE_FILE, OFlag::O_RDWR) {
+            Ok(lock) => try_lock_exclusive(&lock),
+            Err(_) => dir.untouched_for().is_some_and(|age| age > LEASE_GRACE),
+        };
+        self.names()
+            .into_iter()
+            .filter(|name| {
+                self.child(name, false).is_ok_and(|dir| {
+                    let reap = reapable(&dir);
+                    if reap {
+                        dir.clear();
+                    }
+                    reap
+                }) && self.remove_dir(name).is_ok()
+            })
+            .count()
+    }
+}
+
+fn split(path: &Path) -> io::Result<(DirFd, &Path)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| refused(path, "has no file name"))?;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    Ok((DirFd::open(parent)?, Path::new(name)))
+}
+
+pub(crate) fn private_dir(path: &Path) -> io::Result<DirFd> {
+    let (parent, name) = split(path)?;
+    parent.child(name, true)
 }
 
 fn vet_private_file(path: &Path, file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(refused(path, "is not a regular file"));
-    }
-    if !ours(&meta) {
+    if !owned_by_us(meta.uid()) {
         return Err(refused(path, "is owned by another user"));
     }
     if meta.mode() & 0o077 != 0 {
@@ -78,31 +193,24 @@ fn vet_private_file(path: &Path, file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn open_private_append(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(PRIVATE_FILE)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(path)?;
+fn open_private(path: &Path, access: OFlag) -> io::Result<File> {
+    let (dir, name) = split(path)?;
+    let file = dir.file(name, access)?;
     vet_private_file(path, &file)?;
     Ok(file)
+}
+
+pub fn open_private_append(path: &Path) -> io::Result<File> {
+    open_private(path, OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_CREAT)
 }
 
 pub fn open_private_read(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(path)?;
-    vet_private_file(path, &file)?;
-    Ok(file)
+    open_private(path, OFlag::O_RDONLY)
 }
 
 pub(crate) fn open_unfollowed(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(path)
+    let (dir, name) = split(path)?;
+    dir.file(name, OFlag::O_RDONLY)
 }
 
 pub(crate) fn reflink(src: &File, dst: &File) -> io::Result<()> {
@@ -114,9 +222,7 @@ pub(crate) fn reflink(src: &File, dst: &File) -> io::Result<()> {
     }
 }
 
-/// Born with at most its final permission bits, so a private file is never readable between creation and chmod.
-pub(crate) fn restore_file(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
-    let mut from = File::open(src)?;
+pub(crate) fn restore_file(mut from: File, dst: &Path, mode: u32) -> io::Result<()> {
     let mut to = OpenOptions::new()
         .write(true)
         .create(true)
@@ -132,20 +238,9 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    pub(crate) fn acquire(dir: &Path) -> io::Result<Self> {
-        let path = dir.join("lease.lock");
-        let file = match exclusive_options().read(true).open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(nix::libc::O_NOFOLLOW)
-                    .open(&path)?;
-                vet_private_file(&path, &file)?;
-                file
-            }
-            other => other?,
-        };
+    pub(crate) fn acquire(dir: &DirFd) -> io::Result<Self> {
+        let file = dir.file(LEASE_FILE, OFlag::O_RDWR | OFlag::O_CREAT)?;
+        vet_private_file(Path::new(LEASE_FILE), &file)?;
         if try_lock_exclusive(&file) {
             Ok(Self { _file: file })
         } else {
@@ -159,64 +254,30 @@ fn try_lock_exclusive(file: &File) -> bool {
     rc == 0
 }
 
-/// Never follows symlinks: a checkout that ships `.koa/undo` as a link must not turn the sweep into a delete of its target.
-pub(crate) fn sweep_unleased_dirs(parent: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return 0;
-    };
-    let reapable = |path: &PathBuf| {
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(path.join("lease.lock"));
-        match lock {
-            Ok(file) => try_lock_exclusive(&file),
-            Err(_) => std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > LEASE_GRACE),
-        }
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|entry| entry.path())
-        .filter(reapable)
-        .filter(|path| std::fs::remove_dir_all(path).is_ok())
-        .count()
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
-}
-
 pub fn sweep_orphans(root: &Path) -> usize {
-    let state = root.join(".koa");
-    let undo = state.join("undo");
-    if is_real_dir(&state) && is_real_dir(&undo) {
-        sweep_unleased_dirs(&undo)
-    } else {
-        0
-    }
+    DirFd::open(root)
+        .and_then(|root| root.child(".koa", false))
+        .and_then(|state| state.child("undo", false))
+        .map_or(0, |undo| undo.sweep_unleased())
 }
 
-pub(crate) fn state_dir(root: &Path) -> io::Result<PathBuf> {
-    let dir = root.join(".koa");
-    private_dir(&dir)?;
-    match exclusive_options().open(dir.join(".gitignore")) {
-        Ok(mut ignore) => ignore.write_all(b"*\n")?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+pub(crate) fn state_dir(root: &Path, create: bool) -> io::Result<DirFd> {
+    let state = DirFd::open(root)?.child(".koa", create)?;
+    if create {
+        match state.create_new(".gitignore") {
+            Ok(mut ignore) => ignore.write_all(b"*\n")?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(dir)
+    Ok(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("koa-fsutil-{tag}-{}", std::process::id()));
@@ -236,7 +297,12 @@ mod tests {
         std::fs::write(&victim, "precious").unwrap();
         let path = dir.join("snap");
         symlink(&victim, &path).unwrap();
-        create_private_file(&path).unwrap().write_all(b"x").unwrap();
+        let parent = DirFd::open(&dir).unwrap();
+        parent
+            .create_private_file("snap")
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
         assert_eq!(mode(&path), 0o600);
@@ -290,9 +356,25 @@ mod tests {
         let src = dir.join("src");
         std::fs::write(&src, "data").unwrap();
         let dst = dir.join("dst");
-        restore_file(&src, &dst, 0o600).unwrap();
+        restore_file(File::open(&src).unwrap(), &dst, 0o600).unwrap();
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "data");
         assert_eq!(mode(&dst), 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_planted_fifo_is_refused_instead_of_hanging_the_open() {
+        let dir = scratch("fifo");
+        let fifo = dir.join("history");
+        nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
+        let opens: [fn(&Path) -> io::Result<File>; 3] =
+            [open_private_read, open_private_append, open_unfollowed];
+        for open in opens {
+            let (done, result) = std::sync::mpsc::channel();
+            let path = fifo.clone();
+            std::thread::spawn(move || done.send(open(&path).is_err()).unwrap_or(()));
+            assert_eq!(result.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -72,10 +72,49 @@ fn an_undo_directory_that_is_a_link_is_refused() -> Test {
     Ok(())
 }
 
+fn a_store_directory_swapped_for_a_link_after_the_first_snapshot_is_refused() -> Test {
+    let root = scratch("undo-swap")?;
+    let elsewhere = scratch("undo-swap-elsewhere")?;
+    let files: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| root.join(n)).collect();
+    for file in &files {
+        std::fs::write(file, "x")?;
+    }
+    let mut session = session_in(&root)?;
+    assert!(session.record_preimage(&files[0]));
+
+    let undo = root.join(".koa/undo");
+    let store = std::fs::read_dir(&undo)?
+        .next()
+        .ok_or("no session dir")??
+        .path();
+    let name = store.file_name().ok_or("store name")?.to_owned();
+    std::fs::rename(&store, root.join("moved"))?;
+    symlink(&elsewhere, &store)?;
+    assert!(!session.record_preimage(&files[1]));
+    assert_eq!(std::fs::read_dir(&elsewhere)?.count(), 0);
+    std::fs::remove_file(&store)?;
+    std::fs::rename(root.join("moved"), &store)?;
+
+    std::fs::create_dir_all(elsewhere.join("undo"))?;
+    std::fs::rename(&store, elsewhere.join("undo").join(&name))?;
+    std::fs::rename(root.join(".koa"), root.join("koa-old"))?;
+    symlink(&elsewhere, root.join(".koa"))?;
+    assert!(!session.record_preimage(&files[2]));
+    assert_eq!(
+        std::fs::read_dir(elsewhere.join("undo").join(&name))?.count(),
+        2
+    );
+    drop(session);
+    std::fs::remove_dir_all(&root)?;
+    std::fs::remove_dir_all(&elsewhere)?;
+    Ok(())
+}
+
 #[test]
 fn the_undo_store_resists_planted_entries() -> Test {
     the_undo_store_is_private_and_ignores_planted_links()?;
-    an_undo_directory_that_is_a_link_is_refused()
+    an_undo_directory_that_is_a_link_is_refused()?;
+    a_store_directory_swapped_for_a_link_after_the_first_snapshot_is_refused()
 }
 
 #[test]
