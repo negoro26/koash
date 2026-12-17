@@ -215,6 +215,15 @@ fn prepare(
         reset_signals: session.interactive,
     };
     prepare_child(&mut command, setup);
+    if let Some(mask) = session.child_umask() {
+        // SAFETY: umask is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+    }
     let lifted = map_fds(&mut command, spec.extra_fds).map_err(|e| spawn_error(program, &e))?;
     Ok((command, lifted))
 }

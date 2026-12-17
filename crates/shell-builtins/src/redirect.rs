@@ -31,14 +31,15 @@ fn endpoint(
         return Ok(endpoint.clone());
     }
     let path = session.cwd.join(path);
+    let mode = session.creation_mode(0o666);
     let mut options = OpenOptions::new();
     match kind {
         RedirectKind::Read => options.read(true),
-        RedirectKind::ReadWrite => options.read(true).write(true).create(true).mode(0o644),
+        RedirectKind::ReadWrite => options.read(true).write(true).create(true).mode(mode),
         RedirectKind::Append | RedirectKind::AppendBoth => {
-            options.append(true).create(true).mode(0o644)
+            options.append(true).create(true).mode(mode)
         }
-        _ => options.write(true).create(true).truncate(true).mode(0o644),
+        _ => options.write(true).create(true).truncate(true).mode(mode),
     };
     let writes = kind != RedirectKind::Read;
     if writes {

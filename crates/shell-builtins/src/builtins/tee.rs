@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 
 use shell_kernel::Session;
 use shell_value::Value;
@@ -44,6 +45,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         session.record_output_target(&path);
         let file = OpenOptions::new()
             .create(true)
+            .mode(session.creation_mode(0o666))
             .write(true)
             .truncate(!append)
             .append(append)

@@ -3,7 +3,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
@@ -43,10 +43,23 @@ fn startup_cwd() -> Result<(PathBuf, bool), StructuredDiagnostic> {
     }
 }
 
-fn process_umask() -> u32 {
-    let current = umask(Mode::empty());
-    umask(current);
-    current.bits()
+struct Masks {
+    inherited: u32,
+    process: u32,
+}
+
+static MASKS: Mutex<Option<Masks>> = Mutex::new(None);
+
+fn with_masks<R>(f: impl FnOnce(&mut Masks) -> R) -> R {
+    let mut slot = MASKS.lock().unwrap_or_else(PoisonError::into_inner);
+    f(slot.get_or_insert_with(|| {
+        let current = umask(Mode::empty());
+        umask(current);
+        Masks {
+            inherited: current.bits(),
+            process: current.bits(),
+        }
+    }))
 }
 
 fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
@@ -352,7 +365,7 @@ impl Session {
             aliases: BTreeMap::new(),
             dir_stack: Vec::new(),
             options: Options::default(),
-            umask: process_umask(),
+            umask: with_masks(|masks| masks.inherited),
         }
     }
 
@@ -408,8 +421,22 @@ impl Session {
     }
 
     pub fn set_umask(&mut self, mask: u32) {
-        umask(Mode::from_bits_truncate(mask));
         self.umask = mask & 0o777;
+        with_masks(|masks| {
+            let lowered = masks.process & self.umask;
+            if lowered != masks.process {
+                umask(Mode::from_bits_truncate(lowered));
+                masks.process = lowered;
+            }
+        });
+    }
+
+    pub fn creation_mode(&self, requested: u32) -> u32 {
+        requested & !self.umask
+    }
+
+    pub fn child_umask(&self) -> Option<u32> {
+        with_masks(|masks| (masks.process != self.umask).then_some(self.umask))
     }
 
     pub fn request_exit(&mut self, status: i32) {

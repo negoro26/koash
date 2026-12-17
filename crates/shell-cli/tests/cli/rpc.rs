@@ -305,3 +305,56 @@ fn a_client_hangup_after_exec_does_not_leave_the_session_busy() -> Test {
     }
     Ok(())
 }
+
+fn new_session(rpc: &mut RpcClient) -> Result<String, Box<dyn std::error::Error>> {
+    let created = rpc.request("session.create", json!({}))?;
+    Ok(created
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("session.create reply")?
+        .to_string())
+}
+
+fn mode_of(dir: &std::path::Path, name: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::metadata(dir.join(name))?.permissions().mode() & 0o777)
+}
+
+#[test]
+fn umask_belongs_to_one_session_and_never_leaks_into_another() -> Test {
+    let dir = Scratch::new("rpc-umask")?;
+    let (mut rpc, first) = RpcClient::session(&dir)?;
+    let second = new_session(&mut rpc)?;
+    let shown = rpc.exec(&second, "umask", None)?;
+    let inherited = u32::from_str_radix(stream(&shown, "stdout").trim(), 8)?;
+    let create =
+        "echo x > r_FILE; mkdir d_FILE; /usr/bin/touch t_FILE; echo x | tee w_FILE > /dev/null";
+    let run = |rpc: &mut RpcClient, sid: &str, tag: &str| {
+        rpc.exec(sid, &create.replace("FILE", tag), None)
+    };
+    run(&mut rpc, &second, "before")?;
+    rpc.exec(&first, "umask 077", None)?;
+    run(&mut rpc, &first, "tight")?;
+    run(&mut rpc, &second, "after")?;
+    rpc.exec(&first, "umask 000", None)?;
+    run(&mut rpc, &first, "loose")?;
+    run(&mut rpc, &second, "again")?;
+    for (tag, mask) in [
+        ("before", inherited),
+        ("tight", 0o077),
+        ("after", inherited),
+        ("loose", 0o000),
+        ("again", inherited),
+    ] {
+        for prefix in ["r", "t", "w"] {
+            let name = format!("{prefix}_{tag}");
+            assert_eq!(mode_of(&dir, &name)?, 0o666 & !mask, "{name}");
+        }
+        assert_eq!(
+            mode_of(&dir, &format!("d_{tag}"))?,
+            0o777 & !mask,
+            "d_{tag}"
+        );
+    }
+    Ok(())
+}

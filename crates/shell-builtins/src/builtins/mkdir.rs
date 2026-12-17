@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use shell_kernel::Session;
@@ -56,11 +57,10 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         if let Some(top) = missing.last() {
             session.record_preimage(top);
         }
-        let created = if parents {
-            fs::create_dir_all(&path)
-        } else {
-            fs::create_dir(&path)
-        };
+        let created = fs::DirBuilder::new()
+            .recursive(parents)
+            .mode(session.creation_mode(0o777))
+            .create(&path);
         match created {
             Ok(()) => {
                 session.record_mutation(path.to_string_lossy().to_string());

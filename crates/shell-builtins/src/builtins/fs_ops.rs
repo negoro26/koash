@@ -1,6 +1,6 @@
 use std::fs::{self, FileTimes, Metadata};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use shell_kernel::Session;
@@ -240,7 +240,10 @@ impl Copy<'_> {
             }
             Err(_) => {
                 self.session.record_preimage(dest);
-                if let Err(e) = fs::create_dir(dest) {
+                if let Err(e) = fs::DirBuilder::new()
+                    .mode(self.session.creation_mode(0o777))
+                    .create(dest)
+                {
                     return self.fail(format!(
                         "cannot create directory '{dest_label}': {}",
                         describe(&e)
@@ -317,7 +320,12 @@ impl Copy<'_> {
         let copied = if symlinked {
             copy_symlink(src, dest, dest_meta.is_some())
         } else {
-            copy_regular(src, dest, self.opts.force && dest_meta.is_some())
+            copy_regular(
+                src,
+                dest,
+                self.opts.force && dest_meta.is_some(),
+                self.session.umask,
+            )
         };
         if let Err(e) = copied {
             return self.fail(format!(
@@ -381,19 +389,19 @@ fn copy_symlink(src: &Path, dest: &Path, replace: bool) -> io::Result<()> {
     symlink(target, dest)
 }
 
-fn copy_regular(src: &Path, dest: &Path, force: bool) -> io::Result<()> {
-    match copy_contents(src, dest) {
+fn copy_regular(src: &Path, dest: &Path, force: bool, mask: u32) -> io::Result<()> {
+    match copy_contents(src, dest, mask) {
         Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
             fs::remove_file(dest)?;
-            copy_contents(src, dest)
+            copy_contents(src, dest, mask)
         }
         other => other,
     }
 }
 
-fn copy_contents(src: &Path, dest: &Path) -> io::Result<()> {
+fn copy_contents(src: &Path, dest: &Path, mask: u32) -> io::Result<()> {
     let mut reader = fs::File::open(src)?;
-    let mode = reader.metadata()?.mode() & 0o777;
+    let mode = reader.metadata()?.mode() & 0o777 & !mask;
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create(true)
