@@ -654,6 +654,108 @@ fn a_confined_external_cannot_issue_ioctls_on_a_device_it_opens() -> Test {
 }
 
 #[test]
+fn a_confined_external_gets_enotty_on_dev_null_not_eacces() -> Test {
+    if !shell_kernel::probe_landlock_abi().is_some_and(|abi| abi >= 5) {
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-ioctl-null")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let command = "python3 -c 'import os, termios\ntry:\n  termios.tcgetattr(os.open(\"/dev/null\", os.O_RDONLY))\nexcept termios.error as e:\n  print(e.args[0])'";
+    let policy = json!({"writable_paths": [dir.display().to_string()]});
+    let confined = exec_with_policy(&mut rpc, &sid, command, policy)?;
+    assert_eq!(
+        stream(&confined, "stdout"),
+        "25\n",
+        "{confined:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_descriptor_opened_under_one_policy_is_not_writable_under_another() -> Test {
+    let dir = Scratch::new("rpc-fd-epoch")?;
+    std::fs::create_dir_all(dir.join("A"))?;
+    std::fs::create_dir_all(dir.join("B"))?;
+    let roots_a = json!({"writable_paths": [dir.join("A").display().to_string()]});
+    let roots_b = json!({"writable_paths": [dir.join("B").display().to_string()]});
+    let dry = json!({"dry_run": true});
+    let attempts = [
+        ("echo x >&3", dry.clone()),
+        ("echo x > /dev/fd/3", dry.clone()),
+        ("echo x >&3", roots_b.clone()),
+        ("sh -c 'echo x >&3'", roots_b),
+    ];
+    for (command, policy) in attempts {
+        let (mut rpc, sid) = RpcClient::session(&dir)?;
+        let opened = exec_with_policy(&mut rpc, &sid, "exec 3>A/f", roots_a.clone())?;
+        assert_eq!(completed(&opened)?["exit_code"], 0, "{opened:?}");
+        let events = exec_with_policy(&mut rpc, &sid, command, policy)?;
+        assert_eq!(
+            std::fs::read(dir.join("A/f"))?,
+            b"",
+            "`{command}` wrote through a descriptor from another policy: {events:?}"
+        );
+    }
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    exec_with_policy(&mut rpc, &sid, "exec 3>A/g", roots_a.clone())?;
+    let same = exec_with_policy(&mut rpc, &sid, "echo kept >&3", roots_a)?;
+    assert_eq!(completed(&same)?["exit_code"], 0, "{same:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("A/g"))?, "kept\n");
+    Ok(())
+}
+
+#[test]
+fn builtins_that_would_need_a_program_under_dry_run_are_refused_before_anything_runs() -> Test {
+    let dir = Scratch::new("rpc-dry-defer")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    rpc.exec(&sid, "x=--bogus-option", None)?;
+    let dry = json!({"dry_run": true});
+    for command in ["echo a | uniq", "echo a | tee", "ls $x"] {
+        let events = exec_with_policy(&mut rpc, &sid, command, dry.clone())?;
+        assert!(mentions(&events, "policy_blocked"), "`{command}`: {events:?}");
+        assert_ne!(completed(&events)?["exit_code"], 126, "`{command}`: {events:?}");
+    }
+    for (command, out) in [("cat /dev/null", ""), ("cat <(echo hi)", "hi\n")] {
+        let events = exec_with_policy(&mut rpc, &sid, command, dry.clone())?;
+        assert!(!mentions(&events, "policy_blocked"), "`{command}`: {events:?}");
+        assert_eq!(completed(&events)?["exit_code"], 0, "`{command}`: {events:?}");
+        assert_eq!(stream(&events, "stdout"), out, "`{command}`: {events:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn koa_children_of_a_confined_exec_run_and_stay_confined() -> Test {
+    let dir = Scratch::new("rpc-koa-child")?;
+    std::fs::create_dir_all(dir.join("A"))?;
+    std::fs::create_dir_all(dir.join("B"))?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let dry = json!({"dry_run": true});
+    for (command, out) in [
+        ("{ echo from-child; } | cat", "from-child\n"),
+        ("echo piped | { read v; echo got-$v; }", "got-piped\n"),
+        ("cat --raw <(echo hi)", "hi\n"),
+    ] {
+        let events = exec_with_policy(&mut rpc, &sid, command, dry.clone())?;
+        assert!(!mentions(&events, "policy_blocked"), "`{command}`: {events:?}");
+        assert_eq!(completed(&events)?["exit_code"], 0, "`{command}`: {events:?}");
+        assert_eq!(stream(&events, "stdout"), out, "`{command}`: {events:?}");
+    }
+    let roots = json!({"writable_paths": [dir.join("A").display().to_string()]});
+    let inside = exec_with_policy(&mut rpc, &sid, "{ echo in > A/in; } | cat", roots.clone())?;
+    assert_eq!(completed(&inside)?["exit_code"], 0, "{inside:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("A/in"))?, "in\n");
+    let outside = exec_with_policy(
+        &mut rpc,
+        &sid,
+        "{ sh -c 'echo out > B/out'; } | cat",
+        roots,
+    )?;
+    assert!(!dir.join("B/out").exists(), "{outside:?}");
+    Ok(())
+}
+
+#[test]
 fn ulimit_belongs_to_one_session_and_never_changes_the_server_or_another_session() -> Test {
     let dir = Scratch::new("rpc-ulimit")?;
     std::fs::write(dir.join("f"), "x")?;
