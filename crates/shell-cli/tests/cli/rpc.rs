@@ -1734,3 +1734,75 @@ fn a_brace_bomb_fails_only_its_own_request() -> Test {
     assert_eq!(completed(&next)?["exit_code"], 0, "{next:?}");
     Ok(())
 }
+
+fn rss_kib(pid: u32, field: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix(field))
+        .ok_or("status field")?;
+    Ok(line
+        .trim_start_matches(':')
+        .trim()
+        .trim_end_matches(" kB")
+        .parse()?)
+}
+
+#[test]
+fn an_oversize_frame_is_refused_without_buffering_it() -> Test {
+    let dir = Scratch::new("rpc-frame-cap")?;
+    let (server, sock) = serve(&dir)?;
+    let mut peer = Peer::connect(&sock)?;
+    let sid = peer.session(1)?;
+    let before = rss_kib(server.0.id(), "VmHWM")?;
+
+    let chunk = vec![b'a'; 1 << 20];
+    for _ in 0..64 {
+        peer.stream.write_all(&chunk)?;
+    }
+    peer.stream.write_all(b"\n")?;
+    let mut line = String::new();
+    peer.reader.read_line(&mut line)?;
+    let refused: Value = serde_json::from_str(&line)?;
+    assert_eq!(refused["error"]["code"], "E_RPC_FRAME", "{refused}");
+
+    let after = rss_kib(server.0.id(), "VmHWM")?;
+    assert!(
+        after.saturating_sub(before) < 40 * 1024,
+        "server grew {} KiB for a 64 MiB frame",
+        after.saturating_sub(before)
+    );
+
+    let events = peer.call(2, exec_request(2, &sid, "echo still-here"))?;
+    assert!(
+        events.iter().any(|l| l.contains("still-here")),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_utf8_on_stdio_is_a_protocol_error_and_not_an_exit() -> Test {
+    let dir = Scratch::new("rpc-utf8")?;
+    let mut child = KillOnDrop(
+        Command::new(KOA)
+            .arg("--rpc")
+            .current_dir(&*dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut stdin = child.0.stdin.take().ok_or("stdin")?;
+    let mut lines = BufReader::new(child.0.stdout.take().ok_or("stdout")?).lines();
+    stdin.write_all(b"\xff\xfe{\n")?;
+    stdin.write_all(b"{\"id\":7,\"method\":\"session.create\"}\n")?;
+    stdin.flush()?;
+
+    let refused: Value = serde_json::from_str(&lines.next().ok_or("no reply")??)?;
+    assert_eq!(refused["error"]["code"], "E_RPC_PARSE", "{refused}");
+    let created: Value = serde_json::from_str(&lines.next().ok_or("server exited")??)?;
+    assert_eq!(created["id"], 7, "{created}");
+    assert!(created["result"]["session_id"].is_string(), "{created}");
+    Ok(())
+}

@@ -81,6 +81,7 @@ codes! {
     Restore => "E_RESTORE",
     Rm => "E_RM",
     Rollback => "E_ROLLBACK",
+    RpcFrame => "E_RPC_FRAME",
     RpcMethod => "E_RPC_METHOD",
     RpcParams => "E_RPC_PARAMS",
     RpcParse => "E_RPC_PARSE",
