@@ -11,13 +11,12 @@ pub(crate) fn quote(b: &[u8], mut i: usize, ansi: bool) -> Option<usize> {
     None
 }
 
-pub(crate) fn skip(
-    b: &[u8],
-    mut i: usize,
-    close: u8,
-    mut open: usize,
-    depth: usize,
-) -> Option<usize> {
+pub(crate) fn skip(b: &[u8], i: usize, close: u8) -> Option<usize> {
+    region(b, i, close, 0)
+}
+
+fn region(b: &[u8], mut i: usize, close: u8, depth: usize) -> Option<usize> {
+    let mut open = 1usize;
     if depth >= MAX_REGION_DEPTH {
         return None;
     }
@@ -41,10 +40,10 @@ pub(crate) fn skip(
                 }
             }
             b'\'' if !quoted => i = quote(b, i, false)?,
-            b'"' if close != b'`' => i = skip(b, i, c, 1, depth + 1)?,
-            b'`' => i = skip(b, i, c, 1, depth + 1)?,
-            b'$' if next == Some(b'(') => i = skip(b, i + 1, b')', 1, depth + 1)?,
-            b'$' if next == Some(b'{') && !quoted => i = skip(b, i + 1, b'}', 1, depth + 1)?,
+            b'"' if close != b'`' => i = region(b, i, c, depth + 1)?,
+            b'`' => i = region(b, i, c, depth + 1)?,
+            b'$' if next == Some(b'(') => i = region(b, i + 1, b')', depth + 1)?,
+            b'$' if next == Some(b'{') && !quoted => i = region(b, i + 1, b'}', depth + 1)?,
             b'$' if next == Some(b'\'') && !quoted => i = quote(b, i + 1, true)?,
             _ => {}
         }

@@ -302,7 +302,7 @@ impl<'a> Parser<'a> {
                     let plus = self.bytes.get(close + 1..close + 3) == Some(b"+=");
                     (plus, close + 1 + usize::from(plus))
                 };
-                let close = scan::skip(self.bytes, from, b']', 1, 0).map(|end| end - 1);
+                let close = scan::skip(self.bytes, from, b']').map(|end| end - 1);
                 let Some((append, eq)) = close
                     .filter(|&c| c > from && self.byte_at(tail(c).1) == Some(b'='))
                     .map(tail)
@@ -390,17 +390,16 @@ impl<'a> Parser<'a> {
         let mut head = None;
         let mut floor = 0;
         let mut nest = 0usize;
-        let mut colon = false;
         if assign {
             head = self.assign_head(&mut parts)?;
             if head.is_some() {
                 floor = parts.len();
-                colon = true;
                 if matches!(parts.last(), Some(WordPart::Array { .. })) {
                     return Ok((parts, head));
                 }
             }
         }
+        let colon = head.is_some();
         if (parts.is_empty() || head.is_some())
             && let Some(tilde) = self.try_tilde(mode, colon)
         {

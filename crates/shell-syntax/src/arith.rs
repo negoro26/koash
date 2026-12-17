@@ -116,13 +116,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn arith_closes(&self, from: usize) -> bool {
-        scan::skip(self.bytes, from, b')', 1, 0).is_some_and(|end| self.byte_at(end) == Some(b')'))
+        scan::skip(self.bytes, from, b')').is_some_and(|end| self.byte_at(end) == Some(b')'))
     }
 
     pub(crate) fn arith_group(&mut self, what: &str) -> PResult<Arith> {
         let start = self.pos;
         let bytes = self.bytes;
-        let expanding = scan::skip(bytes, start, b')', 1, 0)
+        let expanding = scan::skip(bytes, start, b')')
             .map(|end| end - 1)
             .filter(|&at| {
                 bytes

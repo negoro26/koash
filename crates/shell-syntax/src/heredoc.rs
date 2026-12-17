@@ -145,11 +145,11 @@ fn logical_line_end(b: &[u8], from: usize) -> usize {
                 continue;
             }
             (b'\'', _) => (b'\'', scan::quote(b, i + 1, false)),
-            (b'"' | b'`', _) => (c, scan::skip(b, i + 1, c, 1, 0)),
-            (b'$', Some(b'(')) => (b')', scan::skip(b, i + 2, b')', 1, 0)),
-            (b'$', Some(b'{')) => (b'}', scan::skip(b, i + 2, b'}', 1, 0)),
+            (b'"' | b'`', _) => (c, scan::skip(b, i + 1, c)),
+            (b'$', Some(b'(')) => (b')', scan::skip(b, i + 2, b')')),
+            (b'$', Some(b'{')) => (b'}', scan::skip(b, i + 2, b'}')),
             (b'$', Some(b'\'')) => (b'\'', scan::quote(b, i + 2, true)),
-            (b'(', Some(b'(')) if at_start(b";|&(!{)") => (b')', scan::skip(b, i + 1, b')', 1, 0)),
+            (b'(', Some(b'(')) if at_start(b";|&(!{)") => (b')', scan::skip(b, i + 1, b')')),
             _ => {
                 (i, prev) = (i + 1, Some(c));
                 continue;

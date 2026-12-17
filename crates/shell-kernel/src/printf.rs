@@ -453,11 +453,10 @@ impl<'a> Scanner<'a> {
             i += 1;
         }
         let Some(&c) = b.get(i) else {
-            self.errors.push(format!(
+            self.fail(format!(
                 "printf: `{}': missing format character",
                 &fmt[start..i]
             ));
-            self.stop = true;
             return i;
         };
         match c {
@@ -467,12 +466,15 @@ impl<'a> Scanner<'a> {
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
             b'(' => return self.time_conversion(fmt, start, i),
             _ => {
-                let err = format!("printf: `{}': invalid format character", c as char);
-                self.errors.push(err);
-                self.stop = true;
+                self.fail(format!("printf: `{}': invalid format character", c as char));
             }
         }
         i + 1
+    }
+
+    fn fail(&mut self, message: String) {
+        self.errors.push(message);
+        self.stop = true;
     }
 
     fn time_conversion(&mut self, fmt: &str, start: usize, open: usize) -> usize {
@@ -487,10 +489,7 @@ impl<'a> Scanner<'a> {
         });
         let after = close.map(|at| open + at + 1);
         if after.is_some_and(|at| fmt.as_bytes().get(at) == Some(&b'T')) {
-            self.errors.push(String::from(
-                "printf: %(...)T needs libc strftime; use date +FORMAT",
-            ));
-            self.stop = true;
+            self.fail("printf: %(...)T needs libc strftime; use date +FORMAT".to_string());
             return open + 1;
         }
         let shown = after

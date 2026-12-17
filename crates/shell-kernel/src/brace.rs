@@ -18,8 +18,7 @@ pub fn expand(word: &Word) -> Option<Vec<Word>> {
             other => items.push(Item::Part(other)),
         }
     }
-    find_group(&items)?;
-    let words = expand_items(&items)
+    let words = expand_group(&items)?
         .iter()
         .map(|item| Word {
             parts: rebuild(item, word.span),
@@ -30,9 +29,11 @@ pub fn expand(word: &Word) -> Option<Vec<Word>> {
 }
 
 fn expand_items<'a>(items: &[Item<'a>]) -> Vec<Vec<Item<'a>>> {
-    let Some((open, close, alternatives)) = find_group(items) else {
-        return vec![items.to_vec()];
-    };
+    expand_group(items).unwrap_or_else(|| vec![items.to_vec()])
+}
+
+fn expand_group<'a>(items: &[Item<'a>]) -> Option<Vec<Vec<Item<'a>>>> {
+    let (open, close, alternatives) = find_group(items)?;
     let suffixes = expand_items(&items[close + 1..]);
     let mut out = Vec::with_capacity(alternatives.len() * suffixes.len());
     for alternative in &alternatives {
@@ -44,7 +45,7 @@ fn expand_items<'a>(items: &[Item<'a>]) -> Vec<Vec<Item<'a>>> {
             out.push(word);
         }
     }
-    out
+    Some(out)
 }
 
 fn rebuild(items: &[Item], span: Span) -> Vec<WordPart> {

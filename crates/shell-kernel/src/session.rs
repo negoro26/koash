@@ -157,6 +157,11 @@ pub(crate) struct Terminal {
     saved: Option<Termios>,
 }
 
+pub struct Isolation {
+    pub parent_id: String,
+    pub protected_root: PathBuf,
+}
+
 pub struct Session {
     pub cwd: PathBuf,
     origin: PathBuf,
@@ -182,10 +187,9 @@ pub struct Session {
     pub sandbox: SandboxPolicy,
     pub ledger: Ledger,
     pub taint: TaintLevel,
-    pub protected_root: Option<PathBuf>,
+    pub isolation: Option<Isolation>,
     pub last_active_at: Instant,
     pub idle_ttl: Duration,
-    pub parent_id: Option<String>,
     pub kill: KillSwitch,
     reports: Reports,
     fallback_noticed: HashSet<String>,
@@ -226,10 +230,9 @@ impl Session {
             sandbox: SandboxPolicy::default(),
             ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
-            protected_root: None,
+            isolation: None,
             last_active_at: Instant::now(),
             idle_ttl: Duration::from_secs(900),
-            parent_id: None,
             kill: KillSwitch::default(),
             reports: Reports::default(),
             fallback_noticed: HashSet::new(),
@@ -540,8 +543,10 @@ impl Session {
 
     pub fn fork_isolated(&self, parent_id: String) -> Self {
         Self {
-            parent_id: Some(parent_id),
-            protected_root: Some(self.cwd.clone()),
+            isolation: Some(Isolation {
+                parent_id,
+                protected_root: self.cwd.clone(),
+            }),
             ..self.fork_detached()
         }
     }
