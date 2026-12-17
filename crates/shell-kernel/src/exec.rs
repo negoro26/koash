@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
 
 use nix::errno::Errno;
 use nix::libc;
@@ -160,6 +161,9 @@ fn map_fds(command: &mut Command, fds: Vec<(i32, OwnedFd)>) -> std::io::Result<V
     Ok(lifted)
 }
 
+static PROCESS_CWD: LazyLock<PathBuf> =
+    LazyLock::new(|| std::env::current_dir().unwrap_or_default());
+
 fn prepare(
     session: &mut Session,
     spec: ExternalSpec,
@@ -190,10 +194,12 @@ fn prepare(
     }
     command
         .args(args)
-        .current_dir(&session.cwd)
         .stdin(spec.stdin)
         .stdout(spec.stdout)
         .stderr(spec.stderr);
+    if session.cwd != *PROCESS_CWD {
+        command.current_dir(&session.cwd);
+    }
     if let Some(pairs) = session.vars.exported_env() {
         command.env_clear().envs(pairs.iter().map(|(k, v)| (k, v)));
     }
