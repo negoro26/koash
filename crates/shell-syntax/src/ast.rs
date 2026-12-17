@@ -46,6 +46,36 @@ impl From<Name> for String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FunctionName(Box<str>);
+
+impl FunctionName {
+    pub fn parse(text: &str) -> Option<Self> {
+        let valid = !text.is_empty()
+            && !text.contains('=')
+            && !text
+                .chars()
+                .any(|c| c.is_whitespace() || "|&;<>()$`\\\"'".contains(c));
+        valid.then(|| Self(text.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FunctionName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Borrow<str> for FunctionName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub items: Vec<ListItem>,
@@ -182,7 +212,7 @@ pub enum CaseEnd {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDef {
-    pub name: Name,
+    pub name: FunctionName,
     pub body: Box<Compound>,
     pub span: Span,
 }

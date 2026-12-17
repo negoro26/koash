@@ -466,9 +466,7 @@ fn list_functions(session: &mut Session, args: &Args) -> Value {
         }
     } else {
         for operand in &args.operands {
-            let found =
-                Name::parse(operand).is_some_and(|name| session.functions.contains_key(&name));
-            if found {
+            if session.functions.contains_key(*operand) {
                 lines.push((*operand).to_string());
             } else {
                 fail(session, "E_FUNC", format!("declare: {operand}: not found"));

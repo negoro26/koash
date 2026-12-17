@@ -1,7 +1,7 @@
 use crate::ast::{
     AssignValue, Assignment, CaseArm, CaseEnd, Command, Compound, CompoundKind, CondBranch,
-    FunctionDef, ListItem, ListOp, Name, Pipeline, Program, RedirectKind, Redirection,
-    SimpleCommand, Word, WordPart,
+    FunctionDef, FunctionName, ListItem, ListOp, Name, Pipeline, Program, RedirectKind,
+    Redirection, SimpleCommand, Word, WordPart,
 };
 use crate::lexer::{AssignHead, PResult, SyntaxError, Tok, TokenKind};
 use crate::reserved::{self, Role};
@@ -764,20 +764,23 @@ impl<'a> Parser<'a> {
         self.finish_function(keyword.start, name)
     }
 
-    fn function_name(&mut self, word: &Word, at: (usize, usize)) -> PResult<Name> {
-        let Some(name) = plain_text(word).and_then(Name::parse) else {
+    fn function_name(&mut self, word: &Word, at: (usize, usize)) -> PResult<FunctionName> {
+        let Some(name) = plain_text(word)
+            .filter(|text| reserved::lookup(text).is_none())
+            .and_then(FunctionName::parse)
+        else {
             return Err(self.err(
                 false,
                 "E_FUNC_NAME",
                 format!("`{}` is not a valid function name", self.slice(at.0, at.1)),
                 at,
-                "function names use letters, digits and underscores and do not start with a digit",
+                "function names are unquoted words without `=`, expansions or shell metacharacters",
             ));
         };
         Ok(name)
     }
 
-    fn finish_function(&mut self, start: usize, name: Name) -> PResult<Command> {
+    fn finish_function(&mut self, start: usize, name: FunctionName) -> PResult<Command> {
         self.skip_newlines()?;
         let op = self.look()?;
         let body = match (op, self.front_text().and_then(reserved::lookup)) {

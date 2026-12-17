@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use shell_syntax::ast::{Command, Name};
+use shell_syntax::ast::{Command, FunctionName};
 use shell_value::StructuredDiagnostic;
 
 use crate::io::Fds;
@@ -15,7 +15,7 @@ mod function_text {
     use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(
-        functions: &Arc<BTreeMap<Name, Function>>,
+        functions: &Arc<BTreeMap<FunctionName, Function>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let text: String = functions
@@ -27,7 +27,7 @@ mod function_text {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Arc<BTreeMap<Name, Function>>, D::Error> {
+    ) -> Result<Arc<BTreeMap<FunctionName, Function>>, D::Error> {
         let program =
             shell_syntax::parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)?;
         let source: Arc<str> = Arc::from(program.source.as_str());
@@ -61,7 +61,7 @@ pub(crate) struct SessionState {
     last_status: i32,
     umask: Option<u32>,
     #[serde(with = "function_text")]
-    functions: Arc<BTreeMap<Name, Function>>,
+    functions: Arc<BTreeMap<FunctionName, Function>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

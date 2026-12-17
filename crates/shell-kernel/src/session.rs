@@ -11,7 +11,7 @@ use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{Termios, tcgetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use serde::{Deserialize, Serialize};
-use shell_syntax::ast::{FunctionDef, Name};
+use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use shell_value::{StructuredDiagnostic, TaintLevel};
 
 use crate::fs_util::reflink_or_copy;
@@ -275,7 +275,7 @@ pub struct Session {
     pub cwd: PathBuf,
     pub vars: Vars,
     pub fds: Fds,
-    pub functions: Arc<BTreeMap<Name, Function>>,
+    pub functions: Arc<BTreeMap<FunctionName, Function>>,
     pub traps: BTreeMap<String, String>,
     pub last_status: i32,
     pub interactive: bool,
@@ -472,7 +472,7 @@ impl Session {
         self.loops = self.loops.saturating_sub(1);
     }
 
-    pub fn define_function(&mut self, name: Name, function: Function) {
+    pub fn define_function(&mut self, name: FunctionName, function: Function) {
         Arc::make_mut(&mut self.functions).insert(name, function);
     }
 

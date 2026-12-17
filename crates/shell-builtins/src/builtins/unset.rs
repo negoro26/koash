@@ -30,8 +30,9 @@ fn unset_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
 
 fn unset_one(session: &mut Session, arg: &str, function: bool) -> Result<(), String> {
     if function {
-        let name = Name::parse(arg).ok_or_else(|| format!("`{arg}': not a valid identifier"))?;
-        Arc::make_mut(&mut session.functions).remove(&name);
+        if session.functions.contains_key(arg) {
+            Arc::make_mut(&mut session.functions).remove(arg);
+        }
         return Ok(());
     }
     let (base, index) = match arg.strip_suffix(']').and_then(|a| a.split_once('[')) {

@@ -439,8 +439,9 @@ fn compound_commands_and_lists() {
         sx,
     );
     codes(&[
-        "foo-bar() { :; } => E_FUNC_NAME",
-        "function 1x { :; } => E_FUNC_NAME",
+        "function 'a b' { :; } => E_FUNC_NAME",
+        "function a$b { :; } => E_FUNC_NAME",
+        "function if { :; } => E_FUNC_NAME",
         "f() echo => E_FUNC_BODY",
         "f(x) { :; } => E_UNEXPECTED_TOKEN",
     ]);
