@@ -101,16 +101,16 @@ fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     };
     let mut status = Status::OK;
     let mut listing = String::new();
-    if mode.is_empty() && names.is_empty() {
+    if names.is_empty() && mode != "-q" {
         for (name, default) in OPTIONS {
-            listing.push_str(&format!(
-                "{name:<20}\t{}\n",
-                if option_state(session, name, default) {
-                    "on"
-                } else {
-                    "off"
-                }
-            ));
+            let on = option_state(session, name, default);
+            if match mode {
+                "-s" => on,
+                "-u" => !on,
+                _ => true,
+            } {
+                listing.push_str(&format!("{name:<20}\t{}\n", if on { "on" } else { "off" }));
+            }
         }
         sink.stdout(listing.into_bytes());
         return Status::OK;

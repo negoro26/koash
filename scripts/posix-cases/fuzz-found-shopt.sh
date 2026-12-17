@@ -13,3 +13,16 @@ shopt -s dotglob
 shopt dotglob
 shopt -u dotglob
 shopt dotglob
+#### shopt-set-without-names-lists-enabled-options
+shopt -s | grep -v expand_aliases
+
+#### shopt-unset-without-names-lists-disabled-options
+shopt -u | grep -v expand_aliases
+
+#### shopt-listing-follows-changes
+shopt -s dotglob nullglob
+shopt -s | grep -E 'dotglob|nullglob'
+shopt -u | grep -E 'dotglob|nullglob'
+shopt -u dotglob
+shopt -s | grep dotglob
+shopt -u | grep dotglob
