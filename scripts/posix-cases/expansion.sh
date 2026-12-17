@@ -383,6 +383,19 @@ set -euo pipefail
 v='hELLO wORLD'
 printf '[%s]\n' "${v^^}" "${v,,}" "${v^}" "${v^l}"
 
+#### case-convert-pattern
+set -euo pipefail
+v='hello world'
+V='HELLO WORLD'
+printf '[%s]\n' "${v^[hw]}" "${v^^[lo]}" "${v^^[a-m]}" "${V,,[EL]}" "${V,[H]}" "${V,[x]}"
+printf '[%s]\n' "${v^^?}" "${v^^*}" "${v^ }" "${v^^ }"
+p=l
+printf '[%s]\n' "${v^^$p}" "${v^^"l"}" "${v^^\l}" "${v^^[!l]}"
+arr=(abc bcd)
+printf '[%s]\n' "${arr[@]^b}" "${arr[@]^^[bc]}"
+set -- aXb cYd
+printf '[%s]\n' "${1,,[X]}" "${@^^[ac]}"
+
 #### case-convert-elements
 set -euo pipefail
 names=('alice' 'BOB' 'caRoL')

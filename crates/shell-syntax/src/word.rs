@@ -880,20 +880,15 @@ impl<'a> Parser<'a> {
             }
             (b'^' | b',', _) => {
                 let all = self.eat(&[b]);
-                match self.byte() {
-                    Some(b'}') => self.pos += 1,
-                    None => return Err(self.unclosed_brace(start)),
-                    Some(_) => {
-                        return Err(self.unsupported_param(
-                            start,
-                            "a pattern after `^` or `,` in `${...}` is not supported",
-                            "apply the case change to the whole value, or run it explicitly with `bash -c '...'`",
-                        ));
-                    }
-                }
+                let pattern = if self.eat(b"}") {
+                    None
+                } else {
+                    Some(self.operand(start, in_dq, false, true)?)
+                };
                 ParamOp::Case {
                     upper: b == b'^',
                     all,
+                    pattern,
                 }
             }
             (b'@', Some(b'Q')) if self.byte_at(self.pos + 1) == Some(b'}') => {

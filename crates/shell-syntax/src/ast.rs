@@ -330,6 +330,7 @@ pub enum ParamOp {
     Case {
         upper: bool,
         all: bool,
+        pattern: Option<Word>,
     },
     Quote,
 }

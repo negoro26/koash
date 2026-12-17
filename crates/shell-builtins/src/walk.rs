@@ -168,6 +168,7 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
         ParamOp::TrimPrefix { pattern, .. } | ParamOp::TrimSuffix { pattern, .. } => {
             word(pattern, visit)
         }
+        ParamOp::Case { pattern, .. } => pattern.iter().try_for_each(|p| word(p, visit)),
         ParamOp::Replace {
             pattern,
             replacement,
@@ -180,12 +181,9 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
             arith(offset, visit)?;
             length.iter().try_for_each(|l| arith(l, visit))
         }
-        ParamOp::Get
-        | ParamOp::Length
-        | ParamOp::Indirect
-        | ParamOp::Keys
-        | ParamOp::Case { .. }
-        | ParamOp::Quote => ControlFlow::Continue(()),
+        ParamOp::Get | ParamOp::Length | ParamOp::Indirect | ParamOp::Keys | ParamOp::Quote => {
+            ControlFlow::Continue(())
+        }
     }
 }
 

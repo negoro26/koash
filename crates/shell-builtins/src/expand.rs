@@ -184,7 +184,8 @@ fn scalar_param(p: &ParamExpansion) -> bool {
     };
     scalar
         && match &p.op {
-            ParamOp::Get | ParamOp::Length | ParamOp::Case { .. } | ParamOp::Quote => true,
+            ParamOp::Get | ParamOp::Length | ParamOp::Quote => true,
+            ParamOp::Case { pattern, .. } => pattern.as_ref().is_none_or(pure_word),
             ParamOp::Default { word, .. } => pure_word(word),
             ParamOp::TrimPrefix { pattern, .. } | ParamOp::TrimSuffix { pattern, .. } => {
                 pure_word(pattern)
@@ -758,7 +759,15 @@ impl<'a> Expander<'a> {
                 let length = length.as_ref().map(|l| self.arith(l)).transpose()?;
                 self.slice(&p.param, val, offset, length)?
             }
-            ParamOp::Case { upper, all } => val.map(|s| change_case(s, *upper, *all)),
+            ParamOp::Case {
+                upper,
+                all,
+                pattern,
+            } => {
+                let pat = pattern.as_ref().map(|w| self.compile(w)).transpose()?;
+                let pat = pat.as_ref().map(|(_, pat)| pat);
+                val.map(|s| change_case(s, *upper, *all, pat))
+            }
             ParamOp::Quote => val.map(|s| shell_quote(&s)),
         };
         self.emit(val, quoted, out)
@@ -1006,22 +1015,29 @@ impl<'a> Expander<'a> {
     }
 }
 
-fn change_case(s: String, upper: bool, all: bool) -> String {
-    let convert = |c: char| -> String {
-        if upper {
-            c.to_uppercase().collect()
+fn change_case(s: String, upper: bool, all: bool, pattern: Option<&Pattern>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut convert = |c: char| {
+        if pattern.is_none_or(|pat| pat.matches(c.encode_utf8(&mut [0; 4]))) {
+            if upper {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
         } else {
-            c.to_lowercase().collect()
+            out.push(c);
         }
     };
-    if all {
-        return s.chars().map(convert).collect();
-    }
     let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => convert(first) + chars.as_str(),
-        None => s,
+    if all {
+        chars.for_each(convert);
+        return out;
     }
+    if let Some(first) = chars.next() {
+        convert(first);
+    }
+    out.push_str(chars.as_str());
+    out
 }
 
 pub(crate) fn shell_quote(s: &str) -> String {

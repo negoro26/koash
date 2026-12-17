@@ -59,7 +59,14 @@ fn param_shape(p: &ParamExpansion) -> String {
                 length.as_ref().map_or("-".into(), arith)
             )
         }
-        ParamOp::Case { upper, all } => format!("case:{upper}:{all}"),
+        ParamOp::Case {
+            upper,
+            all,
+            pattern,
+        } => format!(
+            "case:{upper}:{all}:{}",
+            pattern.as_ref().map_or(String::new(), sh)
+        ),
         ParamOp::Quote => "quote".to_string(),
     };
     format!("{name}|{op}")
@@ -350,7 +357,8 @@ fn word_parts_table() {
             "${x#p} ${x##*/} ${x%p} ${x%%.*} => P(x|trimp:false:L(p)) P(x|trimp:true:L(*/)) P(x|trims:false:L(p)) P(x|trims:true:L(.*))",
             "${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r} ${x/p} ${x//\\//_} => P(x|replace:First:L(p):L(r)) P(x|replace:All:L(p):L(r)) P(x|replace:Prefix:L(p):L(r)) P(x|replace:Suffix:L(p):L(r)) P(x|replace:First:L(p):) P(x|replace:All:E(/):L(_))",
             "${x:1} ${x:1:2} ${x: -1} ${x:$a+1:b*2} => P(x|slice:1:-) P(x|slice:1:2) P(x|slice:(-1):-) P(x|slice:($a|get + 1):(b * 2))",
-            "${x^} ${x^^} ${x,} ${x,,} ${x@Q} => P(x|case:true:false) P(x|case:true:true) P(x|case:false:false) P(x|case:false:true) P(x|quote)",
+            "${x^} ${x^^} ${x,} ${x,,} ${x@Q} => P(x|case:true:false:) P(x|case:true:true:) P(x|case:false:false:) P(x|case:false:true:) P(x|quote)",
+            "${x^[a-z]} ${x,,$p} => P(x|case:true:false:L([a-z])) P(x|case:false:true:P(p|get))",
             "~ ~/x ~root ~root/x a~ \\~ '~' x=~/b:~u/c => T() T()L(/x) T(root) T(root)L(/x) L(a~) E(~) S(~) L(x=)T()L(/b:)T(u)L(/c)",
             "$(echo a) `echo a` \"`echo \\`echo a\\``\" $(a; b) $(a | b) $() $( (a) ) $((a); b) => C1 C1 D[C1] C2 C1 C0 C1 C2",
             "$((1+2)) $(( 1 + 2 )) $(( )) $((1+$((2*3)))) \"$((1))\" => A<(1 + 2)> A<(1 + 2)> A<0> A<(1 + (2 * 3))> D[A<1>]",
@@ -655,7 +663,6 @@ fn where_glue_and_unsupported_constructs() {
         "echo ${!pre*}",
         "echo ${!pre@}",
         "echo ${x@U}",
-        "echo ${x^^[a-z]}",
         "echo ${!x:-d}",
         "echo ${!1-}",
     ] {
