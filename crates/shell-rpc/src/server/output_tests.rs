@@ -6,7 +6,7 @@ use shell_builtins::Chunk;
 use shell_kernel::spill::MAX_BYTES;
 use shell_value::{RecordBatch, Records, Redactor};
 
-use super::{Budget, RpcServer, collect_chunks};
+use super::{Budget, CAPTURE_MAX, RpcServer, collect_chunks};
 
 fn collected(chunks: Vec<Chunk>) -> super::RunOutput {
     let (tx, rx) = mpsc::channel();
@@ -49,7 +49,7 @@ fn collected_output_stops_at_the_spill_cap_and_says_so() {
 fn a_secret_cut_by_the_cap_leaves_no_prefix_behind() {
     let secret = "s3cr3t-value-0123456789";
     let redactor = Redactor::from_env(&BTreeMap::from([("A_TOKEN".into(), secret.into())]));
-    let mut stdout = vec![b'a'; MAX_BYTES - 5];
+    let mut stdout = vec![b'a'; CAPTURE_MAX - 10];
     stdout.extend_from_slice(secret.as_bytes());
     let mut out = collected(vec![Chunk::Stdout(stdout)]);
     out.redact(&redactor);
