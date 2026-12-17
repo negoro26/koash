@@ -1,7 +1,7 @@
 use crate::ast::{
     AssignValue, Assignment, CaseArm, CaseEnd, Command, Compound, CompoundKind, CondBranch,
     FunctionDef, FunctionName, ListItem, ListOp, Name, Pipeline, Program, RedirectKind,
-    Redirection, SimpleCommand, Word, WordPart,
+    Redirection, SimpleCommand, Timing, Word, WordPart,
 };
 use crate::lexer::{AssignHead, PResult, SyntaxError, Tok, TokenKind};
 use crate::reserved::{self, Role};
@@ -336,11 +336,21 @@ impl<'a> Parser<'a> {
 
     fn parse_pipeline(&mut self) -> PResult<Pipeline> {
         let mut negated = false;
+        let mut timed = None;
         let mut bang: Option<(usize, usize)> = None;
-        while self.look()? == Op::Word && self.front_is_word("!") {
+        while self.look()? == Op::Word && (self.front_is_word("!") || self.front_is_word("time")) {
             let tok = self.bump();
-            negated = !negated;
-            bang = Some((bang.map_or(tok.start, |b| b.0), tok.end));
+            let mut end = tok.end;
+            if self.slice(tok.start, tok.end) == "!" {
+                negated = !negated;
+            } else if timed.is_none() {
+                timed = Some(Timing::Bash);
+                if self.look()? == Op::Word && self.front_is_word("-p") {
+                    timed = Some(Timing::Posix);
+                    end = self.bump().end;
+                }
+            }
+            bang = Some((bang.map_or(tok.start, |b| b.0), end));
         }
         if let Some((start, end)) = bang
             && matches!(
@@ -351,6 +361,7 @@ impl<'a> Parser<'a> {
             return Ok(Pipeline {
                 commands: Vec::new(),
                 negated,
+                timed,
                 span: self.sp(start, end),
             });
         }
@@ -394,6 +405,7 @@ impl<'a> Parser<'a> {
         Ok(Pipeline {
             commands,
             negated,
+            timed,
             span,
         })
     }

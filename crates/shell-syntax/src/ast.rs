@@ -98,10 +98,17 @@ pub enum ListOp {
     Background,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+    Bash,
+    Posix,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipeline {
     pub commands: Vec<Command>,
     pub negated: bool,
+    pub timed: Option<Timing>,
     pub span: Span,
 }
 

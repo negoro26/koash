@@ -33,6 +33,7 @@ nix = { version = "0.29", features = [
   "fs",
   "ioctl",
   "poll",
+  "resource",
   "user",
 ] }
 serde = { version = "1", features = ["derive"] }

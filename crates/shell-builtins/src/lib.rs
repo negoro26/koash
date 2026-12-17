@@ -12,6 +12,7 @@ pub mod pipeline;
 mod procsubst;
 mod redirect;
 pub mod sink;
+mod timing;
 mod traps;
 pub mod walk;
 pub mod wiring;

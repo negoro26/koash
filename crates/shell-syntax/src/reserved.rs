@@ -40,6 +40,7 @@ pub const RESERVED: &[Reserved] = &[
     entry("if", Role::Opens, true),
     entry("in", Role::Context, false),
     entry("then", Role::Delimiter, true),
+    entry("time", Role::Context, true),
     entry("until", Role::Opens, true),
     entry("while", Role::Opens, true),
 ];

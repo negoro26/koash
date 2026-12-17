@@ -26,6 +26,7 @@ use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
 use crate::fuse;
 use crate::redirect;
 use crate::sink::{Sink, diag_status, is_status_only};
+use crate::timing;
 use crate::traps;
 use crate::wiring::{
     LaunchError, Launched, Link, Plan, finish_foreground, launch_external, pipe, read_all,
@@ -252,7 +253,9 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
             session.begin_condition();
         }
         let opened = session.procsubst.len();
-        let end = run_pipeline(session, &item.pipeline, background, ctx);
+        let end = timing::measure(session, ctx.mode, item.pipeline.timed, |s| {
+            run_pipeline(s, &item.pipeline, background, ctx)
+        });
         for fd in session.procsubst.drain(opened..) {
             session.fds.close(fd);
         }
