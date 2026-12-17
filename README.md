@@ -2,11 +2,9 @@
 
 `koa` is a shell for people and AI agents, written in Rust. It runs bash syntax in its own interpreter and never hands a line to bash. Its file and table commands pass tables instead of text, builtin file changes can be undone, and agents can drive it over JSON.
 
-It runs on Linux.
-
 ## Install
 
-Download a binary for x86_64 or aarch64 from [Releases](https://github.com/negoro26/koash/releases). Release binaries are statically linked. To build from source:
+Download a binary for x86_64 or aarch64 from [Releases](https://github.com/negoro26/koash/releases). Release binaries are statically linked and profile-guided (`scripts/pgo.sh`). To build from source:
 
 ```bash
 cargo install --git https://github.com/negoro26/koash
@@ -24,27 +22,26 @@ koa -n deploy.sh             # parse only: exit 0 if it parses, 2 with file:line
 
 A script can start with `#!/usr/bin/env koa`. `-e`, `-u`, `-f` and `-o pipefail` set the matching shell options at startup. `--norc` skips the startup file, `--tsp` forces Tern Surface Protocol frames, and `-V` prints the version.
 
-`koa -c` and `koa FILE` parse the whole text before they run anything. A syntax error prints `file:line:col: message (CODE)` and a hint, exits 2, and nothing has run. Piped stdin runs each complete command as it arrives, as bash does. A missing script and an unknown command exit 127.
+`koa -c` and `koa FILE` parse the whole text before they run anything, and `koa -n` also reads `-c STRING` or stdin. A syntax error prints `file:line:col: message (CODE)` and a hint, then exits 2 with nothing run. Piped stdin runs each complete command as it arrives. A missing script and an unknown command exit 127.
 
-The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history`. Up and Down step through it, Ctrl-R searches it, Tab completes commands and paths, and the usual readline keys work.
+The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history`. Up, Down and Ctrl-R browse it, Tab completes commands and paths, and the usual readline keys work.
 
-Before the first prompt it runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file, an empty `KOA_RC` runs none, and `--norc` skips it. `-c`, scripts and the RPC servers never read it. A syntax error prints `file:line:` and the rest of the file still runs.
+Before the first prompt it runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file, an empty `KOA_RC` runs none, and `--norc` skips it. `-c`, scripts and RPC never read it. A syntax error prints `file:line:`, and the rest of the file still runs.
 
-Functions, arrays, `case`, `[[ ]]`, `(( ))`, here-documents, traps, `source` and `eval` all run inside koa. `$(...)` and `( )` run on a saved copy of the shell state. Programs that are not builtins run from `PATH`. A builtin that gets an option it does not implement runs the system program of the same name instead; only an interactive session prints one `koa: cmd: '-x' is not built in, running /path` notice per command.
+Functions, arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `source` and `eval` all run inside koa. `time CMD` prints real, user and sys time on stderr. `trap` handles `EXIT`, `ERR`, `RETURN` and signals. A `DEBUG` trap is accepted and never runs. `umask` is per session, so over RPC sessions do not share a mask. `$(...)` and `( )` run on a saved copy of the shell state. A builtin that gets an option it does not implement runs the system program of the same name instead; only an interactive session prints one `koa: cmd: '-x' is not built in, running /path` notice per command.
 
 ### Unsupported bash
 
-These stop at parse time with `E_UNSUPPORTED`, except process substitution, which fails when it runs:
+These stop at parse time with `E_UNSUPPORTED`:
 
 - `coproc` and `select` loops
 - extglob patterns such as `@(a|b)` and `+(x)`, in words, `case` patterns and `[[ ]]`
 - named file descriptors, `{fd}>file`
-- process substitution, `<(cmd)` and `>(cmd)`
 - `${x@op}` other than `@Q`
 
-`set -C` (noclobber) makes `>` refuse an existing regular file with `cannot overwrite existing file` and status 1; `>|` overrides it. `set` with no arguments lists variables in bash's `name=value` form, and `set -o` lists the options as `name<TAB>on|off` lines when piped or redirected. Options that only change output, such as `set -x`, print a warning and are ignored. `declare -n` is rejected.
+`set -C` (noclobber) makes `>` refuse an existing regular file with `cannot overwrite existing file` and status 1; `>|` overrides it. `set` with no arguments lists variables in bash's `name=value` form, and `set -o` lists the options as `name<TAB>on|off` lines when piped or redirected. Options koa does not implement, such as `set -x` and `set -a`, print a warning and are ignored. `declare -n` is rejected.
 
-An alias applies only to text parsed after it is defined. In a `-c` string or a script file, an `alias` line does not affect the lines that follow it.
+An alias applies only to text parsed after it is defined, so in a `-c` string or a script file it does not affect later lines.
 
 ## Tables
 
@@ -53,13 +50,11 @@ An alias applies only to text parsed after it is defined. In a `-c` string or a 
 ```bash
 koa -c 'ls | where size > 1000 | sort-by size | select name size'
 koa -c 'find src | where ext == rs | group-by ext'
-koa -c 'cat notes.txt | where text =~ todo'
-koa -c 'ps | where name == bash | to json'
 ```
 
-On a terminal a table fits the screen. The widest columns are cut first and a cut cell ends in `…`. koa reads the width from the terminal or from `COLUMNS`. A single row that does not fit prints as one `name  value` line per column. `to json`, `to compact`, `to csv`, `to tsv` and `to md` print a table in another form.
+On a terminal a table fits the screen. The widest columns are cut first and a cut cell ends in `…`. koa reads the width from the terminal or `COLUMNS`. A single row that does not fit prints as one `name  value` line per column. `to json`, `to compact`, `to csv`, `to tsv` and `to md` print a table in another form.
 
-Wherever a table is not shown on a terminal, it becomes text: a pipe into a program, a file written with `>` or `>>`, or redirected stdout. The text is the one column marked as the line text (`name` for `ls`, `path` for `find`, `text` for `cat`). Without a marked column it is every cell, tab-separated, with no header. `ls | wc -l` counts files and `cat a > b` copies a file. For JSON in a file, write `ls | to json > files.json`. `select` clears the mark, so picked columns arrive as picked.
+Off a terminal a table becomes text: a pipe into a program, a file written with `>` or `>>`, or redirected stdout. The text is the one column marked as the line text (`name` for `ls`, `path` for `find`, `text` for `cat`). Without a marked column it is every cell, tab-separated, with no header. `ls | wc -l` counts files, `cat a > b` copies a file, and `ls | to json > files.json` writes JSON. `select` clears the mark, so picked columns arrive as picked.
 
 `grep` on a table matches each row's text and keeps the whole row. `uniq` and `tee` work on tables. With text input they run the system programs.
 
@@ -73,20 +68,19 @@ koa -c 'rm notes.txt; undo'
 
 `tx-log` lists entries, `undo` reverts the last one, `redo` reapplies it, and `rollback ID` reverts one entry and everything after it. A program koa does not know, such as `touch`, may change anything, so after it `undo` refuses with `E_TX_OPAQUE`. `rollback ID` still works.
 
-Snapshots live in `.koa/undo/` under the directory where koa started and are removed when it exits. On a filesystem with reflinks a snapshot costs no extra space. Otherwise koa copies, up to 64 MiB and 10,000 paths per entry. A larger change makes the entry opaque instead of half undoable. The ledger holds the last 50 entries.
+Snapshots live in `.koa/undo/` under the directory where koa started and are removed when it exits. On a filesystem with reflinks a snapshot costs no extra space. Otherwise koa copies, up to 64 MiB and 10,000 paths per entry, and a larger change makes the entry opaque. The ledger holds the last 50 entries.
 
 ## Safe edits
 
 `cat` shows a short hash for each line. `patch` changes a line only if it still has that hash, so an edit based on an old read fails with `E_HASH_MISMATCH` instead of overwriting newer text.
 
 ```bash
-koa -c 'cat main.rs'
 koa -c 'patch main.rs 12:4c7 "let x = 2;"'
 ```
 
 ## Jobs
 
-End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash, and `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state. Its variable and directory changes do not come back, `undo` refuses afterwards, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline runs the same way.
+End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash. `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state. Its variable and directory changes do not come back, `undo` refuses afterwards, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline also runs in a child `koa`.
 
 ## For agents
 
@@ -101,23 +95,22 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 - `policy` takes `allow_network`, `writable_paths` and `dry_run`. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs.
 - `stream_rules` take a `name`, a `pattern` and `abort_on_match`. A line that contains the pattern sends `rule_triggered` and can end the run with exit code 1.
 - `completed` lists the files builtins changed in `mutated_files_manifest`.
-- After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, values of variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in the output.
+- After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, values of 8 bytes or more of variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in the output.
 
 ## Limits
 
 - A command holds a whole table in memory before it passes it on. Tables do not stream.
 - The RPC policy matches names. `/usr/bin/touch` and `bash -c` get past it, so it is not a sandbox.
-- `undo` and the policy cannot see what a program does.
 - macOS is untested.
 
 ## Development
 
-`scripts/check.sh` runs what CI runs, including checks that compare the built `koa` with bash, Python and GNU coreutils. `docs/ARCHITECTURE.md` lists the verification layers and explains how to add a command.
+`scripts/check.sh` runs what CI runs, including checks that compare the built `koa` with bash, Python and GNU coreutils. `docs/ARCHITECTURE.md` lists the verification layers, including the fuzzer and the Lean proofs, and explains how to add a command.
 
 ```bash
-scripts/check.sh
-python3 scripts/verify-posix.py target/debug/koa      # bash-oracle corpus
-scripts/verify-undo.sh                                 # every sequence of up to 5 commands against the undo rules
+python3 scripts/verify-posix.py target/debug/koa           # bash-oracle corpus
+python3 scripts/fuzz-posix.py target/debug/koa --count 1000  # random snippets, compared with bash
+scripts/verify-undo.sh                                      # undo rules, all short sequences
 ```
 
 ## License
