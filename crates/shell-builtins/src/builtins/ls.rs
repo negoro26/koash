@@ -4,9 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use shell_kernel::Session;
-use shell_value::{
-    FileMode, OrBlank, Record, Rows, StructuredDiagnostic, UnixTime, Value, column_index, record,
-};
+use shell_value::{FileMode, OrBlank, Rows, StructuredDiagnostic, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path};
 use super::fs_ops::fail_io;
@@ -23,8 +21,6 @@ record! {
         size: u64,
     }
 }
-
-const NAME: usize = column_index(<LsRow<'static> as Record>::COLUMNS, "name");
 
 #[derive(Clone, Copy)]
 enum SortBy {
@@ -53,7 +49,7 @@ fn extension(name: &[u8]) -> &str {
 }
 
 struct Listing {
-    rows: Rows<LsRow<'static>>,
+    rows: Rows,
     keys: Vec<i128>,
     sort: SortBy,
 }
@@ -133,7 +129,7 @@ impl Builtin for Ls {
             _ => SortBy::Name,
         };
         let mut listing = Listing {
-            rows: Rows::new(),
+            rows: Rows::of::<LsRow>(0),
             keys: Vec::new(),
             sort,
         };
@@ -151,10 +147,11 @@ impl Builtin for Ls {
             }
         }
         let Listing { rows, keys, sort } = listing;
-        let mut batch = rows.finish_or_empty()?;
+        let mut batch = rows.finish_or_empty();
+        let name = batch.col_index("name").unwrap_or_default();
         let mut order = match sort {
-            SortBy::Name => batch.order_by_index(|_, row| row.get(NAME).as_str().unwrap_or("")),
-            _ => batch.order_by_index(|i, row| (keys[i], row.get(NAME).as_str().unwrap_or(""))),
+            SortBy::Name => batch.order_by_index(|_, row| row.get(name).as_str().unwrap_or("")),
+            _ => batch.order_by_index(|i, row| (keys[i], row.get(name).as_str().unwrap_or(""))),
         };
         if args.has("reverse") {
             order = order.reverse();

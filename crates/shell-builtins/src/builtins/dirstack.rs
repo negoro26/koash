@@ -150,7 +150,7 @@ fn change_dir(
 }
 
 fn render_stack(session: &Session) -> Result<Value, StructuredDiagnostic> {
-    let mut rows = Rows::<DirRow<'static>>::with_capacity(session.dir_stack.len() + 1);
+    let mut rows = Rows::of::<DirRow>(session.dir_stack.len() + 1);
     let cwd = session.cwd.to_string_lossy();
     rows.push(&DirRow {
         index: 0,
@@ -163,5 +163,5 @@ fn render_stack(session: &Session) -> Result<Value, StructuredDiagnostic> {
             path: &text,
         });
     }
-    Ok(Value::from_batch(rows.finish()?))
+    Ok(Value::from_batch(rows.finish()))
 }

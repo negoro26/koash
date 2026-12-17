@@ -1,8 +1,7 @@
 use std::ops::Range;
 
 use crate::cell::Cell;
-use crate::rows::DynRows;
-use crate::{Column, Datum, Schema, StructuredDiagnostic, StructuredRecord, json};
+use crate::{Column, Datum, Rows, Schema, StructuredRecord, json};
 
 #[derive(Debug, Clone)]
 pub struct RecordBatch {
@@ -208,9 +207,9 @@ impl RecordBatch {
         }
     }
 
-    pub fn from_maps(records: Vec<StructuredRecord>) -> Result<Self, StructuredDiagnostic> {
+    pub fn from_maps(records: Vec<StructuredRecord>) -> Self {
         if records.is_empty() {
-            return Ok(Self::empty());
+            return Self::empty();
         }
         let mut names: Vec<&str> = Vec::new();
         for rec in &records {
@@ -221,7 +220,7 @@ impl RecordBatch {
             }
         }
         let schema = Schema::named(names);
-        let mut rows = DynRows::new(schema.clone());
+        let mut rows = Rows::new(schema.clone());
         for mut rec in records {
             rows.push_with(|out| {
                 for col in schema.names() {
@@ -252,7 +251,7 @@ impl RecordBatch {
 
         let schema = Schema::from(names);
         let (ncols, merged_names) = (schema.len(), schema.columns().to_vec());
-        let mut out = DynRows::new(schema);
+        let mut out = Rows::new(schema);
         let mut cells: Vec<Datum<'_>> = Vec::new();
         let mut left = rows;
         for batch in batches {
@@ -276,7 +275,7 @@ impl RecordBatch {
             }
             left = left.saturating_sub(batch.nrows());
         }
-        out.into_batch()
+        out.finish()
     }
 }
 

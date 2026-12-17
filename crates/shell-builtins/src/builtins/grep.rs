@@ -8,12 +8,10 @@ use grep_searcher::{Searcher, SearcherBuilder, sinks::UTF8};
 use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
-use shell_value::{
-    Column, Datum, DynRows, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
-};
+use shell_value::{Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record};
 
 use super::common::{
-    HASHLINE_COLUMNS, HashlineRows, check_killed, push_hashline_row, resolve_path,
+    HASHLINE_COLUMNS, check_killed, hashline_rows, push_hashline_row, resolve_path,
 };
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
@@ -23,28 +21,25 @@ record! { struct FileRow<'a> { file: &'a str } }
 record! { struct CountRow<'a> { file: &'a str, count: u64 } }
 
 enum Found {
-    Lines(HashlineRows),
-    Files(Rows<FileRow<'static>>),
-    Counts(Rows<CountRow<'static>>),
+    Lines(Rows),
+    Files(Rows),
+    Counts(Rows),
 }
 
 impl Found {
     fn new(opts: &GrepOpts) -> Self {
         if opts.count_only {
-            Found::Counts(Rows::new())
+            Found::Counts(Rows::of::<CountRow>(0))
         } else if opts.files_only {
-            Found::Files(Rows::new())
+            Found::Files(Rows::of::<FileRow>(0))
         } else {
-            Found::Lines(HashlineRows::with_capacity(64))
+            Found::Lines(hashline_rows(64))
         }
     }
 
-    fn finish(self) -> Result<RecordBatch, StructuredDiagnostic> {
-        match self {
-            Found::Lines(rows) => rows.finish(),
-            Found::Files(rows) => rows.finish(),
-            Found::Counts(rows) => rows.finish(),
-        }
+    fn finish(self) -> RecordBatch {
+        let (Found::Lines(rows) | Found::Files(rows) | Found::Counts(rows)) = self;
+        rows.finish()
     }
 }
 
@@ -206,7 +201,7 @@ impl Builtin for Grep {
                 "<stdin>",
                 &mut found,
             );
-            return Ok(Value::from_batch(found.finish()?));
+            return Ok(Value::from_batch(found.finish()));
         }
         let paths: Vec<&str> = if opts.positional.len() > 1 {
             opts.positional[1..].iter().map(String::as_str).collect()
@@ -248,7 +243,7 @@ impl Builtin for Grep {
                 );
             }
         }
-        Ok(Value::from_batch(found.finish()?))
+        Ok(Value::from_batch(found.finish()))
     }
 }
 
@@ -346,16 +341,16 @@ fn grep_table(
         kept
     });
     if opts.count_only {
-        let mut counts = Rows::<CountRow<'static>>::new();
+        let mut counts = Rows::of::<CountRow>(0);
         counts.push(&CountRow {
             file: "<input>",
             count: batch.nrows() as u64,
         });
-        return Ok(Value::from_batch(counts.finish()?));
+        return Ok(Value::from_batch(counts.finish()));
     }
     if opts.files_only {
         let file_col = batch.col_index("file");
-        let mut files = Rows::<FileRow<'static>>::new();
+        let mut files = Rows::of::<FileRow>(0);
         let mut named = FxHashSet::default();
         for row in batch.rows() {
             let file = file_col.and_then(|col| row.get(col).as_str());
@@ -365,12 +360,12 @@ fn grep_table(
                 });
             }
         }
-        return Ok(Value::from_batch(files.finish()?));
+        return Ok(Value::from_batch(files.finish()));
     }
     if opts.line_numbers && batch.col_index("line").is_none() {
         let mut columns = vec![Column::new("line")];
         columns.extend(batch.schema().columns().iter().cloned());
-        let mut rows = DynRows::new(Schema::from(columns));
+        let mut rows = Rows::new(Schema::from(columns));
         for (row, number) in batch.rows().zip(numbers) {
             rows.push_with(|out| {
                 out.put(Datum::UInt(number));
@@ -379,7 +374,7 @@ fn grep_table(
                 }
             });
         }
-        return Ok(Value::from_batch(rows.finish()?));
+        return Ok(Value::from_batch(rows.finish()));
     }
     Ok(Value::from_batch(batch))
 }

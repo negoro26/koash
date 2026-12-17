@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Column, Datum, DynRows, Schema, StructuredDiagnostic, Value};
+use shell_value::{Column, Datum, Rows, Schema, StructuredDiagnostic, Value};
 
 use super::common::{text_lines, usage_error};
 use crate::args::Args;
@@ -41,8 +41,8 @@ impl Builtin for Count {
             Value::Batch(batch) => batch.nrows() as u64,
             Value::Bytes(bytes) => text_lines(&bytes).count() as u64,
         };
-        let mut rows = DynRows::new(Schema::of(COLUMNS));
+        let mut rows = Rows::new(Schema::of(COLUMNS));
         rows.push_with(|out| out.put(Datum::UInt(n)));
-        Ok(Value::from_batch(rows.finish()?))
+        Ok(Value::from_batch(rows.finish()))
     }
 }

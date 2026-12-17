@@ -41,7 +41,9 @@ record! {
 
 pub(crate) const HASHLINE_COLUMNS: &[Column] = <HashlineRow<'static> as Record>::COLUMNS;
 
-pub(crate) type HashlineRows = Rows<HashlineRow<'static>>;
+pub(crate) fn hashline_rows(rows: usize) -> Rows {
+    Rows::of::<HashlineRow>(rows)
+}
 
 pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
     batch
@@ -50,7 +52,7 @@ pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
         .eq(HASHLINE_COLUMNS.iter().map(Column::name))
 }
 
-pub(crate) fn push_hashline_row(rows: &mut HashlineRows, file: &str, line: u64, text: &str) {
+pub(crate) fn push_hashline_row(rows: &mut Rows, file: &str, line: u64, text: &str) {
     let tag = hashline_bytes(text.as_bytes());
     rows.push(&HashlineRow {
         file,
@@ -70,7 +72,7 @@ pub(crate) fn text_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 pub(crate) fn push_hashline_rows<'a>(
-    rows: &mut HashlineRows,
+    rows: &mut Rows,
     label: &str,
     first: u64,
     lines: impl Iterator<Item = &'a [u8]>,

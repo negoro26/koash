@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
-use super::common::{HashlineRows, push_hashline_rows, resolve_path, text_lines, usage_error};
+use super::common::{hashline_rows, push_hashline_rows, resolve_path, text_lines, usage_error};
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
 use crate::builtin::{Flag, Signature};
@@ -92,7 +92,7 @@ pub(super) fn run(
     let headers = args.has("verbose") || (named && !args.has("quiet"));
     let mut input = Some(input);
     let mut out = Vec::new();
-    let mut rows = HashlineRows::new();
+    let mut rows = hashline_rows(0);
     let mut printed = 0usize;
     for operand in &args.operands {
         let (label, mut source) = if *operand == "-" {
@@ -138,7 +138,7 @@ pub(super) fn run(
     Ok(if raw {
         Value::from_bytes(out)
     } else {
-        Value::from_batch(rows.finish()?)
+        Value::from_batch(rows.finish())
     })
 }
 

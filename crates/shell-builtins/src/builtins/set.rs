@@ -27,7 +27,7 @@ simple!(Set, &SIGNATURE, run_set);
 
 fn run_set(session: &mut Session, args: &[String]) -> Run {
     if args.is_empty() || (args.len() == 1 && args[0] == "-o") {
-        let mut rows = Rows::<OptionRow<'static>>::with_capacity(4);
+        let mut rows = Rows::of::<OptionRow>(4);
         for (option, enabled) in [
             ("errexit", session.errexit),
             ("noglob", session.noglob),
@@ -36,7 +36,7 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
         ] {
             rows.push(&OptionRow { option, enabled });
         }
-        return Ok(Value::from_batch(rows.finish()?));
+        return Ok(Value::from_batch(rows.finish()));
     }
 
     let (changes, positional, deferred) = parse(args).inspect_err(|diag| {

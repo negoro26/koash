@@ -43,13 +43,13 @@ impl Builtin for SchemaCmd {
         if !parsed.operands.is_empty() {
             return Err(usage_error("schema takes no arguments", "schema"));
         }
-        let batch = input.into_batch()?;
+        let batch = input.into_batch();
         if batch.ncols() == 0 {
             return Ok(Value::from_batch(RecordBatch::empty()));
         }
 
         let total = batch.nrows() as u64;
-        let mut rows = Rows::<SchemaRow<'static>>::with_capacity(batch.ncols());
+        let mut rows = Rows::of::<SchemaRow>(batch.ncols());
         for (col_idx, col) in batch.schema().columns().iter().enumerate() {
             let mut non_null = 0u64;
             let mut observed: Option<&'static str> = match col.ty() {
@@ -85,7 +85,7 @@ impl Builtin for SchemaCmd {
                 rows: total,
             });
         }
-        Ok(Value::from_batch(rows.finish_or_empty()?))
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }
 
@@ -100,6 +100,5 @@ fn datum_kind(d: Datum<'_>) -> &'static str {
         Datum::Json(_) => "json",
         Datum::Time(_) => "timestamp",
         Datum::Mode(_) => "mode",
-        _ => "any",
     }
 }

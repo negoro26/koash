@@ -32,7 +32,7 @@ pub(super) fn run_take(
         .first()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1);
-    let mut batch = input.into_batch()?;
+    let mut batch = input.into_batch();
     take(&mut batch, n);
     Ok(Value::from_batch(batch))
 }

@@ -51,7 +51,7 @@ impl Builtin for Stat {
                 "stat <path>...",
             ));
         }
-        let mut rows = Rows::<StatRow<'static>>::new();
+        let mut rows = Rows::of::<StatRow>(0);
         for arg in &args.operands {
             let p = resolve_path(session, arg);
             let meta = match std::fs::symlink_metadata(&p) {
@@ -71,6 +71,6 @@ impl Builtin for Stat {
                 size: meta.len(),
             });
         }
-        Ok(Value::from_batch(rows.finish_or_empty()?))
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }

@@ -87,16 +87,14 @@ impl Builtin for Find {
                 "E_FIND",
                 format!("find: '{label}': {}", describe(&e)),
             );
-            return Ok(Value::from_batch(
-                Rows::<FindRow<'static>>::new().finish_or_empty()?,
-            ));
+            return Ok(Value::from_batch(Rows::of::<FindRow>(0).finish_or_empty()));
         }
         let mut builder = WalkBuilder::new(&root);
         builder.hidden(!args.has("hidden"));
         if let Some(d) = max_depth {
             builder.max_depth(Some(d));
         }
-        let mut rows = Rows::<FindRow<'static>>::new();
+        let mut rows = Rows::of::<FindRow>(0);
         for entry_res in builder.build() {
             check_killed(session)?;
             let Ok(entry) = entry_res else {
@@ -138,6 +136,6 @@ impl Builtin for Find {
                 size: meta.len(),
             });
         }
-        Ok(Value::from_batch(rows.finish_or_empty()?))
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }

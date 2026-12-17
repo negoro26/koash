@@ -25,7 +25,7 @@ impl Builtin for Reverse {
         if !parsed.operands.is_empty() {
             return Err(usage_error("reverse takes no arguments", "reverse"));
         }
-        let mut batch = input.into_batch()?;
+        let mut batch = input.into_batch();
         batch.reverse_rows();
         Ok(Value::from_batch(batch))
     }

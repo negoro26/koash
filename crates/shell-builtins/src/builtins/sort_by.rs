@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 
 use shell_kernel::Session;
-use shell_value::{Datum, ShortText, StructuredDiagnostic, Value};
+use shell_value::{Datum, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
@@ -45,7 +46,7 @@ impl Builtin for SortBy {
                 return Err(usage_error(problem, "sort-by [--desc] <column>"));
             }
         };
-        let mut batch = input.into_batch()?;
+        let mut batch = input.into_batch();
         let Some(col_idx) = batch.col_index(&col) else {
             return Ok(Value::from_batch(batch));
         };
@@ -61,21 +62,20 @@ impl Builtin for SortBy {
 
 struct SortKey<'a> {
     num: Option<f64>,
-    text: &'a str,
-    inline: Option<ShortText>,
+    text: Cow<'a, str>,
 }
 
 impl<'a> SortKey<'a> {
     fn of(cell: Datum<'a>) -> Self {
+        let text = match cell {
+            Datum::Time(time) => Cow::Owned(time.to_string()),
+            Datum::Mode(mode) => Cow::Owned(mode.to_string()),
+            _ => Cow::Borrowed(cell.as_str().unwrap_or("")),
+        };
         Self {
             num: cell.as_f64(),
-            text: cell.as_str().unwrap_or(""),
-            inline: cell.short_text(),
+            text,
         }
-    }
-
-    fn text(&self) -> &str {
-        self.inline.as_ref().map_or(self.text, ShortText::as_str)
     }
 }
 
@@ -83,7 +83,7 @@ impl Ord for SortKey<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self.num, other.num) {
             (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
-            _ => self.text().cmp(other.text()),
+            _ => self.text.cmp(&other.text),
         }
     }
 }

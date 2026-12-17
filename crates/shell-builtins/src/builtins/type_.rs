@@ -50,7 +50,7 @@ impl Builtin for TypeCmd {
         }
         let kinds_only = parsed.has("t");
         let mut kinds = String::new();
-        let mut rows = Rows::<TypeRow<'static>>::with_capacity(parsed.operands.len());
+        let mut rows = Rows::of::<TypeRow>(parsed.operands.len());
         for &name in &parsed.operands {
             let found: Option<(&str, Cow<str>)> = if let Some(val) = session.aliases.get(name) {
                 Some(("alias", Cow::Borrowed(val.as_str())))
@@ -85,6 +85,6 @@ impl Builtin for TypeCmd {
         if kinds_only {
             return Ok(Value::from_bytes(kinds.into_bytes()));
         }
-        Ok(Value::from_batch(rows.finish_or_empty()?))
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }

@@ -29,7 +29,7 @@ impl Builtin for Skip {
                 .map_err(|_| usage_error(format!("skip: invalid count `{raw}`"), "skip [N]"))?,
             _ => return Err(usage_error("skip takes at most one count", "skip [N]")),
         };
-        let mut batch = input.into_batch()?;
+        let mut batch = input.into_batch();
         batch.skip_rows(n);
         Ok(Value::from_batch(batch))
     }

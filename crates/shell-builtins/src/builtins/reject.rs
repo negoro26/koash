@@ -36,7 +36,7 @@ impl Builtin for Reject {
                 Some("example: ls | reject mode mtime".to_string()),
             ));
         }
-        let mut batch = input.into_batch()?;
+        let mut batch = input.into_batch();
         let keep: Vec<usize> = batch
             .schema()
             .names()

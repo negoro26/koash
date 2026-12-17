@@ -52,7 +52,7 @@ impl Builtin for GroupBy {
             }
         };
 
-        let batch = input.into_batch()?;
+        let batch = input.into_batch();
         let Some(col_idx) = batch.col_index(col) else {
             return Ok(Value::from_batch(RecordBatch::empty()));
         };
@@ -75,13 +75,13 @@ impl Builtin for GroupBy {
             groups.sort_by(|a, b| Reverse(a.1).cmp(&Reverse(b.1)).then_with(|| a.0.cmp(&b.0)));
         }
 
-        let mut rows = Rows::<GroupRow<'static>>::with_capacity(groups.len());
+        let mut rows = Rows::of::<GroupRow>(groups.len());
         for (group, count) in &groups {
             rows.push(&GroupRow {
                 group: group.as_str(),
                 count: *count,
             });
         }
-        Ok(Value::from_batch(rows.finish_or_empty()?))
+        Ok(Value::from_batch(rows.finish_or_empty()))
     }
 }

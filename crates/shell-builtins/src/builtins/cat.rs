@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::{
-    HASHLINE_COLUMNS, HashlineRows, operands_read_stdin, push_hashline_rows, resolve_path,
+    HASHLINE_COLUMNS, hashline_rows, operands_read_stdin, push_hashline_rows, resolve_path,
     text_lines,
 };
 use super::fs_ops::fail_io;
@@ -80,7 +80,7 @@ impl Builtin for Cat {
             total += bytes.len();
             sources.push((label, bytes));
         }
-        let mut rows = HashlineRows::with_capacity(total / 16 + 16);
+        let mut rows = hashline_rows(total / 16 + 16);
         let mut numbered = 0u64;
         for (label, bytes) in sources {
             if !raw {
@@ -98,7 +98,7 @@ impl Builtin for Cat {
         Ok(if raw {
             Value::from_bytes(out)
         } else {
-            Value::from_batch(rows.finish()?)
+            Value::from_batch(rows.finish())
         })
     }
 }

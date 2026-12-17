@@ -3,11 +3,11 @@ use std::slice;
 
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
-use crate::{Column, Datum, RecordBatch, Row, RowSink, StructuredDiagnostic};
+use crate::{Column, Datum, RecordBatch, Row, RowSink};
 
 pub type StructuredRecord = BTreeMap<String, serde_json::Value>;
 
-pub(crate) fn batch_from_raw_bytes(bytes: &[u8]) -> Result<RecordBatch, StructuredDiagnostic> {
+pub(crate) fn batch_from_raw_bytes(bytes: &[u8]) -> RecordBatch {
     let text = String::from_utf8_lossy(bytes);
     let mut records = Vec::new();
     for line in text.lines() {
@@ -56,9 +56,8 @@ impl Serialize for Datum<'_> {
                 Ok(value) => value.serialize(s),
                 Err(_) => s.serialize_unit(),
             },
-            Datum::Time(_) | Datum::Mode(_) => {
-                s.serialize_str(self.short_text().unwrap_or_default().as_str())
-            }
+            Datum::Time(time) => s.collect_str(&time),
+            Datum::Mode(mode) => s.collect_str(&mode),
         }
     }
 }

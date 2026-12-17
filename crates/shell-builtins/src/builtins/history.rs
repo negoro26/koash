@@ -52,7 +52,7 @@ fn run_history_list(session: &mut Session, args: &[String]) -> Run {
     let history = History::load_default();
     let entries = history.entries();
     let skip = shown.map_or(0, |count| entries.len().saturating_sub(count));
-    let mut rows = Rows::<HistoryRow<'static>>::with_capacity(entries.len() - skip);
+    let mut rows = Rows::of::<HistoryRow>(entries.len() - skip);
     for (index, entry) in entries.iter().enumerate().skip(skip) {
         rows.push(&HistoryRow {
             n: index as u64 + 1,
@@ -62,5 +62,5 @@ fn run_history_list(session: &mut Session, args: &[String]) -> Run {
             command: &entry.command,
         });
     }
-    Ok(Value::from_batch(rows.finish_or_empty()?))
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }

@@ -1,9 +1,8 @@
 use std::fmt::{Display, Write as _};
 
-use crate::typed::{FileMode, ShortText, UnixTime};
+use crate::typed::{FileMode, UnixTime};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
 pub enum Datum<'a> {
     Null,
     Bool(bool),
@@ -24,14 +23,6 @@ impl<'a> Datum<'a> {
     pub fn as_str(&self) -> Option<&'a str> {
         match *self {
             Datum::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub fn short_text(&self) -> Option<ShortText> {
-        match *self {
-            Datum::Time(time) => Some(time.text()),
-            Datum::Mode(mode) => Some(mode.text()),
             _ => None,
         }
     }
@@ -57,8 +48,8 @@ impl<'a> Datum<'a> {
             Datum::Int(n) => format_into(scratch, &n),
             Datum::UInt(n) => format_into(scratch, &n),
             Datum::Float(n) => format_into(scratch, &n),
-            Datum::Time(time) => set_text(scratch, time.text().as_str()),
-            Datum::Mode(mode) => set_text(scratch, mode.text().as_str()),
+            Datum::Time(time) => format_into(scratch, &time),
+            Datum::Mode(mode) => format_into(scratch, &mode),
         }
     }
 }
@@ -66,11 +57,5 @@ impl<'a> Datum<'a> {
 fn format_into<'s>(scratch: &'s mut String, value: &impl Display) -> &'s str {
     scratch.clear();
     let _ = write!(scratch, "{value}");
-    scratch
-}
-
-fn set_text<'s>(scratch: &'s mut String, text: &str) -> &'s str {
-    scratch.clear();
-    scratch.push_str(text);
     scratch
 }

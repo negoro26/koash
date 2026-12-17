@@ -19,10 +19,10 @@ pub use batch::{RecordBatch, Row, RowOrder};
 pub use datum::Datum;
 pub use fit::{TableStyle, render_fitted};
 pub use json::{Records, StructuredRecord};
-pub use rows::{CellValue, DynRows, Record, RowSink, Rows};
-pub use schema::{ColType, Column, Schema, column_index};
+pub use rows::{CellValue, Record, RowSink, Rows};
+pub use schema::{ColType, Column, Schema};
 pub use text::{batch_to_compact_sigil, render_batch_table};
-pub use typed::{FileMode, OrBlank, ShortText, UnixTime};
+pub use typed::{FileMode, OrBlank, UnixTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -89,17 +89,17 @@ impl Value {
     }
 
     pub fn from_records(records: Vec<StructuredRecord>) -> Result<Self, StructuredDiagnostic> {
-        Ok(Value::Batch(RecordBatch::from_maps(records)?))
+        Ok(Value::Batch(RecordBatch::from_maps(records)))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Value::Bytes(bytes)
     }
 
-    pub fn into_batch(self) -> Result<RecordBatch, StructuredDiagnostic> {
+    pub fn into_batch(self) -> RecordBatch {
         match self {
-            Value::Empty => Ok(RecordBatch::empty()),
-            Value::Batch(batch) => Ok(batch),
+            Value::Empty => RecordBatch::empty(),
+            Value::Batch(batch) => batch,
             Value::Bytes(bytes) => json::batch_from_raw_bytes(&bytes),
         }
     }

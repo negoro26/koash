@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use shell_kernel::Session;
-use shell_value::{Column, Datum, DynRows, RecordBatch, Schema, StructuredDiagnostic, Value};
+use shell_value::{Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
@@ -63,7 +63,7 @@ impl Builtin for Uniq {
             }
         };
 
-        let batch = input.into_batch()?;
+        let batch = input.into_batch();
         if batch.is_empty() {
             return Ok(Value::from_batch(RecordBatch::empty()));
         }
@@ -106,7 +106,7 @@ impl Builtin for Uniq {
         }
 
         if !with_count {
-            let mut out = DynRows::new(batch.schema().clone());
+            let mut out = Rows::new(batch.schema().clone());
             for (row_idx, _) in unique_rows {
                 let row = batch.row(row_idx);
                 out.push_with(|sink| {
@@ -115,7 +115,7 @@ impl Builtin for Uniq {
                     }
                 });
             }
-            return Ok(Value::from_batch(out.finish()?));
+            return Ok(Value::from_batch(out.finish()));
         }
 
         let Some(count_name) = COUNT_NAMES
@@ -129,7 +129,7 @@ impl Builtin for Uniq {
         };
         let mut cols: Vec<Column> = batch.schema().columns().to_vec();
         cols.push(Column::new(count_name));
-        let mut out = DynRows::new(Schema::from(cols));
+        let mut out = Rows::new(Schema::from(cols));
         for (row_idx, count) in unique_rows {
             let row = batch.row(row_idx);
             out.push_with(|sink| {
@@ -139,6 +139,6 @@ impl Builtin for Uniq {
                 sink.put(Datum::UInt(count));
             });
         }
-        Ok(Value::from_batch(out.finish()?))
+        Ok(Value::from_batch(out.finish()))
     }
 }

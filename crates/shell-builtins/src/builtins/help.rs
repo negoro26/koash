@@ -32,7 +32,7 @@ fn run_help(_session: &mut Session, args: &[String]) -> Run {
     let filter = args.first().map(|s| s.as_str());
     let exact = filter
         .filter(|q| catalog().any(|s| s.name.eq_ignore_ascii_case(q) || s.aliases.contains(q)));
-    let mut rows = Rows::<HelpRow<'static>>::with_capacity(catalog().count());
+    let mut rows = Rows::of::<HelpRow>(catalog().count());
     for schema in catalog() {
         if let Some(q) = exact {
             if !schema.name.eq_ignore_ascii_case(q) && !schema.aliases.contains(&q) {
@@ -51,5 +51,5 @@ fn run_help(_session: &mut Session, args: &[String]) -> Run {
             description: schema.description,
         });
     }
-    Ok(Value::from_batch(rows.finish()?))
+    Ok(Value::from_batch(rows.finish()))
 }

@@ -1,7 +1,7 @@
 use serde_json::Value as JsonVal;
 use shell_kernel::Session;
 use shell_value::{
-    Column, Datum, DynRows, RecordBatch, Schema, StructuredDiagnostic, StructuredRecord, Value,
+    Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, StructuredRecord, Value,
 };
 
 use super::common::text_lines;
@@ -78,12 +78,12 @@ fn object_of(value: JsonVal) -> Option<serde_json::Map<String, JsonVal>> {
 
 fn parse_lines(bytes: &[u8]) -> Result<Value, StructuredDiagnostic> {
     static COLS: &[Column] = &[Column::new("line").text()];
-    let mut rows = DynRows::new(Schema::of(COLS));
+    let mut rows = Rows::new(Schema::of(COLS));
     for line in text_lines(bytes) {
         let text = String::from_utf8_lossy(line);
         rows.push_with(|sink| sink.put_str(&text));
     }
-    Ok(Value::from_batch(rows.finish_or_empty()?))
+    Ok(Value::from_batch(rows.finish_or_empty()))
 }
 
 fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnostic> {
@@ -94,7 +94,7 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnos
         return Ok(Value::from_batch(RecordBatch::empty()));
     };
     let schema = Schema::named(header.iter().map(String::as_str));
-    let mut rows = DynRows::new(schema);
+    let mut rows = Rows::new(schema);
     let ncols = header.len();
     for rec in data {
         rows.push_with(|sink| {
@@ -106,7 +106,7 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnos
             }
         });
     }
-    Ok(Value::from_batch(rows.finish()?))
+    Ok(Value::from_batch(rows.finish()))
 }
 
 fn put_inferred(sink: &mut shell_value::RowSink<'_>, raw: &str) {
@@ -187,5 +187,5 @@ fn batch_from_json_objects(
         .into_iter()
         .map(|map| map.into_iter().collect())
         .collect();
-    RecordBatch::from_maps(records)
+    Ok(RecordBatch::from_maps(records))
 }

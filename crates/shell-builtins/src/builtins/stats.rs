@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Column, Datum, DynRows, RecordBatch, Schema, StructuredDiagnostic, Value};
+use shell_value::{Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, Value};
 
 use crate::args::Args;
 use crate::builtin::{Builtin, InputMode, Placement, Signature, TxPolicy};
@@ -39,7 +39,7 @@ impl Builtin for Stats {
         input: Value,
     ) -> Result<Value, StructuredDiagnostic> {
         let parsed = Args::parse(&SIGNATURE, args)?;
-        let batch = input.into_batch()?;
+        let batch = input.into_batch();
         if batch.is_empty() {
             return Ok(Value::from_batch(RecordBatch::empty()));
         }
@@ -54,7 +54,7 @@ impl Builtin for Stats {
                 .collect()
         };
 
-        let mut out = DynRows::new(Schema::of(COLUMNS));
+        let mut out = Rows::new(Schema::of(COLUMNS));
         let mut any = false;
 
         for col_idx in target_cols {
@@ -118,7 +118,7 @@ impl Builtin for Stats {
         if !any {
             return Ok(Value::from_batch(RecordBatch::empty()));
         }
-        Ok(Value::from_batch(out.finish()?))
+        Ok(Value::from_batch(out.finish()))
     }
 }
 
