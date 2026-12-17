@@ -1,6 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{Code, Value};
 
+use super::common::what_if;
 use super::fs_ops::{CopyOpts, copy_operand, plan_transfers};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
@@ -17,6 +18,7 @@ static SIGNATURE: Signature = Signature {
         Flag::switch('L', "dereference", "follow every symlink in the source"),
         Flag::switch('P', "no-dereference", "copy symlinks as symlinks"),
         Flag::switch('v', "verbose", "say what was copied"),
+        Flag::long_switch("what-if", "preview copies without modifying disk"),
     ],
     strict_options: true,
     ..Signature::BASE
@@ -27,6 +29,16 @@ builtin!(Cp, &SIGNATURE, run);
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let transfers = plan_transfers(session, "cp", Code::Cp, &args.operands)?;
+    if args.has("what-if") {
+        let plan = transfers.iter().map(|t| {
+            (
+                "copy",
+                t.dest_label.as_str(),
+                format!("from {}", t.src_label),
+            )
+        });
+        return Ok(what_if(plan));
+    }
     let recursive = args.has("r") || args.has("R");
     let deref = args.last_of(&["L", "P"]);
     let nf = args.last_of(&["n", "f"]);

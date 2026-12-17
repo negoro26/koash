@@ -5,8 +5,8 @@ use std::path::Path;
 use shell_kernel::Session;
 use shell_value::{Code, StructuredDiagnostic, Value};
 
-use super::common::resolve_path;
-use super::fs_ops::{fail, fail_io};
+use super::common::{resolve_path, what_if};
+use super::fs_ops::{allow_write, fail, fail_io};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
 
@@ -20,6 +20,10 @@ static SIGNATURE: Signature = Signature {
             "create missing parents; existing directories are fine",
         ),
         Flag::switch('v', "verbose", "say what was created"),
+        Flag::long_switch(
+            "what-if",
+            "preview directories to create without modifying disk",
+        ),
     ],
     strict_options: true,
     ..Signature::BASE
@@ -34,11 +38,24 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             Code::Args,
             "mkdir: missing operand",
             None,
-            Some("usage: mkdir [-pv] DIRECTORY...".to_string()),
+            Some("usage: mkdir [-pv] [--what-if] DIRECTORY...".to_string()),
         ));
     }
     let parents = args.has("p");
     let verbose = args.has("v");
+    if args.has("what-if") {
+        let plan = args.operands.iter().map(|&operand| {
+            let exists = fs::symlink_metadata(resolve_path(session, operand)).is_ok();
+            let detail = match (exists, parents) {
+                (true, true) => "already exists (ok with -p)",
+                (true, false) => "error: file exists",
+                (false, true) => "create directory and parents",
+                (false, false) => "create directory",
+            };
+            ("mkdir", operand, detail.to_string())
+        });
+        return Ok(what_if(plan));
+    }
     let mut out = Vec::new();
     for operand in &args.operands {
         if operand.is_empty() {
@@ -50,6 +67,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             continue;
         }
         let path = resolve_path(session, operand);
+        if !allow_write(session, &path) {
+            continue;
+        }
         let missing: Vec<&Path> = path
             .ancestors()
             .take_while(|a| fs::symlink_metadata(a).is_err())

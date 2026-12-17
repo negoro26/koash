@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use shell_kernel::Session;
 use shell_value::{
-    Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, hashline_bytes, record,
+    Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes, record,
 };
 
 use crate::args::Args;
@@ -39,6 +39,26 @@ record! {
         hash: &'a str,
         #[text] text: &'a str,
     }
+}
+
+record! {
+    struct WhatIfRow<'a> {
+        action: &'a str,
+        #[text] path: &'a str,
+        detail: &'a str,
+    }
+}
+
+pub(crate) fn what_if<'a>(plan: impl IntoIterator<Item = (&'a str, &'a str, String)>) -> Value {
+    let mut rows = Rows::of::<WhatIfRow>(0);
+    for (action, path, detail) in plan {
+        rows.push(&WhatIfRow {
+            action,
+            path,
+            detail: &detail,
+        });
+    }
+    Value::from_batch(rows.finish_or_empty())
 }
 
 pub(crate) const HASHLINE_COLUMNS: &[Column] = <HashlineRow<'static> as Record>::COLUMNS;

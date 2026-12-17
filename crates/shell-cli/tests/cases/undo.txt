@@ -11,13 +11,33 @@ rm -r d; undo > /dev/null; cat --raw d/sub/nested.txt
 ---
 deep
 
-#### undo refuses after an external mutation and leaves earlier work
-## setup: echo original > pre.txt
+#### undo refuses when an external changed a file the record touched
+## setup: echo original > keep.txt
 ## stderr: E_TX_OPAQUE
-echo keep > keep.txt; /bin/rm pre.txt; undo; echo st=$?; cat --raw keep.txt
+echo edited > keep.txt; /bin/sh -c 'echo external > keep.txt'; undo; echo st=$?; cat --raw keep.txt
 ---
 st=1
-keep
+external
+
+#### undo --force reverts over an external change
+## setup: echo original > keep.txt
+echo edited > keep.txt; /bin/sh -c 'echo external > keep.txt'; undo --force > /dev/null; cat --raw keep.txt
+---
+original
+
+#### undo is verified safe after an external that left the record's files alone
+## setup: echo before > a.txt
+echo after > a.txt; /bin/sh -c 'echo cache > unrelated.txt'; undo > /dev/null; cat --raw a.txt unrelated.txt
+---
+before
+cache
+
+#### undo refuses to delete a new directory an external populated
+## stderr: E_TX_OPAQUE
+mkdir newdir; /bin/sh -c 'echo hi > newdir/extra.txt'; undo; echo st=$?; cat --raw newdir/extra.txt
+---
+st=1
+hi
 
 #### undo skips the empty record left by a failed builtin
 echo keep > k.txt; rm nonexistent.txt; undo | /usr/bin/cut -f2; [ -e k.txt ] || echo reverted

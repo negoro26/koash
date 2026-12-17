@@ -1,6 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{Code, Value};
 
+use super::common::what_if;
 use super::fs_ops::{MoveOpts, move_operand, plan_transfers};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
@@ -16,6 +17,7 @@ static SIGNATURE: Signature = Signature {
             "replace existing files without asking (the default)",
         ),
         Flag::switch('v', "verbose", "say what was moved"),
+        Flag::long_switch("what-if", "preview moves without modifying disk"),
     ],
     strict_options: true,
     ..Signature::BASE
@@ -26,6 +28,16 @@ builtin!(Mv, &SIGNATURE, run);
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let transfers = plan_transfers(session, "mv", Code::Mv, &args.operands)?;
+    if args.has("what-if") {
+        let plan = transfers.iter().map(|t| {
+            (
+                "move",
+                t.dest_label.as_str(),
+                format!("from {}", t.src_label),
+            )
+        });
+        return Ok(what_if(plan));
+    }
     let opts = MoveOpts {
         no_clobber: args.last_of(&["n", "f"]) == Some("n"),
         verbose: args.has("v"),

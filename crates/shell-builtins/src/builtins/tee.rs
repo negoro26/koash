@@ -6,7 +6,7 @@ use shell_kernel::Session;
 use shell_value::{Code, Value};
 
 use super::common::resolve_path;
-use super::fs_ops::fail_io;
+use super::fs_ops::{allow_write, fail_io};
 use crate::args::Args;
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
@@ -42,6 +42,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     };
     for raw in parsed.operands {
         let path = resolve_path(session, raw);
+        if !allow_write(session, &path) {
+            continue;
+        }
         session.record_output_target(&path);
         let file = OpenOptions::new()
             .create(true)

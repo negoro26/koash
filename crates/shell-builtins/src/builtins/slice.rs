@@ -202,7 +202,10 @@ fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source>
             Ok(Source::Memory(Cursor::new(bytes)))
         }
     }) {
-        Ok(source) => Some(source),
+        Ok(source) => {
+            session.record_read(&path);
+            Some(source)
+        }
         Err(e) => {
             cannot_open(session, sig.name, operand, &e);
             None

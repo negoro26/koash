@@ -33,6 +33,7 @@ unsafe_allow=(
   crates/shell-kernel/src/exec.rs
   crates/shell-kernel/src/fs_util.rs
   crates/shell-kernel/src/job_signals.rs
+  crates/shell-kernel/src/landlock.rs
   crates/shell-kernel/src/session.rs
   crates/shell-surface/src/lib.rs
 )

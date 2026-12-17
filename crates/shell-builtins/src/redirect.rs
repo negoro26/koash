@@ -53,6 +53,7 @@ fn endpoint(
     };
     let writes = kind != RedirectKind::Read;
     if writes {
+        session.check_write_allowed(&path)?;
         session.record_output_target(&path);
     }
     let file = options
@@ -60,6 +61,8 @@ fn endpoint(
         .map_err(|e| error(redir, format!("{}: {e}", path.display())))?;
     if writes {
         session.record_mutation(path.to_string_lossy().to_string());
+    } else {
+        session.record_read(&path);
     }
     Ok(Endpoint::File(Arc::new(OwnedFd::from(file))))
 }

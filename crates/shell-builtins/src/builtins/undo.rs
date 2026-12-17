@@ -3,13 +3,18 @@ use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
 
 record! { struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
 
 static SIGNATURE: Signature = Signature {
     name: "undo",
     description: "Undo the most recent transactional micro-commit",
+    flags: &[Flag::switch(
+        'f',
+        "force",
+        "undo even when a command ran or changed the files after the transaction",
+    )],
     columns: crate::builtin::columns!["tx_id", "restored_files"],
     tx: TxPolicy::Skip,
     ..Signature::BASE
@@ -18,16 +23,15 @@ static SIGNATURE: Signature = Signature {
 builtin!(Undo, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
-    ledger_step(session, &SIGNATURE, args, Session::undo_last)
+    let force = Args::parse(&SIGNATURE, args)?.has("force");
+    ledger_step(session, &SIGNATURE, args, |s| s.undo_last(force))
 }
-
-type LedgerStep = fn(&mut Session) -> Result<Option<(String, usize)>, StructuredDiagnostic>;
 
 pub(super) fn ledger_step(
     session: &mut Session,
     sig: &'static Signature,
     args: &[String],
-    step: LedgerStep,
+    step: impl FnOnce(&mut Session) -> Result<Option<(String, usize)>, StructuredDiagnostic>,
 ) -> Result<Value, StructuredDiagnostic> {
     if let Some(extra) = Args::parse(sig, args)?.operands.first() {
         return Err(usage_error(

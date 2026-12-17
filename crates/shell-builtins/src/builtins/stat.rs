@@ -47,6 +47,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                 continue;
             }
         };
+        session.record_read(&p);
         let perms = meta.permissions();
         rows.push(&StatRow {
             kind: kind_of(&meta),

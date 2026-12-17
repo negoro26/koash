@@ -71,8 +71,12 @@ pub(crate) fn read(
             let bytes = stdin.take().map(Value::into_raw_bytes).unwrap_or_default();
             ("<stdin>", bytes)
         } else {
-            match std::fs::read(resolve_path(session, operand)) {
-                Ok(bytes) => (*operand, bytes),
+            let path = resolve_path(session, operand);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    session.record_read(&path);
+                    (*operand, bytes)
+                }
                 Err(e) => {
                     fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
                     continue;
@@ -172,8 +176,12 @@ fn skipped_whole(s: &mut dyn ReadSeek, len: u64, skip: u64) -> io::Result<Option
 fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
     let mut sources: Vec<(&str, Opened)> = Vec::new();
     for &operand in operands {
-        match Opened::new(&resolve_path(session, operand)) {
-            Ok(opened) => sources.push((operand, opened)),
+        let path = resolve_path(session, operand);
+        match Opened::new(&path) {
+            Ok(opened) => {
+                session.record_read(&path);
+                sources.push((operand, opened));
+            }
             Err(e) => {
                 fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
             }

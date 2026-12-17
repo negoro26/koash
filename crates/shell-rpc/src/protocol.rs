@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use shell_kernel::{LandlockStatus, SandboxPolicy};
 use shell_value::{Records, Status, StructuredDiagnostic};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -7,26 +8,6 @@ pub struct RpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PolicyConfig {
-    #[serde(default = "default_true")]
-    pub allow_network: bool,
-    #[serde(default)]
-    pub writable_paths: Vec<String>,
-    #[serde(default)]
-    pub dry_run: bool,
-}
-
-impl Default for PolicyConfig {
-    fn default() -> Self {
-        Self {
-            allow_network: true,
-            writable_paths: Vec::new(),
-            dry_run: false,
-        }
-    }
 }
 
 fn default_true() -> bool {
@@ -50,7 +31,7 @@ pub struct ExecParams {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
-    pub policy: PolicyConfig,
+    pub policy: SandboxPolicy,
     #[serde(default)]
     pub stream_rules: Vec<StreamRule>,
     #[serde(default)]
@@ -124,6 +105,9 @@ pub enum RpcEvent<'a> {
         exit_code: Status,
         duration_ms: u64,
         mutated_files_manifest: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        read_files_manifest: Vec<String>,
+        landlock_status: LandlockStatus,
         truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         spill_uri: Option<String>,

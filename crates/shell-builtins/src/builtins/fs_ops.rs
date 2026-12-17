@@ -19,6 +19,16 @@ pub(super) fn fail(session: &mut Session, code: Code, message: String) -> bool {
     false
 }
 
+pub(super) fn allow_write(session: &mut Session, path: &Path) -> bool {
+    match session.check_write_allowed(path) {
+        Ok(()) => true,
+        Err(diag) => {
+            session.report(diag);
+            false
+        }
+    }
+}
+
 pub(super) fn fail_io(session: &mut Session, code: Code, message: String, err: &io::Error) -> bool {
     fail(session, code, format!("{message}: {}", describe(err)))
 }
@@ -366,6 +376,9 @@ pub(super) fn copy_operand(
     opts: CopyOpts,
     out: &mut Vec<u8>,
 ) -> bool {
+    if !allow_write(session, dest) {
+        return false;
+    }
     let mut ctx = Copy {
         session,
         out,
@@ -485,6 +498,9 @@ pub(super) fn move_operand(
         src_label,
         dest_label,
     } = transfer;
+    if !allow_write(session, src) || !allow_write(session, dest) {
+        return false;
+    }
     let src_meta = match fs::symlink_metadata(src) {
         Ok(meta) => meta,
         Err(e) => return fail_io(session, code, format!("cannot stat '{src_label}'"), &e),

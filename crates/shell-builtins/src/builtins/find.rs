@@ -96,6 +96,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                 size: meta.len(),
             });
         }
+        session.record_read(&root);
         let mut builder = WalkBuilder::new(&root);
         builder.hidden(!args.has("hidden"));
         if let Some(d) = max_depth {

@@ -247,6 +247,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 continue;
             }
             let path = entry.path();
+            session.record_read(path);
             if opts.quiet {
                 Source::Path(path).search(&mut searcher, &matcher, |_, _| {
                     hit = true;
@@ -609,7 +610,11 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
     };
     let mut total = 0u64;
     for (index, &operand) in files.iter().enumerate() {
-        let opened = std::fs::File::open(resolve_path(session, operand));
+        let path = resolve_path(session, operand);
+        let opened = std::fs::File::open(&path);
+        if opened.is_ok() {
+            session.record_read(&path);
+        }
         let result = if plan.count || !keep.full() {
             opened.and_then(|mut file| {
                 if plan.count {

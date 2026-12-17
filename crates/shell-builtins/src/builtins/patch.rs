@@ -1,8 +1,8 @@
 use shell_kernel::Session;
 use shell_value::{Code, Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
-use super::common::resolve_path;
-use crate::builtin::{Flag, Run, Signature, builtin};
+use super::common::{resolve_path, what_if};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 record! {
     struct PatchRow<'a> {
@@ -16,87 +16,193 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "patch",
-    description: "Apply hash-verified line edit using line:hash anchor",
-    flags: &[Flag::long_switch(
-        "delete",
-        "remove the line; written in place of the new text, which may itself start with a dash",
-    )],
+    description: "Apply hash-verified single-line or range edit using line:hash anchor",
+    flags: &[
+        Flag::long_switch(
+            "delete",
+            "remove the anchored line or range; written in place of the new text, which may itself start with a dash",
+        ),
+        Flag::long_switch("stdin", "read the replacement text from standard input"),
+        Flag::long_switch(
+            "what-if",
+            "verify the anchors and preview the edit without writing",
+        ),
+    ],
     columns: crate::builtin::columns!["file", "line", "old_hash", "new_hash", "status"],
+    input: InputMode::Lines,
     ..Signature::BASE
 };
 
-builtin!(Patch, &SIGNATURE, run);
+builtin!(Patch, &SIGNATURE, run, reads_input = reads_input);
 
-fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
-    let anchor_error =
-        |message: String| StructuredDiagnostic::new(Code::InvalidAnchor, message, None, None);
-    if args.len() < 2 {
+fn reads_input(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--stdin")
+}
+
+fn anchor_error(message: impl Into<String>) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(Code::InvalidAnchor, message, None, None)
+}
+
+fn parse_anchor(raw: &str) -> Result<(usize, &str), StructuredDiagnostic> {
+    let Some((line, hash)) = raw.split_once(':') else {
+        return Err(anchor_error(format!(
+            "invalid anchor `{raw}`, expected `line:hash`"
+        )));
+    };
+    let line = line
+        .parse::<usize>()
+        .map_err(|_| anchor_error("line number must be positive integer"))?;
+    if line == 0 {
+        return Err(anchor_error("line numbers are 1-indexed"));
+    }
+    Ok((line, hash))
+}
+
+type Anchor<'a> = (usize, &'a str);
+
+fn parse_range(raw: &str) -> Result<(Anchor<'_>, Anchor<'_>), StructuredDiagnostic> {
+    let Some((start, end)) = raw.split_once("..") else {
+        let anchor = parse_anchor(raw)?;
+        return Ok((anchor, anchor));
+    };
+    let (start, end) = (parse_anchor(start)?, parse_anchor(end)?);
+    if start.0 > end.0 {
+        return Err(anchor_error(format!(
+            "range start line {} exceeds end line {}",
+            start.0, end.0
+        )));
+    }
+    Ok((start, end))
+}
+
+fn replacement_lines(text: &str, from_stdin: bool) -> Vec<String> {
+    let body = if from_stdin {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.strip_suffix('\n').unwrap_or(text)
+    } else {
+        text
+    };
+    body.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+#[derive(Default)]
+struct Options<'a> {
+    what_if: bool,
+    delete: bool,
+    stdin: bool,
+    text: Option<&'a str>,
+}
+
+fn parse_options<'a>(
+    args: impl Iterator<Item = &'a String>,
+) -> Result<Options<'a>, StructuredDiagnostic> {
+    let mut options = Options::default();
+    for arg in args {
+        match arg.as_str() {
+            "--what-if" if options.text.is_none() => options.what_if = true,
+            "--delete" if options.text.is_none() && !options.stdin => options.delete = true,
+            "--stdin" if options.text.is_none() && !options.delete => options.stdin = true,
+            _ if options.text.is_none() => options.text = Some(arg),
+            _ => {
+                return Err(StructuredDiagnostic::new(
+                    Code::Args,
+                    format!("patch: unexpected extra argument `{arg}`"),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(options)
+}
+
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    let leading = args
+        .iter()
+        .take_while(|arg| matches!(arg.as_str(), "--what-if" | "--stdin"))
+        .count();
+    let (flags, rest) = args.split_at(leading);
+    let [file_arg, anchor, tail @ ..] = rest else {
         return Err(StructuredDiagnostic::new(
             Code::Args,
-            "patch requires <file> <line:hash> [<new_text> | --delete]",
+            "patch requires [--what-if] [--stdin] <file> <line:hash[..line:hash]> [<new_text> | --delete | --stdin]",
             None,
             Some("example: patch src/main.rs 42:a9f \"let x = 1;\"".to_string()),
         ));
-    }
-    let file_arg = &args[0];
-    let anchor = &args[1];
-    let Some((line_str, expected_hash)) = anchor.split_once(':') else {
-        return Err(anchor_error(format!(
-            "invalid anchor `{anchor}`, expected `line:hash`"
-        )));
     };
-    let line_num = line_str
-        .parse::<usize>()
-        .map_err(|_| anchor_error("line number must be positive integer".to_string()))?;
-    if line_num == 0 {
-        return Err(anchor_error("line numbers are 1-indexed".to_string()));
-    }
-    let (is_delete, new_text) = match args.get(2) {
-        Some(t) if t == "--delete" => (true, String::new()),
-        Some(t) => (false, t.clone()),
-        None => {
-            return Err(StructuredDiagnostic::new(
-                Code::Args,
-                "patch requires replacement text or --delete",
+    let options = parse_options(flags.iter().chain(tail))?;
+    let ((start, start_hash), (end, end_hash)) = parse_range(anchor)?;
+    let new_lines = if options.delete {
+        Vec::new()
+    } else if options.stdin {
+        let text = String::from_utf8(input.into_raw_bytes()).map_err(|e| {
+            StructuredDiagnostic::new(
+                Code::PatchRead,
+                format!("invalid UTF-8 stdin: {e}"),
                 None,
                 None,
-            ));
-        }
+            )
+        })?;
+        replacement_lines(&text, true)
+    } else if let Some(text) = options.text {
+        replacement_lines(text, false)
+    } else {
+        return Err(StructuredDiagnostic::new(
+            Code::Args,
+            "patch requires replacement text, --stdin, or --delete",
+            None,
+            None,
+        ));
     };
+
     let path = resolve_path(session, file_arg);
     let content = std::fs::read_to_string(&path)
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchRead, &e, None))?;
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    if line_num > lines.len() {
-        return Err(StructuredDiagnostic::new(
-            Code::HashMismatch,
-            format!(
-                "line {line_num} out of bounds (file has {} lines)",
-                lines.len()
-            ),
-            None,
-            Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
-        ));
+    session.record_read(&path);
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    for (line, expected) in [(start, start_hash), (end, end_hash)] {
+        let Some(text) = lines.get(line - 1) else {
+            return Err(StructuredDiagnostic::new(
+                Code::HashMismatch,
+                format!("line {line} out of bounds (file has {} lines)", lines.len()),
+                None,
+                Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
+            ));
+        };
+        let actual = hashline_tag(text);
+        if actual != expected {
+            return Err(StructuredDiagnostic::new(
+                Code::HashMismatch,
+                format!(
+                    "hash mismatch at {file_arg}:{line}: expected `{expected}`, found `{actual}`"
+                ),
+                None,
+                Some("file changed since last read; re-read with `cat` or `grep`".to_string()),
+            ));
+        }
     }
-    let actual_hash = hashline_tag(&lines[line_num - 1]);
-    if actual_hash != expected_hash {
-        return Err(StructuredDiagnostic::new(
-            Code::HashMismatch,
-            format!(
-                "hash mismatch at {file_arg}:{line_num}: expected `{expected_hash}`, found `{actual_hash}`"
-            ),
-            None,
-            Some("file changed since last read; re-read with `cat` or `grep`".to_string()),
-        ));
+    let old_hash = hashline_tag(&lines[start - 1]);
+    let new_hash = new_lines
+        .first()
+        .map(|line| hashline_tag(line))
+        .unwrap_or_default();
+
+    if options.what_if {
+        let detail = match (options.delete, start == end, new_lines.len()) {
+            (true, true, _) => format!("delete line {start} ({old_hash})"),
+            (true, false, _) => format!("delete lines {start}..{end}"),
+            (false, true, 1) => format!("line {start}: {old_hash} -> {new_hash}"),
+            _ => format!("lines {start}..{end} -> {} lines", new_lines.len()),
+        };
+        return Ok(what_if([("patch", file_arg.as_str(), detail)]));
     }
-    let new_hash = if is_delete {
-        lines.remove(line_num - 1);
-        String::new()
-    } else {
-        let h = hashline_tag(&new_text);
-        lines[line_num - 1] = new_text;
-        h
-    };
+
+    session.check_write_allowed(&path)?;
+    lines.splice(start - 1..end, new_lines);
     let mut updated = lines.join("\n");
     if content.ends_with('\n') && !updated.is_empty() {
         updated.push('\n');
@@ -108,10 +214,10 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let mut rows = Rows::of::<PatchRow>(1);
     rows.push(&PatchRow {
         file: file_arg,
-        line: line_num as u64,
+        line: start as u64,
         new_hash: &new_hash,
-        old_hash: &actual_hash,
-        status: if is_delete { "deleted" } else { "patched" },
+        old_hash: &old_hash,
+        status: if options.delete { "deleted" } else { "patched" },
     });
     Ok(Value::from_batch(rows.finish()))
 }

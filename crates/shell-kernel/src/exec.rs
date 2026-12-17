@@ -29,6 +29,7 @@ pub struct ChildSetup<'a> {
     pub tty: Option<BorrowedFd<'a>>,
     pub die_with_parent: bool,
     pub reset_signals: bool,
+    pub landlock: Option<BorrowedFd<'a>>,
 }
 
 /// A `pre_exec` hook forces std to fork instead of using posix_spawn, so one is installed only when it has work to do.
@@ -46,13 +47,15 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup<'_>) {
         tty,
         die_with_parent,
         reset_signals,
+        landlock,
         ..
     } = setup;
-    if tty.is_none() && !die_with_parent && !reset_signals {
+    if tty.is_none() && !die_with_parent && !reset_signals && landlock.is_none() {
         return;
     }
     let parent = std::process::id() as libc::pid_t;
     let tty = tty.map(|fd| fd.as_raw_fd());
+    let landlock = landlock.map(|fd| fd.as_raw_fd());
     // SAFETY: between fork and exec only async-signal-safe libc calls run, without allocating.
     unsafe {
         command.pre_exec(move || {
@@ -66,6 +69,12 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup<'_>) {
                 if libc::getppid() != parent {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
+            }
+            if let Some(fd) = landlock
+                && (libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_landlock_restrict_self, fd, 0usize) != 0)
+            {
+                return Err(std::io::Error::last_os_error());
             }
             if reset_signals {
                 for sig in [
@@ -226,11 +235,13 @@ fn prepare(
         .claim_terminal
         .then(|| session.tty.as_ref().map(AsFd::as_fd))
         .flatten();
+    let (sandbox, _) = session.sandbox.build_ruleset();
     let setup = ChildSetup {
         group: spec.group,
         tty,
         die_with_parent: false,
         reset_signals: session.interactive,
+        landlock: sandbox.as_ref().map(AsFd::as_fd),
     };
     prepare_child(&mut command, setup);
     if let Some(mask) = session.child_umask() {
@@ -242,8 +253,9 @@ fn prepare(
             });
         }
     }
-    let lifted = lift_then_dup_above_targets(&mut command, spec.extra_fds)
+    let mut lifted = lift_then_dup_above_targets(&mut command, spec.extra_fds)
         .map_err(|e| spawn_error(program, &e))?;
+    lifted.extend(sandbox);
     Ok((command, lifted))
 }
 

@@ -603,6 +603,6 @@ alive
 help rm | select flags | to compact; help find | select flags | to compact
 ---
 @schema:flags
--r --recursive -R -f --force -d --dir -v --verbose
+-r --recursive -R -f --force -d --dir -v --verbose --what-if
 @schema:flags
 -t -type -name -iname -maxdepth --hidden

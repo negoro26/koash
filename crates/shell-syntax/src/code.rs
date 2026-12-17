@@ -67,6 +67,7 @@ codes! {
     PatchWrite => "E_PATCH_WRITE",
     Pipe => "E_PIPE",
     Placement => "E_PLACEMENT",
+    Policy => "E_POLICY",
     Printf => "printf",
     Procsubst => "E_PROCSUBST",
     Ps => "E_PS",

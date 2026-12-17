@@ -9,11 +9,10 @@ b
 #### a fallback stage is opaque to undo
 ## setup: echo payload > src
 ## stderr: E_TX_OPAQUE
-echo k > k; cp -a src dst; undo; echo st=$?; cat --raw dst; [ -e k ] && echo k-kept
+echo k > k; cp -a src k; undo; echo st=$?; cat --raw k
 ---
 st=1
 payload
-k-kept
 
 #### a bad value for a known option stays an args error
 ## setup: printf 'one\ntwo\n' > f

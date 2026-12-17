@@ -17,6 +17,8 @@ use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel};
 use crate::fs_util::reflink_or_copy;
 use crate::io::Fds;
 use crate::kill::KillSwitch;
+use crate::landlock::SandboxPolicy;
+use crate::postimage::Postimages;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
 use crate::vars::Vars;
 
@@ -242,8 +244,8 @@ impl Preimage {
     }
 }
 
-const TX_CAPTURE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
-const TX_CAPTURE_MAX_ENTRIES: usize = 10_000;
+pub(crate) const TX_CAPTURE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const TX_CAPTURE_MAX_ENTRIES: usize = 10_000;
 const LEDGER_MAX_RECORDS: usize = 50;
 
 #[derive(Debug, Default)]
@@ -252,6 +254,7 @@ pub struct TxRecord {
     pub command: String,
     pub preimages: Vec<(PathBuf, Preimage)>,
     pub opaque_after: Option<String>,
+    postimages: Postimages,
     index: HashMap<PathBuf, usize>,
     copied_bytes: u64,
 }
@@ -288,6 +291,7 @@ impl TxRecord {
         self.copied_bytes += pre.copied_bytes();
         self.index.insert(path.to_path_buf(), self.preimages.len());
         self.preimages.push((path.to_path_buf(), pre));
+        self.postimages = Postimages::Pending;
         Ok(CaptureOutcome {
             fresh: true,
             descend: is_dir,
@@ -339,6 +343,8 @@ pub struct Session {
     pub(crate) loops: u32,
     pub owns_process: bool,
     pub mutated_files: Vec<String>,
+    pub read_files: Vec<String>,
+    pub sandbox: SandboxPolicy,
     pub tx_log: Vec<TxRecord>,
     redo_log: Vec<RedoRecord>,
     opaque_floor: Option<String>,
@@ -388,6 +394,8 @@ impl Session {
             loops: 0,
             owns_process: false,
             mutated_files: Vec::new(),
+            read_files: Vec::new(),
+            sandbox: SandboxPolicy::default(),
             tx_log: Vec::new(),
             redo_log: Vec::new(),
             opaque_floor: None,
@@ -619,6 +627,7 @@ impl Session {
             shell_pgid: self.shell_pgid,
             next_tx_id: self.next_tx_id,
             taint: self.taint,
+            sandbox: self.sandbox.clone(),
             idle_ttl: Duration::from_secs(300),
             ..Self::blank(self.cwd.clone(), self.vars.clone())
         };
@@ -705,6 +714,16 @@ impl Session {
         };
         let what = format!("{command}: {reason}");
         self.mark_opaque(what);
+        if let Some(tx) = self.tx_log.last_mut() {
+            tx.postimages = Postimages::Unverifiable;
+        }
+    }
+
+    fn carry_opaque(&mut self, what: String, unverifiable: bool) {
+        self.mark_opaque(what);
+        if unverifiable && let Some(top) = self.tx_log.last_mut() {
+            top.postimages = Postimages::Unverifiable;
+        }
     }
 
     pub fn mark_opaque(&mut self, what: String) {
@@ -731,8 +750,17 @@ impl Session {
         {
             self.next_tx_id -= 1;
             if let Some(what) = empty.opaque_after {
-                self.mark_opaque(what);
+                self.carry_opaque(what, empty.postimages.is_unverifiable());
             }
+        } else if let Some(tx) = self.tx_log.last_mut()
+            && tx.opaque_after.is_none()
+            && tx.postimages.is_pending()
+        {
+            tx.postimages = Postimages::capture(
+                tx.preimages.iter().map(|(path, _)| path.as_path()),
+                TX_CAPTURE_MAX_COPY_BYTES,
+                TX_CAPTURE_MAX_ENTRIES,
+            );
         }
     }
 
@@ -744,10 +772,18 @@ impl Session {
             .ok_or_else(|| {
                 tx_error(Code::TxNotFound, format!("transaction `{tx_id}` not found"))
             })?;
+        for (path, _) in self.tx_log[pos..]
+            .iter()
+            .rev()
+            .flat_map(|t| t.preimages.iter().rev())
+        {
+            self.sandbox.check_write(path)?;
+        }
         let drained: Vec<TxRecord> = self.tx_log.drain(pos..).collect();
         // Rollback does not undo what an external did after these records, so the marker keeps guarding the new top.
-        if let Some(what) = drained.iter().rev().find_map(|t| t.opaque_after.clone()) {
-            self.mark_opaque(what);
+        if let Some(marked) = drained.iter().rev().find(|t| t.opaque_after.is_some()) {
+            let what = marked.opaque_after.clone().unwrap_or_default();
+            self.carry_opaque(what, marked.postimages.is_unverifiable());
         }
         let replaced = self.save_replaced(&drained);
         let restored = drained.iter().map(|t| t.preimages.len()).sum();
@@ -786,6 +822,12 @@ impl Session {
 
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
+        let Some(record) = self.redo_log.last() else {
+            return Ok(None);
+        };
+        for (path, _) in record.replaced.iter().rev() {
+            self.sandbox.check_write(path)?;
+        }
         let Some(record) = self.redo_log.pop() else {
             return Ok(None);
         };
@@ -805,7 +847,10 @@ impl Session {
         self.redo_log.len()
     }
 
-    pub fn undo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
+    pub fn undo_last(
+        &mut self,
+        force: bool,
+    ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
         let opaque = |message: String| tx_error(Code::TxOpaque, message);
         let Some(last) = self.tx_log.last() else {
@@ -815,15 +860,43 @@ impl Session {
                 )))
             });
         };
-        if let Some(cmd) = &last.opaque_after {
+        if let Some(cmd) = &last.opaque_after
+            && !force
+        {
             let id = &last.id;
-            return Err(opaque(format!(
-                "\"{cmd}\" ran after {id} and is not undoable; run \"rollback {id}\" to revert {id} anyway"
-            )));
+            let drifted = last
+                .postimages
+                .drifted(TX_CAPTURE_MAX_COPY_BYTES, TX_CAPTURE_MAX_ENTRIES);
+            match drifted.as_deref() {
+                Some([]) => {}
+                Some(paths) => {
+                    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+                    return Err(opaque(format!(
+                        "\"{cmd}\" modified {} after {id}; run \"undo --force\" or \"rollback {id}\" to overwrite external changes",
+                        paths.join(", ")
+                    )));
+                }
+                None => {
+                    return Err(opaque(format!(
+                        "\"{cmd}\" ran after {id} and is not undoable; run \"undo --force\" or \"rollback {id}\" to revert {id} anyway"
+                    )));
+                }
+            }
         }
         let last = last.id.clone();
         let count = self.rollback_tx(&last)?;
         Ok(Some((last, count)))
+    }
+
+    pub fn record_read(&mut self, path: &Path) {
+        let entry = path.to_string_lossy();
+        if !self.read_files.iter().any(|seen| *seen == entry) {
+            self.read_files.push(entry.into_owned());
+        }
+    }
+
+    pub fn check_write_allowed(&self, path: &Path) -> Result<(), StructuredDiagnostic> {
+        self.sandbox.check_write(path)
     }
 
     pub fn record_mutation(&mut self, path: impl Into<String>) {

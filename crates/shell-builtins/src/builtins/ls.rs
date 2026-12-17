@@ -135,11 +135,15 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     for target in targets {
         let resolved = resolve_path(session, target);
         if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+            session.record_read(&resolved);
             list_dir(session, &resolved, target, show_all, &mut listing);
             continue;
         }
         match std::fs::symlink_metadata(&resolved) {
-            Ok(meta) => listing.push(target, &resolved, &meta),
+            Ok(meta) => {
+                session.record_read(&resolved);
+                listing.push(target, &resolved, &meta);
+            }
             Err(e) => {
                 fail_io(session, Code::Ls, format!("cannot access '{target}'"), &e);
             }
@@ -256,13 +260,14 @@ struct Catalog {
     base: RecordBatch,
 }
 
-fn catalog(session: &Session, args: &[String]) -> Option<Catalog> {
+fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
     let args = Args::parse(&SIGNATURE, args).ok()?;
     let show_all = args.has("all") || args.has("almost-all");
     let dir = resolve_path(session, args.operands.first().copied().unwrap_or("."));
     if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return None;
     }
+    session.record_read(&dir);
     let mut entries = Vec::new();
     let mut rows = Rows::of::<BaseRow>(0);
     for entry in std::fs::read_dir(&dir).ok()? {

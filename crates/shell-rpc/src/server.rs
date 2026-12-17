@@ -14,7 +14,7 @@ use shell_builtins::{
     Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
     flag_spellings, run_program, writes_file,
 };
-use shell_kernel::{KillSwitch, Session};
+use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
 use shell_syntax::ast::{Redirection, SimpleCommand};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
@@ -23,8 +23,8 @@ use shell_value::{
 };
 
 use crate::protocol::{
-    ExecParams, ForkParams, PolicyConfig, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
-    SessionIdParams, StreamRule,
+    ExecParams, ForkParams, RestoreParams, RpcEvent, RpcRequest, RpcResponse, SessionIdParams,
+    StreamRule,
 };
 
 const STACK: usize = 256 * 1024 * 1024;
@@ -235,7 +235,8 @@ fn respond(
     send_now(writer, &RpcResponse { id, result, error })
 }
 
-fn restore(sessions: &Sessions, key: &str, session: Box<Session>) {
+fn restore(sessions: &Sessions, key: &str, mut session: Box<Session>) {
+    session.sandbox = SandboxPolicy::default();
     {
         let mut slots = lock(sessions);
         match slots.get_mut(key) {
@@ -248,11 +249,28 @@ fn restore(sessions: &Sessions, key: &str, session: Box<Session>) {
     wake(sessions);
 }
 
+#[derive(Default)]
+struct Touched {
+    mutated: Vec<String>,
+    read: Vec<String>,
+    landlock: LandlockStatus,
+}
+
+impl Touched {
+    fn take(session: &mut Session) -> Self {
+        Self {
+            mutated: std::mem::take(&mut session.mutated_files),
+            read: std::mem::take(&mut session.read_files),
+            landlock: session.sandbox.build_ruleset().1,
+        }
+    }
+}
+
 fn completed_event(
     id: Option<serde_json::Value>,
     exit_code: Status,
     started: Instant,
-    mutated_files_manifest: Vec<String>,
+    touched: Touched,
     truncated: bool,
     spill_uri: Option<String>,
 ) -> RpcEvent<'static> {
@@ -260,7 +278,9 @@ fn completed_event(
         id,
         exit_code,
         duration_ms: started.elapsed().as_millis() as u64,
-        mutated_files_manifest,
+        mutated_files_manifest: touched.mutated,
+        read_files_manifest: touched.read,
+        landlock_status: touched.landlock,
         truncated,
         spill_uri,
     }
@@ -476,7 +496,7 @@ impl RpcServer {
     fn register(&self, session: Session) -> serde_json::Value {
         let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
-        serde_json::json!({ "session_id": sid })
+        serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
     fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -637,6 +657,7 @@ fn admit(
     };
     session.touch();
     session.mutated_files.clear();
+    session.read_files.clear();
     session.taint = TaintLevel::TrustedLocal;
     session.clear_exit();
     session.kill.reset();
@@ -649,9 +670,19 @@ fn admit(
         Ok(program) => program,
         Err(err) => return Admission::Reject(err.into()),
     };
-    if let Some(reason) = check_policy(session, &program, &params.policy) {
+    let sandbox = SandboxPolicy {
+        writable_paths: params
+            .policy
+            .writable_paths
+            .iter()
+            .map(|path| session.cwd.join(path))
+            .collect(),
+        ..params.policy.clone()
+    };
+    if let Some(reason) = check_policy(session, &program, &sandbox) {
         return Admission::Blocked(reason);
     }
+    session.sandbox = sandbox;
     let kill = session.kill.clone();
     match std::mem::replace(slot, Slot::Busy(Arc::clone(watch))) {
         Slot::Ready(session) => Admission::Run(session, program, kill),
@@ -680,7 +711,7 @@ fn blocked(
             id.clone(),
             Status::FAILURE,
             started,
-            Vec::new(),
+            Touched::default(),
             false,
             None,
         ),
@@ -715,7 +746,8 @@ fn spawn_watchdog(
                 watch.abandoned.store(true, Ordering::Relaxed);
             }
             sessions.freed.notify_all();
-            let event = completed_event(id, Status::KILLED, started, Vec::new(), false, None);
+            let event =
+                completed_event(id, Status::KILLED, started, Touched::default(), false, None);
             let _ = send_now(&writer, &event);
         })
         .map(|_| done_tx)
@@ -804,7 +836,7 @@ fn run_job(
         return Ok(());
     }
     let timed_out = watch.killed.load(Ordering::Relaxed);
-    let mutated_files = std::mem::take(&mut session.mutated_files);
+    let touched = Touched::take(&mut session);
     let redact_env =
         (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
     restore(sessions, &params.session_id, session);
@@ -816,7 +848,7 @@ fn run_job(
             id,
             summary.exit_code,
             started,
-            mutated_files,
+            touched,
             summary.truncated,
             summary.spill_uri,
         ),
@@ -873,9 +905,12 @@ const MUTATING_COMMANDS: [&str; 8] = [
 ];
 const DYNAMIC_COMMANDS: [&str; 3] = ["eval", "source", "."];
 
-fn check_policy(session: &mut Session, program: &Program, policy: &PolicyConfig) -> Option<String> {
-    let restricted = policy.dry_run || !policy.allow_network || !policy.writable_paths.is_empty();
-    if !restricted {
+fn check_policy(
+    session: &mut Session,
+    program: &Program,
+    policy: &SandboxPolicy,
+) -> Option<String> {
+    if !policy.restricted() {
         return None;
     }
     walk_items(&program.items, &mut |node| match node {
@@ -888,7 +923,7 @@ fn check_policy(session: &mut Session, program: &Program, policy: &PolicyConfig)
 fn check_redirections(
     session: &mut Session,
     redirs: &[Redirection],
-    policy: &PolicyConfig,
+    policy: &SandboxPolicy,
 ) -> ControlFlow<String> {
     for redir in redirs.iter().filter(|r| writes_file(r)) {
         if policy.dry_run {
@@ -906,7 +941,7 @@ fn check_redirections(
 fn check_command(
     session: &mut Session,
     simple: &SimpleCommand,
-    policy: &PolicyConfig,
+    policy: &SandboxPolicy,
 ) -> ControlFlow<String> {
     let args = expand_words_without_effects(session, &simple.words);
     let mut rest = args.as_slice();
@@ -944,14 +979,10 @@ fn check_path(
     session: &Session,
     raw: &str,
     verb: &str,
-    policy: &PolicyConfig,
+    policy: &SandboxPolicy,
 ) -> ControlFlow<String> {
     let target = session.cwd.join(raw);
-    if policy
-        .writable_paths
-        .iter()
-        .any(|prefix| target.starts_with(prefix))
-    {
+    if policy.permits_write(&target) {
         ControlFlow::Continue(())
     } else {
         ControlFlow::Break(format!(

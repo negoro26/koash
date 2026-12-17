@@ -3,8 +3,8 @@ use std::fs;
 use shell_kernel::Session;
 use shell_value::{Code, Value};
 
-use super::common::{resolve_path, usage_error};
-use super::fs_ops::{fail, fail_io, protected_root, remove};
+use super::common::{resolve_path, usage_error, what_if};
+use super::fs_ops::{allow_write, fail, fail_io, protected_root, remove};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
 
@@ -17,6 +17,7 @@ static SIGNATURE: Signature = Signature {
         Flag::switch('f', "force", "ignore operands that do not exist"),
         Flag::switch('d', "dir", "remove empty directories"),
         Flag::switch('v', "verbose", "say what was removed"),
+        Flag::long_switch("what-if", "preview removals without modifying disk"),
     ],
     strict_options: true,
     ..Signature::BASE
@@ -30,7 +31,10 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         if args.has("f") {
             return Ok(Value::Empty);
         }
-        return Err(usage_error("rm: missing operand", "rm [-rfdv] FILE..."));
+        return Err(usage_error(
+            "rm: missing operand",
+            "rm [-rfdv] [--what-if] FILE...",
+        ));
     }
     let opts = Opts {
         recursive: args.has("r") || args.has("R"),
@@ -38,6 +42,21 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         dir: args.has("d"),
         verbose: args.has("v"),
     };
+    if args.has("what-if") {
+        let plan = args.operands.iter().map(|&operand| {
+            let detail = match fs::symlink_metadata(resolve_path(session, operand)) {
+                Ok(meta) if meta.is_dir() && opts.recursive => "directory (recursive)",
+                Ok(meta) if meta.is_dir() && opts.dir => "empty directory",
+                Ok(meta) if meta.is_dir() => "error: is a directory",
+                Ok(meta) if meta.is_symlink() => "symlink",
+                Ok(_) => "file",
+                Err(_) if opts.force => "missing (ignored by -f)",
+                Err(_) => "error: no such file or directory",
+            };
+            ("remove", operand, detail.to_string())
+        });
+        return Ok(what_if(plan));
+    }
     let mut out = Vec::new();
     for operand in &args.operands {
         remove_operand(session, operand, opts, &mut out);
@@ -55,6 +74,9 @@ struct Opts {
 
 fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Vec<u8>) {
     let path = resolve_path(session, operand);
+    if !allow_write(session, &path) {
+        return;
+    }
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(_) if opts.force => return,
