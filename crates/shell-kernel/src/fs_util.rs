@@ -132,7 +132,7 @@ impl DirFd {
             return Vec::new();
         };
         dir.iter()
-            .flatten()
+            .map_while(Result::ok)
             .filter_map(|entry| entry.file_name().to_str().ok().map(str::to_string))
             .filter(|name| name != "." && name != "..")
             .collect()
