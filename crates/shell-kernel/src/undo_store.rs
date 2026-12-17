@@ -2,7 +2,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::fs_util::{Lease, LeaseError, reflink, state_dir};
+use crate::fs_util::{Lease, reflink, state_dir};
 
 #[derive(Debug)]
 pub struct Snapshot {
@@ -85,10 +85,7 @@ fn create_dir(root: &Path, session_id: &str) -> io::Result<(PathBuf, Lease)> {
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    let lease = Lease::acquire(&dir).map_err(|e| match e {
-        LeaseError::Io(e) => e,
-        LeaseError::Held => io::Error::other("undo store is leased by another process"),
-    })?;
+    let lease = Lease::acquire(&dir)?;
     Ok((dir, lease))
 }
 

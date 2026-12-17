@@ -268,7 +268,6 @@ pub struct Session {
     pub protected_root: Option<PathBuf>,
     pub last_active_at: Instant,
     pub idle_ttl: Duration,
-    pub ephemeral: bool,
     pub parent_id: Option<String>,
     pub kill: KillSwitch,
     pub uid: u64,
@@ -312,7 +311,6 @@ impl Session {
             protected_root: None,
             last_active_at: Instant::now(),
             idle_ttl: Duration::from_secs(900),
-            ephemeral: false,
             parent_id: None,
             kill: KillSwitch::default(),
             uid,
@@ -332,11 +330,12 @@ impl Session {
         let is_tty = isatty(0).unwrap_or(false);
         let interactive_tty = interactive && is_tty;
         let tty = if interactive_tty {
-            let fd = stdin
-                .as_fd()
-                .try_clone_to_owned()
-                .map_err(|e| StructuredDiagnostic::from_io("E_TTY", &e, None))?;
-            Some(fd)
+            Some(
+                stdin
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .map_err(|e| StructuredDiagnostic::from_io("E_TTY", &e, None))?,
+            )
         } else {
             None
         };
@@ -485,7 +484,6 @@ impl Session {
             next_tx_id: self.next_tx_id,
             taint: self.taint,
             idle_ttl: Duration::from_secs(300),
-            ephemeral: true,
             ..Self::blank(self.cwd.clone(), self.vars.clone())
         };
         child.set_state(self.state());
@@ -520,23 +518,19 @@ impl Session {
     }
 
     pub fn record_preimage(&mut self, path: &Path) -> bool {
-        match self.capture_one(path) {
-            Ok(_) => true,
-            Err(reason) => {
-                self.mark_capture_failed(&reason);
-                false
-            }
-        }
+        let captured = self.capture_one(path).map(drop);
+        self.captured(captured)
     }
 
     pub fn record_tree(&mut self, path: &Path) -> bool {
-        match walk(vec![path.to_path_buf()], |next| self.capture_one(next)) {
-            Ok(()) => true,
-            Err(reason) => {
-                self.mark_capture_failed(&reason);
-                false
-            }
-        }
+        let captured = walk(vec![path.to_path_buf()], |next| self.capture_one(next));
+        self.captured(captured)
+    }
+
+    fn captured(&mut self, result: Result<(), String>) -> bool {
+        result
+            .inspect_err(|reason| self.mark_capture_failed(reason))
+            .is_ok()
     }
 
     fn capture_one(&mut self, path: &Path) -> Result<bool, String> {

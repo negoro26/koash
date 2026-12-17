@@ -44,10 +44,6 @@ fn diag(code: &str, message: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new(code, message, None, None)
 }
 
-fn not_found(id: &str) -> StructuredDiagnostic {
-    diag("E_SESSION_NOT_FOUND", format!("session `{id}` not found"))
-}
-
 fn busy(id: &str) -> StructuredDiagnostic {
     diag(
         "E_SESSION_BUSY",
@@ -62,7 +58,10 @@ fn ready<'a>(
     match slots.get_mut(id) {
         Some(Slot::Ready(session)) => Ok(session),
         Some(Slot::Busy) => Err(busy(id)),
-        None => Err(not_found(id)),
+        None => Err(diag(
+            "E_SESSION_NOT_FOUND",
+            format!("session `{id}` not found"),
+        )),
     }
 }
 
@@ -70,6 +69,10 @@ fn lock(sessions: &Sessions) -> std::sync::MutexGuard<'_, HashMap<String, Slot>>
     sessions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn io_err(code: &'static str) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
+    move |e| StructuredDiagnostic::from_io(code, &e, None)
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(
@@ -96,7 +99,7 @@ fn send(writer: &Writer, msg: &impl serde::Serialize) -> Result<(), StructuredDi
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .write_all(line.as_bytes())
-        .map_err(|e| StructuredDiagnostic::from_io("E_RPC_WRITE", &e, None))
+        .map_err(io_err("E_RPC_WRITE"))
 }
 
 fn respond(
@@ -215,11 +218,9 @@ impl RpcServer {
         if socket_path.exists() {
             let _ = std::fs::remove_file(socket_path);
         }
-        let listener = UnixListener::bind(socket_path)
-            .map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_BIND", &e, None))?;
+        let listener = UnixListener::bind(socket_path).map_err(io_err("E_SOCKET_BIND"))?;
         for stream in listener.incoming() {
-            let stream =
-                stream.map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_ACCEPT", &e, None))?;
+            let stream = stream.map_err(io_err("E_SOCKET_ACCEPT"))?;
             let server = self.clone();
             thread::Builder::new()
                 .stack_size(STACK)
@@ -228,7 +229,7 @@ impl RpcServer {
                         let _ = server.serve_stream(BufReader::new(peer), stream);
                     }
                 })
-                .map_err(|e| StructuredDiagnostic::from_io("E_SOCKET_THREAD", &e, None))?;
+                .map_err(io_err("E_SOCKET_THREAD"))?;
         }
         Ok(())
     }
@@ -245,9 +246,9 @@ impl RpcServer {
         thread::Builder::new()
             .stack_size(STACK)
             .spawn(move || run_jobs(rx, sessions, worker_writer))
-            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
+            .map_err(io_err("E_RPC_THREAD"))?;
         for line in reader.lines() {
-            let line = line.map_err(|e| StructuredDiagnostic::from_io("E_RPC_READ", &e, None))?;
+            let line = line.map_err(io_err("E_RPC_READ"))?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -311,15 +312,17 @@ impl RpcServer {
         }
     }
 
-    fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let session = Session::new(false)?;
-        let sid = self.alloc_session_id();
+    fn register(&self, session: Session) -> serde_json::Value {
+        let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
-        Ok(serde_json::json!({ "session_id": sid }))
+        serde_json::json!({ "session_id": sid })
+    }
+
+    fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
+        Ok(self.register(Session::new(false)?))
     }
 
     fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let new_sid = self.alloc_session_id();
         let forked = self.with_session(&params.session_id, |session| {
             Ok(if params.isolated {
                 session.fork_isolated(params.session_id.clone())
@@ -327,8 +330,7 @@ impl RpcServer {
                 session.fork_detached()
             })
         })?;
-        lock(&self.sessions).insert(new_sid.clone(), Slot::Ready(Box::new(forked)));
-        Ok(serde_json::json!({ "session_id": new_sid }))
+        Ok(self.register(forked))
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -341,10 +343,7 @@ impl RpcServer {
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
         let snapshot =
             serde_json::from_str(&params.snapshot).map_err(|e| diag("E_RESTORE", e.to_string()))?;
-        let session = Session::restore(snapshot);
-        let sid = self.alloc_session_id();
-        lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
-        Ok(serde_json::json!({ "session_id": sid }))
+        Ok(self.register(Session::restore(snapshot)))
     }
 
     fn with_session<T>(
@@ -354,10 +353,6 @@ impl RpcServer {
     ) -> Result<T, StructuredDiagnostic> {
         let mut slots = lock(&self.sessions);
         f(ready(&mut slots, id)?)
-    }
-
-    fn alloc_session_id(&self) -> String {
-        format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn handle_exec(
@@ -378,23 +373,24 @@ impl RpcServer {
             Admission::Blocked(reason) => return blocked(writer, &id, &params, started, reason),
         };
         let watch = Arc::new(WatchFlags::default());
-        let done = match params.timeout_ms {
-            None => None,
-            Some(ms) => {
-                match spawn_watchdog(
+        let spawned = params
+            .timeout_ms
+            .map(|ms| {
+                spawn_watchdog(
                     Arc::clone(writer),
                     id.clone(),
                     ms,
                     started,
-                    kill.clone(),
+                    kill,
                     Arc::clone(&watch),
-                ) {
-                    Ok(done_tx) => Some(done_tx),
-                    Err(e) => {
-                        restore(&self.sessions, &params.session_id, session);
-                        return Err(StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None));
-                    }
-                }
+                )
+            })
+            .transpose();
+        let done = match spawned {
+            Ok(done) => done,
+            Err(e) => {
+                restore(&self.sessions, &params.session_id, session);
+                return Err(io_err("E_RPC_THREAD")(e));
             }
         };
         let job = Job {
@@ -426,19 +422,15 @@ impl RpcServer {
                     |_, slot| !matches!(slot, Slot::Ready(session) if session.is_expired()),
                 );
                 loop {
+                    let before = slots.len();
                     let active: HashSet<String> = slots.keys().cloned().collect();
-                    let orphans: Vec<String> = slots
-                        .iter()
-                        .filter(|(_, slot)| {
-                            matches!(slot, Slot::Ready(session) if session.ephemeral
-                            && session.parent_id.as_ref().is_some_and(|pid| !active.contains(pid)))
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    if orphans.is_empty() {
+                    slots.retain(|_, slot| {
+                        !matches!(slot, Slot::Ready(session)
+                            if session.parent_id.as_ref().is_some_and(|pid| !active.contains(pid)))
+                    });
+                    if slots.len() == before {
                         break;
                     }
-                    slots.retain(|id, _| !orphans.contains(id));
                 }
             }
         });
@@ -611,7 +603,7 @@ fn run_captured(
     thread::scope(|scope| {
         let drain = thread::Builder::new()
             .spawn_scoped(scope, move || collect_chunks(chunks_rx))
-            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
+            .map_err(io_err("E_RPC_THREAD"))?;
         let code = {
             let sink = Sink::capture(chunks_tx);
             run_program(session, program, &sink)

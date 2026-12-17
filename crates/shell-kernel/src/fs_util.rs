@@ -28,29 +28,23 @@ pub(crate) fn reflink_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
     reflink(src, dst).or_else(|_| std::fs::copy(src, dst).map(drop))
 }
 
-pub(crate) enum LeaseError {
-    Io(io::Error),
-    Held,
-}
-
 /// The kernel drops the lock when the process dies, which is how the sweep tells a crashed owner from a live one.
 pub(crate) struct Lease {
     _file: File,
 }
 
 impl Lease {
-    pub(crate) fn acquire(dir: &Path) -> Result<Self, LeaseError> {
+    pub(crate) fn acquire(dir: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(dir.join("lease.lock"))
-            .map_err(LeaseError::Io)?;
+            .open(dir.join("lease.lock"))?;
         if try_lock_exclusive(&file) {
             Ok(Self { _file: file })
         } else {
-            Err(LeaseError::Held)
+            Err(io::Error::other("undo store is leased by another process"))
         }
     }
 }
