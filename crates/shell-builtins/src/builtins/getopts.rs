@@ -1,4 +1,4 @@
-use shell_kernel::Session;
+use shell_kernel::{GetoptsCursor, Session};
 use shell_syntax::ast::Name;
 use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
@@ -15,13 +15,15 @@ static SIGNATURE: Signature = Signature {
 
 simple!(Getopts, &SIGNATURE, run_getopts);
 
-const POS_VAR: &str = "KOA_GETOPTS_POS";
-
 struct Names {
     target: Name,
     optind: Name,
     optarg: Name,
-    pos: Name,
+}
+
+enum Resume {
+    Fresh,
+    Inside(usize),
 }
 
 struct Ctx<'a> {
@@ -56,11 +58,7 @@ fn run_getopts(session: &mut Session, args: &[String]) -> Run {
             return Ok(Value::Empty);
         }
     };
-    let (Some(optind), Some(optarg), Some(pos)) = (
-        Name::parse("OPTIND"),
-        Name::parse("OPTARG"),
-        Name::parse(POS_VAR),
-    ) else {
+    let (Some(optind), Some(optarg)) = (Name::parse("OPTIND"), Name::parse("OPTARG")) else {
         return Ok(Value::Empty);
     };
 
@@ -79,24 +77,17 @@ fn run_getopts(session: &mut Session, args: &[String]) -> Run {
         .max(1);
     set_var(session, &optind, optind_value.to_string());
 
-    let mut pos_at = session
-        .vars
-        .get_scalar(POS_VAR)
-        .and_then(|v| v.parse::<usize>().ok());
-    if pos_at.is_some_and(|p| p >= 1)
-        && !words
-            .get(optind_value - 1)
-            .is_some_and(|word| pos_at.is_some_and(|p| p < word.len()))
-    {
-        pos_at = None;
-        let _ = session.vars.unset(&pos);
-    }
-
     if optind_value > words.len() {
         optind_value = words.len() + 1;
         return end_of_options(session, &target, &optind, optind_value);
     }
     let word = words[optind_value - 1].clone();
+    let resume = match session.vars.getopts_cursor() {
+        Some(cursor) if cursor.optind == optind_value && cursor.offset < word.len() => {
+            Resume::Inside(cursor.offset)
+        }
+        _ => Resume::Fresh,
+    };
 
     let ctx = Ctx {
         chars,
@@ -107,10 +98,9 @@ fn run_getopts(session: &mut Session, args: &[String]) -> Run {
             target,
             optind,
             optarg,
-            pos,
         },
     };
-    if let Some(at) = pos_at {
+    if let Resume::Inside(at) = resume {
         return step(session, &ctx, &word, at);
     }
     if word.len() <= 1 || !word.starts_with('-') {
@@ -181,7 +171,7 @@ fn emit(session: &mut Session, ctx: &Ctx<'_>, target: &str, optarg: &str) {
 
 fn consume(session: &mut Session, ctx: &Ctx<'_>, optind: usize) {
     set_var(session, &ctx.names.optind, optind.to_string());
-    let _ = session.vars.unset(&ctx.names.pos);
+    session.vars.set_getopts_cursor(None);
 }
 
 fn warn(session: &mut Session, message: String) {
@@ -207,7 +197,10 @@ fn end_of_options(
 
 fn advance(session: &mut Session, ctx: &Ctx<'_>, word: &str, at: usize) {
     if at + 1 < word.len() {
-        set_var(session, &ctx.names.pos, (at + 1).to_string());
+        session.vars.set_getopts_cursor(Some(GetoptsCursor {
+            optind: ctx.optind,
+            offset: at + 1,
+        }));
     } else {
         consume(session, ctx, ctx.optind + 1);
     }
