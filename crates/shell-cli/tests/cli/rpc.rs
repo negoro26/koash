@@ -81,6 +81,56 @@ fn a_session_stays_busy_until_a_detached_child_releases_it() -> Test {
 }
 
 #[test]
+fn pipelined_execs_on_one_session_all_complete_in_order() -> Test {
+    const EXECS: u64 = 200;
+    let dir = Scratch::new("rpc-pipelined")?;
+    let mut child = KillOnDrop(
+        Command::new(KOA)
+            .arg("--rpc")
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut stdin = child.0.stdin.take().ok_or("rpc stdin")?;
+    let stdout = child.0.stdout.take().ok_or("rpc stdout")?;
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut batch = format!("{}\n", json!({"id": 0, "method": "session.create"}));
+    for id in 1..=EXECS {
+        let command = format!("echo n{id}");
+        let request = json!({"id": id, "method": "exec", "params": {"session_id": "sess-1", "command": command}});
+        batch.push_str(&format!("{request}\n"));
+    }
+    stdin.write_all(batch.as_bytes())?;
+    let mut done = Vec::new();
+    let mut output = String::new();
+    while done.len() < EXECS as usize + 1 {
+        let line = lines.recv_timeout(Duration::from_secs(20))?;
+        let event: Value = serde_json::from_str(&line)?;
+        assert!(event.get("error").is_none(), "{line}");
+        if event["event"] == "completed" {
+            assert_eq!(event["exit_code"], 0, "{line}");
+            done.push(event["id"].as_u64().ok_or("completed id")?);
+        } else if event.get("result").is_some() {
+            done.push(event["id"].as_u64().ok_or("reply id")?);
+        }
+        output.push_str(event["stdout"].as_str().unwrap_or_default());
+    }
+    assert_eq!(done, (0..=EXECS).collect::<Vec<_>>());
+    let expected: String = (1..=EXECS).map(|id| format!("n{id}\n")).collect();
+    assert_eq!(output, expected);
+    Ok(())
+}
+
+#[test]
 fn dry_run_blocks_every_construct_that_would_mutate() -> Test {
     let dir = Scratch::new("rpc-policy")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;

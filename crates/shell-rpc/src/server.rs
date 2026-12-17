@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,11 +34,17 @@ const REAPER_INTERVAL: Duration = Duration::from_secs(30);
 
 enum Slot {
     Ready(Box<Session>),
-    Busy,
+    Busy(Arc<WatchFlags>),
 }
 
-type Sessions = Arc<Mutex<HashMap<String, Slot>>>;
+struct Registry {
+    slots: Mutex<HashMap<String, Slot>>,
+    freed: Condvar,
+}
+
+type Sessions = Arc<Registry>;
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+type Parsed = Result<RpcRequest, StructuredDiagnostic>;
 
 fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new(code, message, None, None)
@@ -57,7 +63,7 @@ fn ready<'a>(
 ) -> Result<&'a mut Session, StructuredDiagnostic> {
     match slots.get_mut(id) {
         Some(Slot::Ready(session)) => Ok(session),
-        Some(Slot::Busy) => Err(busy(id)),
+        Some(Slot::Busy(_)) => Err(busy(id)),
         None => Err(diag(
             Code::SessionNotFound,
             format!("session `{id}` not found"),
@@ -65,10 +71,25 @@ fn ready<'a>(
     }
 }
 
-fn lock(sessions: &Sessions) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+fn lock(sessions: &Sessions) -> MutexGuard<'_, HashMap<String, Slot>> {
     sessions
+        .slots
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, HashMap<String, Slot>> {
+    let mut slots = lock(sessions);
+    while matches!(
+        slots.get(key),
+        Some(Slot::Busy(watch)) if !watch.abandoned.load(Ordering::Relaxed)
+    ) {
+        slots = sessions
+            .freed
+            .wait(slots)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    slots
 }
 
 fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
@@ -116,6 +137,7 @@ fn respond(
 
 fn restore(sessions: &Sessions, key: &str, session: Box<Session>) {
     lock(sessions).insert(key.to_string(), Slot::Ready(session));
+    sessions.freed.notify_all();
 }
 
 fn completed_event(
@@ -202,7 +224,10 @@ impl Default for RpcServer {
 impl RpcServer {
     pub fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Registry {
+                slots: Mutex::new(HashMap::new()),
+                freed: Condvar::new(),
+            }),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -238,29 +263,42 @@ impl RpcServer {
         W: Write + Send + 'static,
     {
         let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
-        let sessions = Arc::clone(&self.sessions);
-        let (tx, rx) = mpsc::channel::<Job>();
-        let worker_writer = Arc::clone(&writer);
-        thread::Builder::new()
+        let (tx, rx) = mpsc::channel::<Parsed>();
+        let server = self.clone();
+        let dispatcher = thread::Builder::new()
             .stack_size(STACK)
-            .spawn(move || run_jobs(rx, sessions, worker_writer))
+            .spawn(move || server.dispatch(rx, &writer))
             .map_err(io_err(Code::RpcThread))?;
-        for line in reader.lines() {
-            let line = line.map_err(io_err(Code::RpcRead))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let req: RpcRequest = match serde_json::from_str(trimmed) {
-                Ok(req) => req,
-                Err(e) => {
-                    respond(&writer, None, Err(diag(Code::RpcParse, e.to_string())))?;
-                    continue;
-                }
-            };
-            self.handle_request(req, &writer, &tx)?;
-        }
-        Ok(())
+        let read = read_requests(reader, &tx);
+        drop(tx);
+        let served = dispatcher
+            .join()
+            .unwrap_or_else(|_| Err(diag(Code::RpcThread, "request dispatcher panicked")));
+        served.and(read)
+    }
+
+    fn dispatch(&self, rx: Receiver<Parsed>, writer: &Writer) -> Result<(), StructuredDiagnostic> {
+        let (tx, jobs) = mpsc::channel::<Job>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let sessions = Arc::clone(&self.sessions);
+            let writer = Arc::clone(writer);
+            let closed = Arc::clone(&closed);
+            thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || run_jobs(jobs, &sessions, &writer, &closed))
+                .map_err(io_err(Code::RpcThread))?
+        };
+        let served = rx
+            .iter()
+            .take_while(|_| !closed.load(Ordering::Relaxed))
+            .try_for_each(|parsed| match parsed {
+                Ok(req) => self.handle_request(req, writer, &tx),
+                Err(diag) => respond(writer, None, Err(diag)),
+            });
+        drop(tx);
+        let _ = worker.join();
+        served
     }
 
     fn handle_request(
@@ -349,7 +387,7 @@ impl RpcServer {
         id: &str,
         f: impl FnOnce(&mut Session) -> Result<T, StructuredDiagnostic>,
     ) -> Result<T, StructuredDiagnostic> {
-        let mut slots = lock(&self.sessions);
+        let mut slots = lock_ready(&self.sessions, id);
         f(ready(&mut slots, id)?)
     }
 
@@ -360,22 +398,20 @@ impl RpcServer {
         writer: &Writer,
         tx: &Sender<Job>,
     ) -> Result<(), StructuredDiagnostic> {
+        let watch = Arc::new(WatchFlags::default());
+        let admission = admit(&self.sessions, &params, &watch);
         let started = Instant::now();
-        let admission = {
-            let mut slots = lock(&self.sessions);
-            admit(&mut slots, &params.session_id, &params)
-        };
         let (session, program, kill) = match admission {
             Admission::Run(session, program, kill) => (session, program, kill),
             Admission::Reject(diag) => return respond(writer, id, Err(diag)),
             Admission::Blocked(reason) => return blocked(writer, &id, &params, started, reason),
         };
-        let watch = Arc::new(WatchFlags::default());
         let spawned = params
             .timeout_ms
             .map(|ms| {
                 spawn_watchdog(
                     Arc::clone(writer),
+                    Arc::clone(&self.sessions),
                     id.clone(),
                     ms,
                     started,
@@ -441,8 +477,25 @@ enum Admission {
     Blocked(String),
 }
 
-fn admit(slots: &mut HashMap<String, Slot>, key: &str, params: &ExecParams) -> Admission {
-    let session = match ready(slots, key) {
+fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), StructuredDiagnostic> {
+    for line in reader.lines() {
+        let line = line.map_err(io_err(Code::RpcRead))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str(trimmed).map_err(|e| diag(Code::RpcParse, e.to_string()));
+        if tx.send(parsed).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn admit(sessions: &Sessions, params: &ExecParams, watch: &Arc<WatchFlags>) -> Admission {
+    let key = &params.session_id;
+    let mut slots = lock_ready(sessions, key);
+    let session = match ready(&mut slots, key) {
         Ok(session) => session,
         Err(diag) => return Admission::Reject(diag),
     };
@@ -459,7 +512,7 @@ fn admit(slots: &mut HashMap<String, Slot>, key: &str, params: &ExecParams) -> A
         return Admission::Blocked(reason);
     }
     let kill = session.kill.clone();
-    match slots.insert(key.to_string(), Slot::Busy) {
+    match slots.insert(key.clone(), Slot::Busy(Arc::clone(watch))) {
         Some(Slot::Ready(session)) => Admission::Run(session, program, kill),
         _ => Admission::Reject(busy(key)),
     }
@@ -495,6 +548,7 @@ fn blocked(
 
 fn spawn_watchdog(
     writer: Writer,
+    sessions: Sessions,
     id: Option<serde_json::Value>,
     ms: u64,
     started: Instant,
@@ -515,6 +569,11 @@ fn spawn_watchdog(
             if watch.claimed.swap(true, Ordering::Relaxed) {
                 return;
             }
+            {
+                let _slots = lock(&sessions);
+                watch.abandoned.store(true, Ordering::Relaxed);
+            }
+            sessions.freed.notify_all();
             let event = completed_event(id, Status::KILLED, started, Vec::new(), false, None);
             let _ = send(&writer, &event);
         })
@@ -525,6 +584,7 @@ fn spawn_watchdog(
 struct WatchFlags {
     killed: AtomicBool,
     claimed: AtomicBool,
+    abandoned: AtomicBool,
 }
 
 struct Job {
@@ -537,10 +597,15 @@ struct Job {
     watch: Arc<WatchFlags>,
 }
 
-fn run_jobs(rx: Receiver<Job>, sessions: Sessions, writer: Writer) {
-    while let Ok(job) = rx.recv() {
-        if run_job(job, &sessions, &writer).is_err() {
-            break;
+fn run_jobs(rx: Receiver<Job>, sessions: &Sessions, writer: &Writer, closed: &AtomicBool) {
+    for job in rx {
+        if closed.load(Ordering::Relaxed) {
+            if let Some(done) = job.done {
+                let _ = done.send(());
+            }
+            restore(sessions, &job.params.session_id, job.session);
+        } else if run_job(job, sessions, writer).is_err() {
+            closed.store(true, Ordering::Relaxed);
         }
     }
 }
