@@ -186,6 +186,10 @@ pub fn would_defer(name: &str, args: &[String]) -> bool {
     })
 }
 
+pub fn runs_system_program_on_text(name: &str, args: &[String]) -> bool {
+    lookup(name).is_some_and(|builtin| builtin.text_writes(args).is_some())
+}
+
 pub fn catalog() -> impl Iterator<Item = &'static Signature> {
     REGISTRY
         .iter()

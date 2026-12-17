@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
     Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
-    flag_spellings, lookup, run_program, would_defer, writes_file,
+    flag_spellings, lookup, run_program, runs_system_program_on_text, would_defer, writes_file,
 };
 use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
 use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
@@ -1428,6 +1428,19 @@ fn check_command(
     }
     let prog = rest.first().map(String::as_str).unwrap_or("");
 
+    if policy.dry_run {
+        let operands = rest.get(1..).unwrap_or_default();
+        if would_defer(prog, operands) {
+            return ControlFlow::Break(format!(
+                "`{prog}` with an option koa leaves to the real program cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
+            ));
+        }
+        if runs_system_program_on_text(prog, operands) {
+            return ControlFlow::Break(format!(
+                "`{prog}` runs the real program on text input and cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
+            ));
+        }
+    }
     if DYNAMIC_COMMANDS.contains(&prog) {
         return ControlFlow::Break(format!(
             "`{prog}` runs code that policy cannot check; blocked by dry_run/allow_network/writable_paths"

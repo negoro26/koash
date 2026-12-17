@@ -533,15 +533,21 @@ fn streams_non_regular(session: &Session, sig: &'static Signature, argv: &[Strin
 fn defers_to_executable(
     session: &mut Session,
     builtin: &dyn Builtin,
-    argv: &[String],
+    argv: &mut Vec<String>,
 ) -> Option<Option<String>> {
     let sig = builtin.signature();
     let unaccepted = (!sig.takes_arguments).then(|| argv.get(1)).flatten();
     if !sig.strict_options && unaccepted.is_none() {
         return None;
     }
-    if streams_non_regular(session, sig, argv) && find_executable(session, &argv[0]).is_some() {
-        return Some(None);
+    if streams_non_regular(session, sig, argv) {
+        if session.sandbox.dry_run {
+            argv.insert(1, "--raw".to_string());
+            return None;
+        }
+        if find_executable(session, &argv[0]).is_some() {
+            return Some(None);
+        }
     }
     let option = match unaccepted {
         Some(argument) => argument.clone(),
@@ -703,7 +709,7 @@ fn build_simple<'a>(
         match (function, builtin) {
             (Some(function), _) => Kind::Inline(Inline::Function(function)),
             (None, Some(b)) if sole => Kind::Inline(Inline::Builtin(b)),
-            (None, Some(b)) => match defers_to_executable(session, b, &argv) {
+            (None, Some(b)) => match defers_to_executable(session, b, &mut argv) {
                 None => Kind::Builtin(b),
                 Some(notice) => Kind::External(notice),
             },
