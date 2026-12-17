@@ -5,6 +5,8 @@ use crate::parser::Parser;
 use crate::scan;
 use crate::word::Mode;
 
+pub const TRAILING_INPUT: &str = "trailing input after the expression";
+
 const ASSIGN_OPS: [(&[u8], BinaryOp); 10] = [
     (b"<<=", BinaryOp::Shl),
     (b">>=", BinaryOp::Shr),
@@ -427,7 +429,7 @@ pub fn parse_arith(text: &str) -> Result<Arith, SyntaxError> {
     let expr = parser.arith_or_zero().map_err(|e| *e)?;
     parser.blanks(true, false);
     if parser.byte().is_some() {
-        return Err(*parser.arith_error("trailing input after the expression"));
+        return Err(*parser.arith_error(TRAILING_INPUT));
     }
     Ok(expr)
 }

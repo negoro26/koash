@@ -13,7 +13,7 @@ mod status;
 mod word;
 
 pub use alias::expand_aliases;
-pub use arith::parse_arith;
+pub use arith::{TRAILING_INPUT, parse_arith};
 pub use ast::{
     Assignment, Command, ListItem, ListOp, Pipeline, Program, RedirectKind, Redirection,
     SimpleCommand, Word, WordPart,

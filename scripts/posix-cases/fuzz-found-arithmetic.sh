@@ -109,3 +109,9 @@ let 'p = x++ )'; echo "rc=$? x=${x-} p=${p-}"
 #### let-postfix-decrement-after-blank
 let 'v --y 3'; echo "rc=$? v=${v-}"
 let 'w +++y 31'; echo "rc=$? w=${w-}"
+
+#### let-discards-the-item-with-an-invalid-assignment-or-number
+let 'v = (31)+= -10'; echo "rc=$? v=${v-}"
+let 'v = 10 = y'; echo "rc=$? v=${v-}"
+let 'v = 16 ? y : y 1#1'; echo "rc=$? v=${v-}"
+let 'v = 5, w = (31)+= 1'; echo "rc=$? v=${v-} w=${w-}"
