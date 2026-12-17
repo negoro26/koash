@@ -306,3 +306,21 @@ v='a  b'; set -- "$v"; f "$@"
 #### builtins PIPESTATUS scalar and exit status
 /bin/sh -c 'exit 3' | /bin/sh -c 'exit 2' | /bin/true; echo $PIPESTATUS
 (exit 7); echo $?
+
+#### builtins grep -q match and no-match statuses
+printf 'alpha\nbeta\n' > g
+(grep -q alpha g); echo rc=$?
+(grep -q zzz g); echo rc=$?
+(grep --quiet alpha g); echo rc=$?
+(grep --silent zzz g); echo rc=$?
+(grep -q alpha g missing); echo rc=$?
+printf 'a\nb\n' | grep -q a; echo rc=$?
+printf 'a\n' | grep -q z; echo rc=$?
+
+#### builtins grep -q missing files report status 2
+printf 'alpha\n' > g
+(grep -q zzz missing); echo rc=$?
+(grep -qs zzz missing); echo rc=$?
+(grep -q alpha missing); echo rc=$?
+(grep -q zzz g missing); echo rc=$?
+(grep -s zzz missing); echo rc=$?

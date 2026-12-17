@@ -104,6 +104,13 @@ fn search_target_file(
     }
 }
 
+fn quiet_result(session: &mut Session, hit: bool) -> Run {
+    if !hit {
+        fail(session, "E_GREP_NOMATCH", "grep: no match".to_string());
+    }
+    Ok(Value::Empty)
+}
+
 static SIGNATURE: Signature = Signature {
     name: "grep",
     description: "Search files or input stream with Hashline anchors",
@@ -134,6 +141,8 @@ static SIGNATURE: Signature = Signature {
             "print only the names of files that match",
         ),
         Flag::switch('c', "count", "print a match count per file"),
+        Flag::switch('q', "quiet", "suppress normal output; exit status only"),
+        Flag::long_switch("silent", "same as -q"),
         Flag::switch(
             'H',
             "with-filename",
@@ -162,7 +171,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             "E_ARGS",
             "grep requires a search pattern",
             None,
-            Some("usage: grep [-irnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
+            Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
         ));
     };
     let matcher = RegexMatcherBuilder::new()
@@ -177,6 +186,14 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             return grep_table(&opts, &matcher, batch);
         }
         let bytes = input.into_raw_bytes();
+        if opts.quiet {
+            let mut hit = false;
+            Source::Bytes(&bytes).search(&mut searcher, &matcher, |_, _| {
+                hit = true;
+                Ok(false)
+            });
+            return quiet_result(session, hit);
+        }
         let mut found = Found::new(&opts);
         search_target_file(
             &mut searcher,
@@ -193,6 +210,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         vec!["."]
     };
     let mut found = Found::new(&opts);
+    let mut hit = false;
     for path_arg in paths {
         let target = resolve_path(session, path_arg);
         let unusable = match std::fs::metadata(&target) {
@@ -201,9 +219,12 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             Ok(_) => None,
         };
         if let Some(reason) = unusable {
-            if !opts.no_messages {
-                fail(session, "E_GREP", format!("grep: {path_arg}: {reason}"));
-            }
+            let code = if opts.no_messages {
+                "E_GREP_SILENT"
+            } else {
+                "E_GREP"
+            };
+            fail(session, code, format!("grep: {path_arg}: {reason}"));
             continue;
         }
         for entry_res in WalkBuilder::new(&target).build() {
@@ -217,15 +238,31 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 continue;
             }
             let path = entry.path();
-            let label = path.to_string_lossy();
-            search_target_file(
-                &mut searcher,
-                &matcher,
-                Source::Path(path),
-                &label,
-                &mut found,
-            );
+            if opts.quiet {
+                Source::Path(path).search(&mut searcher, &matcher, |_, _| {
+                    hit = true;
+                    Ok(false)
+                });
+            } else {
+                let label = path.to_string_lossy();
+                search_target_file(
+                    &mut searcher,
+                    &matcher,
+                    Source::Path(path),
+                    &label,
+                    &mut found,
+                );
+            }
+            if hit {
+                break;
+            }
         }
+        if hit {
+            break;
+        }
+    }
+    if opts.quiet {
+        return quiet_result(session, hit);
     }
     Ok(Value::from_batch(found.finish()))
 }
@@ -241,6 +278,7 @@ struct GrepOpts {
     invert: bool,
     files_only: bool,
     count_only: bool,
+    quiet: bool,
     line_numbers: bool,
     recursive: bool,
     no_messages: bool,
@@ -273,6 +311,7 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
         files_only: args.has("files-with-matches"),
         count_only: args.has("count"),
         line_numbers: args.has("line-number"),
+        quiet: args.has("quiet") || args.has("silent"),
         recursive: args.has("recursive") || args.has("R"),
         no_messages: args.has("no-messages"),
         includes: build_globset(&globs("include"))?,
@@ -311,6 +350,7 @@ fn grep_table(
     let mut scratch = String::new();
     let mut seen = 0u64;
     let mut numbers = Vec::new();
+    let mut matched = false;
     batch.retain_rows(|row| {
         seen += 1;
         let bytes = match (cols.len(), row.get(cols.start)) {
@@ -322,11 +362,26 @@ fn grep_table(
             }
         };
         let kept = matcher.is_match(bytes).is_ok_and(|hit| hit) != opts.invert;
-        if kept && opts.line_numbers {
-            numbers.push(seen);
+        if kept {
+            matched = true;
+            if opts.line_numbers {
+                numbers.push(seen);
+            }
         }
         kept
     });
+    if opts.quiet {
+        return if matched {
+            Ok(Value::Empty)
+        } else {
+            Err(StructuredDiagnostic::new(
+                "E_GREP_NOMATCH",
+                "grep: no match",
+                None,
+                None,
+            ))
+        };
+    }
     if opts.count_only {
         let mut counts = Rows::of::<CountRow>(0);
         counts.push(&CountRow {
