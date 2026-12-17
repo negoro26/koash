@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
 use shell_value::{
-    Code, Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
+    Code, Column, Datum, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
 };
 
 use super::common::{
@@ -108,7 +108,7 @@ fn search_target_file(
 
 fn quiet_result(session: &mut Session, hit: bool) -> Run {
     if !hit {
-        fail(session, Code::GrepNomatch, "grep: no match".to_string());
+        session.report_status(Status::FAILURE);
     }
     Ok(Value::Empty)
 }
@@ -185,7 +185,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
     if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
         if let Value::Batch(batch) = input {
-            return grep_table(&opts, &matcher, batch);
+            return grep_table(session, &opts, &matcher, batch);
         }
         let bytes = input.into_raw_bytes();
         if opts.quiet {
@@ -221,12 +221,11 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             Ok(_) => None,
         };
         if let Some(reason) = unusable {
-            let code = if opts.no_messages {
-                Code::GrepSilent
+            if opts.no_messages {
+                session.report_status(Status::USAGE);
             } else {
-                Code::Grep
-            };
-            fail(session, code, format!("grep: {path_arg}: {reason}"));
+                fail(session, Code::Grep, format!("grep: {path_arg}: {reason}"));
+            }
             continue;
         }
         for entry_res in WalkBuilder::new(&target).build() {
@@ -339,6 +338,7 @@ fn path_matches_filters(opts: &GrepOpts, path: &Path) -> bool {
 }
 
 fn grep_table(
+    session: &mut Session,
     opts: &GrepOpts,
     matcher: &RegexMatcher,
     mut batch: RecordBatch,
@@ -373,16 +373,7 @@ fn grep_table(
         kept
     });
     if opts.quiet {
-        return if matched {
-            Ok(Value::Empty)
-        } else {
-            Err(StructuredDiagnostic::new(
-                Code::GrepNomatch,
-                "grep: no match",
-                None,
-                None,
-            ))
-        };
+        return quiet_result(session, matched);
     }
     if opts.count_only {
         let mut counts = Rows::of::<CountRow>(0);

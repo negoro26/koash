@@ -9,7 +9,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
 use shell_syntax::ast::Name;
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_value::{Code, Status, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -478,7 +478,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         let ready = source.ready_now();
         restore_echo(&stdin, saved_termios);
         if !ready {
-            fail(session, Code::ReadEof, "read: no input".to_string());
+            session.report_status(Status::FAILURE);
         }
         return Ok(Value::Empty);
     }
@@ -554,17 +554,8 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     }
 
     match record.end {
-        ScanEnd::Eof => {
-            fail(session, Code::ReadEof, "read: end of input".to_string());
-        }
-        ScanEnd::Timeout => {
-            return Err(StructuredDiagnostic::new(
-                Code::ReadTimeout,
-                "read: timed out",
-                None,
-                None,
-            ));
-        }
+        ScanEnd::Eof => session.report_status(Status::FAILURE),
+        ScanEnd::Timeout => session.report_status(Status::READ_TIMEOUT),
         _ => {}
     }
     Ok(Value::Empty)

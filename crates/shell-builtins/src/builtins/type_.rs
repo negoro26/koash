@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use shell_kernel::{Function, Session, find_executable};
-use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Record, Rows, Status, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use super::lookup;
@@ -80,12 +80,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     }
     if kinds_only {
         if missing {
-            session.report(StructuredDiagnostic::new(
-                Code::ReadEof,
-                "type: command not found".to_string(),
-                None,
-                None,
-            ));
+            session.report_status(Status::FAILURE);
         }
         return Ok(Value::from_bytes(kinds.into_bytes()));
     }

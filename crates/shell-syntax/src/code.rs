@@ -45,11 +45,8 @@ codes! {
     FuncName => "E_FUNC_NAME",
     Getcwd => "E_GETCWD",
     Getopts => "E_GETOPTS",
-    GetoptsEnd => "E_GETOPTS_END",
     Glob => "E_GLOB",
     Grep => "E_GREP",
-    GrepNomatch => "E_GREP_NOMATCH",
-    GrepSilent => "E_GREP_SILENT",
     Hash => "E_HASH",
     HashMismatch => "E_HASH_MISMATCH",
     History => "E_HISTORY",
@@ -77,8 +74,6 @@ codes! {
     RawMode => "E_RAW_MODE",
     Read => "E_READ",
     Readonly => "E_READONLY",
-    ReadEof => "E_READ_EOF",
-    ReadTimeout => "E_READ_TIMEOUT",
     Redir => "E_REDIR",
     Regex => "E_REGEX",
     Restore => "E_RESTORE",
@@ -94,7 +89,6 @@ codes! {
     SessionBusy => "E_SESSION_BUSY",
     SessionNotFound => "E_SESSION_NOT_FOUND",
     Shift => "E_SHIFT",
-    ShiftRange => "E_SHIFT_RANGE",
     Signal => "E_SIGNAL",
     Snapshot => "E_SNAPSHOT",
     SocketAccept => "E_SOCKET_ACCEPT",
@@ -135,24 +129,11 @@ codes! {
 impl Code {
     pub const fn status(self) -> Status {
         match self {
-            Self::Args | Self::Ls | Self::Grep | Self::GrepSilent => Status::USAGE,
+            Self::Args | Self::Ls | Self::Grep => Status::USAGE,
             Self::Killed => Status::KILLED,
-            Self::ReadTimeout => Status::READ_TIMEOUT,
             Self::GetoptsWarning | Self::UnsupportedWarning => Status::OK,
             _ => Status::FAILURE,
         }
-    }
-
-    pub const fn prints(self) -> bool {
-        !matches!(
-            self,
-            Self::ReadEof
-                | Self::ReadTimeout
-                | Self::ShiftRange
-                | Self::GetoptsEnd
-                | Self::GrepNomatch
-                | Self::GrepSilent
-        )
     }
 }
 

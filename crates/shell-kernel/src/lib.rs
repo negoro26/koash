@@ -25,5 +25,5 @@ pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
 pub use kill::KillSwitch;
 pub use pathname::{Kind, Sym};
 pub use scope::SessionSnapshot;
-pub use session::{Flow, Function, JobState, Session};
+pub use session::{Flow, Function, JobState, Reports, Session};
 pub use vars::{CaseAttr, FrameKind, Key, VarError, VarValue, Variable};

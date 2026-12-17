@@ -195,6 +195,12 @@ impl Default for Options {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Reports {
+    pub diags: Vec<StructuredDiagnostic>,
+    pub status: Status,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
     Running,
@@ -340,7 +346,7 @@ pub struct Session {
     pub idle_ttl: Duration,
     pub parent_id: Option<String>,
     pub kill: KillSwitch,
-    reports: Vec<StructuredDiagnostic>,
+    reports: Reports,
     fallback_noticed: HashSet<String>,
     pub aliases: BTreeMap<String, String>,
     pub dir_stack: Vec<PathBuf>,
@@ -388,7 +394,7 @@ impl Session {
             idle_ttl: Duration::from_secs(900),
             parent_id: None,
             kill: KillSwitch::default(),
-            reports: Vec::new(),
+            reports: Reports::default(),
             fallback_noticed: HashSet::new(),
             aliases: BTreeMap::new(),
             dir_stack: Vec::new(),
@@ -570,10 +576,15 @@ impl Session {
     }
 
     pub fn report(&mut self, diag: StructuredDiagnostic) {
-        self.reports.push(diag);
+        self.report_status(diag.code.status());
+        self.reports.diags.push(diag);
     }
 
-    pub fn take_reports(&mut self) -> Vec<StructuredDiagnostic> {
+    pub fn report_status(&mut self, status: Status) {
+        self.reports.status = self.reports.status.max(status);
+    }
+
+    pub fn take_reports(&mut self) -> Reports {
         std::mem::take(&mut self.reports)
     }
 

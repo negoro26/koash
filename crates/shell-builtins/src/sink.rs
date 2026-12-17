@@ -129,9 +129,6 @@ impl Sink {
     }
 
     pub fn diag(&self, diag: &StructuredDiagnostic) {
-        if !diag.code.prints() {
-            return;
-        }
         match &self.fds[2] {
             Endpoint::Rpc(rpc) if rpc.stream == Stream::Err => {
                 let _ = rpc.tx.send(Chunk::Diag(Box::new(diag.clone())));

@@ -1,6 +1,6 @@
 use shell_kernel::Session;
 use shell_syntax::ast::Name;
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
@@ -201,11 +201,7 @@ fn end_of_options(
 ) -> Result<Value, StructuredDiagnostic> {
     set_var(session, target, "?".to_string());
     set_var(session, optind, optind_value.to_string());
-    fail(
-        session,
-        Code::GetoptsEnd,
-        "getopts: end of options".to_string(),
-    );
+    session.report_status(Status::FAILURE);
     Ok(Value::Empty)
 }
 

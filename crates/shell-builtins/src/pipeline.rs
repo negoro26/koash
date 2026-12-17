@@ -462,7 +462,7 @@ fn run_inline(
                 let sink = Sink::from_fds(&session.fds, ctx.mode);
                 let status = builtin.run_alone(session, &stage.argv[1..], &sink);
                 end_temporary(session, saved);
-                for diag in session.take_reports().iter().filter(|d| d.code.prints()) {
+                for diag in &session.take_reports().diags {
                     sink.diag(diag);
                 }
                 Outcome::of(status)
@@ -994,14 +994,10 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         })
                     });
                 let reports = session.take_reports();
-                for report in reports.iter().filter(|r| r.code.prints()) {
+                for report in &reports.diags {
                     sink.diag(report);
                 }
-                let soft_failure = reports
-                    .iter()
-                    .map(|r| r.code.status())
-                    .max()
-                    .unwrap_or(Status::OK);
+                let soft_failure = reports.status;
                 let to_link = marker
                     .as_ref()
                     .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));

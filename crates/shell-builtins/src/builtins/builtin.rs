@@ -26,10 +26,15 @@ fn run_builtin(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     if target.signature().placement == Placement::SoleStage {
         return target.run_alone(session, rest, sink);
     }
-    match target.run(session, rest, Value::Empty) {
+    let result = target.run(session, rest, Value::Empty);
+    let reports = session.take_reports();
+    for diag in &reports.diags {
+        sink.diag(diag);
+    }
+    match result {
         Ok(value) => {
             sink.emit(value, None);
-            Status::OK
+            reports.status
         }
         Err(diag) => {
             sink.diag(&diag);
