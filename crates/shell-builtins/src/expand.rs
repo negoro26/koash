@@ -687,7 +687,7 @@ impl<'a> Expander<'a> {
             && self.session.vars.get(name.as_str()).is_none()
         {
             return Err(ExpandError {
-                failure: Failure::Plain,
+                failure: Failure::Line,
                 ..unbound(name.to_string())
             });
         }
