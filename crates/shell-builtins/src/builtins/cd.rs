@@ -34,6 +34,12 @@ struct Candidate {
     from_cdpath: bool,
 }
 
+enum Target<'a> {
+    Home,
+    Previous,
+    Named(&'a str),
+}
+
 builtin!(Cd, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
@@ -44,33 +50,33 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let physical = args.last_of(&["L", "P"]) == Some("P");
     let operand = args.operands.first().copied();
 
-    let (dir, search_cdpath, announce) = match operand {
-        None => match session
-            .vars
-            .get_scalar("HOME")
-            .filter(|h| !h.is_empty())
-            .map(str::to_string)
-        {
-            Some(home) => (home, false, false),
-            None => return Err(cd_error("cd: HOME not set")),
-        },
-        Some("-") => match session
-            .vars
-            .get_scalar("OLDPWD")
-            .filter(|d| !d.is_empty())
-            .map(str::to_string)
-        {
-            Some(old) => (old, false, true),
-            None => return Err(cd_error("cd: OLDPWD not set")),
-        },
-        Some(dir) => (dir.to_string(), true, false),
+    let target = match operand {
+        None => Target::Home,
+        Some("-") => Target::Previous,
+        Some(dir) => Target::Named(dir),
+    };
+    let dir = match target {
+        Target::Named(dir) => dir.to_string(),
+        Target::Home | Target::Previous => {
+            let var = if matches!(target, Target::Home) {
+                "HOME"
+            } else {
+                "OLDPWD"
+            };
+            session
+                .vars
+                .get_scalar(var)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| cd_error(format!("cd: {var} not set")))?
+        }
     };
 
-    let resolved = resolve(session, &dir, search_cdpath, physical)
+    let resolved = resolve(session, &dir, matches!(target, Target::Named(_)), physical)
         .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?;
     let text = resolved.path.to_string_lossy().to_string();
     enter(session, resolved.path);
-    if announce || resolved.from_cdpath {
+    if matches!(target, Target::Previous) || resolved.from_cdpath {
         return Ok(Value::from_bytes(format!("{text}\n").into_bytes()));
     }
     Ok(Value::Empty)
