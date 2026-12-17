@@ -307,6 +307,7 @@ impl<'a> Parser<'a> {
                 "separate the element from what follows with an operator, or run it explicitly with `bash -c '...'`",
             ));
         }
+        self.blanks(true, false);
         let step = if !is_lvalue(&primary) {
             None
         } else if self.eat(b"++") {

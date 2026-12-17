@@ -91,3 +91,21 @@ echo "$((8 ? y : x <<= 7))"
 x=5
 echo $((--32)) $((++3)) $((!--3)) $((2 ** --3)) $((- - x)) $((--(x)))
 echo $((---x)) $x $((+++x)) $x $((-- x)) $x $((1 - --x)) $x
+
+#### let-arguments-are-not-parameter-expanded
+x=3
+let 'v = $x'; echo "rc=$? v=${v-}"
+let 'w = ${x}'; echo "rc=$? w=${w-}"
+let 'u = 5 $x'; echo "rc=$? u=${u-}"
+let 'a[$x] = 4'; echo "rc=$? ${a[3]-}"
+
+#### let-keeps-assignments-before-a-syntax-error
+let 'v = 256) 2#1010'; echo "rc=$? v=${v-}"
+let 'w = 13 0'; echo "rc=$? w=${w-}"
+let 's = 1, t = 2 +'; echo "rc=$? s=${s-} t=${t-}"
+let 'k = (3'; echo "rc=$? k=${k-}"
+let 'p = x++ )'; echo "rc=$? x=${x-} p=${p-}"
+
+#### let-postfix-decrement-after-blank
+let 'v --y 3'; echo "rc=$? v=${v-}"
+let 'w +++y 31'; echo "rc=$? w=${w-}"
