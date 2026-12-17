@@ -512,6 +512,7 @@ impl<'a> Parser<'a> {
             WordPart::Param(Box::new(ParamExpansion {
                 param,
                 op: ParamOp::Get,
+                braced: false,
                 span: p.sp(start, p.pos),
             }))
         };
@@ -729,6 +730,7 @@ impl<'a> Parser<'a> {
         Ok(WordPart::Param(Box::new(ParamExpansion {
             param,
             op,
+            braced: true,
             span: self.sp(start, self.pos),
         })))
     }

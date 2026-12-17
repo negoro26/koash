@@ -333,6 +333,16 @@ impl<'a> Expander<'a> {
     }
 
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
+        if let Some(words) = brace::expand(word) {
+            for word in &words {
+                self.fields(word, out)?;
+            }
+            return Ok(());
+        }
+        self.fields(word, out)
+    }
+
+    fn fields(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
         if let [WordPart::Literal { text, .. }] = word.parts.as_slice()
             && !is_glob(text)
         {
@@ -371,22 +381,20 @@ impl<'a> Expander<'a> {
             }
             self.parts(&word.parts, false, &mut syms)?;
         }
-        for braced in brace::expand(&syms) {
-            for field in split_fields(&braced, self.session.vars.ifs()) {
-                if !self.session.options.noglob && has_meta(&field.syms) {
-                    let matches = pathname_expand(&field.syms, &self.session.cwd);
-                    if !matches.is_empty() {
-                        out.extend(matches);
-                        continue;
-                    }
-                    if self.session.options.nullglob {
-                        continue;
-                    }
+        for field in split_fields(&syms, self.session.vars.ifs()) {
+            if !self.session.options.noglob && has_meta(&field.syms) {
+                let matches = pathname_expand(&field.syms, &self.session.cwd);
+                if !matches.is_empty() {
+                    out.extend(matches);
+                    continue;
                 }
-                let text: String = field.syms.iter().map(|s| s.ch).collect();
-                if !text.is_empty() || field.keep {
-                    out.push(text);
+                if self.session.options.nullglob {
+                    continue;
                 }
+            }
+            let text: String = field.syms.iter().map(|s| s.ch).collect();
+            if !text.is_empty() || field.keep {
+                out.push(text);
             }
         }
         Ok(())

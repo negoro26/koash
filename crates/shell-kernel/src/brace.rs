@@ -1,17 +1,44 @@
-use crate::pathname::{Kind, Sym};
+use shell_syntax::Span;
+use shell_syntax::ast::{Name, Param, ParamOp, Word, WordPart};
 
 const MAX_SEQUENCE: i128 = 1_000_000;
 
-pub fn expand(syms: &[Sym]) -> Vec<Vec<Sym>> {
-    let Some((open, close, alternatives)) = find_group(syms) else {
-        return vec![syms.to_vec()];
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Raw(char),
+    Quoted(char),
+    Part(&'a WordPart),
+}
+
+pub fn expand(word: &Word) -> Option<Vec<Word>> {
+    let mut items = Vec::new();
+    for part in &word.parts {
+        match part {
+            WordPart::Literal { text, .. } => items.extend(text.chars().map(Item::Raw)),
+            other => items.push(Item::Part(other)),
+        }
+    }
+    find_group(&items)?;
+    let words = expand_items(&items)
+        .iter()
+        .map(|item| Word {
+            parts: rebuild(item, word.span),
+            span: word.span,
+        })
+        .collect();
+    Some(words)
+}
+
+fn expand_items<'a>(items: &[Item<'a>]) -> Vec<Vec<Item<'a>>> {
+    let Some((open, close, alternatives)) = find_group(items) else {
+        return vec![items.to_vec()];
     };
-    let suffixes = expand(&syms[close + 1..]);
+    let suffixes = expand_items(&items[close + 1..]);
     let mut out = Vec::with_capacity(alternatives.len() * suffixes.len());
     for alternative in &alternatives {
         for suffix in &suffixes {
             let mut word = Vec::with_capacity(open + alternative.len() + suffix.len());
-            word.extend_from_slice(&syms[..open]);
+            word.extend_from_slice(&items[..open]);
             word.extend_from_slice(alternative);
             word.extend_from_slice(suffix);
             out.push(word);
@@ -20,19 +47,61 @@ pub fn expand(syms: &[Sym]) -> Vec<Vec<Sym>> {
     out
 }
 
-fn is_brace(sym: Sym, ch: char) -> bool {
-    sym.kind == Kind::Raw && sym.ch == ch
+fn rebuild(items: &[Item], span: Span) -> Vec<WordPart> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    for item in items {
+        match *item {
+            Item::Raw(ch) => text.push(ch),
+            Item::Quoted(ch) => {
+                flush(&mut parts, &mut text, span);
+                parts.push(WordPart::Escaped { ch, span });
+            }
+            Item::Part(part) => {
+                flush(&mut parts, &mut text, span);
+                parts.push(part.clone());
+            }
+        }
+    }
+    flush(&mut parts, &mut text, span);
+    parts
 }
 
-fn find_group(syms: &[Sym]) -> Option<(usize, usize, Vec<Vec<Sym>>)> {
-    for open in (0..syms.len()).filter(|&i| is_brace(syms[i], '{')) {
+fn flush(parts: &mut Vec<WordPart>, text: &mut String, span: Span) {
+    if let Some(WordPart::Param(p)) = parts.last_mut()
+        && !p.braced
+        && matches!(p.op, ParamOp::Get)
+        && let Param::Named(name) = &p.param
+    {
+        let len = text
+            .find(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+            .unwrap_or(text.len());
+        if let Some(joined) = Name::parse(&format!("{name}{}", &text[..len])) {
+            p.param = Param::Named(joined);
+            text.drain(..len);
+        }
+    }
+    if !text.is_empty() {
+        parts.push(WordPart::Literal {
+            text: std::mem::take(text),
+            span,
+        });
+    }
+}
+
+fn is_brace(item: Item, ch: char) -> bool {
+    matches!(item, Item::Raw(c) if c == ch)
+}
+
+fn find_group<'a>(items: &[Item<'a>]) -> Option<(usize, usize, Vec<Vec<Item<'a>>>)> {
+    for open in (0..items.len()).filter(|&i| is_brace(items[i], '{')) {
         let mut depth = 0usize;
         let mut commas = Vec::new();
-        let close = syms.iter().enumerate().skip(open).find_map(|(i, &sym)| {
-            match (is_brace(sym, '{'), is_brace(sym, '}')) {
+        let close = items.iter().enumerate().skip(open).find_map(|(i, &item)| {
+            match (is_brace(item, '{'), is_brace(item, '}')) {
                 (true, _) => depth += 1,
                 (_, true) => depth -= 1,
-                _ if depth == 1 && is_brace(sym, ',') => commas.push(i),
+                _ if depth == 1 && is_brace(item, ',') => commas.push(i),
                 _ => {}
             }
             (depth == 0).then_some(i)
@@ -40,14 +109,14 @@ fn find_group(syms: &[Sym]) -> Option<(usize, usize, Vec<Vec<Sym>>)> {
         let Some(close) = close else {
             continue;
         };
-        let inner = &syms[open + 1..close];
+        let inner = &items[open + 1..close];
         let alternatives = if commas.is_empty() {
             sequence(inner)
         } else {
             let bounds = [open].into_iter().chain(commas).chain([close]);
             let bounds: Vec<usize> = bounds.collect();
-            let pieces = bounds.windows(2).map(|w| &syms[w[0] + 1..w[1]]);
-            Some(pieces.flat_map(expand).collect())
+            let pieces = bounds.windows(2).map(|w| &items[w[0] + 1..w[1]]);
+            Some(pieces.flat_map(expand_items).collect())
         };
         if let Some(alternatives) = alternatives {
             return Some((open, close, alternatives));
@@ -56,11 +125,14 @@ fn find_group(syms: &[Sym]) -> Option<(usize, usize, Vec<Vec<Sym>>)> {
     None
 }
 
-fn sequence(inner: &[Sym]) -> Option<Vec<Vec<Sym>>> {
-    if inner.iter().any(|s| s.kind != Kind::Raw) {
-        return None;
-    }
-    let text: String = inner.iter().map(|s| s.ch).collect();
+fn sequence<'a>(inner: &[Item<'a>]) -> Option<Vec<Vec<Item<'a>>>> {
+    let text: String = inner
+        .iter()
+        .map(|item| match item {
+            Item::Raw(ch) => Some(*ch),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
     let mut parts = text.split("..");
     let (from, to) = (parts.next()?, parts.next()?);
     let step = match parts.next() {
@@ -90,9 +162,9 @@ fn sequence(inner: &[Sym]) -> Option<Vec<Vec<Sym>>> {
             .into_iter()
             .map(|item| {
                 item.chars()
-                    .map(|ch| Sym {
-                        ch,
-                        kind: Kind::Quoted,
+                    .map(|ch| match ch.is_ascii_alphanumeric() {
+                        true => Item::Raw(ch),
+                        false => Item::Quoted(ch),
                     })
                     .collect()
             })

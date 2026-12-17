@@ -269,6 +269,7 @@ pub enum WordPart {
 pub struct ParamExpansion {
     pub param: Param,
     pub op: ParamOp,
+    pub braced: bool,
     pub span: Span,
 }
 
