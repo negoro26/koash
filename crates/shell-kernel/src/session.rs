@@ -242,7 +242,6 @@ impl TxRecord {
         }
     }
 
-    /// Returns whether the path was captured just now and whether it is a directory worth descending into.
     fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<(bool, bool), String> {
         let meta = stat_for_capture(path)?;
         if let Some(&idx) = self.index.get(path) {

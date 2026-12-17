@@ -64,8 +64,6 @@ p.stdin.close()
 p.wait()
 PY
 
-# verify-posix.py sanitizes the environment of the koa it runs, so the
-# corpus profiles need a wrapper that re-exports LLVM_PROFILE_FILE.
 {
   echo '#!/bin/sh'
   echo "export LLVM_PROFILE_FILE=$PWD/target/pgo-profiles/corpus_%m_%p.profraw"

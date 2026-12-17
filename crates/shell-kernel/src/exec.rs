@@ -122,7 +122,6 @@ fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
     failure(status, code, format!("{program}: {what}"))
 }
 
-/// The copies sit above every target so a dup2 can never clobber a source still to be mapped.
 fn map_fds(command: &mut Command, fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Vec<OwnedFd>> {
     let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
     let mut mappings = Vec::with_capacity(fds.len());

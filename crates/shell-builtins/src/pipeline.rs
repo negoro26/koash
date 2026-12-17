@@ -1090,7 +1090,6 @@ fn record_pipestatus(session: &mut Session, codes: &[i32], last: i32, pipefail: 
     }
 }
 
-/// A builtin that finishes before its input does must not buffer a live pipe: `yes | head -3` would never end.
 fn stops_early(builtin: &dyn Builtin, args: &[String]) -> bool {
     let numeric = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let mut rest = args.iter();

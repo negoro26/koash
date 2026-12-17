@@ -332,7 +332,6 @@ not json
 }
 
 source_cases() {
-    # help
     c 'help'
     c 'help ls'
     c 'help sort'

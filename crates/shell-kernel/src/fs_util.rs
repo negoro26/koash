@@ -115,7 +115,6 @@ pub fn sweep_stale_spills(max_age: Duration) -> usize {
         .count()
 }
 
-/// The `.gitignore` keeps undo snapshots out of `git add -A`.
 pub(crate) fn state_dir(root: &Path) -> io::Result<PathBuf> {
     let dir = root.join(".koa");
     std::fs::create_dir_all(&dir)?;

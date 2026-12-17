@@ -113,8 +113,6 @@ impl Source<'_> {
         }
     }
 
-    /// Puts a regular-file position back to the byte after the record, so the
-    /// block already read stays consistent with the file descriptor.
     pub(super) fn rewind(&mut self) -> std::io::Result<()> {
         if let Self::File(file) = self
             && file.at < file.buf.len()

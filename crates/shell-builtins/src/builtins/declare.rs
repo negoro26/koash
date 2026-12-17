@@ -206,8 +206,6 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
     })
 }
 
-// Scan a `[...]` subscript body: text up to the first unquoted `]`, plus the
-// bytes consumed including that bracket.
 fn scan_bracket(text: &str) -> Option<(&str, usize)> {
     let mut len = 0;
     let mut rest = text;

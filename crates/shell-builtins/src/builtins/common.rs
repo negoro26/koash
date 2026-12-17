@@ -142,7 +142,6 @@ pub(crate) fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Re
         s.read_exact(&mut buf[..take])?;
         let mut chunk = &buf[..take];
         if at_end {
-            // The newline that ends the last line separates nothing.
             if chunk.last() == Some(&b'\n') {
                 chunk = &chunk[..take - 1];
             }
