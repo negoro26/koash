@@ -158,6 +158,16 @@ impl TxRecord {
     }
 }
 
+fn absent_paths_first(txs: &[TxRecord]) -> Vec<(&PathBuf, bool)> {
+    let mut roots: Vec<(&PathBuf, bool)> = txs
+        .iter()
+        .flat_map(|t| &t.preimages)
+        .map(|(path, pre)| (path, matches!(pre, Preimage::Absent)))
+        .collect();
+    roots.sort_by_key(|&(_, absent)| !absent);
+    roots
+}
+
 fn walk(
     roots: Vec<PathBuf>,
     mut visit: impl FnMut(&Path) -> Result<bool, String>,
@@ -366,10 +376,7 @@ impl Ledger {
             sandbox.check_write(path)?;
         }
         let drained: Vec<TxRecord> = self.log.drain(pos..).collect();
-        if let Some(marked) = drained.iter().rev().find(|t| t.opaque_after.is_some()) {
-            let what = marked.opaque_after.clone().unwrap_or_default();
-            self.carry_opaque(what, marked.postimages.is_unverifiable());
-        }
+        self.keep_opaque_guard(&drained);
         let replaced = self.save_replaced(&drained);
         let restored = drained.iter().map(|t| t.preimages.len()).sum();
         for (path, pre) in drained.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
@@ -385,15 +392,16 @@ impl Ledger {
         Ok(restored)
     }
 
+    fn keep_opaque_guard(&mut self, drained: &[TxRecord]) {
+        if let Some(marked) = drained.iter().rev().find(|t| t.opaque_after.is_some()) {
+            let what = marked.opaque_after.clone().unwrap_or_default();
+            self.carry_opaque(what, marked.postimages.is_unverifiable());
+        }
+    }
+
     fn save_replaced(&mut self, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
         let mut saved = TxRecord::new(String::new(), String::new());
-        let mut roots: Vec<(&PathBuf, bool)> = txs
-            .iter()
-            .flat_map(|t| &t.preimages)
-            .map(|(path, pre)| (path, matches!(pre, Preimage::Absent)))
-            .collect();
-        roots.sort_by_key(|&(_, descend)| !descend);
-        for (root, descend) in roots {
+        for (root, descend) in absent_paths_first(txs) {
             walk(vec![root.clone()], |path| {
                 let outcome = saved.capture(&mut self.store, path)?;
                 Ok(outcome.fresh && outcome.descend && descend)
