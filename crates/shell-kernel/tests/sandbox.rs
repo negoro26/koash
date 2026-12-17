@@ -110,7 +110,12 @@ fn only_confinement_the_kernel_cannot_give_is_refused() {
             .contains("truncate")
     );
     assert!(writes.enforceable_at(Some(3)).is_ok());
-    assert!(network.enforceable_at(Some(3)).unwrap_err().contains("allow_network"));
+    assert!(
+        network
+            .enforceable_at(Some(3))
+            .unwrap_err()
+            .contains("allow_network")
+    );
     assert!(network.enforceable_at(Some(4)).is_ok());
 }
 
@@ -149,5 +154,33 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
     session.sandbox = confined(&root, false);
     assert!(session.redo_last().is_ok());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1\n");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
+    let root = scratch("handoff");
+    let mut parent = Session::new(false).unwrap();
+    parent.sandbox = confined(&root, true);
+
+    let mut wire = Vec::new();
+    parent.handoff().write_to(&mut wire).unwrap();
+    let mut child = Session::new(false).unwrap();
+    child.adopt_handoff(shell_kernel::SessionSnapshot::read_from(wire.as_slice()).unwrap());
+    assert!(child.sandbox.dry_run && !child.sandbox.allow_network);
+    assert_eq!(child.sandbox.writable_paths, vec![root.clone()]);
+
+    let mut offered = Vec::new();
+    parent.snapshot().write_to(&mut offered).unwrap();
+    assert!(
+        !String::from_utf8(offered)
+            .unwrap()
+            .contains("writable_paths")
+    );
+    let mut forged = Vec::new();
+    parent.handoff().write_to(&mut forged).unwrap();
+    let restored =
+        Session::restore(shell_kernel::SessionSnapshot::read_from(forged.as_slice()).unwrap());
+    assert!(!restored.sandbox.restricted());
     std::fs::remove_dir_all(&root).unwrap();
 }

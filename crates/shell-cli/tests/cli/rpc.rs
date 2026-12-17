@@ -200,14 +200,20 @@ fn dry_run_refuses_externals_the_name_check_cannot_vouch_for() -> Test {
             json!({"session_id": sid, "command": command, "policy": {"dry_run": true}}),
         )?;
         let mode = std::fs::metadata(&victim)?.permissions().mode() & 0o777;
-        assert!(mentions(&events, "policy_blocked") || mode == 0o600, "`{command}`: {events:?}");
+        assert!(
+            mentions(&events, "policy_blocked") || mode == 0o600,
+            "`{command}`: {events:?}"
+        );
         assert_eq!(mode, 0o600, "`{command}` changed the mode");
     }
     let builtin = rpc.request(
         "exec",
         json!({"session_id": sid, "command": "g() { echo from-g; }; g; ls", "policy": {"dry_run": true}}),
     )?;
-    assert!(!mentions(&builtin, "policy_blocked") && mentions(&builtin, "from-g"), "{builtin:?}");
+    assert!(
+        !mentions(&builtin, "policy_blocked") && mentions(&builtin, "from-g"),
+        "{builtin:?}"
+    );
     Ok(())
 }
 

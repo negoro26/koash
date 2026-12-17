@@ -440,10 +440,12 @@ impl Copy<'_> {
 
     fn preserve_dir(&mut self, place: &Place, dest_label: &str, meta: &Metadata) -> bool {
         let times = (meta.accessed(), meta.modified());
-        let result = place.chmod(meta.mode() & 0o7777).and_then(|()| match times {
-            (Ok(accessed), Ok(modified)) => place.set_times(accessed, modified),
-            _ => Ok(()),
-        });
+        let result = place
+            .chmod(meta.mode() & 0o7777)
+            .and_then(|()| match times {
+                (Ok(accessed), Ok(modified)) => place.set_times(accessed, modified),
+                _ => Ok(()),
+            });
         self.preserved(result, dest_label)
     }
 

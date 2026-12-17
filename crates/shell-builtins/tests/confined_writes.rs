@@ -14,7 +14,8 @@ struct World {
 
 impl World {
     fn new(label: &str) -> Result<Self, Box<dyn Error>> {
-        let root = std::env::temp_dir().join(format!("koa-confined-{}-{label}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("koa-confined-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("box"))?;
         std::fs::create_dir_all(root.join("outside"))?;
@@ -73,12 +74,18 @@ fn recursive_copy_with_preserve_never_chmods_through_a_symlink_child() -> Test {
     std::fs::create_dir_all(w.at("box/src"))?;
     std::fs::write(w.at("box/src/x"), "attacker\n")?;
     std::fs::set_permissions(w.at("box/src/x"), std::fs::Permissions::from_mode(0o777))?;
-    std::fs::set_permissions(w.at("outside/target"), std::fs::Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(
+        w.at("outside/target"),
+        std::fs::Permissions::from_mode(0o600),
+    )?;
     std::fs::create_dir_all(w.at("box/dst/src"))?;
     symlink("../../../outside/target", w.at("box/dst/src/x"))?;
     run(&mut w.session()?, "cp -rp src dst")?;
     assert_eq!(read(&w.at("outside/target")), "precious\n");
-    let mode = std::fs::metadata(w.at("outside/target"))?.permissions().mode() & 0o777;
+    let mode = std::fs::metadata(w.at("outside/target"))?
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(mode, 0o600);
     Ok(())
 }
@@ -88,7 +95,10 @@ fn rm_removes_the_link_it_names_not_a_file_the_link_points_at() -> Test {
     let w = World::new("rm-link")?;
     std::fs::write(w.at("box/keep"), "keep\n")?;
     symlink(w.at("box/keep"), w.at("outside/link"))?;
-    run(&mut w.session()?, &format!("rm {}", w.at("outside/link").display()))?;
+    run(
+        &mut w.session()?,
+        &format!("rm {}", w.at("outside/link").display()),
+    )?;
     assert!(std::fs::symlink_metadata(w.at("outside/link")).is_ok());
     assert_eq!(read(&w.at("box/keep")), "keep\n");
     Ok(())
@@ -109,7 +119,10 @@ fn writes_through_links_that_stay_inside_the_root_still_work() -> Test {
     let w = World::new("inside-link")?;
     std::fs::create_dir_all(w.at("box/real"))?;
     symlink("real", w.at("box/alias"))?;
-    run(&mut w.session()?, "echo hi > alias/file; echo more | tee alias/other; mkdir -p alias/deep/er")?;
+    run(
+        &mut w.session()?,
+        "echo hi > alias/file; echo more | tee alias/other; mkdir -p alias/deep/er",
+    )?;
     assert_eq!(read(&w.at("box/real/file")), "hi\n");
     assert_eq!(read(&w.at("box/real/other")), "more\n");
     assert!(w.at("box/real/deep/er").is_dir());

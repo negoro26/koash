@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nix::errno::Errno;
 use nix::dir::Dir;
+use nix::errno::Errno;
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat, openat2};
-use nix::sys::stat::{FchmodatFlags, Mode, UtimensatFlags, mkdirat, fchmodat, utimensat};
+use nix::sys::stat::{FchmodatFlags, Mode, UtimensatFlags, fchmodat, mkdirat, utimensat};
 use nix::sys::time::TimeSpec;
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 use shell_value::{Code, StructuredDiagnostic};
@@ -29,7 +29,6 @@ struct Root {
     fd: OwnedFd,
 }
 
-/// Writable roots held open as directory descriptors for the length of one exec, so every check and every write resolves against the same inodes.
 #[derive(Debug)]
 pub struct WriteRoots {
     roots: Vec<Root>,
@@ -72,7 +71,6 @@ impl WriteRoots {
     }
 }
 
-/// The final component is kept as written: it names the object an operation acts on, so it must never be replaced by what it points at.
 fn real_parent(path: &Path) -> PathBuf {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return path.to_path_buf();
@@ -95,7 +93,6 @@ fn real_parent(path: &Path) -> PathBuf {
     }
 }
 
-/// What the session's policy lets in-process writes do for one exec.
 #[derive(Debug, Clone)]
 pub enum Gate {
     Open,
@@ -120,7 +117,10 @@ impl Gate {
             ))),
             Self::Roots(roots) => {
                 let (index, rel) = roots.select(path).ok_or_else(|| {
-                    policy_error(format!("write to `{}` outside writable_paths", path.display()))
+                    policy_error(format!(
+                        "write to `{}` outside writable_paths",
+                        path.display()
+                    ))
                 })?;
                 Ok(Place {
                     base: Base::Root(Arc::clone(roots), index),
@@ -137,7 +137,6 @@ enum Base {
     Root(Arc<WriteRoots>, usize),
 }
 
-/// A path that can only be resolved the way its gate allows: plainly when unconfined, beneath a pinned root otherwise.
 #[derive(Debug, Clone)]
 pub struct Place {
     base: Base,
@@ -154,7 +153,10 @@ fn dot_if_empty(path: &Path) -> &Path {
 
 fn escaped(errno: Errno) -> io::Error {
     if errno == Errno::EXDEV {
-        io::Error::new(io::ErrorKind::PermissionDenied, "path leaves writable_paths")
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "path leaves writable_paths",
+        )
     } else {
         errno.into()
     }
@@ -167,11 +169,11 @@ impl Place {
         let raw = match &self.base {
             Base::Process => openat(None, dot_if_empty(rel), flags, mode).map_err(io::Error::from),
             Base::Root(roots, index) => {
-                let how = OpenHow::new().flags(flags).mode(mode).resolve(
-                    ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS,
-                );
-                openat2(roots.roots[*index].fd.as_raw_fd(), dot_if_empty(rel), how)
-                    .map_err(escaped)
+                let how = OpenHow::new()
+                    .flags(flags)
+                    .mode(mode)
+                    .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS);
+                openat2(roots.roots[*index].fd.as_raw_fd(), dot_if_empty(rel), how).map_err(escaped)
             }
         }?;
         Ok(own_fd(raw))
@@ -193,7 +195,11 @@ impl Place {
             Base::Process if follow => std::fs::metadata(&self.rel),
             Base::Process => std::fs::symlink_metadata(&self.rel),
             Base::Root(..) => {
-                let nofollow = if follow { OFlag::empty() } else { OFlag::O_NOFOLLOW };
+                let nofollow = if follow {
+                    OFlag::empty()
+                } else {
+                    OFlag::O_NOFOLLOW
+                };
                 self.open(OFlag::O_PATH | nofollow, 0)?.metadata()
             }
         }
@@ -247,14 +253,22 @@ impl Place {
 
     pub fn unlink(&self) -> io::Result<()> {
         let (dir, name) = self.split()?;
-        unlinkat(Some(dir.as_raw_fd()), Path::new(&name), UnlinkatFlags::NoRemoveDir)
-            .map_err(io::Error::from)
+        unlinkat(
+            Some(dir.as_raw_fd()),
+            Path::new(&name),
+            UnlinkatFlags::NoRemoveDir,
+        )
+        .map_err(io::Error::from)
     }
 
     pub fn rmdir(&self) -> io::Result<()> {
         let (dir, name) = self.split()?;
-        unlinkat(Some(dir.as_raw_fd()), Path::new(&name), UnlinkatFlags::RemoveDir)
-            .map_err(io::Error::from)
+        unlinkat(
+            Some(dir.as_raw_fd()),
+            Path::new(&name),
+            UnlinkatFlags::RemoveDir,
+        )
+        .map_err(io::Error::from)
     }
 
     pub fn symlink(&self, target: &Path) -> io::Result<()> {
@@ -290,7 +304,9 @@ impl Place {
 
     pub fn set_times(&self, accessed: SystemTime, modified: SystemTime) -> io::Result<()> {
         if matches!(self.base, Base::Process) {
-            let times = FileTimes::new().set_accessed(accessed).set_modified(modified);
+            let times = FileTimes::new()
+                .set_accessed(accessed)
+                .set_modified(modified);
             return File::open(&self.rel)?.set_times(times);
         }
         let (dir, name) = self.split()?;
@@ -317,7 +333,6 @@ impl Place {
         Dir::from_fd(fd.into_raw_fd()).map_err(io::Error::from)
     }
 
-    /// Removes the directory this place names and everything under it without following a link at any level; `shown` is the path reported for it.
     pub fn remove_tree(&self, shown: &Path, visit: &mut dyn FnMut(Removal<'_>)) -> bool {
         let mut dir = match self.open_dir() {
             Ok(dir) => dir,
@@ -337,7 +352,12 @@ pub enum Removal<'a> {
     Failed { path: &'a Path, error: io::Error },
 }
 
-fn finish(result: io::Result<()>, path: &Path, dir: bool, visit: &mut dyn FnMut(Removal<'_>)) -> bool {
+fn finish(
+    result: io::Result<()>,
+    path: &Path,
+    dir: bool,
+    visit: &mut dyn FnMut(Removal<'_>),
+) -> bool {
     match result {
         Ok(()) => {
             visit(Removal::Removed { path, dir });
@@ -398,8 +418,7 @@ fn remove_child_dir(
     visit: &mut dyn FnMut(Removal<'_>),
 ) -> bool {
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let opened = openat(Some(parent), Path::new(name), flags, Mode::empty())
-        .and_then(Dir::from_fd);
+    let opened = openat(Some(parent), Path::new(name), flags, Mode::empty()).and_then(Dir::from_fd);
     let mut dir = match opened {
         Ok(dir) => dir,
         Err(e) => {
