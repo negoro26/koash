@@ -1,0 +1,48 @@
+#### arith-unset-variable-under-nounset-expansion
+set -u
+echo $((zz))
+echo after
+
+#### arith-unset-variable-under-nounset-command
+set -u
+(( zz ))
+echo after
+
+#### arith-division-by-zero-aborts-rest-of-line
+echo $((1/0)); echo same-line
+echo next-line
+
+#### arith-modulo-by-zero-aborts-rest-of-line
+echo $((7 % 0)); echo same-line
+echo next-line
+
+#### arith-negative-exponent-aborts-rest-of-line
+echo $((2 ** -1)); echo same-line
+echo next-line
+
+#### arith-non-numeric-variable-aborts-rest-of-line
+s='Hello World'
+echo $((s)); echo same-line
+echo next-line
+
+#### arith-empty-operand-aborts-rest-of-line
+x=
+echo $((3 >= x + $x)); echo same-line
+echo next-line
+
+#### arith-compound-assign-reads-lhs-first
+x=3
+echo $((x += x = 1)) $x
+y=2
+echo $((y <<= y = 3)) $y
+
+#### arith-ternary-middle-accepts-comma
+echo $((1 ? 2, 3 : 4))
+echo $((0 ? 2, 3 : 4, 5))
+
+#### arith-backtick-substitution-inside
+echo $(( `echo 5` + 1 ))
+
+#### arith-legacy-bracket-form
+n=41
+echo $[n+1]
