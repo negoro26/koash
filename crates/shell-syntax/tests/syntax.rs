@@ -639,6 +639,8 @@ fn where_glue_and_unsupported_constructs() {
     assert_eq!(first_simple("where >f").redirections.len(), 1);
     for src in [
         "coproc cat",
+        "select x in a b; do echo; done",
+        "select x in a b",
         "echo @(a|b)",
         "echo !(a)",
         "echo +(a)",
@@ -679,6 +681,9 @@ fn where_glue_and_unsupported_constructs() {
         "echo $((2*(3+4)))",
         "(( 2*(3+4) ))",
         "case $x in *) :;; esac",
+        "select name",
+        "select a b c",
+        "a | select x y",
     ] {
         assert!(parse(src).is_ok(), "{src:?}");
     }

@@ -437,6 +437,15 @@ impl<'a> Parser<'a> {
                     Some(r) if r.role != Role::Context => return Err(self.reserved_error(r)),
                     _ => {}
                 }
+                if self.front_is_word("select") && self.select_loop()? {
+                    return Err(self.err(
+                        false,
+                        "E_UNSUPPORTED",
+                        "`select` loops are not supported",
+                        self.front(),
+                        "run it explicitly with `bash -c 'select ...'`",
+                    ));
+                }
                 self.parse_simple()
             }
             Op::Redirect => self.parse_simple(),
@@ -450,6 +459,44 @@ impl<'a> Parser<'a> {
             )),
             _ => Err(self.unexpected("a command")),
         }
+    }
+
+    fn select_loop(&mut self) -> PResult<bool> {
+        let (ahead, pos, last_end, resume, incomplete, dangling) = (
+            self.ahead.take(),
+            self.pos,
+            self.last_end,
+            self.resume.take(),
+            self.incomplete,
+            self.dangling,
+        );
+        let out = self.select_words_in();
+        self.ahead = ahead;
+        self.pos = pos;
+        self.last_end = last_end;
+        self.resume = resume;
+        self.incomplete = incomplete;
+        self.dangling = dangling;
+        out
+    }
+
+    fn select_words_in(&mut self) -> PResult<bool> {
+        self.skip_newlines()?;
+        self.look()?;
+        let named = matches!(
+            &self.ahead,
+            Some(Tok {
+                kind: TokenKind::Word(word),
+                ..
+            }) if plain_text(word).is_some_and(|text| Name::parse(text).is_some())
+        );
+        if !named {
+            return Ok(false);
+        }
+        self.bump();
+        self.skip_newlines()?;
+        self.look()?;
+        Ok(self.front_is_word("in"))
     }
 
     fn reserved_error(&mut self, reserved: &reserved::Reserved) -> Box<SyntaxError> {
