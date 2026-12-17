@@ -127,9 +127,13 @@ impl Rows {
     }
 
     fn append(&mut self, s: &str) -> (u32, u64) {
+        let mut end = s.len().min(u32::MAX as usize);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
         let off = self.text.len() as u64;
-        self.text.push_str(s);
-        (s.len() as u32, off)
+        self.text.push_str(&s[..end]);
+        (end as u32, off)
     }
 
     pub fn finish(self) -> RecordBatch {
