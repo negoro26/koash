@@ -29,10 +29,13 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Install PGO tooling
+        run: rustup component add llvm-tools-preview
+
+      - name: Build release binary (PGO)
         env:
-          RUSTFLAGS: -C target-feature=+crt-static -C relocation-model=static -C link-arg=-no-pie
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin koa
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/pgo.sh
 
       - name: Package archive
         shell: bash
