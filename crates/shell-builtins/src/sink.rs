@@ -140,12 +140,15 @@ impl Sink {
 
 pub fn diag_status(diag: &StructuredDiagnostic) -> i32 {
     match diag.code.as_str() {
-        "E_ARGS" => 2,
+        "E_ARGS" | "E_LS" => 2,
         "E_KILLED" => 124,
         _ => 1,
     }
 }
 
 pub fn is_status_only(diag: &StructuredDiagnostic) -> bool {
-    diag.code == "E_READ_EOF"
+    matches!(
+        diag.code.as_str(),
+        "E_READ_EOF" | "E_SHIFT_RANGE" | "E_GETOPTS_END"
+    )
 }

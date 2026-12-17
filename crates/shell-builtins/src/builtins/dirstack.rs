@@ -121,7 +121,13 @@ fn run_dirs(session: &mut Session, args: &[String]) -> Run {
     if !parsed.operands.is_empty() {
         return Err(usage_error("dirs takes no arguments", "dirs"));
     }
-    render_stack(session)
+    let mut text = session.cwd.to_string_lossy().into_owned();
+    for dir in session.dir_stack.iter().rev() {
+        text.push(' ');
+        text.push_str(&dir.to_string_lossy());
+    }
+    text.push('\n');
+    Ok(Value::from_bytes(text.into_bytes()))
 }
 
 fn is_rotation(operand: &str) -> bool {

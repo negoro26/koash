@@ -422,6 +422,11 @@ impl Session {
         if !inherited {
             session.publish_pwd();
         }
+        if session.vars.get("OPTIND").is_none()
+            && let Some(name) = Name::parse("OPTIND")
+        {
+            let _ = session.vars.set_scalar(&name, "1".to_string());
+        }
         if interactive && isatty(0).unwrap_or(false) {
             session.claim_terminal()?;
         }

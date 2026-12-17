@@ -26,42 +26,41 @@ fn run_shift(session: &mut Session, args: &[String]) -> Run {
     }
     let count = match words.first().copied() {
         None => 1,
-        Some(word) if word.parse::<i64>().is_ok_and(|n| n < 0) => {
-            fail(
-                session,
-                "E_SHIFT",
-                format!("shift: {word}: shift count out of range"),
-            );
-            return Ok(Value::Empty);
-        }
-        Some(word) => parse_count(word)?,
+        Some(word) => match word.parse::<i64>() {
+            Ok(n) if n >= 0 => n as usize,
+            Ok(_) => {
+                fail(
+                    session,
+                    "E_SHIFT",
+                    format!("shift: {word}: shift count out of range"),
+                );
+                return Ok(Value::Empty);
+            }
+            Err(_) if numeric(word) => {
+                out_of_range(session);
+                return Ok(Value::Empty);
+            }
+            Err(_) => {
+                return Err(usage_error(
+                    format!("shift: {word}: numeric argument required"),
+                    "shift [n]",
+                ));
+            }
+        },
     };
     if !session.vars.shift(count) {
-        fail(
-            session,
-            "E_SHIFT",
-            format!("shift: {count}: shift count out of range"),
-        );
+        out_of_range(session);
     }
     Ok(Value::Empty)
 }
 
-fn parse_count(word: &str) -> Result<usize, StructuredDiagnostic> {
-    let out_of_range = || {
-        usage_error(
-            format!("shift: {word}: shift count out of range"),
-            "shift [n]",
-        )
-    };
-    match word.parse::<i64>() {
-        Ok(n) if n >= 0 => Ok(n as usize),
-        Ok(_) => Err(out_of_range()),
-        Err(_) if numeric(word) => Err(out_of_range()),
-        Err(_) => Err(usage_error(
-            format!("shift: {word}: numeric argument required"),
-            "shift [n]",
-        )),
-    }
+fn out_of_range(session: &mut Session) {
+    session.report(StructuredDiagnostic::new(
+        "E_SHIFT_RANGE",
+        "shift: shift count out of range",
+        None,
+        None,
+    ));
 }
 
 fn numeric(word: &str) -> bool {

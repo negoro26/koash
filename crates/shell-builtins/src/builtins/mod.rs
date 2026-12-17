@@ -5,6 +5,7 @@ mod source;
 
 mod alias;
 mod bg;
+mod builtin;
 mod cat;
 mod cd;
 mod command;
@@ -22,6 +23,7 @@ mod find;
 mod first;
 mod flow;
 mod from;
+mod hash;
 mod getopts;
 mod grep;
 mod group_by;
@@ -91,6 +93,7 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &local::Local,
     &readonly::Readonly,
     &env::Env,
+    &hash::Hash,
     &ls::Ls,
     &stat::Stat,
     &cat::Cat,
@@ -140,6 +143,7 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &source::Source,
     &trap::Trap,
     &command::Command,
+    &builtin::BuiltinCmd,
     &jobs::Jobs,
     &fg::Fg,
     &bg::Bg,

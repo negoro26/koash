@@ -454,8 +454,10 @@ fn run_inline(
     match inline {
         Inline::Builtin(builtin) => {
             compound::with_redirections(session, ctx, stage.redirs, |session| {
+                let saved = begin_temporary(session, &stage.env);
                 let sink = Sink::from_fds(&session.fds, ctx.mode);
                 let status = builtin.run_alone(session, &stage.argv[1..], &sink);
+                end_temporary(session, saved);
                 for diag in session.take_reports().iter().filter(|d| !is_status_only(d)) {
                     sink.diag(diag);
                 }
@@ -971,7 +973,12 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 for report in reports.iter().filter(|r| !is_status_only(r)) {
                     sink.diag(report);
                 }
-                let soft_failure = i32::from(reports.iter().any(|r| !r.code.starts_with("W_")));
+                let soft_failure = reports
+                    .iter()
+                    .filter(|r| !r.code.starts_with("W_"))
+                    .map(diag_status)
+                    .max()
+                    .unwrap_or(0);
                 let to_link = marker
                     .as_ref()
                     .is_some_and(|m| fds.get(1).is_some_and(|e| e.same(m)));

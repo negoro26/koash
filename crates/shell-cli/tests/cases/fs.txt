@@ -451,21 +451,21 @@ ls link | select name | to compact
 @schema:name
 inside
 
-#### ls continues past a missing operand and exits 1
+#### ls continues past a missing operand and exits 2
 ## setup: mkdir d; : > d/inside
 ## stderr: missing
 ls missing d | select name | to compact; ls missing d > /dev/null; echo $?
 ---
 @schema:name
 inside
-1
+2
 
 #### ls reports an unreadable directory
 ## setup: [ "$(id -u)" != 0 ] || exit 77; mkdir locked; chmod 000 locked
 ## stderr: Permission denied
 ls locked; echo $?; chmod 755 locked
 ---
-1
+2
 
 #### ls lists a broken symlink as a symlink
 ## setup: mkdir d; ln -s nowhere d/dangling

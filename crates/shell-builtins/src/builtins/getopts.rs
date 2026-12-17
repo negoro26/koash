@@ -77,6 +77,7 @@ fn run_getopts(session: &mut Session, args: &[String]) -> Run {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(1)
         .max(1);
+    set_var(session, &optind, optind_value.to_string());
 
     let mut pos_at = session
         .vars
