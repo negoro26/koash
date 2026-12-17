@@ -105,25 +105,27 @@ A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: 
 
 What the kernel enforces on every child process of a confined exec, including background children:
 
-- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`. Reads are not confined.
+- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. Reads are not confined.
 - `allow_network: false` denies TCP bind and connect.
 - Pathname Unix sockets cannot be connected to (ABI 9). Abstract Unix sockets and signals to processes outside the exec are denied from ABI 6.
+- `ioctl` commands specific to a device file that the child opens are denied from ABI 5, except on `/dev/null` and under the `writable_paths` directories. Descriptors the child inherits from koa keep working. Below ABI 5 device `ioctl`s are not restricted.
 
-What builtins enforce in-process: each writable root is opened once per exec, and `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused, and `cp -r` and `rm -r` never follow a link inside the tree.
+Under `dry_run` koa starts no external program. The executor refuses each one at the point it would be spawned, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy.
+
+What builtins enforce in-process: each writable root is opened when the exec is admitted and held until it ends, and `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused, and `cp -r` and `rm -r` never follow a link inside the tree.
 
 What Landlock cannot enforce, so a policy does not stop it:
 
-- `chmod`, `chown`, `utimes` and extended attributes on files the user owns. Under `dry_run` koa therefore refuses every external program and runs only builtins and shell functions; with `writable_paths` such a program can still change modes outside the roots.
+- `chmod`, `chown`, `utimes` and extended attributes on files the user owns. Under `dry_run` no external program starts, so this only matters with `writable_paths`, where such a program can still change modes outside the roots.
 - UDP and every other non-TCP network traffic. `allow_network: false` covers TCP only.
 - Reading any file the user can read, including `/proc` entries of the server.
-- Device `ioctl`s.
 
-The command-name check that runs before anything starts is a convenience for early errors. The kernel and the in-process roots are the guarantee.
+The command-name check that runs before anything starts only gives an early, readable `policy_blocked`. The kernel, the in-process roots and the refusal to spawn under `dry_run` are the guarantee.
 
 ## Limits
 
 - A command holds a whole table in memory before it passes it on. Tables do not stream.
-- The name check is not a sandbox. `/usr/bin/touch` and `bash -c` pass it, and only Landlock stops their writes.
+- The name check is not a sandbox. `/usr/bin/touch` and `bash -c` pass it. With `writable_paths` only Landlock stops their writes, and under `dry_run` koa refuses to start them.
 - Redaction is a literal match of the secret values koa has seen and of the encodings koa itself writes (raw, JSON, CSV, TSV, Markdown, shell quoting, `printf %q`). It is not a boundary against a command that transforms a secret, such as `base64`, `rev` or `cut`, or that turns it into a number that prints differently (`from csv` reads `007654321` as `7654321`). The session forgets the oldest remembered values beyond 256 values or 64 KiB. A tool's own JSON escapes such as uppercase `\u00E9`, PHP's `\/` or a value trimmed of its trailing CR, LF or spaces are not matched.
 - macOS is untested.
 

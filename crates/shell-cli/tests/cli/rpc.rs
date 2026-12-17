@@ -633,6 +633,27 @@ fn the_writable_root_itself_and_dotdot_inside_it_resolve_under_confinement() -> 
 }
 
 #[test]
+fn a_confined_external_cannot_issue_ioctls_on_a_device_it_opens() -> Test {
+    if !shell_kernel::probe_landlock_abi().is_some_and(|abi| abi >= 5) {
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-ioctl-dev")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let command =
+        "python3 -c 'import os, termios; termios.tcgetattr(os.open(\"/dev/ptmx\", os.O_RDONLY))'";
+    let free = rpc.exec(&sid, command, None)?;
+    assert_eq!(completed(&free)?["exit_code"], 0, "{free:?}");
+    let policy = json!({"writable_paths": [dir.display().to_string()]});
+    let confined = exec_with_policy(&mut rpc, &sid, command, policy)?;
+    assert_ne!(completed(&confined)?["exit_code"], 0, "{confined:?}");
+    assert!(
+        stream(&confined, "stderr").contains("Permission denied"),
+        "{confined:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn ulimit_belongs_to_one_session_and_never_changes_the_server_or_another_session() -> Test {
     let dir = Scratch::new("rpc-ulimit")?;
     std::fs::write(dir.join("f"), "x")?;

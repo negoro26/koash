@@ -270,6 +270,30 @@ expect(
     f"dry_run let an external change a mode: {events}",
 )
 
+mutate = os.path.join(allowed, "mutate")
+with open(mutate, "w") as fh:
+    fh.write(f"#!/bin/sh\n{chmod_bin} 777 \"$1\"\n")
+os.chmod(mutate, 0o755)
+chmod_cmd = f"{chmod_bin} 777 {mode_file}"
+for label, cmd in [
+    ("function defined after the call", f"mutate {mode_file}; mutate() {{ :; }}"),
+    ("command skips the function", f"mutate() {{ :; }}; command mutate {mode_file}"),
+    ("ERR trap", f"trap '{chmod_cmd}' ERR; false"),
+    ("EXIT trap", f"trap '{chmod_cmd}' EXIT"),
+    ("arithmetic command substitution", f"x='$({chmod_cmd})'; echo $((x))"),
+]:
+    other = rpc.call("session.create", {})["result"]["session_id"]
+    rpc.call("exec", {"session_id": other, "command": f"export PATH={allowed}:$PATH"})
+    for policy in ({"dry_run": True}, {"dry_run": True, "writable_paths": [allowed]}):
+        events = rpc.call("exec", {"session_id": other, "command": cmd, "policy": policy})
+        expect(
+            os.stat(mode_file).st_mode & 0o777 == 0o600,
+            f"dry_run ({label}, {sorted(policy)}) let an external change a mode: {events}",
+        )
+
+rpc.call("exec", {"session_id": sid, "command": f"mkdir -p {allowed} {allowed}/x/../y", "policy": {"writable_paths": [allowed]}})
+expect(os.path.isdir(os.path.join(allowed, "y")), "mkdir -p of the writable root or through dotdot failed")
+
 if abi is not None and abi >= 9:
     sock_path = os.path.join(root, "outside.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

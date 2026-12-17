@@ -18,6 +18,7 @@ const FS_READ_FILE: u64 = 1 << 2;
 const FS_READ_DIR: u64 = 1 << 3;
 const FS_REFER: u64 = 1 << 13;
 const FS_TRUNCATE: u64 = 1 << 14;
+const FS_IOCTL_DEV: u64 = 1 << 15;
 const FS_RESOLVE_UNIX: u64 = 1 << 16;
 const FS_V1: u64 = (1 << 13) - 1;
 
@@ -32,6 +33,7 @@ const SCOPE_SIGNAL: u64 = 1 << 1;
 const ABI_WRITE_ROOTS: i32 = 1;
 const ABI_TRUNCATE: i32 = 3;
 const ABI_NETWORK: i32 = 4;
+const ABI_IOCTL_DEV: i32 = 5;
 const ABI_SCOPES: i32 = 6;
 const ABI_RESOLVE_UNIX: i32 = 9;
 const MAX_SYMLINKS: usize = 40;
@@ -237,6 +239,9 @@ impl SandboxPolicy {
         if abi >= ABI_TRUNCATE {
             handled_fs |= FS_TRUNCATE;
         }
+        if abi >= ABI_IOCTL_DEV {
+            handled_fs |= FS_IOCTL_DEV;
+        }
         if abi >= ABI_RESOLVE_UNIX {
             handled_fs |= FS_RESOLVE_UNIX;
         }
@@ -287,7 +292,7 @@ impl SandboxPolicy {
             add(
                 open_path("/dev/null")?.as_fd(),
                 Path::new("/dev/null"),
-                (READ_EXEC | WRITE_ONLY) & grantable,
+                (READ_EXEC | WRITE_ONLY | FS_IOCTL_DEV) & grantable,
             )?;
             for fd in roots.into_iter().flat_map(WriteRoots::fds) {
                 add(fd, Path::new("(writable root)"), grantable)?;
