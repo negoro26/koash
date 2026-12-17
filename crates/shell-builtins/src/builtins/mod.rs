@@ -65,6 +65,7 @@ mod trap;
 mod truth;
 mod tx_log;
 mod type_;
+mod umask;
 mod unalias;
 mod undo;
 mod uniq;
@@ -157,6 +158,7 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &mapfile::Mapfile,
     &read::Read,
     &shift::Shift,
+    &umask::Umask,
 ];
 
 static INDEX: LazyLock<FxHashMap<&'static str, &'static dyn Builtin>> = LazyLock::new(|| {

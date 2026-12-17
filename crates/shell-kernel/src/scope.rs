@@ -59,6 +59,7 @@ pub(crate) struct SessionState {
     aliases: BTreeMap<String, String>,
     options: Options,
     last_status: i32,
+    umask: Option<u32>,
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<Name, Function>>,
 }
@@ -99,6 +100,7 @@ impl Session {
             aliases: self.aliases.clone(),
             options: self.options,
             last_status: self.last_status,
+            umask: Some(self.umask),
             functions: Arc::clone(&self.functions),
         }
     }
@@ -109,6 +111,9 @@ impl Session {
         self.aliases = state.aliases;
         self.options = state.options;
         self.last_status = state.last_status;
+        if let Some(mask) = state.umask.filter(|mask| *mask != self.umask) {
+            self.set_umask(mask);
+        }
         self.functions = state.functions;
     }
 

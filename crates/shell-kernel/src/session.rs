@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, signal};
+use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{Termios, tcgetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,12 @@ fn startup_cwd() -> Result<(PathBuf, bool), StructuredDiagnostic> {
             .map(|cwd| (cwd, false))
             .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None)),
     }
+}
+
+fn process_umask() -> u32 {
+    let current = umask(Mode::empty());
+    umask(current);
+    current.bits()
 }
 
 fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
@@ -301,6 +308,7 @@ pub struct Session {
     pub aliases: BTreeMap<String, String>,
     pub dir_stack: Vec<PathBuf>,
     pub options: Options,
+    pub umask: u32,
 }
 
 impl Session {
@@ -344,6 +352,7 @@ impl Session {
             aliases: BTreeMap::new(),
             dir_stack: Vec::new(),
             options: Options::default(),
+            umask: process_umask(),
         }
     }
 
@@ -396,6 +405,11 @@ impl Session {
         self.tty = Some(tty);
         self.interactive = true;
         Ok(())
+    }
+
+    pub fn set_umask(&mut self, mask: u32) {
+        umask(Mode::from_bits_truncate(mask));
+        self.umask = mask & 0o777;
     }
 
     pub fn request_exit(&mut self, status: i32) {
