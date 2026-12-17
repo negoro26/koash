@@ -197,6 +197,12 @@ echo nomatch*
 for i in 1 2 3; do echo $i; done | tail -1
 if true; then echo yes; fi | tr a-z A-Z
 
+#### interp stages: an unbounded producer stops when the reader closes
+yes | head -3 | { tr a-z A-Z; }
+
+#### interp stages: a large stream is counted exactly
+seq 1 300000 | { wc -l; }
+
 #### interp stages: function stage
 f() { echo f1; echo f2; }
 f | tail -1

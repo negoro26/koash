@@ -265,3 +265,27 @@ exec 3>three; echo through-three >&3; exec 3>&-; echo after-close >&3; echo rc=$
 ---
 rc=1
 through-three
+
+#### deep recursion stops with a nesting diagnostic and prints nothing else
+## stderr: maximum function nesting level exceeded
+f() { f; }; f; echo never
+---
+
+#### printf %d names each argument it cannot read as a number
+## stderr: printf: x: invalid number
+printf '%d\n' x 5.9 y
+---
+0
+5
+0
+
+#### an unclosed test bracket names what is missing
+## stderr: missing
+[ -f f.txt
+---
+
+#### local outside a function fails with status 1
+## stderr: local: can only be used in a function
+local x=1; echo st=$?
+---
+st=1
