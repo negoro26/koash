@@ -17,6 +17,7 @@ static SIGNATURE: Signature = Signature {
     description: "List running processes",
     columns: <PsRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
+    takes_arguments: false,
     ..Signature::BASE
 };
 

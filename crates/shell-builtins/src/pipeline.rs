@@ -528,13 +528,17 @@ fn defers_to_executable(
     argv: &[String],
 ) -> Option<Option<String>> {
     let sig = builtin.signature();
-    if !sig.strict_options {
+    let unaccepted = (!sig.takes_arguments).then(|| argv.get(1)).flatten();
+    if !sig.strict_options && unaccepted.is_none() {
         return None;
     }
     if streams_non_regular(session, sig, argv) && find_executable(session, &argv[0]).is_some() {
         return Some(None);
     }
-    let option = Args::unknown_option(sig, &argv[1..])?;
+    let option = match unaccepted {
+        Some(argument) => argument.clone(),
+        None => Args::unknown_option(sig, &argv[1..])?,
+    };
     let path = find_executable(session, &argv[0])?;
     if !session.interactive() {
         return Some(None);
