@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Once;
@@ -60,6 +61,7 @@ impl LineEditor {
         &mut self,
         prompt: &str,
         cwd: &Path,
+        aliases: &BTreeMap<String, String>,
     ) -> Result<ReadLineResult, StructuredDiagnostic> {
         let _guard = RawModeGuard::enter()?;
         let mut stdout = io::stdout();
@@ -69,7 +71,7 @@ impl LineEditor {
         let mut saved_draft = String::new();
         let mut search: Option<Search> = None;
 
-        redraw(&mut stdout, prompt, &buf, cur)?;
+        redraw(&mut stdout, prompt, &buf, cur, None, aliases)?;
 
         loop {
             let Some(Key { code, modifiers }) = self.keys.read()? else {
@@ -80,13 +82,13 @@ impl LineEditor {
                 let key = s.key(&self.history, code, modifiers);
                 match key {
                     SearchKey::Stay => {
-                        s.draw(&mut stdout, &self.history)?;
+                        s.draw(&mut stdout, &self.history, aliases)?;
                         search = Some(s);
                         continue;
                     }
                     SearchKey::Run => {
                         let line = s.shown(&self.history).0.to_string();
-                        redraw(&mut stdout, prompt, &line, line.len())?;
+                        redraw(&mut stdout, prompt, &line, line.len(), None, aliases)?;
                         let _ = write!(stdout, "\r\n");
                         let _ = stdout.flush();
                         return Ok(ReadLineResult::Line(line));
@@ -94,7 +96,7 @@ impl LineEditor {
                     SearchKey::Cancel | SearchKey::Abort => {
                         buf = s.origin;
                         cur = s.origin_cur;
-                        redraw(&mut stdout, prompt, &buf, cur)?;
+                        self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
                         if matches!(key, SearchKey::Cancel) {
                             continue;
                         }
@@ -111,7 +113,7 @@ impl LineEditor {
                             }
                             None => (buf, cur) = (s.origin, s.origin_cur),
                         }
-                        redraw(&mut stdout, prompt, &buf, cur)?;
+                        self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
                         if code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL) {
                             continue;
                         }
@@ -134,6 +136,7 @@ impl LineEditor {
                     return Ok(ReadLineResult::Eof);
                 }
                 (KeyCode::Enter, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                    redraw(&mut stdout, prompt, &buf, cur, None, aliases)?;
                     let _ = write!(stdout, "\r\n");
                     let _ = stdout.flush();
                     return Ok(ReadLineResult::Line(buf));
@@ -155,12 +158,12 @@ impl LineEditor {
                     cur = next_char_boundary(&buf, cur);
                     dirty = true;
                 }
-                (KeyCode::Home, _) => {
-                    cur = 0;
+                (KeyCode::Right | KeyCode::End, _) => {
+                    self.accept(&mut buf, &mut cur, hist_idx, false);
                     dirty = true;
                 }
-                (KeyCode::End, _) => {
-                    cur = buf.len();
+                (KeyCode::Home, _) => {
+                    cur = 0;
                     dirty = true;
                 }
                 (KeyCode::Up, _) if !self.history.is_empty() => {
@@ -195,7 +198,7 @@ impl LineEditor {
                     }
                 }
                 (KeyCode::Tab, _) => {
-                    let candidates = complete_line(&buf, cur, cwd);
+                    let candidates = complete_line(&buf, cur, cwd, aliases);
                     if candidates.len() == 1 {
                         apply_completion(&mut buf, &mut cur, &candidates[0], false);
                         dirty = true;
@@ -212,7 +215,7 @@ impl LineEditor {
                 }
                 (KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
                     let s = Search::new(&buf, cur);
-                    s.draw(&mut stdout, &self.history)?;
+                    s.draw(&mut stdout, &self.history, aliases)?;
                     search = Some(s);
                 }
                 (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
@@ -229,7 +232,7 @@ impl LineEditor {
                     dirty = true;
                 }
                 (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    cur = buf.len();
+                    self.accept(&mut buf, &mut cur, hist_idx, false);
                     dirty = true;
                 }
                 (KeyCode::Char('w'), m) if m.contains(KeyModifiers::CONTROL) => {
@@ -243,7 +246,11 @@ impl LineEditor {
                     dirty = true;
                 }
                 (KeyCode::Char('f'), m) if m.contains(KeyModifiers::ALT) => {
-                    cur = word_forward(&buf, cur, not_alnum);
+                    if cur < buf.len() {
+                        cur = word_forward(&buf, cur, not_alnum);
+                    } else {
+                        self.accept(&mut buf, &mut cur, hist_idx, true);
+                    }
                     dirty = true;
                 }
                 (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
@@ -254,9 +261,40 @@ impl LineEditor {
                 _ => {}
             }
             if dirty {
-                redraw(&mut stdout, prompt, &buf, cur)?;
+                self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
             }
         }
+    }
+
+    fn suggestion(&self, buf: &str, cur: usize, hist_idx: Option<usize>) -> Option<&str> {
+        (hist_idx.is_none() && cur == buf.len())
+            .then(|| self.history.suggest_prefix(buf))
+            .flatten()
+    }
+
+    fn accept(&self, buf: &mut String, cur: &mut usize, hist_idx: Option<usize>, one_word: bool) {
+        if let Some(rest) = self.suggestion(buf, *cur, hist_idx) {
+            let end = if one_word {
+                word_forward(rest, 0, not_alnum)
+            } else {
+                rest.len()
+            };
+            buf.push_str(&rest[..end]);
+        }
+        *cur = buf.len();
+    }
+
+    fn show(
+        &self,
+        stdout: &mut io::Stdout,
+        prompt: &str,
+        buf: &str,
+        cur: usize,
+        hist_idx: Option<usize>,
+        aliases: &BTreeMap<String, String>,
+    ) -> Result<(), StructuredDiagnostic> {
+        let ghost = self.suggestion(buf, cur, hist_idx);
+        redraw(stdout, prompt, buf, cur, ghost, aliases)
     }
 }
 
@@ -275,8 +313,10 @@ fn redraw(
     prompt: &str,
     buf: &str,
     cur: usize,
+    ghost: Option<&str>,
+    aliases: &BTreeMap<String, String>,
 ) -> Result<(), StructuredDiagnostic> {
-    let highlighted = highlight_line(buf);
+    let highlighted = highlight_line(buf, aliases);
     let char_offset = buf.get(..cur).map(|s| s.chars().count()).unwrap_or(0);
     let target_col = (prompt.chars().count() + char_offset) as u16;
 
@@ -287,6 +327,9 @@ fn redraw(
     )
     .map_err(term_write)?;
     write!(stdout, "{prompt}{highlighted}").map_err(term_write)?;
+    if let Some(rest) = ghost {
+        write!(stdout, "\x1b[90m{rest}\x1b[0m").map_err(term_write)?;
+    }
     queue!(stdout, cursor::MoveToColumn(target_col)).map_err(term_write)?;
     stdout.flush().map_err(term_write)?;
     Ok(())
@@ -381,7 +424,12 @@ impl Search {
         }
     }
 
-    fn draw(&self, stdout: &mut io::Stdout, history: &History) -> Result<(), StructuredDiagnostic> {
+    fn draw(
+        &self,
+        stdout: &mut io::Stdout,
+        history: &History,
+        aliases: &BTreeMap<String, String>,
+    ) -> Result<(), StructuredDiagnostic> {
         let (text, at) = self.shown(history);
         let label = if self.failed {
             "failed reverse-i-search"
@@ -389,7 +437,7 @@ impl Search {
             "reverse-i-search"
         };
         let prompt = format!("({label})'{}': ", self.query);
-        redraw(stdout, &prompt, text, at)
+        redraw(stdout, &prompt, text, at, None, aliases)
     }
 }
 

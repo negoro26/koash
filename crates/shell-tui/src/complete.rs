@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -30,7 +31,12 @@ pub(crate) fn has_in_path(name: &str) -> bool {
     PATH_EXECUTABLES.iter().any(|bin| bin == name)
 }
 
-pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
+pub fn complete_line(
+    input: &str,
+    cursor: usize,
+    cwd: &Path,
+    aliases: &BTreeMap<String, String>,
+) -> Vec<String> {
     let prefix = input.get(..cursor).unwrap_or(input);
     let last_segment = prefix.rsplit('|').next().unwrap_or(prefix);
     let ends_with_space = last_segment.ends_with(char::is_whitespace);
@@ -49,7 +55,7 @@ pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
     };
 
     if cmd_pos {
-        return complete_commands(current_word);
+        return complete_commands(current_word, aliases);
     }
 
     let cmd_name = words.first().copied().unwrap_or("");
@@ -69,7 +75,19 @@ pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
         }
     }
 
-    if matches!(cmd_name, "select" | "where") {
+    if matches!(
+        cmd_name,
+        "select"
+            | "reject"
+            | "where"
+            | "sort-by"
+            | "sort_by"
+            | "group-by"
+            | "group_by"
+            | "uniq"
+            | "stats"
+            | "measure"
+    ) {
         let upstream = prefix
             .rsplit('|')
             .nth(1)
@@ -95,10 +113,11 @@ pub fn complete_line(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
     complete_paths(current_word, cwd)
 }
 
-fn complete_commands(prefix: &str) -> Vec<String> {
-    let mut out: Vec<String> = REGISTRY
-        .iter()
-        .map(|builtin| builtin.signature().name)
+fn complete_commands(prefix: &str, aliases: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = aliases
+        .keys()
+        .map(String::as_str)
+        .chain(REGISTRY.iter().map(|builtin| builtin.signature().name))
         .filter(|name| name.starts_with(prefix))
         .map(String::from)
         .collect();
