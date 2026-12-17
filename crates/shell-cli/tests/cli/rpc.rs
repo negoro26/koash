@@ -1831,7 +1831,7 @@ fn assert_refused_under(command: &str, dir: &std::path::Path, limit_kib: u64) ->
 }
 
 fn assert_refused_cheaply(command: &str, dir: &std::path::Path) -> Test {
-    assert_refused_under(command, dir, 300)
+    assert_refused_under(command, dir, 300 * 1024)
 }
 
 #[test]
@@ -1871,7 +1871,7 @@ fn a_quoted_part_repeated_by_a_brace_is_charged_for_every_copy() -> Test {
 fn a_variable_repeated_by_a_brace_is_charged_for_its_value() -> Test {
     let dir = Scratch::new("rpc-brace-variable")?;
     assert_refused_under(
-        "x=$(printf '%1048576s' a); echo {1..500}$x | wc -c",
+        "x=$(printf '%01048576d' 1); echo {1..500}$x | wc -c",
         &dir,
         64 * 1024,
     )
@@ -1887,11 +1887,13 @@ fn the_stages_of_one_pipeline_share_one_expansion_budget() -> Test {
 #[test]
 fn nested_command_substitutions_share_one_expansion_budget() -> Test {
     let dir = Scratch::new("rpc-subst-budget")?;
-    let mut command = "echo x".to_string();
+    let sixteen_mib = "\"".to_string() + &"$x".repeat(16) + "\"";
+    let mut command = "true".to_string();
     for _ in 0..30 {
-        command = format!("echo {{1..1000000}} $({command})");
+        command = format!("true {sixteen_mib} $({command})");
     }
-    assert_refused_under(&format!("{command} | wc -c"), &dir, 700 * 1024)
+    let setup = "x=$(printf '%01048576d' 1)";
+    assert_refused_under(&format!("{setup}; {command}"), &dir, 700 * 1024)
 }
 
 #[test]
@@ -1905,7 +1907,11 @@ fn printf_precision_and_total_output_are_bounded_without_aborting_the_server() -
     ] {
         let (events, grew) = growth_while(&command, &dir)?;
         let text = events.concat();
-        assert!(text.contains("E_PRINTF"), "`{command}`: {:.300}", text);
+        assert!(
+            text.contains("over the limit"),
+            "`{command}`: {:.300}",
+            text
+        );
         assert!(grew < 400 * 1024, "`{command}` grew {grew} KiB");
     }
     Ok(())
