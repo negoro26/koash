@@ -228,7 +228,7 @@ impl<'a> Parser<'a> {
         if !self.eat(b":") {
             return Err(self.arith_error("expected `:` in the conditional expression"));
         }
-        let no = self.arith_assign()?;
+        let no = self.arith_ternary()?;
         Ok(Arith::Ternary(Box::new(cond), Box::new(yes), Box::new(no)))
     }
 

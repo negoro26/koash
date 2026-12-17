@@ -78,3 +78,11 @@ x=3 v=1+2
 echo $(($n + $x)) $(($n - $x))
 echo $((3 * $v))
 echo $(( 0 ? 1 : $(echo untaken-branch-still-expands >&2; echo 5) ))
+
+#### arith-ternary-else-branch-excludes-assignment
+x=5
+echo $(( 0 ? 2 : x ? 7 : 8 )) $(( x = 0 ? 1 : 2 )) $x
+
+#### arith-assignment-after-ternary-else-is-non-variable-assignment
+## koa-divergence: bash reports the invalid assignment when it evaluates the line; koa rejects it with the whole script at parse time (DESIGN.md D2)
+echo "$((8 ? y : x <<= 7))"
