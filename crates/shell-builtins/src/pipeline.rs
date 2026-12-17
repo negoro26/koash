@@ -443,6 +443,8 @@ fn run_pipeline(
         status: negate(end.status),
         flow: if end.fatal {
             stop(session, end.status)
+        } else if end.aborted {
+            Flow::Abort
         } else {
             flow_after(session)
         },
@@ -763,6 +765,7 @@ struct StagesEnd {
     status: i32,
     tracked: Option<Pid>,
     fatal: bool,
+    aborted: bool,
 }
 
 fn redirects_stdin(redirs: &[Redirection]) -> bool {
@@ -884,6 +887,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
     let mut launched = Launched::default();
     let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());
     let mut fatal = false;
+    let mut aborted = false;
     let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: i32| {
         *link = Link::Value(Value::Empty);
         exits.push(Exit::Done(status));
@@ -969,6 +973,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     run_assignments(session, stage, plan.ctx, single)
                 });
                 fatal |= end.flow == Flow::Exit;
+                aborted |= end.flow == Flow::Abort;
                 settle(&mut exits, &mut link, end.status);
             }
             Kind::ExecRedirs => {
@@ -1096,6 +1101,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             status,
             tracked,
             fatal,
+            aborted,
         };
     };
     let summary = stages
@@ -1121,6 +1127,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             status: last_done.unwrap_or(0),
             tracked,
             fatal,
+            aborted,
         };
     }
     let watch = launched.last_pid.filter(|_| last_done.is_none());
@@ -1154,6 +1161,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         status,
         tracked,
         fatal,
+        aborted,
     }
 }
 

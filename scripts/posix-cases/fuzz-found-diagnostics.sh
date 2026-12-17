@@ -92,3 +92,9 @@ set | grep -E '^(plain|spaced|quoted|arr)='
 nm=value
 set > vars.txt
 grep '^nm=value$' vars.txt | wc -l
+
+#### readonly-assignment-with-redirect-aborts-rest-of-line
+readonly ro=1
+ro=2 2>/dev/null; echo same-line
+echo next-line
+echo "$ro"
