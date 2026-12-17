@@ -1093,3 +1093,315 @@ fn a_confined_child_never_receives_the_socket_path() -> Test {
     assert!(shown(json!({}), &mut rpc)?.contains("KOA_SOCK=/run/leak"));
     Ok(())
 }
+
+fn koa_args(
+    dir: &std::path::Path,
+    args: &[&str],
+    stdin: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<crate::common::Run, Box<dyn std::error::Error>> {
+    let mut child = Command::new("timeout")
+        .arg("20")
+        .arg(KOA)
+        .args(args)
+        .current_dir(dir)
+        .env_remove("KOA_SOCK")
+        .env_remove("KOA_SESSION")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(stdin.as_bytes())?;
+    Ok(child.wait_with_output()?.into())
+}
+
+#[test]
+fn an_invocation_that_cannot_attach_refuses_to_run_when_a_policy_variable_is_set() -> Test {
+    let dir = Scratch::new("attach-unattachable")?;
+    std::fs::write(dir.join("s.sh"), "echo x > f\n")?;
+    let cases: [(&[&str], &str); 10] = [
+        (&["-e", "-c", "echo x > f"], ""),
+        (&["-u", "-c", "echo x > f"], ""),
+        (&["-f", "-c", "echo x > f"], ""),
+        (&["-o", "pipefail", "-c", "echo x > f"], ""),
+        (&["-c", "echo x > f", "name"], ""),
+        (&["-c", "echo x > f", "name", "arg"], ""),
+        (&["--tsp", "-c", "echo x > f"], ""),
+        (&["s.sh"], ""),
+        (&["-s"], "echo x > f\n"),
+        (&[], "echo x > f\n"),
+    ];
+    for (args, stdin) in cases {
+        let run = koa_args(&dir, args, stdin, &[("KOA_DRY_RUN", "1".as_ref())])?;
+        assert_eq!(run.code, 2, "{args:?}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("KOA_DRY_RUN"),
+            "{args:?}: {}",
+            run.stderr
+        );
+        assert!(!dir.join("f").exists(), "{args:?} ran unconfined");
+    }
+    let free = koa_args(&dir, &["-e", "-c", "echo ok"], "", &[])?;
+    assert_eq!((free.code, free.stdout.as_str()), (0, "ok\n"));
+    let parse_only = koa_args(&dir, &["-n", "s.sh"], "", &[("KOA_DRY_RUN", "1".as_ref())])?;
+    assert_eq!(parse_only.code, 0, "{}", parse_only.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_policy_variable_that_is_set_but_empty_or_unusable_is_an_error() -> Test {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Scratch::new("attach-empty")?;
+    let (_server, sock) = serve(&dir)?;
+    connect(&sock)?;
+    let not_utf8 = std::ffi::OsStr::from_bytes(b"\xff");
+    for (var, value) in [
+        ("KOA_DRY_RUN", std::ffi::OsStr::new("")),
+        ("KOA_ALLOW_NETWORK", std::ffi::OsStr::new("")),
+        ("KOA_TIMEOUT_MS", std::ffi::OsStr::new("")),
+        ("KOA_MAX_OUTPUT_BYTES", std::ffi::OsStr::new("")),
+        ("KOA_WRITABLE_PATHS", std::ffi::OsStr::new("")),
+        ("KOA_WRITABLE_PATHS", std::ffi::OsStr::new(":")),
+        ("KOA_WRITABLE_PATHS", std::ffi::OsStr::new("::")),
+        ("KOA_DRY_RUN", not_utf8),
+    ] {
+        for socket in [Some(sock.as_os_str()), None] {
+            let mut env = vec![(var, value)];
+            if let Some(socket) = socket {
+                env.push(("KOA_SOCK", socket));
+            }
+            let run = koa_with(&dir, "echo x > f", &env)?;
+            assert_eq!(run.code, 2, "{var}={value:?} {socket:?}: {}", run.stderr);
+            assert!(run.stderr.contains(var), "{var}: {}", run.stderr);
+            assert!(!dir.join("f").exists(), "{var}={value:?} ran the command");
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_of(rpc: &mut RpcClient, sid: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let reply = rpc.request("session.snapshot", json!({"session_id": sid}))?;
+    Ok(reply
+        .last()
+        .and_then(|v| v["result"]["snapshot"].as_str())
+        .ok_or("snapshot reply")?
+        .to_string())
+}
+
+#[test]
+fn restoring_a_snapshot_with_a_policy_pins_the_ceiling() -> Test {
+    let dir = Scratch::new("rpc-restore")?;
+    let outside = dir.join("outside");
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let snapshot = snapshot_of(&mut rpc, &sid)?;
+    let restored = rpc.request(
+        "session.restore",
+        json!({"snapshot": snapshot, "policy": {"dry_run": true}}),
+    )?;
+    let pinned_id = restored
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or_else(|| format!("session.restore reply: {restored:?}"))?
+        .to_string();
+    for extra in [json!({}), json!({"policy": {"dry_run": false}})] {
+        let events = exec_with(
+            &mut rpc,
+            &pinned_id,
+            &format!("echo x > {}", outside.display()),
+            extra,
+        )?;
+        assert!(blocked(&events), "{events:?}");
+        assert!(!outside.exists());
+    }
+    let again = snapshot_of(&mut rpc, &sid)?;
+    let unpinned = rpc.request("session.restore", json!({"snapshot": again}))?;
+    assert!(mentions(&unpinned, "session_id"), "{unpinned:?}");
+    Ok(())
+}
+
+#[test]
+fn a_new_session_never_takes_over_an_id_a_client_already_holds() -> Test {
+    let dir = Scratch::new("rpc-id-reuse")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut squatter = Peer::connect(&sock)?;
+    squatter.send(&json!({"id": 1, "method": "exec", "params": {
+        "session_id": "sess-1", "command": "sleep 1; echo old", "auto_create": true}}))?;
+    squatter.until_mentions("process_spawned")?;
+    let mut victim = Peer::connect(&sock)?;
+    let created = victim.call(
+        1,
+        json!({"id": 1, "method": "session.create", "params": {"policy": {"dry_run": true}}}),
+    )?;
+    let created: Value = serde_json::from_str(created.last().ok_or("session.create reply")?)?;
+    let sid = created["result"]["session_id"]
+        .as_str()
+        .ok_or("session id")?;
+    assert_ne!(sid, "sess-1", "a client-held id was handed out again");
+    let old = squatter.until_done(1)?;
+    assert!(mentions_lines(&old, "old"), "{old:?}");
+    let events = victim.call(
+        2,
+        json!({"id": 2, "method": "exec", "params": {"session_id": sid, "command": "echo x > f"}}),
+    )?;
+    assert!(
+        events.iter().any(|l| l.contains("policy_blocked")),
+        "the pinned session lost its ceiling: {events:?}"
+    );
+    assert!(!dir.join("f").exists());
+    Ok(())
+}
+
+fn mentions_lines(lines: &[String], needle: &str) -> bool {
+    lines.iter().any(|l| l.contains(needle))
+}
+
+#[test]
+fn a_writable_root_that_cannot_be_resolved_is_refused() -> Test {
+    let dir = Scratch::new("rpc-unresolved-root")?;
+    let inside = dir.join("box");
+    std::fs::create_dir(&inside)?;
+    let outside = Scratch::new("rpc-unresolved-outside")?;
+    let mut rpc = RpcClient::start(&dir)?;
+    for (label, cwd, root) in [
+        ("absolute origin", dir.to_path_buf(), "missing/.."),
+        ("relative origin", ".".into(), "missing/.."),
+    ] {
+        let sid = format!("fresh-{label}");
+        let created = exec_with(
+            &mut rpc,
+            &sid,
+            &format!("echo x > {}", outside.join("escaped").display()),
+            json!({"auto_create": true, "initial_cwd": cwd, "policy": {"writable_paths": [root]}}),
+        )?;
+        assert!(
+            !outside.join("escaped").exists(),
+            "{label}: wrote outside the root: {created:?}"
+        );
+        assert!(mentions(&created, "E_POLICY"), "{label}: {created:?}");
+        let again = exec_with(&mut rpc, &sid, "true", json!({}))?;
+        assert!(
+            mentions(&again, "E_SESSION_NOT_FOUND"),
+            "{label} left a session behind: {again:?}"
+        );
+    }
+    pinned(&mut rpc, &dir, "boxed", json!({"writable_paths": [inside]}))?;
+    let narrowed = exec_with(
+        &mut rpc,
+        "boxed",
+        "echo x > box/ok",
+        json!({"policy": {"writable_paths": ["box/missing/.."]}}),
+    )?;
+    assert!(blocked(&narrowed), "{narrowed:?}");
+    Ok(())
+}
+
+#[test]
+fn a_path_is_claimed_by_one_server_even_after_its_socket_file_is_removed() -> Test {
+    let dir = Scratch::new("sock-claim")?;
+    let (_server, sock) = serve(&dir)?;
+    connect(&sock)?;
+    std::fs::remove_file(&sock)?;
+    let run = server_run(&dir, &sock)?;
+    assert!(
+        run.code != 0 && run.code != 124,
+        "a second server claimed the path of a running one: {} {}",
+        run.code,
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn a_server_survives_running_out_of_descriptors() -> Test {
+    let dir = Scratch::new("rpc-emfile")?;
+    let sock = dir.join("koa.sock");
+    let server = KillOnDrop(
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "ulimit -n 40; exec {KOA} --socket {}",
+                sock.display()
+            ))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    connect(&sock)?;
+    let held: Vec<UnixStream> = (0..60)
+        .filter_map(|_| UnixStream::connect(&sock).ok())
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut server = server;
+    assert!(
+        server.0.try_wait()?.is_none(),
+        "the server exited when it ran out of descriptors"
+    );
+    Peer::connect(&sock)?.session(1)?;
+    Ok(())
+}
+
+#[test]
+fn connections_beyond_the_cap_are_closed_and_the_cap_frees_up() -> Test {
+    const CAP: usize = 64;
+    let dir = Scratch::new("rpc-cap")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut held = Vec::new();
+    for n in 0..CAP {
+        let mut peer = Peer::connect(&sock)?;
+        peer.session(1)
+            .map_err(|e| format!("connection {n}: {e}"))?;
+        held.push(peer);
+    }
+    let mut extra = Peer::connect(&sock)?;
+    let _ = extra.send(&json!({"id": 1, "method": "session.create"}));
+    let mut line = String::new();
+    let read = extra.reader.read_line(&mut line);
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "connection {} was served: {line}",
+        CAP + 1
+    );
+    held.pop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut again = Peer::connect(&sock)?;
+        if again.session(1).is_ok() {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "the cap never freed up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn attach_refuses_a_socket_served_by_another_user() -> Test {
+    let other = std::path::Path::new("/run/dbus/system_bus_socket");
+    if !other.exists() {
+        eprintln!(
+            "skipped: no socket owned by another user at {}",
+            other.display()
+        );
+        return Ok(());
+    }
+    let dir = Scratch::new("attach-peer")?;
+    let run = koa_with(
+        &dir,
+        "echo x > f",
+        &[
+            ("KOA_SOCK", other.as_os_str()),
+            ("KOA_DRY_RUN", "1".as_ref()),
+        ],
+    )?;
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert!(run.stderr.contains("uid"), "{}", run.stderr);
+    Ok(())
+}
