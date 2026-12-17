@@ -1,7 +1,7 @@
 use nix::sys::signal::{Signal, kill as nix_kill, killpg};
 use nix::unistd::Pid;
 use shell_kernel::{JobState, Session};
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
@@ -52,7 +52,7 @@ fn run_kill(session: &mut Session, args: &[String]) -> Run {
 
     for (operand, target) in operands.iter().zip(targets) {
         if let Err(what) = deliver(session, target, sig) {
-            fail(session, "E_KILL", format!("kill: ({operand}): {what}"));
+            fail(session, Code::Kill, format!("kill: ({operand}): {what}"));
         }
     }
     Ok(Value::Empty)
@@ -132,7 +132,7 @@ fn deliver(session: &Session, target: Target, sig: Option<Signal>) -> Result<(),
 
 fn parse_signal(name: &str) -> Result<Option<Signal>, StructuredDiagnostic> {
     let unknown =
-        || StructuredDiagnostic::new("E_SIGNAL", format!("unknown signal `{name}`"), None, None);
+        || StructuredDiagnostic::new(Code::Signal, format!("unknown signal `{name}`"), None, None);
     if let Ok(number) = name.parse::<i32>() {
         return match number {
             0 => Ok(None),

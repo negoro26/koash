@@ -1,7 +1,7 @@
 use serde_json::Value as JsonVal;
 use shell_kernel::Session;
 use shell_value::{
-    Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, StructuredRecord, Value,
+    Code, Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, StructuredRecord, Value,
 };
 
 use super::common::text_lines;
@@ -25,7 +25,7 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
         "tsv" => parse_delimited(&bytes, '\t'),
         "lines" => parse_lines(&bytes),
         other => Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             format!("unsupported `from` format `{other}`"),
             None,
             Some("formats: json, csv, tsv, lines".to_string()),

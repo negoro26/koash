@@ -1,4 +1,5 @@
 use crate::ast::{BinaryTest, CompoundKind, RedirectKind, TestExpr, UnaryTest, Word};
+use crate::code::Code;
 use crate::lexer::{PResult, TokenKind};
 use crate::parser::{Op, Parser};
 use crate::word::{Mode, plain_text};
@@ -18,7 +19,7 @@ impl<'a> Parser<'a> {
             return Err(if op == Op::Eof {
                 self.err(
                     true,
-                    "E_UNEXPECTED_EOF",
+                    Code::UnexpectedEof,
                     "unterminated `[[`: expected `]]`",
                     (open_start, open_start + 2),
                     "add `]]` to close the `[[`",
@@ -74,7 +75,7 @@ impl<'a> Parser<'a> {
             }
             Op::Word => Err(self.err(
                 false,
-                "E_TEST_SYNTAX",
+                Code::TestSyntax,
                 "expected an expression before `]]`",
                 self.front(),
                 "put a test between `[[` and `]]`",
@@ -88,7 +89,7 @@ impl<'a> Parser<'a> {
         if self.front_is_word("]]") {
             return Err(self.err(
                 false,
-                "E_TEST_SYNTAX",
+                Code::TestSyntax,
                 "expected an operand before `]]`",
                 self.front(),
                 "give the operator a right-hand side",
@@ -131,7 +132,7 @@ impl<'a> Parser<'a> {
                     if pattern.parts.is_empty() {
                         return Err(self.err(
                             false,
-                            "E_TEST_SYNTAX",
+                            Code::TestSyntax,
                             "expected a regular expression after `=~`",
                             (start, start),
                             "",

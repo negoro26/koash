@@ -12,7 +12,7 @@ use nix::sys::termios::{Termios, tcgetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
-use shell_value::{StructuredDiagnostic, TaintLevel};
+use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel};
 
 use crate::fs_util::reflink_or_copy;
 use crate::io::Fds;
@@ -39,7 +39,7 @@ fn startup_cwd() -> Result<(PathBuf, bool), StructuredDiagnostic> {
         Some(pwd) => Ok((pwd, true)),
         None => std::env::current_dir()
             .map(|cwd| (cwd, false))
-            .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None)),
+            .map_err(|e| StructuredDiagnostic::from_io(Code::Getcwd, &e, None)),
     }
 }
 
@@ -63,10 +63,10 @@ fn with_masks<R>(f: impl FnOnce(&mut Masks) -> R) -> R {
 }
 
 fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
-    StructuredDiagnostic::from_io("E_ROLLBACK", &e, None)
+    StructuredDiagnostic::from_io(Code::Rollback, &e, None)
 }
 
-fn tx_error(code: &str, message: String) -> StructuredDiagnostic {
+fn tx_error(code: Code, message: String) -> StructuredDiagnostic {
     StructuredDiagnostic::new(code, message, None, None)
 }
 
@@ -172,7 +172,7 @@ pub struct Options {
     #[serde(default)]
     pub dotglob: bool,
     pub nounset: bool,
-    pub unbound_status: i32,
+    pub unbound_status: Status,
     #[serde(default)]
     pub command: bool,
     #[serde(default)]
@@ -188,7 +188,7 @@ impl Default for Options {
             nullglob: false,
             dotglob: false,
             nounset: false,
-            unbound_status: 1,
+            unbound_status: Status::FAILURE,
             command: false,
             noclobber: false,
         }
@@ -199,7 +199,7 @@ impl Default for Options {
 pub enum JobState {
     Running,
     Stopped,
-    Done(i32),
+    Done(Status),
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +208,7 @@ pub struct Job {
     pub pgid: Pid,
     pub pids: Vec<Pid>,
     pub last_pid: Option<Pid>,
-    pub last_status: Option<i32>,
+    pub last_status: Option<Status>,
     pub command: String,
     pub state: JobState,
 }
@@ -311,15 +311,15 @@ pub struct Session {
     pub procsubst: Vec<u32>,
     pub functions: Arc<BTreeMap<FunctionName, Function>>,
     pub traps: BTreeMap<String, String>,
-    pub last_status: i32,
+    pub last_status: Status,
     pub interactive: bool,
     pub shell_pgid: Pid,
     pub saved_termios: Mutex<Option<Termios>>,
     pub tty: Option<OwnedFd>,
     pub jobs: Vec<Job>,
-    pub finished_jobs: Vec<(usize, Pid, i32)>,
+    pub finished_jobs: Vec<(usize, Pid, Status)>,
     pub next_job_id: usize,
-    pub(crate) exit_request: Option<i32>,
+    pub(crate) exit_request: Option<Status>,
     pub(crate) flow: Flow,
     pub(crate) condition_depth: u32,
     pub(crate) calls: u32,
@@ -360,7 +360,7 @@ impl Session {
             procsubst: Vec::new(),
             functions: Arc::default(),
             traps: BTreeMap::new(),
-            last_status: 0,
+            last_status: Status::OK,
             interactive: false,
             shell_pgid: getpgrp(),
             saved_termios: Mutex::new(None),
@@ -454,7 +454,7 @@ impl Session {
         let tty = stdin
             .as_fd()
             .try_clone_to_owned()
-            .map_err(|e| StructuredDiagnostic::from_io("E_TTY", &e, None))?;
+            .map_err(|e| StructuredDiagnostic::from_io(Code::Tty, &e, None))?;
         while tcgetpgrp(&stdin).unwrap_or(self.shell_pgid) != self.shell_pgid {
             let _ = nix::sys::signal::killpg(self.shell_pgid, Some(Signal::SIGTTIN));
         }
@@ -498,11 +498,11 @@ impl Session {
         with_masks(|masks| (masks.process != self.umask).then_some(self.umask))
     }
 
-    pub fn request_exit(&mut self, status: i32) {
+    pub fn request_exit(&mut self, status: Status) {
         self.exit_request = Some(status);
     }
 
-    pub fn exit_requested(&self) -> Option<i32> {
+    pub fn exit_requested(&self) -> Option<Status> {
         self.exit_request
     }
 
@@ -724,7 +724,7 @@ impl Session {
             .iter()
             .position(|t| t.id == tx_id)
             .ok_or_else(|| {
-                tx_error("E_TX_NOT_FOUND", format!("transaction `{tx_id}` not found"))
+                tx_error(Code::TxNotFound, format!("transaction `{tx_id}` not found"))
             })?;
         let drained: Vec<TxRecord> = self.tx_log.drain(pos..).collect();
         // Rollback does not undo what an external did after these records, so the marker keeps guarding the new top.
@@ -789,7 +789,7 @@ impl Session {
 
     pub fn undo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.finish_tx();
-        let opaque = |message: String| tx_error("E_TX_OPAQUE", message);
+        let opaque = |message: String| tx_error(Code::TxOpaque, message);
         let Some(last) = self.tx_log.last() else {
             return self.opaque_floor.as_ref().map_or(Ok(None), |cmd| {
                 Err(opaque(format!(
@@ -820,7 +820,7 @@ impl Session {
         pgid: Pid,
         pids: Vec<Pid>,
         last_pid: Option<Pid>,
-        last_status: Option<i32>,
+        last_status: Option<Status>,
         command: String,
         state: JobState,
     ) -> usize {

@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Column, StructuredDiagnostic, Value};
+use shell_value::{Column, Status, StructuredDiagnostic, Value};
 
 use crate::builtins::common::Window;
 use crate::sink::Sink;
@@ -206,7 +206,7 @@ macro_rules! alone {
                 session: &mut shell_kernel::Session,
                 args: &[String],
                 sink: &$crate::sink::Sink,
-            ) -> i32 {
+            ) -> shell_value::Status {
                 $run_alone(session, args, sink)
             }
         }
@@ -273,7 +273,7 @@ pub trait Builtin: Sync {
         self.run(session, args, input)
     }
 
-    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> i32 {
-        2
+    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> Status {
+        Status::USAGE
     }
 }

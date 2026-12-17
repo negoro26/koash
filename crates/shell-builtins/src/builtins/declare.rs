@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use shell_kernel::{CaseAttr, Key, Session, VarValue, Variable};
 use shell_surface::SurfaceMode;
 use shell_syntax::ast::Name;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -96,7 +96,7 @@ pub(super) fn decl_run(
             let Some(name) = Name::parse(operand) else {
                 fail(
                     session,
-                    "E_EXPORT",
+                    Code::Export,
                     format!("export: '{operand}': not a valid identifier"),
                 );
                 continue;
@@ -126,12 +126,12 @@ pub(super) fn decl_run(
     Ok(Value::Empty)
 }
 
-const fn error_code(kind: DeclKind) -> &'static str {
+const fn error_code(kind: DeclKind) -> Code {
     match kind {
-        DeclKind::Declare => "E_DECLARE",
-        DeclKind::Local => "E_LOCAL",
-        DeclKind::Readonly => "E_READONLY",
-        DeclKind::Export => "E_EXPORT",
+        DeclKind::Declare => Code::Declare,
+        DeclKind::Local => Code::Local,
+        DeclKind::Readonly => Code::Readonly,
+        DeclKind::Export => Code::Export,
     }
 }
 
@@ -302,7 +302,7 @@ fn scan_double(text: &str) -> (String, usize) {
 fn apply_operand(
     session: &mut Session,
     cmd: &str,
-    code: &'static str,
+    code: Code,
     operand: &str,
     flags: &DeclFlags,
     local: bool,
@@ -362,7 +362,7 @@ fn apply_operand(
 fn apply_kind(
     session: &mut Session,
     cmd: &str,
-    code: &'static str,
+    code: Code,
     op: &Operand,
     existing: Option<&VarValue>,
     flags: &DeclFlags,
@@ -422,7 +422,7 @@ fn apply_scalar(session: &mut Session, op: &Operand, text: &str) -> bool {
 fn apply_element(
     session: &mut Session,
     cmd: &str,
-    code: &'static str,
+    code: Code,
     op: &Operand,
     subscript: &str,
     text: &str,
@@ -487,7 +487,11 @@ fn list_functions(session: &mut Session, args: &Args) -> Value {
             if session.functions.contains_key(*operand) {
                 lines.push((*operand).to_string());
             } else {
-                fail(session, "E_FUNC", format!("declare: {operand}: not found"));
+                fail(
+                    session,
+                    Code::Func,
+                    format!("declare: {operand}: not found"),
+                );
             }
         }
     }
@@ -515,14 +519,14 @@ fn list_declarations(
                     match found {
                         Some(var) => lines.push(render_declaration(name.as_str(), &var)),
                         None => {
-                            fail(session, "E_DECL", format!("{cmd}: {operand}: not found"));
+                            fail(session, Code::Decl, format!("{cmd}: {operand}: not found"));
                         }
                     }
                 }
                 None => {
                     fail(
                         session,
-                        "E_DECL",
+                        Code::Decl,
                         format!("{cmd}: '{operand}': not a valid identifier"),
                     );
                 }

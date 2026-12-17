@@ -1,4 +1,5 @@
 use crate::ast::{Arith, BinaryOp, Name, UnaryOp, WordPart};
+use crate::code::Code;
 use crate::lexer::{PResult, SyntaxError};
 use crate::parser::Parser;
 use crate::scan;
@@ -84,13 +85,13 @@ impl<'a> Parser<'a> {
         let eof = self.byte().is_none();
         let (code, what, hint) = if eof {
             (
-                "E_UNCLOSED_ARITH",
+                Code::UnclosedArith,
                 "unterminated",
                 "close the arithmetic expression",
             )
         } else {
             (
-                "E_ARITH",
+                Code::Arith,
                 "invalid",
                 "check operators, parentheses and variable names",
             )
@@ -300,7 +301,7 @@ impl<'a> Parser<'a> {
         {
             return Err(self.err(
                 false,
-                "E_UNSUPPORTED",
+                Code::Unsupported,
                 "a name or expansion glued after an indexed element inside arithmetic is not supported",
                 (self.pos, self.pos + 1),
                 "separate the element from what follows with an operator, or run it explicitly with `bash -c '...'`",

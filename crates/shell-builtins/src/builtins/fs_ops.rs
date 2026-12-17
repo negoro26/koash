@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use shell_kernel::Session;
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use super::common::resolve_path;
 
@@ -14,17 +14,12 @@ pub(super) fn describe(err: &io::Error) -> String {
     text[..at].to_string()
 }
 
-pub(super) fn fail(session: &mut Session, code: &'static str, message: String) -> bool {
+pub(super) fn fail(session: &mut Session, code: Code, message: String) -> bool {
     session.report(StructuredDiagnostic::new(code, message, None, None));
     false
 }
 
-pub(super) fn fail_io(
-    session: &mut Session,
-    code: &'static str,
-    message: String,
-    err: &io::Error,
-) -> bool {
+pub(super) fn fail_io(session: &mut Session, code: Code, message: String, err: &io::Error) -> bool {
     fail(session, code, format!("{message}: {}", describe(err)))
 }
 
@@ -82,7 +77,7 @@ pub(super) fn protected_root(session: &Session, path: &Path) -> Option<&'static 
 
 pub(super) fn remove(
     session: &mut Session,
-    code: &'static str,
+    code: Code,
     path: &Path,
     label: &str,
     verbose: bool,
@@ -126,7 +121,7 @@ pub(super) fn remove(
 
 fn remove_path(
     session: &mut Session,
-    code: &'static str,
+    code: Code,
     path: &Path,
     label: &str,
     verbose: bool,
@@ -165,7 +160,7 @@ pub(super) struct CopyOpts {
 struct Copy<'a> {
     session: &'a mut Session,
     out: &'a mut Vec<u8>,
-    code: &'static str,
+    code: Code,
     opts: CopyOpts,
     walking: Vec<(u64, u64)>,
 }
@@ -364,7 +359,7 @@ impl Copy<'_> {
 
 pub(super) fn copy_operand(
     session: &mut Session,
-    code: &'static str,
+    code: Code,
     src: &Path,
     dest: &Path,
     labels: (&str, &str),
@@ -421,12 +416,12 @@ pub(super) struct Transfer {
 pub(super) fn plan_transfers(
     session: &Session,
     cmd: &str,
-    code: &'static str,
+    code: Code,
     operands: &[&str],
 ) -> Result<Vec<Transfer>, StructuredDiagnostic> {
     let usage = format!("usage: {cmd} [OPTION]... SOURCE... DEST");
     let missing =
-        |message: String| StructuredDiagnostic::new("E_ARGS", message, None, Some(usage.clone()));
+        |message: String| StructuredDiagnostic::new(Code::Args, message, None, Some(usage.clone()));
     let (target_label, sources) = match operands {
         [] => return Err(missing(format!("{cmd}: missing file operand"))),
         [only] => {
@@ -479,7 +474,7 @@ pub(super) struct MoveOpts {
 
 pub(super) fn move_operand(
     session: &mut Session,
-    code: &'static str,
+    code: Code,
     transfer: &Transfer,
     opts: MoveOpts,
     out: &mut Vec<u8>,
@@ -553,7 +548,7 @@ pub(super) fn move_operand(
 
 fn move_across_devices(
     session: &mut Session,
-    code: &'static str,
+    code: Code,
     transfer: &Transfer,
     src_is_dir: bool,
     out: &mut Vec<u8>,

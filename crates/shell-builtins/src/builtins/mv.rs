@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::fs_ops::{MoveOpts, move_operand, plan_transfers};
 use crate::args::Args;
@@ -25,14 +25,14 @@ builtin!(Mv, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let transfers = plan_transfers(session, "mv", "E_MV", &args.operands)?;
+    let transfers = plan_transfers(session, "mv", Code::Mv, &args.operands)?;
     let opts = MoveOpts {
         no_clobber: args.last_of(&["n", "f"]) == Some("n"),
         verbose: args.has("v"),
     };
     let mut out = Vec::new();
     for t in &transfers {
-        move_operand(session, "E_MV", t, opts, &mut out);
+        move_operand(session, Code::Mv, t, opts, &mut out);
     }
     Ok(Value::from_bytes(out))
 }

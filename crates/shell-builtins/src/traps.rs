@@ -1,6 +1,7 @@
 use nix::sys::signal::Signal;
 use shell_kernel::{Flow, Session};
 use shell_surface::SurfaceMode;
+use shell_value::Status;
 
 use crate::pipeline::run_text;
 use crate::sink::Sink;
@@ -66,7 +67,7 @@ pub(crate) fn fire_pending(session: &mut Session, mode: SurfaceMode) {
     }
 }
 
-pub(crate) fn run_exit_trap(session: &mut Session, mode: SurfaceMode) -> i32 {
+pub(crate) fn run_exit_trap(session: &mut Session, mode: SurfaceMode) -> Status {
     let status = session.exit_requested().unwrap_or(session.last_status);
     let Some(text) = session.traps.remove(EXIT) else {
         return status;
@@ -77,7 +78,7 @@ pub(crate) fn run_exit_trap(session: &mut Session, mode: SurfaceMode) -> i32 {
     session.exit_requested().unwrap_or(status)
 }
 
-pub fn finish(session: &mut Session, sink: &Sink) -> i32 {
+pub fn finish(session: &mut Session, sink: &Sink) -> Status {
     session.fds.install_base(sink.base());
     let status = run_exit_trap(session, sink.mode());
     session.fds.retire_run();

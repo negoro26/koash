@@ -6,12 +6,11 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shell_kernel::{JobState, KillSwitch, Session};
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, alone};
-use crate::pipeline::KILLED_STATUS;
 use crate::sink::Sink;
 
-const INTERRUPTED_STATUS: i32 = 130;
 const POLL_MIN: Duration = Duration::from_millis(1);
 const POLL_MAX: Duration = Duration::from_millis(20);
 
@@ -51,8 +50,8 @@ impl Drop for InterruptGuard {
 }
 
 enum Outcome {
-    Finished(i32),
-    Stopped(i32),
+    Finished(Status),
+    Stopped(Status),
     Interrupted,
     Killed,
 }
@@ -66,9 +65,9 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Wait, &SIGNATURE, wait_alone);
 
-fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let _guard = InterruptGuard::install(session.interactive);
-    let mut status = 0;
+    let mut status = Status::OK;
     if args.is_empty() {
         let running: Vec<usize> = session
             .jobs
@@ -81,7 +80,7 @@ fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
                 return status;
             }
         }
-        return 0;
+        return Status::OK;
     }
     for arg in args {
         let id = match resolve(session, arg) {
@@ -92,7 +91,7 @@ fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
             }
             Target::Unknown => {
                 sink.stderr_line(&format!("wait: {arg}: not a job or child of this shell"));
-                status = 127;
+                status = Status::NOT_FOUND;
                 continue;
             }
         };
@@ -103,26 +102,26 @@ fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
     status
 }
 
-fn settle(session: &mut Session, sink: &Sink, id: usize, status: &mut i32) -> Option<i32> {
+fn settle(session: &mut Session, sink: &Sink, id: usize, status: &mut Status) -> Option<Status> {
     match wait_for(session, id) {
         Outcome::Finished(code) => {
             *status = code;
             None
         }
         Outcome::Stopped(code) => Some(report_stopped(session, sink, id, code)),
-        Outcome::Interrupted => Some(INTERRUPTED_STATUS),
-        Outcome::Killed => Some(KILLED_STATUS),
+        Outcome::Interrupted => Some(Status::INTERRUPTED),
+        Outcome::Killed => Some(Status::KILLED),
     }
 }
 
 enum Target {
     Job(usize),
-    Finished(i32),
+    Finished(Status),
     Unknown,
 }
 
 fn resolve(session: &Session, operand: &str) -> Target {
-    let finished = |matches: &dyn Fn(&(usize, Pid, i32)) -> bool| {
+    let finished = |matches: &dyn Fn(&(usize, Pid, Status)) -> bool| {
         session
             .finished_jobs
             .iter()
@@ -146,7 +145,7 @@ fn resolve(session: &Session, operand: &str) -> Target {
     }
 }
 
-fn report_stopped(session: &Session, sink: &Sink, id: usize, code: i32) -> i32 {
+fn report_stopped(session: &Session, sink: &Sink, id: usize, code: Status) -> Status {
     let command = session
         .jobs
         .iter()
@@ -159,7 +158,7 @@ fn report_stopped(session: &Session, sink: &Sink, id: usize, code: i32) -> i32 {
 
 fn wait_for(session: &mut Session, id: usize) -> Outcome {
     let Some(job) = session.jobs.iter().find(|j| j.id == id) else {
-        return Outcome::Finished(127);
+        return Outcome::Finished(Status::NOT_FOUND);
     };
     let (pids, last_pid) = (job.pids.clone(), job.last_pid);
     let reaped = last_pid
@@ -187,7 +186,7 @@ fn wait_for(session: &mut Session, id: usize) -> Outcome {
 }
 
 fn wait_pids(pids: &[Pid], last_pid: Option<Pid>, kill: &KillSwitch) -> Outcome {
-    let mut status = 127;
+    let mut status = Status::NOT_FOUND;
     for &pid in pids {
         let mut delay = POLL_MIN;
         loop {
@@ -203,9 +202,11 @@ fn wait_pids(pids: &[Pid], last_pid: Option<Pid>, kill: &KillSwitch) -> Outcome 
                     delay = (delay * 2).min(POLL_MAX);
                     continue;
                 }
-                Ok(WaitStatus::Exited(_, code)) => code,
-                Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-                Ok(WaitStatus::Stopped(_, sig)) => return Outcome::Stopped(128 + sig as i32),
+                Ok(WaitStatus::Exited(_, code)) => Status::from_code(code),
+                Ok(WaitStatus::Signaled(_, sig, _)) => Status::signaled(sig as i32),
+                Ok(WaitStatus::Stopped(_, sig)) => {
+                    return Outcome::Stopped(Status::signaled(sig as i32));
+                }
                 Ok(_) => continue,
                 Err(_) => break,
             };

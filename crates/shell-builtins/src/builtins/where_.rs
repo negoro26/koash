@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Datum, StructuredDiagnostic, Value};
+use shell_value::{Code, Datum, StructuredDiagnostic, Value};
 
 use crate::builtin::{InputMode, Run, Signature, builtin};
 
@@ -53,7 +53,7 @@ builtin!(Where, &SIGNATURE, run);
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     let [field, op, rhs_raw] = args else {
         return Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             "where requires `<field> <op> <value>`",
             None,
             Some("example: ls | where size > 10kb".to_string()),
@@ -61,7 +61,7 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     };
     let Some(cmp) = Cmp::parse(op) else {
         return Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             format!("where: unknown operator `{op}`"),
             None,
             Some("operators: == != < <= > >= =~".to_string()),

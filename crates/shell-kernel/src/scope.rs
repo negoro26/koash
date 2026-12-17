@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{Command, FunctionName};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::io::Fds;
 use crate::session::{Flow, Function, Options, Session};
@@ -58,7 +58,7 @@ pub(crate) struct SessionState {
     dir_stack: Vec<std::path::PathBuf>,
     aliases: BTreeMap<String, String>,
     options: Options,
-    last_status: i32,
+    last_status: Status,
     umask: Option<u32>,
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<FunctionName, Function>>,
@@ -74,12 +74,12 @@ pub struct SessionSnapshot {
 impl SessionSnapshot {
     pub fn write_to(&self, writer: impl std::io::Write) -> Result<(), StructuredDiagnostic> {
         serde_json::to_writer(writer, self)
-            .map_err(|e| StructuredDiagnostic::new("E_STATE", e.to_string(), None, None))
+            .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))
     }
 
     pub fn read_from(reader: impl std::io::Read) -> Result<Self, StructuredDiagnostic> {
         serde_json::from_reader(std::io::BufReader::new(reader))
-            .map_err(|e| StructuredDiagnostic::new("E_STATE", e.to_string(), None, None))
+            .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))
     }
 }
 
@@ -88,7 +88,7 @@ struct Saved {
     positional: Vec<String>,
     traps: BTreeMap<String, String>,
     fds: Fds,
-    exit_request: Option<i32>,
+    exit_request: Option<Status>,
     owns_process: bool,
 }
 
@@ -130,7 +130,7 @@ impl Session {
         saved
     }
 
-    fn leave_scope(&mut self, saved: Saved, status: i32) {
+    fn leave_scope(&mut self, saved: Saved, status: Status) {
         self.vars.pop_frame();
         self.vars.set_positional(saved.positional);
         self.set_state(saved.state);
@@ -142,7 +142,7 @@ impl Session {
         self.last_status = status;
     }
 
-    pub fn scoped(&mut self, body: impl FnOnce(&mut Session) -> i32) -> i32 {
+    pub fn scoped(&mut self, body: impl FnOnce(&mut Session) -> Status) -> Status {
         let saved = self.enter_scope();
         let status = body(self);
         self.leave_scope(saved, status);

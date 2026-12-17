@@ -2,14 +2,15 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc::sync_channel;
 
-use shell_builtins::{Chunk, KILLED_STATUS, Sink, run_program};
+use shell_builtins::{Chunk, Sink, run_program};
 use shell_kernel::Session;
+use shell_value::Status;
 
 type Test = Result<(), Box<dyn Error>>;
 
 struct Ran {
     stdout: String,
-    status: i32,
+    status: Status,
 }
 
 struct Scratch(PathBuf);
@@ -52,7 +53,7 @@ fn a_descriptor_opened_by_exec_survives_into_the_next_run_and_reaches_externals(
     let mut s = session(&dir)?;
     run(&mut s, "exec 5>kept")?;
     let ran = run(&mut s, "/bin/sh -c 'echo from-child >&5'")?;
-    assert_eq!(ran.status, 0);
+    assert_eq!(ran.status, Status::OK);
     assert_eq!(std::fs::read_to_string(dir.0.join("kept"))?, "from-child\n");
     Ok(())
 }
@@ -70,10 +71,10 @@ fn a_scope_restores_everything_it_changed_and_hands_back_the_status() -> Test {
         inner.vars.set_positional(Vec::new());
         inner.aliases.insert("ll".into(), "ls -l".into());
         let _ = run(inner, "kept=changed; fresh=new; exec 7>/dev/null");
-        3
+        Status::from_code(3)
     });
-    assert_eq!(status, 3);
-    assert_eq!(s.last_status, 3);
+    assert_eq!(status, Status::from_code(3));
+    assert_eq!(s.last_status, Status::from_code(3));
     assert_eq!(s.cwd, dir.0);
     assert!(!s.options.noglob && s.aliases.is_empty());
     assert_eq!(s.vars.positional(), ["p1", "p2"]);
@@ -90,8 +91,9 @@ fn a_scope_restores_everything_it_changed_and_hands_back_the_status() -> Test {
 fn exit_inside_a_scope_stops_at_its_boundary() -> Test {
     let dir = scratch("scope-exit")?;
     let mut s = session(&dir)?;
-    let status = s.scoped(|inner| run(inner, "exit 3").map_or(-1, |ran| ran.status));
-    assert_eq!((status, s.exit_requested()), (3, None));
+    let status =
+        s.scoped(|inner| run(inner, "exit 3").map_or(Status::from_code(-1), |ran| ran.status));
+    assert_eq!((status, s.exit_requested()), (Status::from_code(3), None));
     assert_eq!(run(&mut s, "echo $?")?.stdout, "3\n");
     Ok(())
 }
@@ -108,7 +110,7 @@ fn the_kill_switch_interrupts_a_long_command_list() -> Test {
     let started = std::time::Instant::now();
     let ran = run(&mut s, &"/bin/sleep 0.05\n".repeat(400))?;
     killer.join().map_err(|_| "killer thread panicked")?;
-    assert_eq!(ran.status, KILLED_STATUS);
+    assert_eq!(ran.status, Status::KILLED);
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     Ok(())
 }

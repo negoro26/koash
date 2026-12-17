@@ -3,6 +3,7 @@ use crate::ast::{
     FunctionDef, FunctionName, ListItem, ListOp, Name, Pipeline, Program, RedirectKind,
     Redirection, SimpleCommand, Timing, Word, WordPart,
 };
+use crate::code::Code;
 use crate::lexer::{AssignHead, PResult, SyntaxError, Tok, TokenKind};
 use crate::reserved::{self, Role};
 use crate::span::Span;
@@ -127,14 +128,14 @@ impl<'a> Parser<'a> {
     pub(crate) fn err(
         &mut self,
         eof: bool,
-        code: &str,
+        code: Code,
         message: impl Into<String>,
         (start, end): (usize, usize),
         hint: &str,
     ) -> Box<SyntaxError> {
         self.incomplete |= eof;
         Box::new(SyntaxError {
-            code: code.to_string(),
+            code,
             message: message.into(),
             span: self.sp(start, end),
             hint: (!hint.is_empty()).then(|| hint.to_string()),
@@ -145,7 +146,7 @@ impl<'a> Parser<'a> {
         if self.depth >= MAX_DEPTH {
             return Err(self.err(
                 false,
-                "E_NESTING",
+                Code::Nesting,
                 "constructs are nested too deeply",
                 (self.pos, self.pos),
                 "split the nested construct into separate commands or functions",
@@ -236,7 +237,7 @@ impl<'a> Parser<'a> {
         let (op, at) = (self.front_op(), self.front());
         if op == Op::Eof {
             let message = format!("unexpected end of input, expected {expected}");
-            return self.err(true, "E_UNEXPECTED_EOF", message, at, "");
+            return self.err(true, Code::UnexpectedEof, message, at, "");
         }
         let text = match op {
             Op::Newline => "newline",
@@ -244,13 +245,13 @@ impl<'a> Parser<'a> {
         };
         let message = format!("unexpected `{text}`");
         let hint = format!("expected {expected}");
-        self.err(false, "E_UNEXPECTED_TOKEN", message, at, &hint)
+        self.err(false, Code::UnexpectedToken, message, at, &hint)
     }
 
     fn unterminated(&mut self, opener: Opener, closer: &str) -> Box<SyntaxError> {
         self.err(
             true,
-            "E_UNEXPECTED_EOF",
+            Code::UnexpectedEof,
             format!("unterminated `{}`: expected `{closer}`", opener.word),
             (opener.start, opener.end),
             &format!("add `{closer}` to close the `{}`", opener.word),
@@ -323,7 +324,7 @@ impl<'a> Parser<'a> {
                     let sym = if op == ListOp::And { "&&" } else { "||" };
                     return Err(self.err(
                         self.front_op() == Op::Eof,
-                        "E_EXPECTED_COMMAND",
+                        Code::ExpectedCommand,
                         format!("expected a command after `{sym}`"),
                         self.front(),
                         &format!("provide a command on the right-hand side of `{sym}`"),
@@ -392,7 +393,7 @@ impl<'a> Parser<'a> {
             ) {
                 return Err(self.err(
                     self.front_op() == Op::Eof,
-                    "E_EXPECTED_PIPE_CMD",
+                    Code::ExpectedPipeCmd,
                     "expected a command after `|`",
                     (pipe.start, pipe.end),
                     "provide a command on the right-hand side of `|`",
@@ -453,7 +454,7 @@ impl<'a> Parser<'a> {
                 if self.front_is_word("select") && self.select_loop()? {
                     return Err(self.err(
                         false,
-                        "E_UNSUPPORTED",
+                        Code::Unsupported,
                         "`select` loops are not supported",
                         self.front(),
                         "run it explicitly with `bash -c 'select ...'`",
@@ -465,7 +466,7 @@ impl<'a> Parser<'a> {
             Op::LParen => self.parse_paren_command().map(Command::Compound),
             Op::Eof => Err(self.err(
                 false,
-                "E_EXPECTED_COMMAND",
+                Code::ExpectedCommand,
                 "expected a command",
                 self.front(),
                 "",
@@ -517,7 +518,7 @@ impl<'a> Parser<'a> {
         if reserved.role == Role::Unsupported {
             let hint = format!("run it explicitly with `bash -c '{word} ...'`");
             let message = format!("`{word}` is not supported");
-            return self.err(false, "E_UNSUPPORTED", message, at, &hint);
+            return self.err(false, Code::Unsupported, message, at, &hint);
         }
         let hint = match word {
             "then" => "`then` belongs after an `if` or `elif` condition",
@@ -529,7 +530,7 @@ impl<'a> Parser<'a> {
         };
         self.err(
             false,
-            "E_UNEXPECTED_TOKEN",
+            Code::UnexpectedToken,
             format!("unexpected `{word}`"),
             at,
             hint,
@@ -607,7 +608,7 @@ impl<'a> Parser<'a> {
         }
         Err(self.err(
             false,
-            "E_EXPECTED_COMMAND",
+            Code::ExpectedCommand,
             format!("expected a command inside `{}`", opener.word),
             self.front(),
             "a block needs at least one command; use `:` for an empty one",
@@ -653,7 +654,7 @@ impl<'a> Parser<'a> {
         let Some(var) = plain_text(&word).and_then(Name::parse) else {
             return Err(self.err(
                 false,
-                "E_BAD_FOR_VAR",
+                Code::BadForVar,
                 "`for` needs a variable name",
                 at,
                 "use letters, digits and underscores, not starting with a digit",
@@ -783,7 +784,7 @@ impl<'a> Parser<'a> {
         else {
             return Err(self.err(
                 false,
-                "E_FUNC_NAME",
+                Code::FuncName,
                 format!("`{}` is not a valid function name", self.slice(at.0, at.1)),
                 at,
                 "function names are unquoted words without `=`, expansions or shell metacharacters",
@@ -803,7 +804,7 @@ impl<'a> Parser<'a> {
             _ => {
                 return Err(self.err(
                     op == Op::Eof,
-                    "E_FUNC_BODY",
+                    Code::FuncBody,
                     "a function body must be a compound command",
                     self.front(),
                     "wrap the body in `{ ...; }`",
@@ -896,7 +897,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         };
         Err(Box::new(SyntaxError {
-            code: "E_UNEXPECTED_TOKEN".to_string(),
+            code: Code::UnexpectedToken,
             message:
                 "unexpected `(`: an array literal is only allowed in an assignment or declaration"
                     .to_string(),
@@ -943,7 +944,7 @@ impl<'a> Parser<'a> {
         if self.look()? != Op::Word {
             return Err(self.err(
                 false,
-                "E_EXPECTED_REDIR_TARGET",
+                Code::ExpectedRedirTarget,
                 "expected a target after the redirection operator",
                 (op.start, op.end.max(self.front().1)),
                 "provide a file path, a descriptor number or a word",

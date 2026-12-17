@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use shell_kernel::{Flow, Session};
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::diagnostics::syntax_error_line;
@@ -30,17 +31,17 @@ fn locate(session: &Session, file: &str) -> PathBuf {
     session.cwd.join(file)
 }
 
-fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let Some(file) = args.first() else {
         sink.stderr_line("koa: source: filename argument required");
-        return 2;
+        return Status::USAGE;
     };
     let path = locate(session, file);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) => {
             sink.stderr_line(&format!("koa: {file}: {}", super::fs_ops::describe(&e)));
-            return 1;
+            return Status::FAILURE;
         }
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -48,7 +49,7 @@ fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
         Ok(program) => program,
         Err(err) => {
             sink.stderr_line(&syntax_error_line(file, &text, &err));
-            return 2;
+            return Status::USAGE;
         }
     };
     let saved = (args.len() > 1).then(|| session.vars.replace_positional(args[1..].to_vec()));

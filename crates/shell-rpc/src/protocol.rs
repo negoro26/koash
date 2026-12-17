@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shell_value::{Records, StructuredDiagnostic};
+use shell_value::{Records, Status, StructuredDiagnostic};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RpcRequest {
@@ -121,7 +121,7 @@ pub enum RpcEvent<'a> {
     Completed {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<serde_json::Value>,
-        exit_code: i32,
+        exit_code: Status,
         duration_ms: u64,
         mutated_files_manifest: Vec<String>,
         truncated: bool,

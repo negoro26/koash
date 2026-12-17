@@ -3,7 +3,7 @@ use std::io::{self, Cursor, Read, SeekFrom};
 use std::path::Path;
 
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::common::{
     HASHLINE_COLUMNS, ReadSeek, Window, count_newlines, hashline_rows, operands_read_stdin,
@@ -74,7 +74,7 @@ fn read(session: &mut Session, args: &[String], window: Option<Window>, input: V
             match std::fs::read(resolve_path(session, operand)) {
                 Ok(bytes) => (*operand, bytes),
                 Err(e) => {
-                    fail_io(session, "E_CAT", format!("cat: {operand}"), &e);
+                    fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
                     continue;
                 }
             }
@@ -170,7 +170,7 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
         match Opened::new(&resolve_path(session, operand)) {
             Ok(opened) => sources.push((operand, opened)),
             Err(e) => {
-                fail_io(session, "E_CAT", format!("cat: {operand}"), &e);
+                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
             }
         }
     }
@@ -201,7 +201,7 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
                         });
                     }
                     Err(e) => {
-                        fail_io(session, "E_CAT", format!("cat: {label}"), &e);
+                        fail_io(session, Code::Cat, format!("cat: {label}"), &e);
                     }
                 }
             }
@@ -223,7 +223,7 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
                         });
                     }
                     Err(e) => {
-                        fail_io(session, "E_CAT", format!("cat: {label}"), &e);
+                        fail_io(session, Code::Cat, format!("cat: {label}"), &e);
                     }
                 }
             }
@@ -246,7 +246,7 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
                         skip = 0;
                     }
                     Err(e) => {
-                        fail_io(session, "E_CAT", format!("cat: {label}"), &e);
+                        fail_io(session, Code::Cat, format!("cat: {label}"), &e);
                     }
                 }
             }

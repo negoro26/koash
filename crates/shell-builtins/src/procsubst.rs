@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use shell_kernel::{ChildGroup, Endpoint, ExternalSpec, Session, Stream, spawn_external};
 use shell_syntax::Span;
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use crate::detach::{self, STATE_FD};
 use crate::pipeline::Ctx;
 use crate::sink::write_endpoint;
 
 fn failure(what: &str, e: &dyn std::fmt::Display) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_PROCSUBST", format!("{what}: {e}"), None, None)
+    StructuredDiagnostic::new(Code::Procsubst, format!("{what}: {e}"), None, None)
 }
 
 fn drain(endpoint: Endpoint, reader: io::PipeReader) {

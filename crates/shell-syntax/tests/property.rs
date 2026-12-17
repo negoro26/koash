@@ -40,7 +40,10 @@ fn check_input(src: &str) {
     check_spans(src, &format!("{first:?}"));
     match &first {
         Ok(program) => assert_eq!(program.source, src),
-        Err(e) => assert!(e.code.starts_with("E_") && !e.message.is_empty(), "{e:?}"),
+        Err(e) => assert!(
+            e.code.as_str().starts_with("E_") && !e.message.is_empty(),
+            "{e:?}"
+        ),
     }
     check_spans(src, &format!("{:?}", tokenize(src)));
     let _ = line_continues(src);

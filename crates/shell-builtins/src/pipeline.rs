@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    ByteSource, Endpoint, Fds, Function, JobState, Session, Stream, Variable, find_executable,
-    reap_background_jobs,
+    ByteSource, Endpoint, Fds, Function, JobState, Session, SpawnError, Stream, Variable,
+    find_executable, reap_background_jobs,
 };
 use shell_surface::SurfaceMode;
 use shell_syntax::ast::{
     AssignValue, Assignment, Command, Compound, CompoundKind, FunctionDef, ListItem, ListOp, Name,
     Pipeline, Program, RedirectKind, Redirection, SimpleCommand, Word, WordPart,
 };
-use shell_value::{StructuredDiagnostic, TaintLevel, Value};
+use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
 use crate::builtin::{Builtin, Placement, TxPolicy};
@@ -25,17 +25,14 @@ use crate::detach;
 use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
 use crate::fuse;
 use crate::redirect;
-use crate::sink::{Sink, diag_status, is_status_only, option_lines, text_bytes};
+use crate::sink::{Sink, option_lines, text_bytes};
 use crate::timing;
 use crate::traps;
 use crate::wiring::{
-    LaunchError, Launched, Link, Plan, finish_foreground, launch_external, pipe, read_all,
-    read_all_watching,
+    Launched, Link, Plan, finish_foreground, launch_external, pipe, read_all, read_all_watching,
 };
 
 pub use shell_kernel::Flow;
-
-pub const KILLED_STATUS: i32 = 124;
 
 pub const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
 
@@ -77,7 +74,7 @@ pub(crate) enum Inline<'a> {
 }
 
 pub(crate) enum Kind<'a> {
-    Assign(Option<i32>),
+    Assign(Option<Status>),
     ExecRedirs,
     Inline(Inline<'a>),
     Builtin(&'static dyn Builtin),
@@ -139,12 +136,12 @@ pub(crate) fn expand<T>(
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Outcome {
-    pub status: i32,
+    pub status: Status,
     pub flow: Flow,
 }
 
 impl Outcome {
-    pub fn of(status: i32) -> Self {
+    pub fn of(status: Status) -> Self {
         Self {
             status,
             flow: Flow::Next,
@@ -152,7 +149,7 @@ impl Outcome {
     }
 }
 
-pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> i32 {
+pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> Status {
     session.fds.install_base(sink.base());
     for notice in reap_background_jobs(session) {
         sink.stderr_line(&notice);
@@ -197,7 +194,7 @@ pub(crate) fn run_text(
     Ok(run_parsed(session, &program, mode))
 }
 
-pub(crate) fn stop(session: &mut Session, status: i32) -> Flow {
+pub(crate) fn stop(session: &mut Session, status: Status) -> Flow {
     if !session.interactive {
         session.request_exit(status);
     }
@@ -207,7 +204,7 @@ pub(crate) fn stop(session: &mut Session, status: i32) -> Flow {
 pub(crate) fn killed(session: &mut Session) -> bool {
     let killed = session.kill.is_killed();
     if killed {
-        session.last_status = KILLED_STATUS;
+        session.last_status = Status::KILLED;
     }
     killed
 }
@@ -233,8 +230,8 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
     for (index, item) in items.iter().enumerate() {
         *at = base + index;
         let skip = match prev_op {
-            Some(ListOp::And) => session.last_status != 0,
-            Some(ListOp::Or) => session.last_status == 0,
+            Some(ListOp::And) => !session.last_status.is_ok(),
+            Some(ListOp::Or) => session.last_status.is_ok(),
             _ => false,
         };
         prev_op = item.op;
@@ -270,7 +267,8 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
         if session.exit_requested().is_some() {
             return Flow::Exit;
         }
-        if end.status != 0 && !guarded && is_checked(&item.pipeline) && !session.in_condition() {
+        if !end.status.is_ok() && !guarded && is_checked(&item.pipeline) && !session.in_condition()
+        {
             traps::fire_err(session, ctx.mode);
             if session.errexit_active() {
                 return stop(session, end.status);
@@ -297,17 +295,17 @@ pub(crate) fn failure(
             let status = if single && !session.options.errexit {
                 session.options.unbound_status
             } else {
-                1
+                Status::FAILURE
             };
             (status, single)
         }
         Failure::Abort => {
             sink.diag(&err.diag);
-            (1, single)
+            (Status::FAILURE, single)
         }
         Failure::Plain | Failure::Line => {
             sink.diag(&err.diag);
-            (1, false)
+            (Status::FAILURE, false)
         }
     };
     Outcome {
@@ -357,12 +355,12 @@ fn run_pipeline(
     ctx: &Ctx<'_>,
 ) -> Outcome {
     if pipeline.commands.is_empty() {
-        return Outcome::of(i32::from(pipeline.negated));
+        return Outcome::of(Status::from_success(!pipeline.negated));
     }
     let single = pipeline.commands.len() == 1;
-    let negate = |status: i32| {
+    let negate = |status: Status| {
         if pipeline.negated {
-            i32::from(status == 0)
+            status.negated()
         } else {
             status
         }
@@ -464,7 +462,7 @@ fn run_inline(
                 let sink = Sink::from_fds(&session.fds, ctx.mode);
                 let status = builtin.run_alone(session, &stage.argv[1..], &sink);
                 end_temporary(session, saved);
-                for diag in session.take_reports().iter().filter(|d| !is_status_only(d)) {
+                for diag in session.take_reports().iter().filter(|d| d.code.prints()) {
                     sink.diag(diag);
                 }
                 Outcome::of(status)
@@ -487,7 +485,7 @@ fn run_inline(
                     source: Arc::from(ctx.source),
                 },
             );
-            Outcome::of(0)
+            Outcome::of(Status::OK)
         }
     }
 }
@@ -760,12 +758,12 @@ fn begin_tx(session: &mut Session, stages: &[Stage]) {
 
 #[derive(Clone, Copy)]
 enum Exit {
-    Done(i32),
+    Done(Status),
     Child(Pid),
 }
 
 struct StagesEnd {
-    status: i32,
+    status: Status,
     tracked: Option<Pid>,
     fatal: bool,
     aborted: bool,
@@ -790,7 +788,7 @@ fn run_assignments(session: &mut Session, stage: &Stage, ctx: &Ctx<'_>, single: 
         _ => None,
     };
     match Expander::new(session, ctx).assign_all(stage.assigns) {
-        Ok(status) => Outcome::of(status.or(word_status).unwrap_or(0)),
+        Ok(status) => Outcome::of(status.or(word_status).unwrap_or(Status::OK)),
         Err(err) => failure(session, ctx, &err, single),
     }
 }
@@ -822,7 +820,7 @@ fn builtin_input(
     let args = &stage.argv[1..];
     let stdin = fds.get(0).unwrap_or(&Endpoint::Closed);
     let redirected = !ambient.get(0).is_some_and(|e| e.same(stdin));
-    let io_err = |e: std::io::Error| StructuredDiagnostic::from_io("E_STDIN", &e, None);
+    let io_err = |e: std::io::Error| StructuredDiagnostic::from_io(Code::Stdin, &e, None);
     if redirected && redirects_stdin(stage.redirs) && builtin.reads_input(args) {
         return read_endpoint(stdin).map(Value::Bytes).map_err(io_err);
     }
@@ -833,7 +831,7 @@ fn builtin_input(
             None => read_all(fd),
         }
         .map(Value::Bytes)
-        .map_err(|e| StructuredDiagnostic::from_io("E_PIPE", &e, None)),
+        .map_err(|e| StructuredDiagnostic::from_io(Code::Pipe, &e, None)),
         Link::None => {
             if (is_live(stdin) || matches!(stdin, Endpoint::Bytes(_))) && builtin.reads_input(args)
             {
@@ -891,14 +889,14 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
     let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());
     let mut fatal = false;
     let mut aborted = false;
-    let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: i32| {
+    let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: Status| {
         *link = Link::Value(Value::Empty);
         exits.push(Exit::Done(status));
     };
 
     for (idx, stage) in stages.iter().enumerate() {
         if session.kill.is_killed() {
-            exits.resize(stages.len(), Exit::Done(KILLED_STATUS));
+            exits.resize(stages.len(), Exit::Done(Status::KILLED));
             break;
         }
         let last = idx + 1 == stages.len();
@@ -950,7 +948,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         fds.set(1, Endpoint::File(Arc::new(writer)));
                         next_pipe = Some(reader);
                     }
-                    Err(LaunchError { status, diag }) => {
+                    Err(SpawnError { status, diag }) => {
                         plan.sink.diag(&diag);
                         settle(&mut exits, &mut link, status);
                         continue;
@@ -972,7 +970,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
 
         match &stage.kind {
             Kind::Assign(_) => {
-                let end = isolated(session, !single, Outcome::of(0), |session| {
+                let end = isolated(session, !single, Outcome::of(Status::OK), |session| {
                     run_assignments(session, stage, plan.ctx, single)
                 });
                 fatal |= end.flow == Flow::Exit;
@@ -983,9 +981,9 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 if single {
                     session.fds = fds;
                 }
-                settle(&mut exits, &mut link, 0);
+                settle(&mut exits, &mut link, Status::OK);
             }
-            Kind::Inline(_) => settle(&mut exits, &mut link, 0),
+            Kind::Inline(_) => settle(&mut exits, &mut link, Status::OK),
             Kind::Builtin(builtin) if native => {
                 let sink = Sink::from_fds(&fds, plan.ctx.mode);
                 let watch = launched.pgid.filter(|_| session.interactive);
@@ -996,15 +994,14 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         })
                     });
                 let reports = session.take_reports();
-                for report in reports.iter().filter(|r| !is_status_only(r)) {
+                for report in reports.iter().filter(|r| r.code.prints()) {
                     sink.diag(report);
                 }
                 let soft_failure = reports
                     .iter()
-                    .filter(|r| !r.code.starts_with("W_"))
-                    .map(diag_status)
+                    .map(|r| r.code.status())
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(Status::OK);
                 let to_link = marker
                     .as_ref()
                     .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
@@ -1033,7 +1030,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     }
                     Err(diag) => {
                         sink.diag(&diag);
-                        diag_status(&diag)
+                        diag.code.status()
                     }
                 };
                 let feeds_grep = stages.get(idx + 1).is_some_and(
@@ -1073,7 +1070,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                             None => Link::Value(Value::Empty),
                         };
                     }
-                    Err(LaunchError { status, diag }) => {
+                    Err(SpawnError { status, diag }) => {
                         Sink::from_fds(&fds, plan.ctx.mode).diag(&diag);
                         settle(&mut exits, &mut link, status);
                         if let Some(reader) = next_pipe {
@@ -1092,14 +1089,14 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         _ => None,
     };
     let Some(pgid) = launched.pgid else {
-        let codes: Vec<i32> = exits
+        let codes: Vec<Status> = exits
             .iter()
             .map(|e| match e {
                 Exit::Done(status) => *status,
-                Exit::Child(_) => 0,
+                Exit::Child(_) => Status::OK,
             })
             .collect();
-        let status = record_pipestatus(session, &codes, last_done.unwrap_or(0), pipefail);
+        let status = record_pipestatus(session, &codes, last_done.unwrap_or(Status::OK), pipefail);
         return StagesEnd {
             status,
             tracked,
@@ -1127,7 +1124,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             plan.sink.stderr_line(&format!("[{id}] {last}"));
         }
         return StagesEnd {
-            status: last_done.unwrap_or(0),
+            status: last_done.unwrap_or(Status::OK),
             tracked,
             fatal,
             aborted,
@@ -1143,7 +1140,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         &summary,
         None,
     );
-    let codes: Vec<i32> = exits
+    let codes: Vec<Status> = exits
         .iter()
         .map(|exit| match exit {
             Exit::Done(status) => *status,
@@ -1186,7 +1183,12 @@ fn isolated<T>(
     out
 }
 
-fn record_pipestatus(session: &mut Session, codes: &[i32], last: i32, pipefail: bool) -> i32 {
+fn record_pipestatus(
+    session: &mut Session,
+    codes: &[Status],
+    last: Status,
+    pipefail: bool,
+) -> Status {
     if !codes.is_empty() {
         session.vars.set_pipestatus(codes);
     }
@@ -1195,7 +1197,7 @@ fn record_pipestatus(session: &mut Session, codes: &[i32], last: i32, pipefail: 
             .iter()
             .rev()
             .copied()
-            .find(|&c| c != 0)
+            .find(|c| !c.is_ok())
             .unwrap_or(last)
     } else {
         last

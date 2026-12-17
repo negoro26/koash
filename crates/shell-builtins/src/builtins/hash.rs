@@ -1,5 +1,5 @@
 use shell_kernel::{Session, find_executable};
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
 use super::lookup;
@@ -27,7 +27,7 @@ fn run_hash(session: &mut Session, args: &[String]) -> Run {
     }
     for operand in &parsed.operands {
         if lookup(operand).is_none() && find_executable(session, operand).is_none() {
-            fail(session, "E_HASH", format!("hash: {operand}: not found"));
+            fail(session, Code::Hash, format!("hash: {operand}: not found"));
         }
     }
     Ok(Value::Empty)

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use shell_kernel::{Endpoint, Session, VarValue};
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
 use super::read::{ScanEnd, Source, indexed_name, open_source, owned_input, scan_record};
@@ -33,7 +33,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let trim = args.has("trim");
     let name_word = args.operands.first().copied().unwrap_or("MAPFILE");
-    let Some(name) = indexed_name(session, "mapfile", "E_MAPFILE", name_word) else {
+    let Some(name) = indexed_name(session, "mapfile", Code::Mapfile, name_word) else {
         return Ok(Value::Empty);
     };
     let count = match args.value("count") {
@@ -44,7 +44,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             Err(_) => {
                 fail(
                     session,
-                    "E_MAPFILE",
+                    Code::Mapfile,
                     format!("mapfile: {v}: invalid line count"),
                 );
                 return Ok(Value::Empty);
@@ -58,7 +58,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             Err(_) => {
                 fail(
                     session,
-                    "E_MAPFILE",
+                    Code::Mapfile,
                     format!("mapfile: {v}: invalid skip count"),
                 );
                 return Ok(Value::Empty);
@@ -112,7 +112,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         .map(|(i, r)| (i as u64, r))
         .collect();
     if let Err(err) = session.vars.assign(&name, VarValue::Indexed(map)) {
-        fail(session, "E_MAPFILE", err.to_string());
+        fail(session, Code::Mapfile, err.to_string());
     }
     Ok(Value::Empty)
 }

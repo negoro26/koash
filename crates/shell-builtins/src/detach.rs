@@ -8,7 +8,7 @@ use shell_kernel::Session;
 use shell_surface::SurfaceMode;
 use shell_syntax::Span;
 use shell_syntax::ast::{Command, RedirectKind};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use crate::pipeline::{Ctx, Kind, Stage};
 use crate::walk::{Node, command_node};
@@ -43,7 +43,7 @@ pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> St
 pub const STATE_FD: i32 = 63;
 
 fn handoff_error(what: &str, e: &dyn std::fmt::Display) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_SPAWN", format!("{what}: {e}"), None, None)
+    StructuredDiagnostic::new(Code::Spawn, format!("{what}: {e}"), None, None)
 }
 
 fn state_file(session: &Session) -> Result<OwnedFd, StructuredDiagnostic> {

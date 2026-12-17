@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, SeekFrom};
 
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
@@ -56,7 +56,7 @@ fn parse_window(
 fn read_fail(session: &mut Session, name: &str, label: &str, e: &io::Error) {
     fail(
         session,
-        "E_READ",
+        Code::Read,
         format!("{name}: error reading '{label}': {}", describe(e)),
     );
 }
@@ -155,7 +155,7 @@ fn from_input(input: Value, unit: Unit, window: Window) -> Result<Value, Structu
             let mut source = Source::Memory(Cursor::new(other.into_raw_bytes()));
             let (_, bytes) = source
                 .select(unit, window)
-                .map_err(|e| StructuredDiagnostic::from_io("E_READ", &e, None))?;
+                .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None))?;
             Ok(Value::from_bytes(bytes))
         }
     }
@@ -168,7 +168,7 @@ fn to_usize(n: u64) -> usize {
 fn cannot_open(session: &mut Session, name: &str, operand: &str, e: &io::Error) {
     fail(
         session,
-        "E_READ",
+        Code::Read,
         format!(
             "{name}: cannot open '{operand}' for reading: {}",
             describe(e)
@@ -188,7 +188,7 @@ fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source>
     if meta.is_dir() {
         fail(
             session,
-            "E_READ",
+            Code::Read,
             format!("{}: error reading '{operand}': Is a directory", sig.name),
         );
         return None;

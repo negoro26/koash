@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use shell_kernel::Session;
-use shell_value::{FileMode, OrBlank, Rows, UnixTime, Value, record};
+use shell_value::{Code, FileMode, OrBlank, Rows, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
@@ -43,7 +43,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         let meta = match std::fs::symlink_metadata(&p) {
             Ok(meta) => meta,
             Err(e) => {
-                fail_io(session, "E_STAT", format!("cannot stat '{arg}'"), &e);
+                fail_io(session, Code::Stat, format!("cannot stat '{arg}'"), &e);
                 continue;
             }
         };

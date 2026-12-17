@@ -11,7 +11,7 @@ use nix::libc;
 use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::kill::wait_group;
 use crate::session::{JobState, Session};
@@ -96,11 +96,11 @@ pub struct ExternalSpec<'a> {
 
 #[derive(Debug)]
 pub struct SpawnError {
-    pub status: i32,
+    pub status: Status,
     pub diag: StructuredDiagnostic,
 }
 
-fn failure(status: i32, code: &str, message: String) -> SpawnError {
+fn failure(status: Status, code: Code, message: String) -> SpawnError {
     SpawnError {
         status,
         diag: StructuredDiagnostic::new(code, message, None, None),
@@ -109,15 +109,27 @@ fn failure(status: i32, code: &str, message: String) -> SpawnError {
 
 fn spawn_error(program: &str, e: &std::io::Error) -> SpawnError {
     let (status, code, what) = match e.kind() {
-        ErrorKind::NotFound if program.contains('/') => {
-            (127, "E_NOT_FOUND", "No such file or directory".to_string())
-        }
-        ErrorKind::NotFound => (127, "E_NOT_FOUND", "command not found".to_string()),
-        ErrorKind::PermissionDenied => (126, "E_NOT_EXECUTABLE", "Permission denied".to_string()),
-        _ if e.raw_os_error() == Some(libc::ENOEXEC) => {
-            (126, "E_NOT_EXECUTABLE", "Exec format error".to_string())
-        }
-        _ => (127, "E_SPAWN", e.to_string()),
+        ErrorKind::NotFound if program.contains('/') => (
+            Status::NOT_FOUND,
+            Code::NotFound,
+            "No such file or directory".to_string(),
+        ),
+        ErrorKind::NotFound => (
+            Status::NOT_FOUND,
+            Code::NotFound,
+            "command not found".to_string(),
+        ),
+        ErrorKind::PermissionDenied => (
+            Status::NOT_EXECUTABLE,
+            Code::NotExecutable,
+            "Permission denied".to_string(),
+        ),
+        _ if e.raw_os_error() == Some(libc::ENOEXEC) => (
+            Status::NOT_EXECUTABLE,
+            Code::NotExecutable,
+            "Exec format error".to_string(),
+        ),
+        _ => (Status::NOT_FOUND, Code::Spawn, e.to_string()),
     };
     failure(status, code, format!("{program}: {what}"))
 }
@@ -171,14 +183,18 @@ fn prepare(
     spec: ExternalSpec,
 ) -> Result<(Command, Vec<OwnedFd>), SpawnError> {
     let Some((program, args)) = spec.argv.split_first() else {
-        return Err(failure(127, "E_SPAWN", "empty command".to_string()));
+        return Err(failure(
+            Status::NOT_FOUND,
+            Code::Spawn,
+            "empty command".to_string(),
+        ));
     };
     // A failed chdir in the child is indistinguishable from a missing program, so check up front.
     if matches!(std::fs::metadata(&session.cwd), Err(e) if e.kind() == ErrorKind::NotFound) {
         let cwd = session.cwd.display();
         return Err(failure(
-            1,
-            "E_CWD",
+            Status::FAILURE,
+            Code::Cwd,
             format!("current directory {cwd} no longer exists"),
         ));
     }
@@ -285,15 +301,15 @@ pub struct Stopped {
 
 #[derive(Debug)]
 pub struct ForegroundOutcome {
-    pub watched: Option<i32>,
-    pub exits: Vec<(Pid, i32)>,
+    pub watched: Option<Status>,
+    pub exits: Vec<(Pid, Status)>,
     pub stopped: Option<Stopped>,
 }
 
-fn finished(status: WaitStatus) -> Option<(Pid, i32)> {
+fn finished(status: WaitStatus) -> Option<(Pid, Status)> {
     match status {
-        WaitStatus::Exited(pid, code) => Some((pid, code)),
-        WaitStatus::Signaled(pid, sig, _) => Some((pid, 128 + sig as i32)),
+        WaitStatus::Exited(pid, code) => Some((pid, Status::from_code(code))),
+        WaitStatus::Signaled(pid, sig, _) => Some((pid, Status::signaled(sig as i32))),
         _ => None,
     }
 }
@@ -360,7 +376,7 @@ pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
                 Err(Errno::EINTR) => continue,
                 Err(_) => {
                     job.pids.clear();
-                    (Pid::from_raw(0), 0)
+                    (Pid::from_raw(0), Status::OK)
                 }
             };
             if Some(pid) == job.last_pid {

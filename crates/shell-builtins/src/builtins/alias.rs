@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -51,7 +51,7 @@ fn run_alias(session: &mut Session, args: &[String]) -> Run {
                 } else {
                     fail(
                         session,
-                        "E_ALIAS",
+                        Code::Alias,
                         format!("alias: `{name}': invalid alias name"),
                     );
                 }
@@ -59,7 +59,7 @@ fn run_alias(session: &mut Session, args: &[String]) -> Run {
             _ => match session.aliases.get(*operand) {
                 Some(value) => push_definition(&mut out, operand, value),
                 None => {
-                    fail(session, "E_ALIAS", format!("alias: {operand}: not found"));
+                    fail(session, Code::Alias, format!("alias: {operand}: not found"));
                 }
             },
         }

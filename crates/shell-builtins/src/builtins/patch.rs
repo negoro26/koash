@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Rows, StructuredDiagnostic, Value, hashline_tag, record};
+use shell_value::{Code, Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
 use super::common::resolve_path;
 use crate::builtin::{Flag, Run, Signature, builtin};
@@ -29,10 +29,10 @@ builtin!(Patch, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let anchor_error =
-        |message: String| StructuredDiagnostic::new("E_INVALID_ANCHOR", message, None, None);
+        |message: String| StructuredDiagnostic::new(Code::InvalidAnchor, message, None, None);
     if args.len() < 2 {
         return Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             "patch requires <file> <line:hash> [<new_text> | --delete]",
             None,
             Some("example: patch src/main.rs 42:a9f \"let x = 1;\"".to_string()),
@@ -56,7 +56,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         Some(t) => (false, t.clone()),
         None => {
             return Err(StructuredDiagnostic::new(
-                "E_ARGS",
+                Code::Args,
                 "patch requires replacement text or --delete",
                 None,
                 None,
@@ -65,11 +65,11 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     };
     let path = resolve_path(session, file_arg);
     let content = std::fs::read_to_string(&path)
-        .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_READ", &e, None))?;
+        .map_err(|e| StructuredDiagnostic::from_io(Code::PatchRead, &e, None))?;
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
     if line_num > lines.len() {
         return Err(StructuredDiagnostic::new(
-            "E_HASH_MISMATCH",
+            Code::HashMismatch,
             format!(
                 "line {line_num} out of bounds (file has {} lines)",
                 lines.len()
@@ -81,7 +81,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let actual_hash = hashline_tag(&lines[line_num - 1]);
     if actual_hash != expected_hash {
         return Err(StructuredDiagnostic::new(
-            "E_HASH_MISMATCH",
+            Code::HashMismatch,
             format!(
                 "hash mismatch at {file_arg}:{line_num}: expected `{expected_hash}`, found `{actual_hash}`"
             ),
@@ -103,7 +103,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     }
     session.record_preimage(&path);
     std::fs::write(&path, updated)
-        .map_err(|e| StructuredDiagnostic::from_io("E_PATCH_WRITE", &e, None))?;
+        .map_err(|e| StructuredDiagnostic::from_io(Code::PatchWrite, &e, None))?;
     session.record_mutation(path.to_string_lossy().to_string());
     let mut rows = Rows::of::<PatchRow>(1);
     rows.push(&PatchRow {

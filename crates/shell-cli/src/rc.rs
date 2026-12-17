@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use shell_builtins::{Sink, run_program};
 use shell_kernel::Session;
+use shell_value::Status;
 
 fn rc_path() -> Option<(PathBuf, bool)> {
     match std::env::var_os("KOA_RC") {
@@ -12,7 +13,7 @@ fn rc_path() -> Option<(PathBuf, bool)> {
     }
 }
 
-pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<i32> {
+pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<Status> {
     let (path, explicit) = rc_path()?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -49,6 +50,6 @@ pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<i32> {
             return Some(code);
         }
     }
-    session.last_status = 0;
+    session.last_status = Status::OK;
     None
 }

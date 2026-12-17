@@ -13,6 +13,7 @@ use std::fmt;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
+pub use shell_syntax::{Code, Status};
 use shell_syntax::{Span, SyntaxError};
 
 pub use batch::{RecordBatch, Row, RowOrder};
@@ -32,9 +33,9 @@ pub enum TaintLevel {
     UntrustedExternal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StructuredDiagnostic {
-    pub code: String,
+    pub code: Code,
     pub message: String,
     pub span: Option<Span>,
     pub hint: Option<String>,
@@ -50,22 +51,22 @@ impl std::error::Error for StructuredDiagnostic {}
 
 impl StructuredDiagnostic {
     pub fn new(
-        code: impl Into<String>,
+        code: Code,
         message: impl Into<String>,
         span: Option<Span>,
         hint: Option<String>,
     ) -> Self {
         Self {
-            code: code.into(),
+            code,
             message: message.into(),
             span,
             hint,
         }
     }
 
-    pub fn from_io(code: impl Into<String>, err: &std::io::Error, span: Option<Span>) -> Self {
+    pub fn from_io(code: Code, err: &std::io::Error, span: Option<Span>) -> Self {
         Self {
-            code: code.into(),
+            code,
             message: err.to_string(),
             span,
             hint: None,

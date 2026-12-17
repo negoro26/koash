@@ -4,6 +4,7 @@ use shell_builtins::{Sink, run_program};
 use shell_kernel::{Session, reap_background_jobs};
 use shell_surface::SurfaceMode;
 use shell_tui::{LineEditor, ReadLineResult};
+use shell_value::Status;
 
 fn report_finished_jobs(session: &mut Session) {
     for notice in reap_background_jobs(session) {
@@ -11,12 +12,12 @@ fn report_finished_jobs(session: &mut Session) {
     }
 }
 
-fn exec_line(session: &mut Session, sink: &Sink, line: &str) -> i32 {
+fn exec_line(session: &mut Session, sink: &Sink, line: &str) -> Status {
     match session.parse(line) {
         Ok(program) => run_program(session, &program, sink),
         Err(err) => {
             eprintln!("koa: syntax error ({}): {}", err.code, err.message);
-            2
+            Status::USAGE
         }
     }
 }
@@ -34,7 +35,7 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
     let mut editor = LineEditor::new();
     let sink = Sink::tty(SurfaceMode::detect(force_tsp, true));
     if read_rc && let Some(code) = crate::rc::run_startup_file(&mut session, &sink) {
-        return ExitCode::from((code & 0xff) as u8);
+        return ExitCode::from(code);
     }
     loop {
         report_finished_jobs(&mut session);
@@ -57,9 +58,9 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
                 session.last_status = code;
                 editor
                     .history
-                    .append(trimmed, &session.cwd.to_string_lossy(), code);
+                    .append(trimmed, &session.cwd.to_string_lossy(), code.code());
                 if let Some(exit_code) = session.exit_requested() {
-                    return ExitCode::from((exit_code & 0xff) as u8);
+                    return ExitCode::from(exit_code);
                 }
             }
             Err(diag) => {
@@ -68,5 +69,5 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
             }
         }
     }
-    ExitCode::from((session.last_status & 0xff) as u8)
+    ExitCode::from(session.last_status)
 }

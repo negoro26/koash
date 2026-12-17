@@ -1,4 +1,5 @@
 use shell_kernel::{JobState, Session};
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
@@ -12,7 +13,7 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Jobs, &SIGNATURE, list_jobs);
 
-fn list_jobs(session: &mut Session, _args: &[String], sink: &Sink) -> i32 {
+fn list_jobs(session: &mut Session, _args: &[String], sink: &Sink) -> Status {
     let mut out = String::new();
     for job in &session.jobs {
         let state = match job.state {
@@ -25,5 +26,5 @@ fn list_jobs(session: &mut Session, _args: &[String], sink: &Sink) -> i32 {
     if !out.is_empty() {
         sink.stdout(out.into_bytes());
     }
-    0
+    Status::OK
 }

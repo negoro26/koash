@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{RecordBatch, StructuredDiagnostic, Value, batch_to_compact_sigil};
+use shell_value::{Code, RecordBatch, StructuredDiagnostic, Value, batch_to_compact_sigil};
 
 use crate::builtin::{InputMode, Run, Signature, builtin};
 
@@ -18,7 +18,7 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     match fmt {
         "json" => {
             let mut json = serde_json::to_string_pretty(&batch.records())
-                .map_err(|e| StructuredDiagnostic::new("E_JSON", e.to_string(), None, None))?;
+                .map_err(|e| StructuredDiagnostic::new(Code::Json, e.to_string(), None, None))?;
             json.push('\n');
             Ok(Value::from_bytes(json.into_bytes()))
         }
@@ -34,7 +34,7 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
         )),
         "md" => Ok(Value::from_bytes(format_markdown(&batch).into_bytes())),
         other => Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             format!("unsupported `to` format `{other}`"),
             None,
             Some("formats: json, compact, csv, tsv, md".to_string()),

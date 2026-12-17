@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use shell_kernel::Session;
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::expand::shell_quote;
@@ -43,29 +44,29 @@ fn listing(session: &Session) -> String {
     out
 }
 
-fn run_trap(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_trap(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let args = match args.first().map(String::as_str) {
         Some("--") => &args[1..],
         _ => args,
     };
     if args.is_empty() || args == ["-p"] {
         sink.stdout(listing(session).into_bytes());
-        return 0;
+        return Status::OK;
     }
     if args == ["-l"] {
         sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
-        return 0;
+        return Status::OK;
     }
     let (action, specs) = match args {
         [only] if canonical(only).is_some() => (None, args),
         [action, specs @ ..] => (Some(action.as_str()), specs),
-        _ => return 0,
+        _ => return Status::OK,
     };
-    let mut status = 0;
+    let mut status = Status::OK;
     for spec in specs {
         let Some(name) = canonical(spec) else {
             sink.stderr_line(&format!("koa: trap: {spec}: invalid signal specification"));
-            status = 1;
+            status = Status::FAILURE;
             continue;
         };
         match action {

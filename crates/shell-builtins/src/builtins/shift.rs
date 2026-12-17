@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
@@ -31,7 +31,7 @@ fn run_shift(session: &mut Session, args: &[String]) -> Run {
             Ok(_) => {
                 fail(
                     session,
-                    "E_SHIFT",
+                    Code::Shift,
                     format!("shift: {word}: shift count out of range"),
                 );
                 return Ok(Value::Empty);
@@ -56,7 +56,7 @@ fn run_shift(session: &mut Session, args: &[String]) -> Run {
 
 fn out_of_range(session: &mut Session) {
     session.report(StructuredDiagnostic::new(
-        "E_SHIFT_RANGE",
+        Code::ShiftRange,
         "shift: shift count out of range",
         None,
         None,

@@ -1,15 +1,16 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::ast::{CaseEnd, Name, RedirectKind, Word};
+use crate::code::Code;
 use crate::parser::Parser;
 use crate::span::Span;
 use crate::word::Mode;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyntaxError {
-    pub code: String,
+    pub code: Code,
     pub message: String,
     pub span: Span,
     pub hint: Option<String>,
@@ -254,7 +255,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     return Err(self.err(
                         false,
-                        "E_UNEXPECTED_TOKEN",
+                        Code::UnexpectedToken,
                         format!("unexpected `{}` inside `[[ ]]`", b as char),
                         (start, start + 1),
                         "use `&&` or `||` to combine tests",
@@ -269,7 +270,7 @@ impl<'a> Parser<'a> {
             *fd = Some(digits.parse().map_err(|_| {
                 self.err(
                     false,
-                    "E_BAD_FD",
+                    Code::BadFd,
                     "file descriptor number is too large",
                     (start, at),
                     "",
@@ -296,7 +297,7 @@ impl<'a> Parser<'a> {
         }
         Err(self.err(
             false,
-            "E_UNSUPPORTED",
+            Code::Unsupported,
             "named file descriptor redirection `{name}>` is not supported",
             (start, start + n + 2),
             "use an explicit descriptor number such as `3>file`, or run it with `bash -c '...'`",

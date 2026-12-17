@@ -1,4 +1,5 @@
 use shell_kernel::{Flow, Session};
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::sink::Sink;
@@ -31,20 +32,20 @@ alone!(Return, &RETURN, run_return);
 alone!(Break, &BREAK, run_break);
 alone!(Continue, &CONTINUE, run_continue);
 
-fn status_operand(name: &str, arg: &str, sink: &Sink) -> Result<i32, i32> {
+fn status_operand(name: &str, arg: &str, sink: &Sink) -> Result<Status, Status> {
     match arg.parse::<i64>() {
-        Ok(n) => Ok((n & 0xff) as i32),
+        Ok(n) => Ok(Status::from_operand(n)),
         Err(_) => {
             sink.stderr_line(&format!("koa: {name}: {arg}: numeric argument required"));
-            Err(2)
+            Err(Status::USAGE)
         }
     }
 }
 
-fn run_return(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_return(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     if session.call_depth() == 0 {
         sink.stderr_line("koa: return: can only `return' from a function or sourced script");
-        return 2;
+        return Status::USAGE;
     }
     let status = match args.first() {
         Some(arg) => match status_operand("return", arg, sink) {
@@ -61,7 +62,7 @@ fn loop_count(
     session: &Session,
     args: &[String],
     sink: &Sink,
-) -> Result<Option<u32>, i32> {
+) -> Result<Option<u32>, Status> {
     let depth = session.loop_depth();
     if depth == 0 {
         sink.stderr_line(&format!(
@@ -76,11 +77,11 @@ fn loop_count(
         Ok(n) if n >= 1 => Ok(Some(u32::try_from(n).unwrap_or(u32::MAX).min(depth))),
         Ok(_) => {
             sink.stderr_line(&format!("koa: {name}: {arg}: loop count out of range"));
-            Err(1)
+            Err(Status::FAILURE)
         }
         Err(_) => {
             sink.stderr_line(&format!("koa: {name}: {arg}: numeric argument required"));
-            Err(1)
+            Err(Status::FAILURE)
         }
     }
 }
@@ -91,21 +92,21 @@ fn loop_control(
     session: &mut Session,
     args: &[String],
     sink: &Sink,
-) -> i32 {
+) -> Status {
     match loop_count(name, session, args, sink) {
         Ok(Some(n)) => {
             session.request_flow(flow(n));
-            0
+            Status::OK
         }
-        Ok(None) => 0,
+        Ok(None) => Status::OK,
         Err(status) => status,
     }
 }
 
-fn run_break(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_break(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     loop_control("break", Flow::Break, session, args, sink)
 }
 
-fn run_continue(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_continue(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     loop_control("continue", Flow::Continue, session, args, sink)
 }

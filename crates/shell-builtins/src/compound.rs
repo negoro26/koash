@@ -4,7 +4,7 @@ use shell_surface::SurfaceMode;
 use shell_syntax::ast::{
     Arith, CaseEnd, Compound, CompoundKind, ListItem, Name, Redirection, Word,
 };
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::cond;
 use crate::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
@@ -56,7 +56,7 @@ fn list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Outcome {
     status_of(session, flow)
 }
 
-fn finished(session: &mut Session, status: i32) -> Outcome {
+fn finished(session: &mut Session, status: Status) -> Outcome {
     session.last_status = status;
     Outcome::of(status)
 }
@@ -81,13 +81,13 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
                 if flow != Flow::Next {
                     return status_of(session, flow);
                 }
-                if session.last_status == 0 {
+                if session.last_status.is_ok() {
                     return list(session, &branch.body, ctx);
                 }
             }
             match otherwise {
                 Some(body) => list(session, body, ctx),
-                None => finished(session, 0),
+                None => finished(session, Status::OK),
             }
         }
         CompoundKind::Loop { until, cond, body } => iterate(
@@ -99,7 +99,7 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
                 if flow != Flow::Next {
                     return Err(status_of(s, flow));
                 }
-                Ok((s.last_status == 0) != *until)
+                Ok(s.last_status.is_ok() != *until)
             },
             |_| Ok(()),
         ),
@@ -134,7 +134,7 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
                 Ok(subject) => subject,
                 Err(out) => return out,
             };
-            let mut status = 0;
+            let mut status = Status::OK;
             let mut forced = false;
             for arm in arms {
                 if !forced {
@@ -158,11 +158,11 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
             finished(session, status)
         }
         CompoundKind::Arith(expr) => match eval(session, ctx, expr) {
-            Ok(value) => Outcome::of(i32::from(value == 0)),
+            Ok(value) => Outcome::of(Status::from_success(value != 0)),
             Err(out) => out,
         },
         CompoundKind::Test(expr) => match cond::eval(session, ctx, expr) {
-            Ok(truth) => Outcome::of(i32::from(!truth)),
+            Ok(truth) => Outcome::of(Status::from_success(truth)),
             Err(out) => out,
         },
     }
@@ -183,7 +183,7 @@ fn iterate(
     mut tail: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
     session.begin_loop();
-    let mut status = 0;
+    let mut status = Status::OK;
     let out = loop {
         if killed(session) {
             break status_of(session, Flow::Exit);
@@ -244,9 +244,9 @@ fn for_in(
                 return Ok(false);
             };
             s.vars.set_scalar(var, item).map_err(|err| {
-                let diag = StructuredDiagnostic::new("E_ASSIGN", err.to_string(), None, None);
+                let diag = StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None);
                 report(s, ctx, &diag);
-                finished(s, 1)
+                finished(s, Status::FAILURE)
             })?;
             Ok(true)
         },
@@ -281,15 +281,15 @@ pub(crate) fn call(
             function.def.name
         );
         Sink::from_fds(&session.fds, mode).diag(&StructuredDiagnostic::new(
-            "E_NESTING",
+            Code::Nesting,
             message,
             None,
             None,
         ));
-        session.last_status = 1;
+        session.last_status = Status::FAILURE;
         return Outcome {
-            status: 1,
-            flow: stop(session, 1),
+            status: Status::FAILURE,
+            flow: stop(session, Status::FAILURE),
         };
     }
     let saved = session.vars.replace_positional(args.to_vec());

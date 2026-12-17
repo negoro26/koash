@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
@@ -30,7 +30,7 @@ fn run_unalias(session: &mut Session, args: &[String]) -> Run {
     }
     for name in &args.operands {
         if session.aliases.remove(*name).is_none() {
-            fail(session, "E_ALIAS", format!("unalias: {name}: not found"));
+            fail(session, Code::Alias, format!("unalias: {name}: not found"));
         }
     }
     Ok(Value::Empty)

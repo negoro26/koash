@@ -1,4 +1,5 @@
 use shell_kernel::{Flow, Session};
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::pipeline::run_text;
@@ -14,10 +15,10 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Eval, &SIGNATURE, run_eval);
 
-fn run_eval(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_eval(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let text = args.join(" ");
     if text.trim().is_empty() {
-        return 0;
+        return Status::OK;
     }
     match run_text(session, &text, sink.mode()) {
         Ok(flow) => {
@@ -28,7 +29,7 @@ fn run_eval(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
         }
         Err(diag) => {
             sink.diag(&diag);
-            2
+            Status::USAGE
         }
     }
 }

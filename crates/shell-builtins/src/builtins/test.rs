@@ -1,6 +1,6 @@
 use shell_kernel::Session;
 use shell_kernel::test_eval::{TestContext, TestError, run_test};
-use shell_value::Value;
+use shell_value::{Status, Value};
 
 use super::common::sole_stage_only;
 use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
@@ -35,14 +35,14 @@ impl Builtin for TestCmd {
         Err(sole_stage_only(self.sig))
     }
 
-    fn run_alone(&self, session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+    fn run_alone(&self, session: &mut Session, args: &[String], sink: &Sink) -> Status {
         let tested = match self.kind {
             Kind::Test => args,
             Kind::Bracket => match args.split_last() {
                 Some((last, init)) if last == "]" => init,
                 _ => {
                     sink.stderr_line("koa: [: missing `]'");
-                    return 2;
+                    return Status::USAGE;
                 }
             },
         };
@@ -60,15 +60,14 @@ impl Builtin for TestCmd {
             option_is_set: &option_is_set,
         };
         match run_test(tested, &ctx) {
-            Ok(true) => 0,
-            Ok(false) => 1,
+            Ok(ok) => Status::from_success(ok),
             Err(err) => {
                 sink.stderr_line(&format!(
                     "koa: {}: {}",
                     self.kind.name(),
                     error_message(&err)
                 ));
-                2
+                Status::USAGE
             }
         }
     }

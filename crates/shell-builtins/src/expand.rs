@@ -9,7 +9,7 @@ use shell_syntax::ast::{
     AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp,
     RedirectKind, ReplaceMode, Special, Subscript, Word, WordPart,
 };
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::pipeline::{Ctx, run_list};
 
@@ -38,7 +38,7 @@ impl From<StructuredDiagnostic> for ExpandError {
 
 impl From<VarError> for ExpandError {
     fn from(err: VarError) -> Self {
-        let mut out = error("E_ASSIGN", err.to_string());
+        let mut out = error(Code::Assign, err.to_string());
         if matches!(err, VarError::Readonly(_)) {
             out.failure = Failure::Line;
         }
@@ -46,13 +46,13 @@ impl From<VarError> for ExpandError {
     }
 }
 
-pub(crate) fn error(code: &str, message: impl Into<String>) -> ExpandError {
+pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
     StructuredDiagnostic::new(code, message, None, None).into()
 }
 
 fn unsupported(what: &str) -> ExpandError {
     StructuredDiagnostic::new(
-        "E_UNSUPPORTED",
+        Code::Unsupported,
         format!("{what} is not supported yet"),
         None,
         Some("run it explicitly with `bash -c` if you need it".to_string()),
@@ -152,7 +152,7 @@ pub(crate) struct Expander<'a> {
     pub ctx: &'a Ctx<'a>,
     run: bool,
     pub(crate) depth: u32,
-    subst_status: Option<i32>,
+    subst_status: Option<Status>,
 }
 
 fn sole_list(parts: &[WordPart]) -> bool {
@@ -257,7 +257,7 @@ fn param_name(param: &Param) -> String {
 pub(crate) fn unbound(name: String) -> ExpandError {
     ExpandError {
         diag: StructuredDiagnostic::new(
-            "E_UNBOUND",
+            Code::Unbound,
             format!("{name}: unbound variable"),
             None,
             None,
@@ -288,7 +288,7 @@ impl<'a> Expander<'a> {
         self.run
     }
 
-    pub fn command_words(&mut self, words: &[Word]) -> Expanded<(Vec<String>, Option<i32>)> {
+    pub fn command_words(&mut self, words: &[Word]) -> Expanded<(Vec<String>, Option<Status>)> {
         self.subst_status = None;
         let expanded = self.words(words)?;
         Ok((expanded, self.subst_status))
@@ -571,7 +571,7 @@ impl<'a> Expander<'a> {
         Ok(text)
     }
 
-    fn file_shorthand(&mut self, body: &[ListItem]) -> Expanded<Option<(i32, Vec<u8>)>> {
+    fn file_shorthand(&mut self, body: &[ListItem]) -> Expanded<Option<(Status, Vec<u8>)>> {
         let [item] = body else {
             return Ok(None);
         };
@@ -590,16 +590,16 @@ impl<'a> Expander<'a> {
         }
         let name = self.string(&redir.target)?;
         Ok(Some(match std::fs::read(self.session.cwd.join(&name)) {
-            Ok(bytes) => (0, bytes),
+            Ok(bytes) => (Status::OK, bytes),
             Err(e) => {
                 let diag = StructuredDiagnostic::new(
-                    "E_REDIR",
+                    Code::Redir,
                     format!("{name}: {e}"),
                     Some(redir.span),
                     None,
                 );
                 crate::pipeline::report(self.session, self.ctx, &diag);
-                (1, Vec::new())
+                (Status::FAILURE, Vec::new())
             }
         }))
     }
@@ -685,7 +685,7 @@ impl<'a> Expander<'a> {
 
     pub(crate) fn readable(&mut self, key: Expanded<Key>) -> Expanded<Option<Key>> {
         match key {
-            Err(err) if err.diag.code == "E_SUBSCRIPT" => {
+            Err(err) if err.diag.code == Code::Subscript => {
                 crate::pipeline::report(self.session, self.ctx, &err.diag);
                 Ok(None)
             }
@@ -698,7 +698,7 @@ impl<'a> Expander<'a> {
             .vars
             .resolve_index(name.as_str(), n)
             .map(Key::Index)
-            .ok_or_else(|| error("E_SUBSCRIPT", format!("{name}: bad array subscript")))
+            .ok_or_else(|| error(Code::Subscript, format!("{name}: bad array subscript")))
     }
 
     pub(crate) fn param_text(&mut self, p: &ParamExpansion) -> Expanded<String> {
@@ -761,7 +761,7 @@ impl<'a> Expander<'a> {
             (ParamOp::Invalid, _) => {
                 return Err(ExpandError {
                     diag: StructuredDiagnostic::new(
-                        "E_BAD_SUBST",
+                        Code::BadSubst,
                         "bad substitution",
                         Some(p.span),
                         None,
@@ -770,7 +770,7 @@ impl<'a> Expander<'a> {
                 });
             }
             (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
-                return Err(error("E_PARAM", "bad substitution"));
+                return Err(error(Code::Param, "bad substitution"));
             }
             (_, param) => self.lookup(param)?,
         };
@@ -833,7 +833,7 @@ impl<'a> Expander<'a> {
                         };
                         return Err(ExpandError {
                             diag: StructuredDiagnostic::new(
-                                "E_PARAM",
+                                Code::Param,
                                 format!("{}: {message}", param_name(&p.param)),
                                 None,
                                 None,
@@ -893,7 +893,7 @@ impl<'a> Expander<'a> {
     }
 
     fn slice(&self, param: &Param, val: Val, offset: i64, length: Option<i64>) -> Expanded<Val> {
-        let negative = || error("E_PARAM", "substring expression < 0");
+        let negative = || error(Code::Param, "substring expression < 0");
         Ok(match val {
             Val::Unset => Val::Unset,
             Val::One(s) => {
@@ -948,7 +948,7 @@ impl<'a> Expander<'a> {
         let Val::One(target) = self.lookup(param)? else {
             return Ok(Val::Unset);
         };
-        let bad = || error("E_PARAM", format!("{target}: invalid indirect expansion"));
+        let bad = || error(Code::Param, format!("{target}: invalid indirect expansion"));
         let resolved = if let Some(name) = Name::parse(&target) {
             Param::Named(name)
         } else if let Ok(n) = target.parse::<u32>() {
@@ -1026,7 +1026,7 @@ impl<'a> Expander<'a> {
                 Ok(())
             }
             Param::Indirect(_) => Ok(()),
-            _ => Err(error("E_PARAM", "cannot assign in this way")),
+            _ => Err(error(Code::Param, "cannot assign in this way")),
         }
     }
 
@@ -1061,7 +1061,7 @@ impl<'a> Expander<'a> {
         Ok(())
     }
 
-    pub fn assign_all(&mut self, assignments: &[Assignment]) -> Expanded<Option<i32>> {
+    pub fn assign_all(&mut self, assignments: &[Assignment]) -> Expanded<Option<Status>> {
         self.subst_status = None;
         for assignment in assignments {
             self.assign(assignment)?;
@@ -1108,14 +1108,14 @@ impl<'a> Expander<'a> {
                 }
                 (VarValue::Assoc(_), None) => {
                     return Err(error(
-                        "E_ASSIGN",
+                        Code::Assign,
                         format!("{}: associative array elements need a key", a.name),
                     ));
                 }
                 (VarValue::Indexed(map), Some(key)) => {
                     let text = self.string(key)?;
                     let at = u64::try_from(self.arith_text(&text)?).map_err(|_| {
-                        error("E_SUBSCRIPT", format!("{}: bad array subscript", a.name))
+                        error(Code::Subscript, format!("{}: bad array subscript", a.name))
                     })?;
                     map.insert(at, self.string(&element.value)?);
                     next = at + 1;

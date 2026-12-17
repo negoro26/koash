@@ -11,7 +11,7 @@ use shell_kernel::{
     ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Session, SpawnError, Stream, group_stopped,
     replace_process, resume_group, spawn_external, wait_foreground,
 };
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
 use crate::detach::STATE_FD;
 use crate::pipeline::{Ctx, Kind, Stage};
@@ -34,23 +34,9 @@ pub(crate) struct Launched {
     pub tracked: Option<Pid>,
 }
 
-pub(crate) struct LaunchError {
-    pub status: i32,
-    pub diag: StructuredDiagnostic,
-}
-
-impl From<SpawnError> for LaunchError {
-    fn from(err: SpawnError) -> Self {
-        Self {
-            status: err.status,
-            diag: err.diag,
-        }
-    }
-}
-
-fn io_error(code: &str, what: &str, e: &io::Error) -> LaunchError {
-    LaunchError {
-        status: 1,
+fn io_error(code: Code, what: &str, e: &io::Error) -> SpawnError {
+    SpawnError {
+        status: Status::FAILURE,
         diag: StructuredDiagnostic::new(code, format!("{what}: {e}"), None, None),
     }
 }
@@ -62,26 +48,26 @@ pub(crate) struct Plan<'scope, 'env> {
     pub background: bool,
 }
 
-pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), LaunchError> {
+pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), SpawnError> {
     io::pipe()
         .map(|(r, w)| (OwnedFd::from(r), OwnedFd::from(w)))
-        .map_err(|e| io_error("E_PIPE", "pipe", &e))
+        .map_err(|e| io_error(Code::Pipe, "pipe", &e))
 }
 
 fn spawn<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     work: impl FnOnce() + Send + 'scope,
-) -> Result<(), LaunchError> {
+) -> Result<(), SpawnError> {
     let started = std::thread::Builder::new().spawn_scoped(scope, work);
     started
         .map(drop)
-        .map_err(|e| io_error("E_THREAD", "thread", &e))
+        .map_err(|e| io_error(Code::Thread, "thread", &e))
 }
 
 fn feed<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     bytes: Vec<u8>,
-) -> Result<Option<OwnedFd>, LaunchError> {
+) -> Result<Option<OwnedFd>, SpawnError> {
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -125,7 +111,7 @@ fn drain<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     endpoint: Endpoint,
     fd: OwnedFd,
-) -> Result<(), LaunchError> {
+) -> Result<(), SpawnError> {
     spawn(scope, move || {
         let mut reader = File::from(fd);
         let mut buf = vec![0u8; 64 * 1024];
@@ -152,8 +138,8 @@ fn child_fd(
     endpoint: &Endpoint,
     plan: &Plan,
     shared: &mut Vec<(Endpoint, OwnedFd)>,
-) -> Result<Option<OwnedFd>, LaunchError> {
-    let dup_err = |e| io_error("E_PIPE", "dup", &e);
+) -> Result<Option<OwnedFd>, SpawnError> {
+    let dup_err = |e| io_error(Code::Pipe, "dup", &e);
     Ok(match endpoint {
         Endpoint::Closed | Endpoint::Null => None,
         Endpoint::Tty(Stream::In) if plan.background => None,
@@ -187,9 +173,9 @@ pub(crate) fn launch_external(
     fds: &Fds,
     plan: &Plan,
     launched: &mut Launched,
-) -> Result<(), LaunchError> {
+) -> Result<(), SpawnError> {
     let mut shared = Vec::new();
-    let mut std_fd = |number: u32| -> Result<Stdio, LaunchError> {
+    let mut std_fd = |number: u32| -> Result<Stdio, SpawnError> {
         let endpoint = fds.get(number).unwrap_or(&Endpoint::Closed);
         Ok(match endpoint {
             Endpoint::Tty(stream) if stream.fd() == number && !(number == 0 && plan.background) => {
@@ -208,7 +194,7 @@ pub(crate) fn launch_external(
     if let Kind::Detached(state) = &stage.kind {
         let copy = state
             .try_clone()
-            .map_err(|e| io_error("E_PIPE", "dup", &e))?;
+            .map_err(|e| io_error(Code::Pipe, "dup", &e))?;
         extra_fds.push((STATE_FD, copy));
     }
 
@@ -236,7 +222,7 @@ pub(crate) fn launch_external(
         claim_terminal: !plan.background && session.interactive && launched.pgid.is_none(),
     };
     if stage.then_exit && session.owns_process && !plan.background {
-        return Err(replace_process(session, spec).into());
+        return Err(replace_process(session, spec));
     }
     let child = spawn_external(session, spec)?;
     drop(shared);
@@ -258,8 +244,8 @@ pub(crate) fn launch_external(
 }
 
 pub(crate) struct Finished {
-    pub status: i32,
-    pub exits: Vec<(Pid, i32)>,
+    pub status: Status,
+    pub exits: Vec<(Pid, Status)>,
 }
 
 pub(crate) fn finish_foreground(
@@ -282,7 +268,7 @@ pub(crate) fn finish_foreground(
             session.remove_job(id);
         }
         return Finished {
-            status: last_status.unwrap_or(0),
+            status: last_status.unwrap_or(Status::OK),
             exits: outcome.exits,
         };
     };
@@ -306,7 +292,7 @@ pub(crate) fn finish_foreground(
     };
     sink.stderr_line(&format!("\n[{id}]+ Stopped                 {summary}"));
     Finished {
-        status: 128 + stopped.signal,
+        status: Status::signaled(stopped.signal),
         exits: outcome.exits,
     }
 }

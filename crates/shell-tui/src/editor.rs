@@ -7,7 +7,7 @@ use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::queue;
 use crossterm::terminal::{self, Clear, ClearType};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use crate::complete::complete_line;
 use crate::highlight::highlight_line;
@@ -27,7 +27,7 @@ impl RawModeGuard {
             }));
         });
         terminal::enable_raw_mode()
-            .map_err(|e| StructuredDiagnostic::from_io("E_RAW_MODE", &e, None))?;
+            .map_err(|e| StructuredDiagnostic::from_io(Code::RawMode, &e, None))?;
         Ok(Self)
     }
 }
@@ -71,12 +71,12 @@ impl LineEditor {
 
         loop {
             if !event::poll(Duration::from_millis(16))
-                .map_err(|e| StructuredDiagnostic::from_io("E_TERM_POLL", &e, None))?
+                .map_err(|e| StructuredDiagnostic::from_io(Code::TermPoll, &e, None))?
             {
                 continue;
             }
             let ev = event::read()
-                .map_err(|e| StructuredDiagnostic::from_io("E_TERM_EVENT", &e, None))?;
+                .map_err(|e| StructuredDiagnostic::from_io(Code::TermEvent, &e, None))?;
             let Event::Key(KeyEvent {
                 code, modifiers, ..
             }) = ev
@@ -275,7 +275,7 @@ impl Default for LineEditor {
 }
 
 fn term_write(e: std::io::Error) -> StructuredDiagnostic {
-    StructuredDiagnostic::from_io("E_TERM_WRITE", &e, None)
+    StructuredDiagnostic::from_io(Code::TermWrite, &e, None)
 }
 
 fn redraw(

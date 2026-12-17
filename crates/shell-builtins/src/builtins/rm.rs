@@ -1,7 +1,7 @@
 use std::fs;
 
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::common::{resolve_path, usage_error};
 use super::fs_ops::{fail, fail_io, protected_root, remove};
@@ -59,19 +59,19 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
         Ok(meta) => meta,
         Err(_) if opts.force => return,
         Err(e) => {
-            fail_io(session, "E_RM", format!("cannot remove '{operand}'"), &e);
+            fail_io(session, Code::Rm, format!("cannot remove '{operand}'"), &e);
             return;
         }
     };
     if !meta.is_dir() {
         session.record_tree(&path);
-        remove(session, "E_RM", &path, operand, opts.verbose, out, false);
+        remove(session, Code::Rm, &path, operand, opts.verbose, out, false);
         return;
     }
     if names_dot_or_dotdot(operand) {
         fail(
             session,
-            "E_RM",
+            Code::Rm,
             format!("refusing to remove '.' or '..' directory: skipping '{operand}'"),
         );
         return;
@@ -81,7 +81,7 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     {
         fail(
             session,
-            "E_RM",
+            Code::Rm,
             format!(
                 "it is dangerous to operate recursively on '{operand}'; koa never removes {root}"
             ),
@@ -90,14 +90,14 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     }
     if opts.recursive {
         session.record_tree(&path);
-        remove(session, "E_RM", &path, operand, opts.verbose, out, true);
+        remove(session, Code::Rm, &path, operand, opts.verbose, out, true);
     } else if opts.dir {
         session.record_preimage(&path);
-        remove(session, "E_RM", &path, operand, opts.verbose, out, false);
+        remove(session, Code::Rm, &path, operand, opts.verbose, out, false);
     } else {
         fail(
             session,
-            "E_RM",
+            Code::Rm,
             format!("cannot remove '{operand}': Is a directory"),
         );
     }

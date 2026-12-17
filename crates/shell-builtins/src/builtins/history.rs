@@ -1,5 +1,5 @@
 use shell_kernel::{History, Session};
-use shell_value::{Rows, UnixTime, Value, record};
+use shell_value::{Code, Rows, UnixTime, Value, record};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -34,14 +34,14 @@ fn run_history_list(session: &mut Session, args: &[String]) -> Run {
             Err(_) => {
                 fail(
                     session,
-                    "E_HISTORY",
+                    Code::History,
                     format!("history: {count}: numeric argument required"),
                 );
                 return Ok(Value::Empty);
             }
         },
         _ => {
-            fail(session, "E_HISTORY", "history: too many arguments".into());
+            fail(session, Code::History, "history: too many arguments".into());
             return Ok(Value::Empty);
         }
     };

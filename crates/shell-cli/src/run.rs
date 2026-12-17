@@ -6,7 +6,7 @@ use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_builtins::{STATE_FD, Sink, finish, run_program};
 use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
-use shell_syntax::{SyntaxError, parse};
+use shell_syntax::{Code, Status, SyntaxError, parse};
 
 use crate::invocation::{Flag, Input, Run};
 
@@ -40,7 +40,7 @@ fn read_input(input: &Input) -> Result<(String, String), String> {
     }
 }
 
-fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<u8> {
+fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<Status> {
     match session.parse(text) {
         Ok(program) => {
             run_program(session, &program, sink);
@@ -48,26 +48,33 @@ fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
         }
         Err(err) => {
             eprintln!("{}", syntax_error_line(label, text, &err));
-            Some(2)
+            Some(Status::USAGE)
         }
     }
 }
 
 fn is_incomplete(err: &SyntaxError, chunk: &str) -> bool {
     let at_end = err.span.start >= chunk.trim_end().len();
-    match err.code.as_str() {
-        "E_UNEXPECTED_EOF" | "E_UNTERMINATED_HEREDOC" => true,
-        code if code.starts_with("E_UNCLOSED") => true,
-        "E_EXPECTED_COMMAND"
-        | "E_EXPECTED_PIPE_CMD"
-        | "E_EXPECTED_REDIR_TARGET"
-        | "E_FUNC_BODY"
-        | "E_TEST_SYNTAX" => at_end,
+    match err.code {
+        Code::UnexpectedEof
+        | Code::UnterminatedHeredoc
+        | Code::Unclosed
+        | Code::UnclosedArith
+        | Code::UnclosedBacktick
+        | Code::UnclosedBrace
+        | Code::UnclosedDoubleQuote
+        | Code::UnclosedSingleQuote
+        | Code::UnclosedSubst => true,
+        Code::ExpectedCommand
+        | Code::ExpectedPipeCmd
+        | Code::ExpectedRedirTarget
+        | Code::FuncBody
+        | Code::TestSyntax => at_end,
         _ => false,
     }
 }
 
-fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<u8> {
+fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<Status> {
     let mut chunk = String::new();
     let mut first_line = 1;
     let mut line_no = 0;
@@ -105,9 +112,9 @@ fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
     }
 }
 
-fn report_syntax(label: &str, chunk: &str, first_line: usize, err: &SyntaxError) -> u8 {
+fn report_syntax(label: &str, chunk: &str, first_line: usize, err: &SyntaxError) -> Status {
     eprintln!("{}", syntax_error_line_from(label, chunk, first_line, err));
-    2
+    Status::USAGE
 }
 
 pub fn execute(run: Run) -> ExitCode {
@@ -131,7 +138,7 @@ pub fn execute(run: Run) -> ExitCode {
     shell_kernel::forward_to_jobs(false);
     session.owns_process = true;
     if matches!(run.input, Input::Command(_)) {
-        session.options.unbound_status = 127;
+        session.options.unbound_status = Status::NOT_FOUND;
         session.options.command = true;
     }
     match run.state_fd {
@@ -177,5 +184,5 @@ pub fn execute(run: Run) -> ExitCode {
         return ExitCode::from(code);
     }
     let code = finish(&mut session, &sink);
-    ExitCode::from((code & 0xff) as u8)
+    ExitCode::from(code)
 }

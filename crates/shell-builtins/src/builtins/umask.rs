@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
@@ -50,7 +50,7 @@ fn run_umask(session: &mut Session, args: &[String]) -> Run {
 }
 
 fn umask_error(message: String) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_UMASK", format!("umask: {message}"), None, None)
+    StructuredDiagnostic::new(Code::Umask, format!("umask: {message}"), None, None)
 }
 
 fn parse_octal(text: &str) -> Result<u32, StructuredDiagnostic> {

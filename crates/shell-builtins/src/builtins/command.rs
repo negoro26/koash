@@ -1,4 +1,5 @@
 use shell_kernel::{Session, find_executable};
+use shell_value::Status;
 
 use super::lookup;
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
@@ -33,7 +34,7 @@ fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
     Some(if verbose { long } else { terse })
 }
 
-fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let mut verbose = false;
     let mut describing = false;
     let mut rest = args;
@@ -57,9 +58,9 @@ fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
         sink.stderr_line(
             "koa: command: usage: command [-p] name [arg ...] | command -v|-V name ...",
         );
-        return 2;
+        return Status::USAGE;
     }
-    let mut status = 0;
+    let mut status = Status::OK;
     let mut out = String::new();
     for name in rest {
         match describe(session, name, verbose) {
@@ -71,7 +72,7 @@ fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
                 if verbose {
                     sink.stderr_line(&format!("koa: command: {name}: not found"));
                 }
-                status = 1;
+                status = Status::FAILURE;
             }
         }
     }

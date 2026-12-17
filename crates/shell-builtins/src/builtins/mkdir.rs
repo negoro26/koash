@@ -3,7 +3,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::resolve_path;
 use super::fs_ops::{fail, fail_io};
@@ -31,7 +31,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     if args.operands.is_empty() {
         return Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             "mkdir: missing operand",
             None,
             Some("usage: mkdir [-pv] DIRECTORY...".to_string()),
@@ -44,7 +44,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         if operand.is_empty() {
             fail(
                 session,
-                "E_MKDIR",
+                Code::Mkdir,
                 "cannot create directory '': No such file or directory".to_string(),
             );
             continue;
@@ -71,7 +71,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             Err(e) => {
                 fail_io(
                     session,
-                    "E_MKDIR",
+                    Code::Mkdir,
                     format!("cannot create directory '{operand}'"),
                     &e,
                 );

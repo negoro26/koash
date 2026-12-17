@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use shell_kernel::{ByteSource, Endpoint, Fds, Session};
 use shell_syntax::ast::{RedirectKind, Redirection};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use crate::expand::{ExpandError, Expander};
 use crate::pipeline::Ctx;
 
 fn error(redir: &Redirection, message: impl Into<String>) -> ExpandError {
-    StructuredDiagnostic::new("E_REDIR", message, Some(redir.span), None).into()
+    StructuredDiagnostic::new(Code::Redir, message, Some(redir.span), None).into()
 }
 
 fn endpoint(

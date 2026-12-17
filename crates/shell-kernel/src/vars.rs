@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use shell_syntax::Status;
 use shell_syntax::ast::Name;
 
 const DEFAULT_IFS: &str = " \t\n";
@@ -415,12 +416,12 @@ impl Vars {
         self.last_background = Some(pid);
     }
 
-    pub fn set_pipestatus(&mut self, codes: &[i32]) {
+    pub fn set_pipestatus(&mut self, codes: &[Status]) {
         match &mut self.pipestatus.value {
             VarValue::Indexed(map) if map.len() == codes.len() => {
                 for (text, code) in map.values_mut().zip(codes) {
                     text.clear();
-                    text.push_str(crate::io::decimal(i64::from(*code), &mut [0; 20]));
+                    text.push_str(crate::io::decimal(i64::from(code.code()), &mut [0; 20]));
                 }
             }
             value => {
@@ -788,7 +789,7 @@ mod tests {
     #[test]
     fn pipestatus_is_an_indexed_array() {
         let mut vars = Vars::new();
-        vars.set_pipestatus(&[3, 2, 0]);
+        vars.set_pipestatus(&[Status::from_code(3), Status::from_code(2), Status::OK]);
         let Some(Variable {
             value: VarValue::Indexed(map),
             ..

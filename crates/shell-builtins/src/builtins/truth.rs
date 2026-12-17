@@ -1,12 +1,12 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Status, Value};
 
 use super::common::sole_stage_only;
 use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
 use crate::sink::Sink;
 
 pub(super) struct Truth {
-    status: i32,
+    status: Status,
     sig: &'static Signature,
 }
 
@@ -19,7 +19,7 @@ impl Builtin for Truth {
         Err(sole_stage_only(self.sig))
     }
 
-    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> i32 {
+    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> Status {
         self.status
     }
 }
@@ -39,6 +39,16 @@ macro_rules! truth {
     };
 }
 
-truth!(TRUE, "true", 0, "Return a successful status");
-truth!(FALSE, "false", 1, "Return an unsuccessful status");
-truth!(COLON, ":", 0, "Do nothing, return a successful status");
+truth!(TRUE, "true", Status::OK, "Return a successful status");
+truth!(
+    FALSE,
+    "false",
+    Status::FAILURE,
+    "Return an unsuccessful status"
+);
+truth!(
+    COLON,
+    ":",
+    Status::OK,
+    "Do nothing, return a successful status"
+);

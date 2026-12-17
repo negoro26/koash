@@ -18,7 +18,8 @@ use shell_kernel::{KillSwitch, Session};
 use shell_syntax::Program;
 use shell_syntax::ast::{Redirection, SimpleCommand};
 use shell_value::{
-    RecordBatch, Records, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil, redact_secrets,
+    Code, RecordBatch, Records, Status, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil,
+    redact_secrets,
 };
 
 use crate::protocol::{
@@ -27,7 +28,6 @@ use crate::protocol::{
 };
 
 const STACK: usize = 256 * 1024 * 1024;
-const TIMEOUT_EXIT_CODE: i32 = 124;
 const CHUNK_CAP: usize = 256;
 const KILL_GRACE: Duration = Duration::from_millis(500);
 const REAPER_INTERVAL: Duration = Duration::from_secs(30);
@@ -40,13 +40,13 @@ enum Slot {
 type Sessions = Arc<Mutex<HashMap<String, Slot>>>;
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
-fn diag(code: &str, message: impl Into<String>) -> StructuredDiagnostic {
+fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new(code, message, None, None)
 }
 
 fn busy(id: &str) -> StructuredDiagnostic {
     diag(
-        "E_SESSION_BUSY",
+        Code::SessionBusy,
         format!("session `{id}` is still running a previous command"),
     )
 }
@@ -59,7 +59,7 @@ fn ready<'a>(
         Some(Slot::Ready(session)) => Ok(session),
         Some(Slot::Busy) => Err(busy(id)),
         None => Err(diag(
-            "E_SESSION_NOT_FOUND",
+            Code::SessionNotFound,
             format!("session `{id}` not found"),
         )),
     }
@@ -71,14 +71,14 @@ fn lock(sessions: &Sessions) -> std::sync::MutexGuard<'_, HashMap<String, Slot>>
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn io_err(code: &'static str) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
+fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
     move |e| StructuredDiagnostic::from_io(code, &e, None)
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(
     params: serde_json::Value,
 ) -> Result<T, StructuredDiagnostic> {
-    serde_json::from_value(params).map_err(|e| diag("E_RPC_PARAMS", e.to_string()))
+    serde_json::from_value(params).map_err(|e| diag(Code::RpcParams, e.to_string()))
 }
 
 fn schema_json(sig: &Signature) -> serde_json::Value {
@@ -92,14 +92,14 @@ fn schema_json(sig: &Signature) -> serde_json::Value {
 }
 
 fn send(writer: &Writer, msg: &impl serde::Serialize) -> Result<(), StructuredDiagnostic> {
-    let mut line = serde_json::to_string(msg).map_err(|e| diag("E_RPC_SER", e.to_string()))?;
+    let mut line = serde_json::to_string(msg).map_err(|e| diag(Code::RpcSer, e.to_string()))?;
     line.push('\n');
     let mut guard = writer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .write_all(line.as_bytes())
-        .map_err(io_err("E_RPC_WRITE"))
+        .map_err(io_err(Code::RpcWrite))
 }
 
 fn respond(
@@ -120,7 +120,7 @@ fn restore(sessions: &Sessions, key: &str, session: Box<Session>) {
 
 fn completed_event(
     id: Option<serde_json::Value>,
-    exit_code: i32,
+    exit_code: Status,
     started: Instant,
     mutated_files_manifest: Vec<String>,
     truncated: bool,
@@ -216,9 +216,9 @@ impl RpcServer {
     pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
         self.sweep();
         let _ = std::fs::remove_file(socket_path);
-        let listener = UnixListener::bind(socket_path).map_err(io_err("E_SOCKET_BIND"))?;
+        let listener = UnixListener::bind(socket_path).map_err(io_err(Code::SocketBind))?;
         for stream in listener.incoming() {
-            let stream = stream.map_err(io_err("E_SOCKET_ACCEPT"))?;
+            let stream = stream.map_err(io_err(Code::SocketAccept))?;
             let server = self.clone();
             thread::Builder::new()
                 .stack_size(STACK)
@@ -227,7 +227,7 @@ impl RpcServer {
                         let _ = server.serve_stream(BufReader::new(peer), stream);
                     }
                 })
-                .map_err(io_err("E_SOCKET_THREAD"))?;
+                .map_err(io_err(Code::SocketThread))?;
         }
         Ok(())
     }
@@ -244,9 +244,9 @@ impl RpcServer {
         thread::Builder::new()
             .stack_size(STACK)
             .spawn(move || run_jobs(rx, sessions, worker_writer))
-            .map_err(io_err("E_RPC_THREAD"))?;
+            .map_err(io_err(Code::RpcThread))?;
         for line in reader.lines() {
-            let line = line.map_err(io_err("E_RPC_READ"))?;
+            let line = line.map_err(io_err(Code::RpcRead))?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -254,7 +254,7 @@ impl RpcServer {
             let req: RpcRequest = match serde_json::from_str(trimmed) {
                 Ok(req) => req,
                 Err(e) => {
-                    respond(&writer, None, Err(diag("E_RPC_PARSE", e.to_string())))?;
+                    respond(&writer, None, Err(diag(Code::RpcParse, e.to_string())))?;
                     continue;
                 }
             };
@@ -289,7 +289,7 @@ impl RpcServer {
             other => respond(
                 writer,
                 req.id,
-                Err(diag("E_RPC_METHOD", format!("unknown method `{other}`"))),
+                Err(diag(Code::RpcMethod, format!("unknown method `{other}`"))),
             ),
         }
     }
@@ -334,13 +334,13 @@ impl RpcServer {
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
         let snapshot = self.with_session(&params.session_id, |session| Ok(session.snapshot()))?;
         let json =
-            serde_json::to_string(&snapshot).map_err(|e| diag("E_SNAPSHOT", e.to_string()))?;
+            serde_json::to_string(&snapshot).map_err(|e| diag(Code::Snapshot, e.to_string()))?;
         Ok(serde_json::json!({ "snapshot": json }))
     }
 
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let snapshot =
-            serde_json::from_str(&params.snapshot).map_err(|e| diag("E_RESTORE", e.to_string()))?;
+        let snapshot = serde_json::from_str(&params.snapshot)
+            .map_err(|e| diag(Code::Restore, e.to_string()))?;
         Ok(self.register(Session::restore(snapshot)))
     }
 
@@ -388,7 +388,7 @@ impl RpcServer {
             Ok(done) => done,
             Err(e) => {
                 restore(&self.sessions, &params.session_id, session);
-                return Err(io_err("E_RPC_THREAD")(e));
+                return Err(io_err(Code::RpcThread)(e));
             }
         };
         let job = Job {
@@ -402,7 +402,7 @@ impl RpcServer {
         };
         tx.send(job).map_err(|mpsc::SendError(job)| {
             restore(&self.sessions, &job.params.session_id, job.session);
-            diag("E_RPC_WRITE", "exec worker is gone")
+            diag(Code::RpcWrite, "exec worker is gone")
         })
     }
 
@@ -482,7 +482,14 @@ fn blocked(
     )?;
     send(
         writer,
-        &completed_event(id.clone(), 1, started, Vec::new(), false, None),
+        &completed_event(
+            id.clone(),
+            Status::FAILURE,
+            started,
+            Vec::new(),
+            false,
+            None,
+        ),
     )
 }
 
@@ -508,7 +515,7 @@ fn spawn_watchdog(
             if watch.claimed.swap(true, Ordering::Relaxed) {
                 return;
             }
-            let event = completed_event(id, TIMEOUT_EXIT_CODE, started, Vec::new(), false, None);
+            let event = completed_event(id, Status::KILLED, started, Vec::new(), false, None);
             let _ = send(&writer, &event);
         })
         .map(|_| done_tx)
@@ -568,7 +575,7 @@ fn run_job(job: Job, sessions: &Sessions, writer: &Writer) -> Result<(), Structu
     let redact_env =
         (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
     restore(sessions, &params.session_id, session);
-    let exit_code = if timed_out { TIMEOUT_EXIT_CODE } else { code };
+    let exit_code = if timed_out { Status::KILLED } else { code };
     let summary = send_output(writer, &id, &params, out, redact_env.as_ref(), exit_code)?;
     send(
         writer,
@@ -589,7 +596,7 @@ fn run_captured(
     params: &ExecParams,
     id: &Option<serde_json::Value>,
     writer: &Writer,
-) -> Result<(i32, RunOutput), StructuredDiagnostic> {
+) -> Result<(Status, RunOutput), StructuredDiagnostic> {
     let spawned = RpcEvent::ProcessSpawned {
         id: id.clone(),
         pid: std::process::id(),
@@ -601,7 +608,7 @@ fn run_captured(
     thread::scope(|scope| {
         let drain = thread::Builder::new()
             .spawn_scoped(scope, move || collect_chunks(chunks_rx))
-            .map_err(io_err("E_RPC_THREAD"))?;
+            .map_err(io_err(Code::RpcThread))?;
         let code = {
             let sink = Sink::capture(chunks_tx);
             run_program(session, program, &sink)
@@ -725,7 +732,7 @@ struct RunOutput {
 }
 
 struct OutputSummary {
-    exit_code: i32,
+    exit_code: Status,
     truncated: bool,
     spill_uri: Option<String>,
 }
@@ -736,7 +743,7 @@ fn send_output(
     params: &ExecParams,
     out: RunOutput,
     redact_env: Option<&BTreeMap<String, String>>,
-    mut exit_code: i32,
+    mut exit_code: Status,
 ) -> Result<OutputSummary, StructuredDiagnostic> {
     let mut truncated = false;
     let mut spill_uri: Option<String> = None;
@@ -747,7 +754,7 @@ fn send_output(
         let (mut total_bytes, mut kept, mut spill_buf) = (0usize, 0usize, String::new());
         for serialized in records.json_lines() {
             if fire_rule(writer, id, &params.stream_rules, &serialized)? {
-                exit_code = 1;
+                exit_code = Status::FAILURE;
                 break;
             }
             if !truncated && total_bytes + serialized.len() + 1 > max_bytes {
@@ -791,7 +798,7 @@ fn send_output(
         for line in String::from_utf8_lossy(&bytes).lines() {
             aborted = fire_rule(writer, id, &params.stream_rules, line)?;
             if aborted {
-                exit_code = 1;
+                exit_code = Status::FAILURE;
                 break;
             }
         }

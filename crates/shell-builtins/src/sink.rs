@@ -129,7 +129,7 @@ impl Sink {
     }
 
     pub fn diag(&self, diag: &StructuredDiagnostic) {
-        if is_status_only(diag) {
+        if !diag.code.prints() {
             return;
         }
         match &self.fds[2] {
@@ -168,25 +168,4 @@ pub(crate) fn option_lines(value: &Value) -> Option<Vec<u8>> {
 
 pub(crate) fn text_bytes(value: Value) -> Vec<u8> {
     option_lines(&value).unwrap_or_else(|| value.into_text_bytes())
-}
-
-pub fn diag_status(diag: &StructuredDiagnostic) -> i32 {
-    match diag.code.as_str() {
-        "E_ARGS" | "E_LS" | "E_GREP" | "E_GREP_SILENT" => 2,
-        "E_KILLED" => 124,
-        "E_READ_TIMEOUT" => 142,
-        _ => 1,
-    }
-}
-
-pub fn is_status_only(diag: &StructuredDiagnostic) -> bool {
-    matches!(
-        diag.code.as_str(),
-        "E_READ_EOF"
-            | "E_READ_TIMEOUT"
-            | "E_SHIFT_RANGE"
-            | "E_GETOPTS_END"
-            | "E_GREP_NOMATCH"
-            | "E_GREP_SILENT"
-    )
 }

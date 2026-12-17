@@ -3,7 +3,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::common::resolve_path;
 use super::fs_ops::fail_io;
@@ -53,7 +53,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         match file.and_then(|mut f| f.write_all(&bytes)) {
             Ok(()) => session.record_mutation(path.to_string_lossy().to_string()),
             Err(e) => {
-                fail_io(session, "E_TEE", format!("tee: {raw}"), &e);
+                fail_io(session, Code::Tee, format!("tee: {raw}"), &e);
             }
         };
     }

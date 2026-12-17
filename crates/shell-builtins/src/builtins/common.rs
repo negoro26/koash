@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use shell_kernel::Session;
 use shell_value::{
-    Column, Record, RecordBatch, Rows, StructuredDiagnostic, hashline_bytes, record,
+    Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, hashline_bytes, record,
 };
 
 use crate::args::Args;
@@ -13,7 +13,7 @@ use crate::builtin::Signature;
 pub(crate) fn check_killed(session: &Session) -> Result<(), StructuredDiagnostic> {
     if session.kill.is_killed() {
         return Err(StructuredDiagnostic::new(
-            "E_KILLED",
+            Code::Killed,
             "command killed",
             None,
             None,
@@ -85,7 +85,7 @@ pub(crate) fn push_hashline_rows<'a>(
 }
 
 pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_ARGS", message, None, Some(format!("usage: {usage}")))
+    StructuredDiagnostic::new(Code::Args, message, None, Some(format!("usage: {usage}")))
 }
 
 pub(crate) fn operands_read_stdin(sig: &'static Signature, args: &[String]) -> bool {
@@ -115,7 +115,7 @@ pub(crate) fn job_index(
 
 pub(crate) fn sole_stage_only(sig: &Signature) -> StructuredDiagnostic {
     StructuredDiagnostic::new(
-        "E_PLACEMENT",
+        Code::Placement,
         format!("`{}` runs only as a whole foreground pipeline", sig.name),
         None,
         None,

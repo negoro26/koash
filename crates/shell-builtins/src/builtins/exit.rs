@@ -1,4 +1,5 @@
 use shell_kernel::Session;
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
@@ -12,14 +13,14 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Exit, &SIGNATURE, run_exit);
 
-fn run_exit(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_exit(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let code = match args.first() {
         None => session.last_status,
         Some(arg) => match arg.parse::<i64>() {
-            Ok(n) => (n & 0xff) as i32,
+            Ok(n) => Status::from_operand(n),
             Err(_) => {
                 sink.stderr_line(&format!("koa: exit: {arg}: numeric argument required"));
-                2
+                Status::USAGE
             }
         },
     };

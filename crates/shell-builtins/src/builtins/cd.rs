@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use nix::unistd::{AccessFlags, access};
 use shell_kernel::Session;
 use shell_syntax::ast::Name;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::describe;
@@ -135,7 +135,7 @@ pub(super) fn enter(session: &mut Session, new_dir: PathBuf) {
 }
 
 fn cd_error(message: impl Into<String>) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_CD", message, None, None)
+    StructuredDiagnostic::new(Code::Cd, message, None, None)
 }
 
 fn probe(path: &Path) -> io::Result<()> {

@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use shell_kernel::Session;
-use shell_value::{FileMode, OrBlank, Rows, UnixTime, Value, record};
+use shell_value::{Code, FileMode, OrBlank, Rows, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path};
 use super::fs_ops::fail_io;
@@ -129,7 +129,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         match std::fs::symlink_metadata(&resolved) {
             Ok(meta) => listing.push(target, &resolved, &meta),
             Err(e) => {
-                fail_io(session, "E_LS", format!("cannot access '{target}'"), &e);
+                fail_io(session, Code::Ls, format!("cannot access '{target}'"), &e);
             }
         }
     }
@@ -153,7 +153,7 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
         Err(e) => {
             fail_io(
                 session,
-                "E_LS",
+                Code::Ls,
                 format!("cannot open directory '{label}'"),
                 &e,
             );
@@ -166,7 +166,7 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
             Err(e) => {
                 fail_io(
                     session,
-                    "E_LS",
+                    Code::Ls,
                     format!("cannot read directory '{label}'"),
                     &e,
                 );
@@ -183,7 +183,7 @@ fn list_dir(session: &mut Session, dir: &Path, label: &str, show_all: bool, list
             Err(e) => {
                 fail_io(
                     session,
-                    "E_LS",
+                    Code::Ls,
                     format!("cannot access '{label}/{name}'"),
                     &e,
                 );

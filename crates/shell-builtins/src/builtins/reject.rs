@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{RecordBatch, StructuredDiagnostic, Value};
+use shell_value::{Code, RecordBatch, StructuredDiagnostic, Value};
 
 use crate::builtin::{InputMode, Run, Signature, builtin};
 
@@ -15,7 +15,7 @@ builtin!(Reject, &SIGNATURE, run);
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     if args.is_empty() {
         return Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             "reject requires at least one column name",
             None,
             Some("example: ls | reject mode mtime".to_string()),

@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use shell_kernel::{Session, VarValue};
-use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::builtin::{Run, Signature, TxPolicy, simple};
@@ -59,7 +59,7 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
     }
     if !ignored.is_empty() {
         session.report(StructuredDiagnostic::new(
-            "W_UNSUPPORTED",
+            Code::UnsupportedWarning,
             format!("set: {} not implemented, ignored", ignored.join(", ")),
             None,
             None,

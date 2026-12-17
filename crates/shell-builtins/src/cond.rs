@@ -8,7 +8,7 @@ use shell_kernel::pattern::Pattern;
 use shell_kernel::test_eval::{TestContext, binary, unary};
 use shell_kernel::{Key, Session, VarValue};
 use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::pipeline::{Ctx, Outcome, Run, expand, report};
 
@@ -43,13 +43,13 @@ fn number(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<i64> {
     expand(session, ctx, false, |e| e.arith_text(&text))
 }
 
-fn failed(session: &Session, ctx: &Ctx<'_>, code: &str, message: String) -> Outcome {
+fn failed(session: &Session, ctx: &Ctx<'_>, code: Code, message: String) -> Outcome {
     report(
         session,
         ctx,
         &StructuredDiagnostic::new(code, message, None, None),
     );
-    Outcome::of(2)
+    Outcome::of(Status::USAGE)
 }
 
 fn subscripted_is_set(session: &mut Session, ctx: &Ctx<'_>, operand: &str) -> Run<Option<bool>> {
@@ -103,7 +103,7 @@ fn compiled(source: &str) -> Result<Regex, String> {
 fn regex_match(session: &mut Session, ctx: &Ctx<'_>, subject: &str, source: &str) -> Run<bool> {
     let regex = compiled(source).map_err(|e| {
         let message = format!("invalid regular expression `{source}`: {e}");
-        failed(session, ctx, "E_REGEX", message)
+        failed(session, ctx, Code::Regex, message)
     })?;
     let mut captures = regex.create_captures();
     regex.search_captures(&Input::new(subject), &mut captures);
@@ -154,7 +154,7 @@ pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run
             }
             let (l, r) = (string(session, ctx, left)?, string(session, ctx, right)?);
             with_context(session, |tc| binary(*op, &l, &r, tc))
-                .map_err(|e| failed(session, ctx, "E_TEST", format!("{e:?}")))
+                .map_err(|e| failed(session, ctx, Code::Test, format!("{e:?}")))
         }
         TestExpr::Match {
             negated,

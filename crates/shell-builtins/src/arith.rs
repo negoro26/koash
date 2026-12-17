@@ -2,7 +2,7 @@ use shell_kernel::Key;
 use shell_kernel::io::decimal;
 use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
 use shell_syntax::parse_arith;
-use shell_value::StructuredDiagnostic;
+use shell_value::{Code, StructuredDiagnostic};
 
 use crate::expand::{ExpandError, Expanded, Expander, Failure, unbound};
 
@@ -21,7 +21,7 @@ pub(crate) fn parse_int(text: &str) -> Option<i64> {
 
 fn fail(message: impl Into<String>) -> ExpandError {
     ExpandError {
-        diag: StructuredDiagnostic::new("E_ARITH", message, None, None),
+        diag: StructuredDiagnostic::new(Code::Arith, message, None, None),
         failure: Failure::Line,
     }
 }

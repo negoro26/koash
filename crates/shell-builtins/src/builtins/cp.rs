@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Code, Value};
 
 use super::fs_ops::{CopyOpts, copy_operand, plan_transfers};
 use crate::args::Args;
@@ -26,7 +26,7 @@ builtin!(Cp, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let transfers = plan_transfers(session, "cp", "E_CP", &args.operands)?;
+    let transfers = plan_transfers(session, "cp", Code::Cp, &args.operands)?;
     let recursive = args.has("r") || args.has("R");
     let deref = args.last_of(&["L", "P"]);
     let nf = args.last_of(&["n", "f"]);
@@ -43,7 +43,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     for t in &transfers {
         copy_operand(
             session,
-            "E_CP",
+            Code::Cp,
             &t.src,
             &t.dest,
             (&t.src_label, &t.dest_label),

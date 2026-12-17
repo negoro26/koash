@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
 
 use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
@@ -24,8 +24,8 @@ builtin!(Ps, &SIGNATURE, run);
 
 fn run(_session: &mut Session, _args: &[String], _input: Value) -> Run {
     let mut procs = Vec::new();
-    let entries =
-        std::fs::read_dir("/proc").map_err(|e| StructuredDiagnostic::from_io("E_PS", &e, None))?;
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|e| StructuredDiagnostic::from_io(Code::Ps, &e, None))?;
     for entry_res in entries {
         let Ok(entry) = entry_res else {
             continue;

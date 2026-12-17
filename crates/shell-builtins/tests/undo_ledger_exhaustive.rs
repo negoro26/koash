@@ -134,7 +134,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
         let diags: Vec<String> = rx
             .try_iter()
             .filter_map(|c| match c {
-                Chunk::Diag(d) => Some(d.code.clone()),
+                Chunk::Diag(d) => Some(d.code.to_string()),
                 _ => None,
             })
             .collect();
@@ -176,7 +176,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
         if reverts && session.redo_depth() > redo_before {
             redo_stack.push(before.clone());
         }
-        if matches!(op, Op::Redo) && status == 0 {
+        if matches!(op, Op::Redo) && status.is_ok() {
             for f in &changed {
                 if author[f] == Author::External {
                     return Err(Violation {
@@ -226,7 +226,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
             redo_stack.clear();
         }
 
-        if matches!(op, Op::Undo) && status == 0 {
+        if matches!(op, Op::Undo) && status.is_ok() {
             for f in &changed {
                 if author[f] == Author::External {
                     return Err(Violation {

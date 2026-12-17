@@ -1,6 +1,6 @@
 use shell_kernel::Session;
 use shell_syntax::ast::Name;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
@@ -50,7 +50,7 @@ fn run_getopts(session: &mut Session, args: &[String]) -> Run {
         None => {
             fail(
                 session,
-                "E_GETOPTS",
+                Code::Getopts,
                 format!("getopts: `{name_word}': not a valid identifier"),
             );
             return Ok(Value::Empty);
@@ -185,7 +185,12 @@ fn consume(session: &mut Session, ctx: &Ctx<'_>, optind: usize) {
 }
 
 fn warn(session: &mut Session, message: String) {
-    session.report(StructuredDiagnostic::new("W_GETOPTS", message, None, None));
+    session.report(StructuredDiagnostic::new(
+        Code::GetoptsWarning,
+        message,
+        None,
+        None,
+    ));
 }
 
 fn end_of_options(
@@ -198,7 +203,7 @@ fn end_of_options(
     set_var(session, optind, optind_value.to_string());
     fail(
         session,
-        "E_GETOPTS_END",
+        Code::GetoptsEnd,
         "getopts: end of options".to_string(),
     );
     Ok(Value::Empty)

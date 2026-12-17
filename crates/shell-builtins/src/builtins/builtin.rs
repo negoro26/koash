@@ -1,9 +1,9 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Status, Value};
 
 use super::lookup;
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::sink::{Sink, diag_status};
+use crate::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "builtin",
@@ -15,13 +15,13 @@ static SIGNATURE: Signature = Signature {
 
 alone!(BuiltinCmd, &SIGNATURE, run_builtin);
 
-fn run_builtin(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn run_builtin(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let Some((name, rest)) = args.split_first() else {
-        return 0;
+        return Status::OK;
     };
     let Some(target) = lookup(name) else {
         sink.stderr_line(&format!("koa: builtin: {name}: not a shell builtin"));
-        return 1;
+        return Status::FAILURE;
     };
     if target.signature().placement == Placement::SoleStage {
         return target.run_alone(session, rest, sink);
@@ -29,11 +29,11 @@ fn run_builtin(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
     match target.run(session, rest, Value::Empty) {
         Ok(value) => {
             sink.emit(value, None);
-            0
+            Status::OK
         }
         Err(diag) => {
             sink.diag(&diag);
-            diag_status(&diag)
+            diag.code.status()
         }
     }
 }

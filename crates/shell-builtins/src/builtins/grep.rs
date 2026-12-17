@@ -8,7 +8,9 @@ use grep_searcher::{Searcher, SearcherBuilder, sinks::UTF8};
 use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
-use shell_value::{Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record};
+use shell_value::{
+    Code, Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
+};
 
 use super::common::{
     HASHLINE_COLUMNS, check_killed, hashline_rows, push_hashline_row, resolve_path,
@@ -106,7 +108,7 @@ fn search_target_file(
 
 fn quiet_result(session: &mut Session, hit: bool) -> Run {
     if !hit {
-        fail(session, "E_GREP_NOMATCH", "grep: no match".to_string());
+        fail(session, Code::GrepNomatch, "grep: no match".to_string());
     }
     Ok(Value::Empty)
 }
@@ -168,7 +170,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let opts = parse_grep_opts(args)?;
     let Some(pattern) = opts.positional.first() else {
         return Err(StructuredDiagnostic::new(
-            "E_ARGS",
+            Code::Args,
             "grep requires a search pattern",
             None,
             Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
@@ -179,7 +181,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         .fixed_strings(opts.fixed_strings)
         .word(opts.word_match)
         .build(pattern)
-        .map_err(|e| StructuredDiagnostic::new("E_REGEX", e.to_string(), None, None))?;
+        .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))?;
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
     if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
         if let Value::Batch(batch) = input {
@@ -220,9 +222,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         };
         if let Some(reason) = unusable {
             let code = if opts.no_messages {
-                "E_GREP_SILENT"
+                Code::GrepSilent
             } else {
-                "E_GREP"
+                Code::Grep
             };
             fail(session, code, format!("grep: {path_arg}: {reason}"));
             continue;
@@ -292,7 +294,7 @@ fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, StructuredDiagn
         return Ok(None);
     }
     let glob_error =
-        |e: globset::Error| StructuredDiagnostic::new("E_GLOB", e.to_string(), None, None);
+        |e: globset::Error| StructuredDiagnostic::new(Code::Glob, e.to_string(), None, None);
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
         builder.add(Glob::new(pat).map_err(glob_error)?);
@@ -375,7 +377,7 @@ fn grep_table(
             Ok(Value::Empty)
         } else {
             Err(StructuredDiagnostic::new(
-                "E_GREP_NOMATCH",
+                Code::GrepNomatch,
                 "grep: no match",
                 None,
                 None,

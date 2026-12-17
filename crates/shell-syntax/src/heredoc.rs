@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::ast::{Word, WordPart};
+use crate::code::Code;
 use crate::lexer::PResult;
 use crate::parser::{Coords, Parser};
 use crate::scan;
@@ -53,7 +54,7 @@ impl<'a> Parser<'a> {
         }
         Err(self.err(
             true,
-            "E_UNTERMINATED_HEREDOC",
+            Code::UnterminatedHeredoc,
             format!("unterminated here-document: no line `{delimiter}` found"),
             (tok_start, tok_end),
             &format!("end the here-document with a line containing only `{delimiter}`"),

@@ -1,7 +1,7 @@
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
 use shell_kernel::Session;
-use shell_value::{Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::{check_killed, resolve_path, usage_error};
 use super::fs_ops::{describe, fail};
@@ -58,7 +58,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             let glob = GlobBuilder::new(pattern)
                 .case_insensitive(args.value("iname").is_some())
                 .build()
-                .map_err(|e| StructuredDiagnostic::new("E_GLOB", e.to_string(), None, None))?;
+                .map_err(|e| StructuredDiagnostic::new(Code::Glob, e.to_string(), None, None))?;
             Some(glob.compile_matcher())
         }
     };
@@ -70,7 +70,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             Err(err) => {
                 fail(
                     session,
-                    "E_FIND",
+                    Code::Find,
                     format!("find: '{label}': {}", describe(&err)),
                 );
                 continue;

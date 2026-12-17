@@ -21,7 +21,7 @@ pub use builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy, flag
 pub use builtins::{REGISTRY, catalog, lookup};
 pub use detach::STATE_FD;
 pub use expand::expand_words_without_effects;
-pub use pipeline::{Ctx, Flow, KILLED_STATUS, NETWORK_COMMANDS, run_program};
+pub use pipeline::{Ctx, Flow, NETWORK_COMMANDS, run_program};
 pub use redirect::writes_file;
 pub use shell_kernel::Chunk;
 pub use sink::Sink;

@@ -2,6 +2,7 @@ use crate::ast::{
     ArrayElement, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp, ReplaceMode,
     Special, Subscript, Word, WordPart,
 };
+use crate::code::Code;
 use crate::lexer::{AssignHead, PResult, SyntaxError};
 use crate::parser::{Coords, NO_STOP, Op, Parser};
 use crate::scan;
@@ -370,7 +371,7 @@ impl<'a> Parser<'a> {
         }
         Err(self.err(
             false,
-            "E_UNSUPPORTED",
+            Code::Unsupported,
             "extglob patterns such as `@(a|b)` are not supported",
             (at - 1, at + 1),
             "use a `case` with several patterns, or run it explicitly with `bash -c '...'`",
@@ -481,7 +482,7 @@ impl<'a> Parser<'a> {
             self.pos = self.bytes.len();
             return Err(self.err(
                 true,
-                "E_UNCLOSED_SINGLE_QUOTE",
+                Code::UnclosedSingleQuote,
                 "unterminated single-quoted string",
                 (start, start + 1),
                 "add a closing `'`",
@@ -501,7 +502,7 @@ impl<'a> Parser<'a> {
         if self.byte() != Some(b'"') {
             return Err(self.err(
                 true,
-                "E_UNCLOSED_DOUBLE_QUOTE",
+                Code::UnclosedDoubleQuote,
                 "unterminated double-quoted string",
                 (open, open + 1),
                 "add a closing `\"`",
@@ -586,7 +587,7 @@ impl<'a> Parser<'a> {
             }
             Err(p.err(
                 true,
-                "E_UNCLOSED_SUBST",
+                Code::UnclosedSubst,
                 "unterminated command substitution",
                 (start, start + 2),
                 "add a closing `)`",
@@ -617,7 +618,7 @@ impl<'a> Parser<'a> {
                 None => {
                     return Err(self.err(
                         true,
-                        "E_UNCLOSED_BACKTICK",
+                        Code::UnclosedBacktick,
                         "unterminated backtick command substitution",
                         (start, start + 1),
                         "add a closing `` ` ``",
@@ -655,7 +656,7 @@ impl<'a> Parser<'a> {
             self.pos = self.bytes.len();
             return Err(self.err(
                 true,
-                "E_UNCLOSED_SINGLE_QUOTE",
+                Code::UnclosedSingleQuote,
                 "unterminated `$'...'` string",
                 (start, start + 2),
                 "add a closing `'`",
@@ -671,7 +672,7 @@ impl<'a> Parser<'a> {
     fn unclosed_brace(&mut self, start: usize) -> Box<SyntaxError> {
         self.err(
             true,
-            "E_UNCLOSED_BRACE",
+            Code::UnclosedBrace,
             "unterminated `${...}` expansion",
             (start, start + 2),
             "add a closing `}`",
@@ -682,7 +683,7 @@ impl<'a> Parser<'a> {
         let end = self.pos + self.char_at(self.pos).map_or(0, char::len_utf8);
         self.err(
             false,
-            "E_BAD_SUBST",
+            Code::BadSubst,
             "bad substitution",
             (start, end),
             "check the parameter name and the operator after it",
@@ -690,7 +691,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unsupported_param(&mut self, start: usize, what: &str, hint: &str) -> Box<SyntaxError> {
-        self.err(false, "E_UNSUPPORTED", what, (start, self.pos), hint)
+        self.err(false, Code::Unsupported, what, (start, self.pos), hint)
     }
 
     fn brace_body(&mut self, start: usize, in_dq: bool) -> PResult<WordPart> {
@@ -942,7 +943,7 @@ impl<'a> Parser<'a> {
                     None => {
                         return Err(p.err(
                             true,
-                            "E_UNEXPECTED_EOF",
+                            Code::UnexpectedEof,
                             "unterminated array literal",
                             (start, start + 1),
                             "add a closing `)`",
@@ -959,7 +960,7 @@ impl<'a> Parser<'a> {
                     if !p.eat(b"]=") {
                         return Err(p.err(
                             false,
-                            "E_BAD_ASSIGN",
+                            Code::BadAssign,
                             "expected `]=` after the array key",
                             (key.span.start - 1, p.pos),
                             "write elements as `[key]=value`",
@@ -973,7 +974,7 @@ impl<'a> Parser<'a> {
                 if value.parts.is_empty() && key.is_none() {
                     return Err(p.err(
                         false,
-                        "E_UNEXPECTED_TOKEN",
+                        Code::UnexpectedToken,
                         "unexpected character in array literal",
                         (value.span.start, value.span.start + 1),
                         "",

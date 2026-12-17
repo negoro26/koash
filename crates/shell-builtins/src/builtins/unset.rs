@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use shell_kernel::{Key, Session, VarError, VarValue};
 use shell_syntax::ast::Name;
+use shell_value::Status;
 
 use crate::arith::parse_int;
 use crate::builtin::{Placement, Signature, alone};
@@ -16,13 +17,13 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Unset, &SIGNATURE, unset_alone);
 
-fn unset_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn unset_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let functions = args.first().is_some_and(|a| a == "-f");
-    let mut status = 0;
+    let mut status = Status::OK;
     for arg in args.iter().filter(|a| !matches!(a.as_str(), "-f" | "-v")) {
         if let Err(message) = unset_one(session, arg, functions) {
             sink.stderr_line(&format!("koa: unset: {message}"));
-            status = 1;
+            status = Status::FAILURE;
         }
     }
     status

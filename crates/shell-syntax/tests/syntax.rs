@@ -20,7 +20,7 @@ fn err_code(src: &str) -> String {
     };
     assert!(src.is_char_boundary(e.span.start) && src.is_char_boundary(e.span.end));
     assert!(e.span.start <= e.span.end && e.span.end <= src.len() && !e.message.is_empty());
-    e.code
+    e.code.to_string()
 }
 
 fn param_name(param: &Param) -> String {

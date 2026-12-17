@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Column, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Column, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::cd::{enter, resolve};
 use super::common::usage_error;
@@ -59,7 +59,7 @@ fn run_pushd(session: &mut Session, args: &[String]) -> Run {
     let (target, swap_top) = match parsed.operands.as_slice() {
         [] => (
             stack_top(session).ok_or(StructuredDiagnostic::new(
-                "E_DIRSTACK",
+                Code::Dirstack,
                 "pushd: no other directory",
                 None,
                 None,
@@ -105,7 +105,7 @@ fn run_popd(session: &mut Session, args: &[String]) -> Run {
     }
     let Some(top) = stack_top(session) else {
         return Err(StructuredDiagnostic::new(
-            "E_DIRSTACK",
+            Code::Dirstack,
             "popd: directory stack empty",
             None,
             None,
@@ -146,7 +146,7 @@ fn is_rotation(operand: &str) -> bool {
 }
 
 fn dir_error(message: impl Into<String>) -> StructuredDiagnostic {
-    StructuredDiagnostic::new("E_CD", message, None, None)
+    StructuredDiagnostic::new(Code::Cd, message, None, None)
 }
 
 fn change_dir(session: &mut Session, who: &str, dir: &str) -> Result<(), StructuredDiagnostic> {

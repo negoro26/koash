@@ -1,4 +1,5 @@
 use shell_kernel::Session;
+use shell_value::Status;
 
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::sink::Sink;
@@ -91,14 +92,14 @@ fn set_option(session: &mut Session, name: &str, on: bool) {
     }
 }
 
-fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
+fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let (mode, names) = match args.split_first() {
         Some((flag, names)) if matches!(flag.as_str(), "-s" | "-u" | "-q") => {
             (flag.as_str(), names)
         }
         _ => ("", args),
     };
-    let mut status = 0;
+    let mut status = Status::OK;
     let mut listing = String::new();
     if mode.is_empty() && names.is_empty() {
         for (name, default) in OPTIONS {
@@ -112,7 +113,7 @@ fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
             ));
         }
         sink.stdout(listing.into_bytes());
-        return 0;
+        return Status::OK;
     }
     for name in names {
         let Some(default) = OPTIONS
@@ -121,16 +122,22 @@ fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> i32 {
             .map(|(_, default)| *default)
         else {
             sink.stderr_line(&format!("koa: shopt: {name}: invalid shell option name"));
-            status = 1;
+            status = Status::FAILURE;
             continue;
         };
         match mode {
             "-s" => set_option(session, name, true),
             "-u" => set_option(session, name, false),
-            "-q" => status |= i32::from(!option_state(session, name, default)),
+            "-q" => {
+                if !option_state(session, name, default) {
+                    status = Status::FAILURE;
+                }
+            }
             _ => {
                 let on = option_state(session, name, default);
-                status |= i32::from(!on);
+                if !on {
+                    status = Status::FAILURE;
+                }
                 listing.push_str(&format!("{name:<20}\t{}\n", if on { "on" } else { "off" }));
             }
         }

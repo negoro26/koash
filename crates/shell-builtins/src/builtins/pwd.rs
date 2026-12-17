@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
 
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, simple};
@@ -29,7 +29,7 @@ fn run_pwd(session: &mut Session, args: &[String]) -> Run {
         session
             .cwd
             .canonicalize()
-            .map_err(|e| StructuredDiagnostic::from_io("E_PWD", &e, None))?
+            .map_err(|e| StructuredDiagnostic::from_io(Code::Pwd, &e, None))?
     } else {
         session.cwd.clone()
     };

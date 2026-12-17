@@ -9,7 +9,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
 use shell_syntax::ast::Name;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -212,7 +212,7 @@ pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
 pub(super) fn indexed_name(
     session: &mut Session,
     cmd: &str,
-    code: &'static str,
+    code: Code,
     word: &str,
 ) -> Option<Name> {
     let Some(name) = Name::parse(word) else {
@@ -419,7 +419,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         Some(v) => match v.parse::<usize>() {
             Ok(n) => Some(n),
             Err(_) => {
-                fail(session, "E_READ", format!("read: {v}: invalid number"));
+                fail(session, Code::Read, format!("read: {v}: invalid number"));
                 return Ok(Value::Empty);
             }
         },
@@ -436,7 +436,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             None => {
                 fail(
                     session,
-                    "E_READ",
+                    Code::Read,
                     format!("read: {v}: invalid timeout specification"),
                 );
                 return Ok(Value::Empty);
@@ -478,7 +478,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         let ready = source.ready_now();
         restore_echo(&stdin, saved_termios);
         if !ready {
-            fail(session, "E_READ_EOF", "read: no input".to_string());
+            fail(session, Code::ReadEof, "read: no input".to_string());
         }
         return Ok(Value::Empty);
     }
@@ -490,7 +490,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         Ok(record) => record,
         Err(_) => {
             restore_echo(&stdin, saved_termios);
-            fail(session, "E_READ", "read: input error".to_string());
+            fail(session, Code::Read, "read: input error".to_string());
             return Ok(Value::Empty);
         }
     };
@@ -502,7 +502,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     }
 
     if let Some(arr) = args.value("array") {
-        let Some(name) = indexed_name(session, "read", "E_READ", arr) else {
+        let Some(name) = indexed_name(session, "read", Code::Read, arr) else {
             return Ok(Value::Empty);
         };
         let ifs = session.vars.ifs().to_string();
@@ -514,14 +514,14 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             .map(|(i, w)| (i as u64, String::from_utf8_lossy(&w).into_owned()))
             .collect();
         if let Err(err) = session.vars.assign(&name, VarValue::Indexed(map)) {
-            fail(session, "E_READ", err.to_string());
+            fail(session, Code::Read, err.to_string());
         }
     } else if args.operands.is_empty() {
         let value = String::from_utf8_lossy(&record.bytes).into_owned();
         if let Some(name) = Name::parse("REPLY")
             && let Err(err) = session.vars.set_scalar(&name, value)
         {
-            fail(session, "E_READ", err.to_string());
+            fail(session, Code::Read, err.to_string());
         }
     } else {
         let mut names = Vec::with_capacity(args.operands.len());
@@ -529,7 +529,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             let Some(name) = Name::parse(operand) else {
                 fail(
                     session,
-                    "E_READ",
+                    Code::Read,
                     format!("read: `{operand}': not a valid identifier"),
                 );
                 return Ok(Value::Empty);
@@ -547,7 +547,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             };
             let value = String::from_utf8_lossy(&word).into_owned();
             if let Err(err) = session.vars.set_scalar(name, value) {
-                fail(session, "E_READ", err.to_string());
+                fail(session, Code::Read, err.to_string());
                 return Ok(Value::Empty);
             }
         }
@@ -555,11 +555,11 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
 
     match record.end {
         ScanEnd::Eof => {
-            fail(session, "E_READ_EOF", "read: end of input".to_string());
+            fail(session, Code::ReadEof, "read: end of input".to_string());
         }
         ScanEnd::Timeout => {
             return Err(StructuredDiagnostic::new(
-                "E_READ_TIMEOUT",
+                Code::ReadTimeout,
                 "read: timed out",
                 None,
                 None,

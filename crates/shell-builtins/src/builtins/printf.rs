@@ -1,6 +1,6 @@
 use shell_kernel::Session;
 use shell_syntax::ast::Name;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
@@ -43,13 +43,13 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
     let printed = shell_kernel::printf::format(fmt, &args);
     for error in &printed.errors {
         let message = error.strip_prefix("printf: ").unwrap_or(error);
-        session.report(StructuredDiagnostic::new("printf", message, None, None));
+        session.report(StructuredDiagnostic::new(Code::Printf, message, None, None));
     }
     if let Some(var) = var {
         let text = String::from_utf8_lossy(&printed.bytes);
         if let Err(err) = session.vars.set_scalar(&var, text.into_owned()) {
             session.report(StructuredDiagnostic::new(
-                "printf",
+                Code::Printf,
                 err.to_string(),
                 None,
                 None,
