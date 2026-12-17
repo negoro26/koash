@@ -29,5 +29,5 @@ pub use kill::KillSwitch;
 pub use landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
 pub use pathname::{Kind, Sym};
 pub use scope::SessionSnapshot;
-pub use session::{Flow, Function, JobState, Reports, Session};
+pub use session::{Flow, Function, Job, JobState, Last, Reports, Session};
 pub use vars::{CaseAttr, FrameKind, Key, VarError, VarValue, Variable};

@@ -32,7 +32,7 @@ fn run_fg(session: &mut Session, args: &[String], sink: &Sink) -> Status {
         sink,
         job.pgid,
         &job.pids,
-        job.last_pid,
+        job.last.pid(),
         &job.command,
         Some(job.id),
     );

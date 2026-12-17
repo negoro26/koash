@@ -176,7 +176,37 @@ pub struct Reports {
 pub enum JobState {
     Running,
     Stopped,
-    Done(Status),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Last {
+    None,
+    Live(Pid),
+    Exited(Pid, Status),
+}
+
+impl Last {
+    pub fn new(pid: Option<Pid>, status: Option<Status>) -> Self {
+        match (pid, status) {
+            (Some(pid), Some(status)) => Self::Exited(pid, status),
+            (Some(pid), None) => Self::Live(pid),
+            (None, _) => Self::None,
+        }
+    }
+
+    pub fn pid(self) -> Option<Pid> {
+        match self {
+            Self::None => None,
+            Self::Live(pid) | Self::Exited(pid, _) => Some(pid),
+        }
+    }
+
+    pub fn status(self) -> Option<Status> {
+        match self {
+            Self::Exited(_, status) => Some(status),
+            Self::None | Self::Live(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -184,10 +214,21 @@ pub struct Job {
     pub id: usize,
     pub pgid: Pid,
     pub pids: Vec<Pid>,
-    pub last_pid: Option<Pid>,
-    pub last_status: Option<Status>,
+    pub last: Last,
     pub command: String,
     pub state: JobState,
+}
+
+impl Job {
+    pub fn exited(&mut self, pid: Pid, code: Status) -> Option<Status> {
+        self.pids.retain(|&p| p != pid);
+        if self.last == Last::Live(pid) {
+            self.last = Last::Exited(pid, code);
+        }
+        self.pids
+            .is_empty()
+            .then(|| self.last.status().unwrap_or(code))
+    }
 }
 
 #[derive(Debug)]
@@ -928,8 +969,7 @@ impl Session {
         &mut self,
         pgid: Pid,
         pids: Vec<Pid>,
-        last_pid: Option<Pid>,
-        last_status: Option<Status>,
+        last: Last,
         command: String,
         state: JobState,
     ) -> usize {
@@ -938,9 +978,8 @@ impl Session {
         self.jobs.push(Job {
             id,
             pgid,
-            last_pid,
-            last_status,
             pids,
+            last,
             command,
             state,
         });
@@ -948,9 +987,19 @@ impl Session {
         id
     }
 
-    pub fn remove_job(&mut self, id: usize) {
-        self.jobs.retain(|j| j.id != id);
+    pub fn remove_job(&mut self, id: usize) -> Option<Job> {
+        let at = self.jobs.iter().position(|j| j.id == id)?;
+        let job = self.jobs.remove(at);
         self.publish_job_groups();
+        Some(job)
+    }
+
+    pub fn retire_job(&mut self, id: usize, code: Status) {
+        if let Some(job) = self.remove_job(id)
+            && let Some(last) = job.last.pid()
+        {
+            self.finished_jobs.push((id, last, code));
+        }
     }
 
     pub fn publish_job_groups(&self) {

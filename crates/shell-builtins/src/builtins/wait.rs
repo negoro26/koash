@@ -160,21 +160,13 @@ fn wait_for(session: &mut Session, id: usize) -> Outcome {
     let Some(job) = session.jobs.iter().find(|j| j.id == id) else {
         return Outcome::Finished(Status::NOT_FOUND);
     };
-    let (pids, last_pid) = (job.pids.clone(), job.last_pid);
-    let reaped = last_pid
-        .filter(|last| !pids.contains(last))
-        .and(job.last_status);
-    let outcome = match wait_pids(&pids, last_pid, &session.kill) {
-        Outcome::Finished(code) => Outcome::Finished(reaped.unwrap_or(code)),
+    let (pids, last) = (job.pids.clone(), job.last);
+    let outcome = match wait_pids(&pids, last.pid(), &session.kill) {
+        Outcome::Finished(code) => Outcome::Finished(last.status().unwrap_or(code)),
         other => other,
     };
     match outcome {
-        Outcome::Finished(code) => {
-            session.remove_job(id);
-            if let Some(last) = last_pid {
-                session.finished_jobs.push((id, last, code));
-            }
-        }
+        Outcome::Finished(code) => session.retire_job(id, code),
         Outcome::Stopped(_) => {
             if let Some(job) = session.jobs.iter_mut().find(|j| j.id == id) {
                 job.state = JobState::Stopped;

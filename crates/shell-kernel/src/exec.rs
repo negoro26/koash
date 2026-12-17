@@ -14,7 +14,7 @@ use nix::unistd::Pid;
 use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::kill::wait_group;
-use crate::session::{JobState, Session};
+use crate::session::{Job, JobState, Session};
 
 #[derive(Debug, Clone, Copy)]
 pub enum ChildGroup {
@@ -397,48 +397,49 @@ pub fn resume_group(pgid: Pid) {
 
 const FINISHED_JOBS_KEPT: usize = 64;
 
-pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
-    let mut notices = Vec::new();
-    for job in &mut session.jobs {
-        while !matches!(job.state, JobState::Done(_)) {
-            let (pid, code) = match wait_group(job.pgid, false) {
-                Ok(Some(status)) => match finished(status) {
-                    Some(done) => done,
-                    None => {
-                        if matches!(status, WaitStatus::Stopped(..)) {
-                            job.state = JobState::Stopped;
-                        }
-                        continue;
+fn poll_job(job: &mut Job) -> Option<Status> {
+    loop {
+        let (pid, code) = match wait_group(job.pgid, false) {
+            Ok(Some(status)) => match finished(status) {
+                Some(done) => done,
+                None => {
+                    if matches!(status, WaitStatus::Stopped(..)) {
+                        job.state = JobState::Stopped;
                     }
-                },
-                Ok(None) => break,
-                Err(Errno::EINTR) => continue,
-                Err(_) => {
-                    job.pids.clear();
-                    (Pid::from_raw(0), Status::OK)
+                    continue;
                 }
-            };
-            if Some(pid) == job.last_pid {
-                job.last_status = Some(code);
+            },
+            Ok(None) => return None,
+            Err(Errno::EINTR) => continue,
+            Err(_) => {
+                job.pids.clear();
+                return Some(job.last.status().unwrap_or(Status::OK));
             }
-            job.pids.retain(|&p| p != pid);
-            if job.pids.is_empty() {
-                let code = job.last_status.unwrap_or(code);
-                job.state = JobState::Done(code);
-                if let Some(last) = job.last_pid {
-                    session.finished_jobs.push((job.id, last, code));
-                }
-                notices.push(format!(
-                    "[{}]+ Done ({code})               {}",
-                    job.id, job.command
-                ));
-            }
+        };
+        if let Some(code) = job.exited(pid, code) {
+            return Some(code);
         }
     }
-    session
+}
+
+pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
+    let done: Vec<(usize, Status, String)> = session
         .jobs
-        .retain(|j| !matches!(j.state, JobState::Done(_)));
-    session.publish_job_groups();
+        .iter_mut()
+        .filter_map(|job| {
+            let code = poll_job(job)?;
+            Some((
+                job.id,
+                code,
+                format!("[{}]+ Done ({code})               {}", job.id, job.command),
+            ))
+        })
+        .collect();
+    let mut notices = Vec::with_capacity(done.len());
+    for (id, code, notice) in done {
+        session.retire_job(id, code);
+        notices.push(notice);
+    }
     let excess = session
         .finished_jobs
         .len()

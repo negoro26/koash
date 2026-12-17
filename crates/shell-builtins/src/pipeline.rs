@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use nix::unistd::Pid;
 use shell_kernel::{
-    ByteSource, Endpoint, Fds, Function, JobState, Session, SpawnError, Stream, Variable,
+    ByteSource, Endpoint, Fds, Function, JobState, Last, Session, SpawnError, Stream, Variable,
     find_executable, reap_background_jobs,
 };
 use shell_surface::SurfaceMode;
@@ -1121,8 +1121,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         let id = session.add_job(
             pgid,
             launched.pids,
-            launched.last_pid,
-            None,
+            launched.last_pid.map_or(Last::None, Last::Live),
             summary,
             JobState::Running,
         );
