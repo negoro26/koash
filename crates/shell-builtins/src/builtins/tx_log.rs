@@ -33,9 +33,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             "tx-log",
         ));
     }
-    let redo = session.redo_depth() as u64;
-    let mut rows = Rows::of::<TxLogRow>(session.tx_log.len());
-    for tx in &session.tx_log {
+    let redo = session.ledger.redo_depth() as u64;
+    let mut rows = Rows::of::<TxLogRow>(session.ledger.log().len());
+    for tx in session.ledger.log() {
         rows.push(&TxLogRow {
             command: Some(&tx.command),
             files: tx.preimages.len() as u64,
@@ -44,7 +44,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             tx_id: Some(&tx.id),
         });
     }
-    if session.tx_log.is_empty() && redo > 0 {
+    if session.ledger.log().is_empty() && redo > 0 {
         rows.push(&TxLogRow {
             command: None,
             files: 0,

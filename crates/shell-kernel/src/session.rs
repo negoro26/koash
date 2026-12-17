@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,13 +14,12 @@ use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel};
 
-use crate::fs_util::reflink_or_copy;
 use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::landlock::SandboxPolicy;
+use crate::ledger::Ledger;
 use crate::options::Options;
-use crate::postimage::Postimages;
-use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
+use crate::undo_store::UndoStore;
 use crate::vars::Vars;
 
 fn same_directory(a: &Path, b: &Path) -> bool {
@@ -63,84 +62,6 @@ fn with_masks<R>(f: impl FnOnce(&mut Masks) -> R) -> R {
             process: current.bits(),
         }
     }))
-}
-
-fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
-    StructuredDiagnostic::from_io(Code::Rollback, &e, None)
-}
-
-fn tx_error(code: Code, message: String) -> StructuredDiagnostic {
-    StructuredDiagnostic::new(code, message, None, None)
-}
-
-fn push_capped<T>(log: &mut Vec<T>, item: T) {
-    if log.len() >= LEDGER_MAX_RECORDS {
-        log.remove(0);
-    }
-    log.push(item);
-}
-
-const CAPTURE_LIMIT: &str = "capture limit exceeded";
-
-fn stat_for_capture(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
-    }
-}
-
-fn save_state(
-    store: &mut UndoStore,
-    path: &Path,
-    meta: Option<&std::fs::Metadata>,
-    copy_budget: u64,
-) -> Result<Preimage, String> {
-    let Some(meta) = meta else {
-        return Ok(Preimage::Absent);
-    };
-    let mode = meta.mode() & 0o7777;
-    if meta.is_dir() {
-        return Ok(Preimage::Dir { mode });
-    }
-    if !meta.is_file() {
-        return Err(format!(
-            "{} is not a regular file or directory",
-            path.display()
-        ));
-    }
-    match store.snapshot(path, meta.len(), copy_budget) {
-        Ok(snapshot) => Ok(Preimage::File { snapshot, mode }),
-        Err(SnapshotError::OverBudget) => Err(CAPTURE_LIMIT.to_string()),
-        Err(SnapshotError::Io(e)) => Err(format!("cannot snapshot {}: {e}", path.display())),
-    }
-}
-
-fn restore_state(path: &Path, state: &Preimage) -> Result<(), StructuredDiagnostic> {
-    let mode = match state {
-        Preimage::File { snapshot, mode } => {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            reflink_or_copy(snapshot.path(), path).map_err(rollback_error)?;
-            *mode
-        }
-        Preimage::Dir { mode } => {
-            std::fs::create_dir_all(path).map_err(rollback_error)?;
-            *mode
-        }
-        Preimage::Absent => {
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                let _ = if meta.is_dir() {
-                    std::fs::remove_dir_all(path)
-                } else {
-                    std::fs::remove_file(path)
-                };
-            }
-            return Ok(());
-        }
-    };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(rollback_error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -231,99 +152,6 @@ impl Job {
     }
 }
 
-#[derive(Debug)]
-pub enum Preimage {
-    Absent,
-    File { snapshot: Snapshot, mode: u32 },
-    Dir { mode: u32 },
-}
-
-impl Preimage {
-    fn copied_bytes(&self) -> u64 {
-        match self {
-            Self::File { snapshot, .. } => snapshot.copied_bytes(),
-            Self::Absent | Self::Dir { .. } => 0,
-        }
-    }
-}
-
-pub(crate) const TX_CAPTURE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const TX_CAPTURE_MAX_ENTRIES: usize = 10_000;
-const LEDGER_MAX_RECORDS: usize = 50;
-
-#[derive(Debug, Default)]
-pub struct TxRecord {
-    pub id: String,
-    pub command: String,
-    pub preimages: Vec<(PathBuf, Preimage)>,
-    pub opaque_after: Option<String>,
-    postimages: Postimages,
-    index: HashMap<PathBuf, usize>,
-    copied_bytes: u64,
-}
-
-struct CaptureOutcome {
-    fresh: bool,
-    descend: bool,
-}
-
-impl TxRecord {
-    fn new(id: String, command: String) -> Self {
-        Self {
-            id,
-            command,
-            ..Self::default()
-        }
-    }
-
-    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<CaptureOutcome, String> {
-        let meta = stat_for_capture(path)?;
-        if let Some(&idx) = self.index.get(path) {
-            let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
-            return Ok(CaptureOutcome {
-                fresh: false,
-                descend: was_dir && meta.is_some_and(|m| m.is_dir()),
-            });
-        }
-        if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
-            return Err(CAPTURE_LIMIT.to_string());
-        }
-        let budget = TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(self.copied_bytes);
-        let pre = save_state(store, path, meta.as_ref(), budget)?;
-        let is_dir = matches!(pre, Preimage::Dir { .. });
-        self.copied_bytes += pre.copied_bytes();
-        self.index.insert(path.to_path_buf(), self.preimages.len());
-        self.preimages.push((path.to_path_buf(), pre));
-        self.postimages = Postimages::Pending;
-        Ok(CaptureOutcome {
-            fresh: true,
-            descend: is_dir,
-        })
-    }
-}
-
-fn walk(
-    roots: Vec<PathBuf>,
-    mut visit: impl FnMut(&Path) -> Result<bool, String>,
-) -> Result<(), String> {
-    let mut pending = roots;
-    while let Some(path) = pending.pop() {
-        if visit(&path)? {
-            let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
-            for entry in std::fs::read_dir(&path).map_err(unreadable)? {
-                pending.push(entry.map_err(unreadable)?.path());
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-struct RedoRecord {
-    txs: Vec<TxRecord>,
-    replaced: Vec<(PathBuf, Preimage)>,
-}
-
 pub(crate) struct Terminal {
     pub(crate) fd: OwnedFd,
     saved: Option<Termios>,
@@ -352,15 +180,7 @@ pub struct Session {
     pub mutated_files: Vec<String>,
     pub read_files: Vec<String>,
     pub sandbox: SandboxPolicy,
-    pub tx_log: Vec<TxRecord>,
-    redo_log: Vec<RedoRecord>,
-    opaque_floor: Option<String>,
-    undo_store: UndoStore,
-    pub next_tx_id: usize,
-    tx_open: bool,
-    tx_scope: u32,
-    tx_command: String,
-    tx_pending_opaque: Option<String>,
+    pub ledger: Ledger,
     pub taint: TaintLevel,
     pub protected_root: Option<PathBuf>,
     pub last_active_at: Instant,
@@ -380,8 +200,8 @@ impl Session {
     pub(crate) fn blank(cwd: PathBuf, vars: Vars) -> Self {
         static NEXT_UID: AtomicU64 = AtomicU64::new(1);
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
+        let undo_store = UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id()));
         Self {
-            undo_store: UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id())),
             origin: cwd.clone(),
             cwd,
             vars,
@@ -404,14 +224,7 @@ impl Session {
             mutated_files: Vec::new(),
             read_files: Vec::new(),
             sandbox: SandboxPolicy::default(),
-            tx_log: Vec::new(),
-            redo_log: Vec::new(),
-            opaque_floor: None,
-            next_tx_id: 1,
-            tx_open: false,
-            tx_scope: 0,
-            tx_command: String::new(),
-            tx_pending_opaque: None,
+            ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
             protected_root: None,
             last_active_at: Instant::now(),
@@ -666,15 +479,63 @@ impl Session {
         let mut child = Self {
             traps: self.traps.clone(),
             shell_pgid: self.shell_pgid,
-            next_tx_id: self.next_tx_id,
             taint: self.taint,
             sandbox: self.sandbox.clone(),
             origin: self.origin.clone(),
             idle_ttl: Duration::from_secs(300),
             ..Self::blank(self.cwd.clone(), self.vars.clone())
         };
+        child.ledger.next_id = self.ledger.next_id;
         child.set_state(self.state());
         child
+    }
+
+    pub fn begin_tx(&mut self, command: &str) {
+        self.ledger.begin(command);
+    }
+
+    pub fn in_tx<R>(&mut self, command: &str, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.ledger.begin(command);
+        self.ledger.scope += 1;
+        let out = body(self);
+        self.ledger.scope -= 1;
+        self.ledger.finish();
+        out
+    }
+
+    pub fn finish_tx(&mut self) {
+        self.ledger.finish();
+    }
+
+    pub fn mark_opaque(&mut self, what: String) {
+        self.ledger.mark_opaque(what);
+    }
+
+    pub fn record_preimage(&mut self, path: &Path) -> bool {
+        self.ledger.record_preimage(path)
+    }
+
+    pub fn record_tree(&mut self, path: &Path) -> bool {
+        self.ledger.record_tree(path)
+    }
+
+    pub fn record_output_target(&mut self, path: &Path) -> bool {
+        self.ledger.record_output_target(path)
+    }
+
+    pub fn rollback_tx(&mut self, tx_id: &str) -> Result<usize, StructuredDiagnostic> {
+        self.ledger.rollback(&self.sandbox, tx_id)
+    }
+
+    pub fn undo_last(
+        &mut self,
+        force: bool,
+    ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
+        self.ledger.undo_last(&self.sandbox, force)
+    }
+
+    pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
+        self.ledger.redo_last(&self.sandbox)
     }
 
     pub fn fork_isolated(&self, parent_id: String) -> Self {
@@ -691,260 +552,6 @@ impl Session {
 
     pub fn is_expired(&self) -> bool {
         self.jobs.is_empty() && self.last_active_at.elapsed() > self.idle_ttl
-    }
-
-    pub fn begin_tx(&mut self, command: &str) {
-        if self.tx_scope == 0 {
-            self.close_tx();
-            self.tx_open = true;
-            self.tx_command.clear();
-            self.tx_command.push_str(command);
-        }
-    }
-
-    pub fn in_tx<R>(&mut self, command: &str, body: impl FnOnce(&mut Self) -> R) -> R {
-        self.begin_tx(command);
-        self.tx_scope += 1;
-        let out = body(self);
-        self.tx_scope -= 1;
-        self.finish_tx();
-        out
-    }
-
-    fn materialize_tx(&mut self) {
-        if self.tx_open {
-            self.tx_open = false;
-            let id = format!("tx_{:03}", self.next_tx_id);
-            self.next_tx_id += 1;
-            let mut tx = TxRecord::new(id, self.tx_command.clone());
-            tx.opaque_after = self.tx_pending_opaque.take();
-            push_capped(&mut self.tx_log, tx);
-        }
-    }
-
-    pub fn record_preimage(&mut self, path: &Path) -> bool {
-        let captured = self.capture_one(path).map(drop);
-        self.captured(captured)
-    }
-
-    pub fn record_tree(&mut self, path: &Path) -> bool {
-        let captured = walk(vec![path.to_path_buf()], |next| self.capture_one(next));
-        self.captured(captured)
-    }
-
-    fn captured(&mut self, result: Result<(), String>) -> bool {
-        result
-            .inspect_err(|reason| self.mark_capture_failed(reason))
-            .is_ok()
-    }
-
-    fn capture_one(&mut self, path: &Path) -> Result<bool, String> {
-        self.materialize_tx();
-        let Some(tx) = self.tx_log.last_mut() else {
-            return Ok(false);
-        };
-        let outcome = tx.capture(&mut self.undo_store, path)?;
-        if outcome.fresh {
-            self.redo_log.clear();
-            self.opaque_floor = None;
-        }
-        Ok(outcome.descend)
-    }
-
-    pub fn record_output_target(&mut self, path: &Path) -> bool {
-        let stateless = std::fs::metadata(path).is_ok_and(|m| {
-            let kind = m.file_type();
-            kind.is_char_device() || kind.is_fifo()
-        });
-        stateless || self.record_preimage(path)
-    }
-
-    fn mark_capture_failed(&mut self, reason: &str) {
-        let command = if self.tx_open {
-            &self.tx_command
-        } else {
-            self.tx_log.last().map_or("", |t| &t.command)
-        };
-        let what = format!("{command}: {reason}");
-        self.mark_opaque(what);
-        if let Some(tx) = self.tx_log.last_mut() {
-            tx.postimages = Postimages::Unverifiable;
-        }
-    }
-
-    fn carry_opaque(&mut self, what: String, unverifiable: bool) {
-        self.mark_opaque(what);
-        if unverifiable && let Some(top) = self.tx_log.last_mut() {
-            top.postimages = Postimages::Unverifiable;
-        }
-    }
-
-    pub fn mark_opaque(&mut self, what: String) {
-        self.redo_log.clear();
-        let slot = if self.tx_open {
-            &mut self.tx_pending_opaque
-        } else {
-            match self.tx_log.last_mut() {
-                Some(tx) => &mut tx.opaque_after,
-                None => &mut self.opaque_floor,
-            }
-        };
-        slot.get_or_insert(what);
-    }
-
-    pub fn finish_tx(&mut self) {
-        if self.tx_scope == 0 {
-            self.close_tx();
-        }
-    }
-
-    fn close_tx(&mut self) {
-        if self.tx_open {
-            self.tx_open = false;
-            if let Some(what) = self.tx_pending_opaque.take() {
-                self.mark_opaque(what);
-            }
-        } else if self.tx_log.last().is_some_and(|t| t.preimages.is_empty())
-            && let Some(empty) = self.tx_log.pop()
-        {
-            self.next_tx_id -= 1;
-            if let Some(what) = empty.opaque_after {
-                self.carry_opaque(what, empty.postimages.is_unverifiable());
-            }
-        } else if let Some(tx) = self.tx_log.last_mut()
-            && tx.opaque_after.is_none()
-            && tx.postimages.is_pending()
-        {
-            tx.postimages = Postimages::capture(
-                tx.preimages.iter().map(|(path, _)| path.as_path()),
-                TX_CAPTURE_MAX_COPY_BYTES,
-                TX_CAPTURE_MAX_ENTRIES,
-            );
-        }
-    }
-
-    pub fn rollback_tx(&mut self, tx_id: &str) -> Result<usize, StructuredDiagnostic> {
-        let pos = self
-            .tx_log
-            .iter()
-            .position(|t| t.id == tx_id)
-            .ok_or_else(|| {
-                tx_error(Code::TxNotFound, format!("transaction `{tx_id}` not found"))
-            })?;
-        for (path, _) in self.tx_log[pos..]
-            .iter()
-            .rev()
-            .flat_map(|t| t.preimages.iter().rev())
-        {
-            self.sandbox.check_write(path)?;
-        }
-        let drained: Vec<TxRecord> = self.tx_log.drain(pos..).collect();
-        // Rollback does not undo what an external did after these records, so the marker keeps guarding the new top.
-        if let Some(marked) = drained.iter().rev().find(|t| t.opaque_after.is_some()) {
-            let what = marked.opaque_after.clone().unwrap_or_default();
-            self.carry_opaque(what, marked.postimages.is_unverifiable());
-        }
-        let replaced = self.save_replaced(&drained);
-        let restored = drained.iter().map(|t| t.preimages.len()).sum();
-        for (path, pre) in drained.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
-            restore_state(path, pre)?;
-        }
-        if let Some(replaced) = replaced {
-            let record = RedoRecord {
-                txs: drained,
-                replaced,
-            };
-            push_capped(&mut self.redo_log, record);
-        }
-        Ok(restored)
-    }
-
-    fn save_replaced(&mut self, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
-        let mut saved = TxRecord::new(String::new(), String::new());
-        // Restoring an absent path deletes whatever is there, including a whole tree. Those roots
-        // go first so a plain visit of the same path from another record cannot hide its children.
-        let mut roots: Vec<(&PathBuf, bool)> = txs
-            .iter()
-            .flat_map(|t| &t.preimages)
-            .map(|(path, pre)| (path, matches!(pre, Preimage::Absent)))
-            .collect();
-        roots.sort_by_key(|&(_, descend)| !descend);
-        for (root, descend) in roots {
-            walk(vec![root.clone()], |path| {
-                let outcome = saved.capture(&mut self.undo_store, path)?;
-                Ok(outcome.fresh && outcome.descend && descend)
-            })
-            .ok()?;
-        }
-        Some(saved.preimages)
-    }
-
-    pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
-        self.close_tx();
-        let Some(record) = self.redo_log.last() else {
-            return Ok(None);
-        };
-        for (path, _) in record.replaced.iter().rev() {
-            self.sandbox.check_write(path)?;
-        }
-        let Some(record) = self.redo_log.pop() else {
-            return Ok(None);
-        };
-        for (path, state) in record.replaced.iter().rev() {
-            restore_state(path, state)?;
-        }
-        let restored = record.replaced.len();
-        let first = record.txs.first().map(|t| t.id.clone()).unwrap_or_default();
-        self.tx_log.extend(record.txs);
-        if self.tx_log.len() > LEDGER_MAX_RECORDS {
-            self.tx_log.drain(..self.tx_log.len() - LEDGER_MAX_RECORDS);
-        }
-        Ok(Some((first, restored)))
-    }
-
-    pub fn redo_depth(&self) -> usize {
-        self.redo_log.len()
-    }
-
-    pub fn undo_last(
-        &mut self,
-        force: bool,
-    ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
-        self.close_tx();
-        let opaque = |message: String| tx_error(Code::TxOpaque, message);
-        let Some(last) = self.tx_log.last() else {
-            return self.opaque_floor.as_ref().map_or(Ok(None), |cmd| {
-                Err(opaque(format!(
-                    "\"{cmd}\" ran and is not undoable; nothing is recorded before it"
-                )))
-            });
-        };
-        if let Some(cmd) = &last.opaque_after
-            && !force
-        {
-            let id = &last.id;
-            let drifted = last
-                .postimages
-                .drifted(TX_CAPTURE_MAX_COPY_BYTES, TX_CAPTURE_MAX_ENTRIES);
-            match drifted.as_deref() {
-                Some([]) => {}
-                Some(paths) => {
-                    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
-                    return Err(opaque(format!(
-                        "\"{cmd}\" modified {} after {id}; run \"undo --force\" or \"rollback {id}\" to overwrite external changes",
-                        paths.join(", ")
-                    )));
-                }
-                None => {
-                    return Err(opaque(format!(
-                        "\"{cmd}\" ran after {id} and is not undoable; run \"undo --force\" or \"rollback {id}\" to revert {id} anyway"
-                    )));
-                }
-            }
-        }
-        let last = last.id.clone();
-        let count = self.rollback_tx(&last)?;
-        Ok(Some((last, count)))
     }
 
     pub fn record_read(&mut self, path: &Path) {
