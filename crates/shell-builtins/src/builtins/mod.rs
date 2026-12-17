@@ -73,6 +73,10 @@ mod wait;
 mod where_;
 mod which;
 
+use std::sync::LazyLock;
+
+use rustc_hash::FxHashMap;
+
 use crate::builtin::{Builtin, Placement, Signature};
 
 pub static REGISTRY: &[&dyn Builtin] = &[
@@ -155,11 +159,19 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &shift::Shift,
 ];
 
+static INDEX: LazyLock<FxHashMap<&'static str, &'static dyn Builtin>> = LazyLock::new(|| {
+    let mut index = FxHashMap::default();
+    for &builtin in REGISTRY {
+        let sig = builtin.signature();
+        for key in std::iter::once(sig.name).chain(sig.aliases.iter().copied()) {
+            index.insert(key, builtin);
+        }
+    }
+    index
+});
+
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
-    REGISTRY.iter().copied().find(|b| {
-        let sig = b.signature();
-        sig.name == name || sig.aliases.contains(&name)
-    })
+    INDEX.get(name).copied()
 }
 
 pub fn catalog() -> impl Iterator<Item = &'static Signature> {
