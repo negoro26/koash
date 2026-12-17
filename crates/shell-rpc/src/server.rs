@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -241,14 +241,10 @@ impl RpcServer {
         let writer: Writer = Arc::new(Mutex::new(Box::new(writer)));
         let sessions = Arc::clone(&self.sessions);
         let (tx, rx) = mpsc::channel::<Job>();
-        let (drain_tx, drain_rx) = mpsc::channel::<DrainJob>();
-        thread::Builder::new()
-            .spawn(move || run_drains(drain_rx))
-            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
         let worker_writer = Arc::clone(&writer);
         thread::Builder::new()
             .stack_size(STACK)
-            .spawn(move || run_jobs(rx, drain_tx, sessions, worker_writer))
+            .spawn(move || run_jobs(rx, sessions, worker_writer))
             .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
         for line in reader.lines() {
             let line = line.map_err(|e| StructuredDiagnostic::from_io("E_RPC_READ", &e, None))?;
@@ -544,25 +540,15 @@ struct Job {
     watch: Arc<WatchFlags>,
 }
 
-struct DrainJob {
-    rx: Receiver<Chunk>,
-    out_tx: Sender<RunOutput>,
-}
-
-fn run_jobs(rx: Receiver<Job>, drains: Sender<DrainJob>, sessions: Sessions, writer: Writer) {
+fn run_jobs(rx: Receiver<Job>, sessions: Sessions, writer: Writer) {
     while let Ok(job) = rx.recv() {
-        if run_job(job, &sessions, &writer, &drains).is_err() {
+        if run_job(job, &sessions, &writer).is_err() {
             break;
         }
     }
 }
 
-fn run_job(
-    job: Job,
-    sessions: &Sessions,
-    writer: &Writer,
-    drains: &Sender<DrainJob>,
-) -> Result<(), StructuredDiagnostic> {
+fn run_job(job: Job, sessions: &Sessions, writer: &Writer) -> Result<(), StructuredDiagnostic> {
     let Job {
         id,
         mut session,
@@ -572,35 +558,17 @@ fn run_job(
         done,
         watch,
     } = job;
-    let spawned = RpcEvent::ProcessSpawned {
-        id: id.clone(),
-        pid: std::process::id(),
-        argv: vec![params.command.clone()],
-        cwd: session.cwd.to_string_lossy().to_string(),
-    };
-    if let Err(e) = send(writer, &spawned) {
-        return bail(done, sessions, &params.session_id, session, e);
-    }
-    let (chunks_tx, chunks_rx) = sync_channel::<Chunk>(CHUNK_CAP);
-    let (out_tx, out_rx) = mpsc::channel();
-    if drains
-        .send(DrainJob {
-            rx: chunks_rx,
-            out_tx,
-        })
-        .is_err()
-    {
-        let err = diag("E_RPC_DRAIN", "output collector is gone");
-        return bail(done, sessions, &params.session_id, session, err);
-    }
-    let code = {
-        let sink = Sink::capture(chunks_tx);
-        run_program(&mut session, &program, &sink)
-    };
+    let ran = run_captured(&mut session, &program, &params, &id, writer);
     if let Some(done) = done {
         let _ = done.send(());
     }
-    let out = out_rx.recv().unwrap_or_else(|_| RunOutput::default());
+    let (code, out) = match ran {
+        Ok(ran) => ran,
+        Err(err) => {
+            restore(sessions, &params.session_id, session);
+            return Err(err);
+        }
+    };
     if watch.claimed.swap(true, Ordering::Relaxed) {
         restore(sessions, &params.session_id, session);
         return Ok(());
@@ -625,37 +593,47 @@ fn run_job(
     )
 }
 
-fn bail(
-    done: Option<Sender<()>>,
-    sessions: &Sessions,
-    key: &str,
-    session: Box<Session>,
-    err: StructuredDiagnostic,
-) -> Result<(), StructuredDiagnostic> {
-    if let Some(done) = done {
-        let _ = done.send(());
-    }
-    restore(sessions, key, session);
-    Err(err)
+fn run_captured(
+    session: &mut Session,
+    program: &Program,
+    params: &ExecParams,
+    id: &Option<serde_json::Value>,
+    writer: &Writer,
+) -> Result<(i32, RunOutput), StructuredDiagnostic> {
+    let spawned = RpcEvent::ProcessSpawned {
+        id: id.clone(),
+        pid: std::process::id(),
+        argv: vec![params.command.clone()],
+        cwd: session.cwd.to_string_lossy().to_string(),
+    };
+    send(writer, &spawned)?;
+    let (chunks_tx, chunks_rx) = sync_channel::<Chunk>(CHUNK_CAP);
+    thread::scope(|scope| {
+        let drain = thread::Builder::new()
+            .spawn_scoped(scope, move || collect_chunks(chunks_rx))
+            .map_err(|e| StructuredDiagnostic::from_io("E_RPC_THREAD", &e, None))?;
+        let code = {
+            let sink = Sink::capture(chunks_tx);
+            run_program(session, program, &sink)
+        };
+        Ok((code, drain.join().unwrap_or_default()))
+    })
 }
 
-fn run_drains(rx: Receiver<DrainJob>) {
-    while let Ok(job) = rx.recv() {
-        let DrainJob { rx, out_tx } = job;
-        let mut out = RunOutput::default();
-        for chunk in rx {
-            match chunk {
-                Chunk::Stdout(bytes) => out.stdout.extend_from_slice(&bytes),
-                Chunk::Stderr(bytes) => out.stderr.push_str(&String::from_utf8_lossy(&bytes)),
-                Chunk::Batch(batch) => out.batches.push(batch),
-                Chunk::Diag(diag) => {
-                    out.stderr.push_str(&diag.to_string());
-                    out.stderr.push('\n');
-                }
+fn collect_chunks(rx: Receiver<Chunk>) -> RunOutput {
+    let mut out = RunOutput::default();
+    for chunk in rx {
+        match chunk {
+            Chunk::Stdout(bytes) => out.stdout.extend_from_slice(&bytes),
+            Chunk::Stderr(bytes) => out.stderr.push_str(&String::from_utf8_lossy(&bytes)),
+            Chunk::Batch(batch) => out.batches.push(batch),
+            Chunk::Diag(diag) => {
+                out.stderr.push_str(&diag.to_string());
+                out.stderr.push('\n');
             }
         }
-        let _ = out_tx.send(out);
     }
+    out
 }
 
 const MUTATING_COMMANDS: [&str; 8] = [
@@ -734,8 +712,12 @@ fn check_path(
     verb: &str,
     policy: &PolicyConfig,
 ) -> ControlFlow<String> {
-    let target = resolve_abs(session, raw);
-    if is_path_allowed(&target, &policy.writable_paths) {
+    let target = session.cwd.join(raw);
+    if policy
+        .writable_paths
+        .iter()
+        .any(|prefix| target.starts_with(prefix))
+    {
         ControlFlow::Continue(())
     } else {
         ControlFlow::Break(format!(
@@ -743,21 +725,6 @@ fn check_path(
             target.display()
         ))
     }
-}
-
-fn resolve_abs(session: &Session, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        session.cwd.join(p)
-    }
-}
-
-fn is_path_allowed(target: &Path, allowed: &[String]) -> bool {
-    allowed
-        .iter()
-        .any(|prefix| target.starts_with(Path::new(prefix)))
 }
 
 #[derive(Default)]
@@ -787,39 +754,29 @@ fn send_output(
 
     let records = Records::of(&out.batches);
     if !records.is_empty() {
-        let mut total_bytes = 0usize;
-        let mut kept = 0usize;
-        let mut spill_buf = String::new();
-        let mut record_truncated = false;
+        let (mut total_bytes, mut kept, mut spill_buf) = (0usize, 0usize, String::new());
         for serialized in records.json_lines() {
             if fire_rule(writer, id, &params.stream_rules, &serialized)? {
                 exit_code = 1;
                 break;
             }
-            if record_truncated {
-                spill_buf.push_str(&serialized);
-                spill_buf.push('\n');
-                continue;
-            }
-            let rec_size = serialized.len() + 1;
-            if total_bytes + rec_size > max_bytes {
-                record_truncated = true;
+            if !truncated && total_bytes + serialized.len() + 1 > max_bytes {
+                truncated = true;
                 for existing in records.json_lines().take(kept) {
                     spill_buf.push_str(&existing);
                     spill_buf.push('\n');
                 }
+            }
+            if truncated {
                 spill_buf.push_str(&serialized);
                 spill_buf.push('\n');
-                continue;
+            } else {
+                total_bytes += serialized.len() + 1;
+                kept += 1;
             }
-            total_bytes += rec_size;
-            kept += 1;
         }
-        if record_truncated {
-            truncated = true;
-            if !spill_buf.is_empty() {
-                spill_uri = write_spill_file(spill_buf.as_bytes(), "ndjson");
-            }
+        if truncated {
+            spill_uri = write_spill_file(spill_buf.as_bytes(), "ndjson");
         }
         if kept > 0 {
             let event = if params.format.as_deref() == Some("compact") {
@@ -840,12 +797,11 @@ fn send_output(
 
     if !out.stdout.is_empty() {
         let bytes = out.stdout;
-        let text_full = String::from_utf8_lossy(&bytes);
         let mut aborted = false;
-        for line in text_full.lines() {
-            if fire_rule(writer, id, &params.stream_rules, line)? {
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            aborted = fire_rule(writer, id, &params.stream_rules, line)?;
+            if aborted {
                 exit_code = 1;
-                aborted = true;
                 break;
             }
         }
@@ -858,8 +814,7 @@ fn send_output(
                 &bytes[..]
             };
             if !slice.is_empty() {
-                let raw_text = String::from_utf8_lossy(slice).to_string();
-                let text = redact(raw_text, redact_env);
+                let text = redact(String::from_utf8_lossy(slice).to_string(), redact_env);
                 send(writer, &stream_chunk(id, None, None, Some(text), None))?;
             }
         }
