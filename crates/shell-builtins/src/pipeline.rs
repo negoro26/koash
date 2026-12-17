@@ -25,7 +25,7 @@ use crate::detach;
 use crate::expand::{ExpandError, Expanded, Expander, Failure, shell_quote};
 use crate::fuse;
 use crate::redirect;
-use crate::sink::{Sink, option_lines, text_bytes};
+use crate::sink::Sink;
 use crate::timing;
 use crate::traps;
 use crate::wiring::{
@@ -925,7 +925,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         let input = match incoming {
             Link::Value(_) | Link::Pipe(_) if native => incoming,
             Link::Value(value) => {
-                fds.set(0, Endpoint::Bytes(ByteSource::new(text_bytes(value))));
+                fds.set(0, Endpoint::Bytes(ByteSource::new(value.into_text_bytes())));
                 Link::None
             }
             Link::Pipe(fd) => {
@@ -1029,17 +1029,16 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         diag.code.status()
                     }
                 };
-                let feeds_grep = stages.get(idx + 1).is_some_and(
-                    |next| matches!(&next.kind, Kind::Builtin(b) if b.signature().name == "grep"),
-                );
-                if feeds_grep && let Some(text) = produced.as_ref().and_then(option_lines) {
-                    produced = Some(Value::Bytes(text));
-                }
                 let written = marker.as_ref().map(|(_, buf)| {
                     std::mem::take(&mut *buf.lock().unwrap_or_else(|p| p.into_inner()))
                 });
                 if let Some(mut bytes) = written.filter(|bytes| !bytes.is_empty()) {
-                    bytes.extend(produced.take().map(text_bytes).unwrap_or_default());
+                    bytes.extend(
+                        produced
+                            .take()
+                            .map(Value::into_text_bytes)
+                            .unwrap_or_default(),
+                    );
                     produced = Some(Value::Bytes(bytes));
                 }
                 settle(&mut exits, &mut link, status);

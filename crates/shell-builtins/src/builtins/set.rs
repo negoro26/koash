@@ -1,14 +1,16 @@
 use std::fmt::Write;
 
 use shell_kernel::{Session, VarValue};
-use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{
+    Code, Datum, Record, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
+};
 
 use super::common::usage_error;
 use crate::builtin::{Run, Signature, TxPolicy, simple};
 
 record! {
     struct OptionRow<'a> {
-        #[text] option: &'a str,
+        option: &'a str,
         enabled: bool,
     }
 }
@@ -23,12 +25,24 @@ static SIGNATURE: Signature = Signature {
 
 simple!(Set, &SIGNATURE, run_set);
 
+fn option_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
+    for row in batch.rows() {
+        let state = if row.get(1) == Datum::Bool(true) {
+            "on"
+        } else {
+            "off"
+        };
+        let name = row.get(0).as_str().unwrap_or_default();
+        out.extend_from_slice(format!("{name:<15}\t{state}\n").as_bytes());
+    }
+}
+
 fn run_set(session: &mut Session, args: &[String]) -> Run {
     if args.is_empty() {
         return Ok(list_variables(session));
     }
     if args == ["-o"] {
-        let mut rows = Rows::of::<OptionRow>(5);
+        let mut rows = Rows::new(Schema::of(OptionRow::COLUMNS).with_text_form(option_lines));
         for (option, enabled) in [
             ("errexit", session.options.errexit),
             ("noclobber", session.options.noclobber),

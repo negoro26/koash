@@ -1,5 +1,9 @@
 use std::borrow::Cow;
 
+use crate::RecordBatch;
+
+pub type TextForm = fn(&RecordBatch, &mut Vec<u8>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ColType {
@@ -66,19 +70,38 @@ impl PartialEq for Column {
 impl Eq for Column {}
 
 #[derive(Debug, Clone)]
-pub struct Schema(Cow<'static, [Column]>);
+pub struct Schema {
+    columns: Cow<'static, [Column]>,
+    text_form: Option<TextForm>,
+}
 
 impl Schema {
+    const fn with(columns: Cow<'static, [Column]>) -> Self {
+        Schema {
+            columns,
+            text_form: None,
+        }
+    }
+
     pub const fn empty() -> Self {
-        Schema(Cow::Borrowed(&[]))
+        Self::with(Cow::Borrowed(&[]))
     }
 
     pub const fn of(columns: &'static [Column]) -> Self {
-        Schema(Cow::Borrowed(columns))
+        Self::with(Cow::Borrowed(columns))
+    }
+
+    pub const fn with_text_form(mut self, form: TextForm) -> Self {
+        self.text_form = Some(form);
+        self
+    }
+
+    pub fn text_form(&self) -> Option<TextForm> {
+        self.text_form
     }
 
     pub fn named<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Self {
-        Schema(Cow::Owned(
+        Self::with(Cow::Owned(
             names
                 .into_iter()
                 .map(|name| Column {
@@ -90,32 +113,32 @@ impl Schema {
     }
 
     pub fn columns(&self) -> &[Column] {
-        &self.0
+        &self.columns
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.columns.len()
     }
 
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.0.iter().map(Column::name)
+        self.columns.iter().map(Column::name)
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.0.iter().position(|c| c.name() == name)
+        self.columns.iter().position(|c| c.name() == name)
     }
 
     pub fn text_column(&self) -> Option<usize> {
-        self.0.iter().position(Column::is_text)
+        self.columns.iter().position(Column::is_text)
     }
 
     pub fn project(&self, cols: &[usize]) -> Self {
-        Schema(Cow::Owned(
+        Self::with(Cow::Owned(
             cols.iter()
                 .map(|&col| Column {
                     text: false,
                     detail: false,
-                    ..self.0[col].clone()
+                    ..self.columns[col].clone()
                 })
                 .collect(),
         ))
@@ -124,6 +147,6 @@ impl Schema {
 
 impl From<Vec<Column>> for Schema {
     fn from(columns: Vec<Column>) -> Self {
-        Schema(Cow::Owned(columns))
+        Self::with(Cow::Owned(columns))
     }
 }

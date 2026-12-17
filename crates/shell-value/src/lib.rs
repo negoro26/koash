@@ -21,7 +21,7 @@ pub use datum::Datum;
 pub use fit::{TableStyle, render_fitted};
 pub use json::{Records, StructuredRecord};
 pub use rows::{CellValue, Record, RowSink, Rows};
-pub use schema::{ColType, Column, Schema};
+pub use schema::{ColType, Column, Schema, TextForm};
 pub use text::{batch_to_compact_sigil, render_batch_table};
 pub use typed::{FileMode, OrBlank, UnixTime};
 

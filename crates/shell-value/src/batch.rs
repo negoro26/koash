@@ -196,6 +196,9 @@ impl RecordBatch {
     }
 
     pub fn write_lines(&self, out: &mut Vec<u8>) {
+        if let Some(form) = self.schema.text_form() {
+            return form(self, out);
+        }
         let cols = match self.schema.text_column() {
             Some(col) => col..col + 1,
             None => 0..self.ncols(),

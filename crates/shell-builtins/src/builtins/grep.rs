@@ -184,10 +184,12 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))?;
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
     if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
-        if let Value::Batch(batch) = input {
-            return grep_table(session, &opts, &matcher, batch);
-        }
-        let bytes = input.into_raw_bytes();
+        let bytes = match input {
+            Value::Batch(batch) if batch.schema().text_form().is_none() => {
+                return grep_table(session, &opts, &matcher, batch);
+            }
+            text => text.into_text_bytes(),
+        };
         if opts.quiet {
             let mut hit = false;
             Source::Bytes(&bytes).search(&mut searcher, &matcher, |_, _| {
