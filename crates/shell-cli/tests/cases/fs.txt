@@ -585,9 +585,10 @@ grep needle d | count | to compact; for flag in -r -R --recursive; do grep $flag
 find . -name '*.rs' -type f | select path | to compact; find . -t d | select path | to compact; find . -maxdepth x; echo $?
 ---
 @schema:path
-src/main.rs
+./src/main.rs
 @schema:path
-src
+.
+./src
 2
 
 #### kill rejects an unknown option without signalling

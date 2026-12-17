@@ -36,18 +36,13 @@ builtin!(Find, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let usage = "find [DIR] [-type d|f] [-name GLOB] [-iname GLOB] [-maxdepth N] [--hidden]";
-    let root_label = match args.operands.as_slice() {
-        [] => None,
-        [one] => Some(*one),
-        _ => {
-            return Err(usage_error(
-                "find: only one starting directory is supported",
-                usage,
-            ));
-        }
+    let usage = "find [DIR...] [-type d|f] [-name GLOB] [-iname GLOB] [-maxdepth N] [--hidden]";
+    let default_root = ["."];
+    let roots: &[&str] = if args.operands.is_empty() {
+        &default_root
+    } else {
+        &args.operands
     };
-    let root = root_label.map_or_else(|| session.cwd.clone(), |l| resolve_path(session, l));
     let want_dir = match args.value("type") {
         None => None,
         Some("d" | "dir") => Some(true),
@@ -67,61 +62,83 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             Some(glob.compile_matcher())
         }
     };
-    if let Err(e) = std::fs::metadata(&root) {
-        let label = root_label.unwrap_or(".");
-        fail(
-            session,
-            "E_FIND",
-            format!("find: '{label}': {}", describe(&e)),
-        );
-        return Ok(Value::from_batch(Rows::of::<FindRow>(0).finish_or_empty()));
-    }
-    let mut builder = WalkBuilder::new(&root);
-    builder.hidden(!args.has("hidden"));
-    if let Some(d) = max_depth {
-        builder.max_depth(Some(d));
-    }
     let mut rows = Rows::of::<FindRow>(0);
-    for entry_res in builder.build() {
-        check_killed(session)?;
-        let Ok(entry) = entry_res else {
-            continue;
+    for &label in roots {
+        let root = resolve_path(session, label);
+        let meta = match std::fs::metadata(&root) {
+            Ok(meta) => meta,
+            Err(err) => {
+                fail(
+                    session,
+                    "E_FIND",
+                    format!("find: '{label}': {}", describe(&err)),
+                );
+                continue;
+            }
         };
-        if entry.path() == root {
-            continue;
-        }
-        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-        if want_dir.is_some_and(|want| want != is_dir) {
-            continue;
-        }
-        if let Some(matcher) = &name_matcher
-            && !matcher.is_match(entry.file_name().to_string_lossy().as_ref())
+        let is_dir = meta.is_dir();
+        let root_name = std::path::Path::new(label)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| (*label).to_string());
+        if want_dir.is_none_or(|want| want == is_dir)
+            && name_matcher
+                .as_ref()
+                .is_none_or(|matcher| matcher.is_match(root_name.as_str()))
         {
-            continue;
+            rows.push(&FindRow {
+                ext: std::path::Path::new(label)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(""),
+                kind: if is_dir { "dir" } else { "file" },
+                path: label,
+                size: meta.len(),
+            });
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let rel = entry
-            .path()
-            .strip_prefix(&root)
-            .unwrap_or(entry.path())
-            .to_string_lossy()
-            .to_string();
-        let display_path = match root_label {
-            Some(label) if label != "." => format!("{}/{rel}", label.trim_end_matches('/')),
-            _ => rel,
-        };
-        rows.push(&FindRow {
-            ext: entry
+        let mut builder = WalkBuilder::new(&root);
+        builder.hidden(!args.has("hidden"));
+        if let Some(d) = max_depth {
+            builder.max_depth(Some(d));
+        }
+        for entry_res in builder.build() {
+            check_killed(session)?;
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry.path() == root {
+                continue;
+            }
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            if want_dir.is_some_and(|want| want != is_dir) {
+                continue;
+            }
+            if let Some(matcher) = &name_matcher
+                && !matcher.is_match(entry.file_name().to_string_lossy().as_ref())
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let rel = entry
                 .path()
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or(""),
-            kind: if is_dir { "dir" } else { "file" },
-            path: &display_path,
-            size: meta.len(),
-        });
+                .strip_prefix(&root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .to_string();
+            let display_path = format!("{}/{rel}", label.trim_end_matches('/'));
+            rows.push(&FindRow {
+                ext: entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(""),
+                kind: if is_dir { "dir" } else { "file" },
+                path: &display_path,
+                size: meta.len(),
+            });
+        }
     }
     Ok(Value::from_batch(rows.finish_or_empty()))
 }
