@@ -1,5 +1,5 @@
 use super::{Fused, absorb, is_plain_cat};
-use crate::builtins::common::{GrepPlan, Window};
+use crate::builtins::common::{GrepPlan, Pattern, Window};
 use crate::pipeline::{Kind, Stage};
 
 fn is_plain_grep(stage: &Stage<'_>) -> bool {
@@ -16,37 +16,39 @@ fn plan(args: &[String]) -> Option<GrepPlan> {
         return None;
     }
     let mut plan = GrepPlan {
-        pattern: pattern.clone(),
-        ignore_case: false,
-        fixed: false,
-        extended: false,
-        word: false,
+        pattern: Pattern {
+            text: pattern.clone(),
+            ignore_case: false,
+            fixed: false,
+            extended: false,
+            word: false,
+        },
         invert: false,
         count: false,
         window: Window::From(1),
     };
     for flag in flags {
         match flag.strip_prefix("--") {
-            Some("ignore-case") => plan.ignore_case = true,
-            Some("fixed-strings") => plan.fixed = true,
-            Some("word-regexp") => plan.word = true,
+            Some("ignore-case") => plan.pattern.ignore_case = true,
+            Some("fixed-strings") => plan.pattern.fixed = true,
+            Some("word-regexp") => plan.pattern.word = true,
             Some("count") => plan.count = true,
             Some("invert-match") => plan.invert = true,
-            Some("extended-regexp" | "perl-regexp") => plan.extended = true,
-            Some("basic-regexp") => plan.extended = false,
+            Some("extended-regexp" | "perl-regexp") => plan.pattern.extended = true,
+            Some("basic-regexp") => plan.pattern.extended = false,
             Some("line-number" | "with-filename") => {}
             Some(_) => return None,
             None => {
                 let shorts = flag.strip_prefix('-').filter(|s| !s.is_empty())?;
                 for short in shorts.chars() {
                     match short {
-                        'i' => plan.ignore_case = true,
-                        'F' => plan.fixed = true,
-                        'w' => plan.word = true,
+                        'i' => plan.pattern.ignore_case = true,
+                        'F' => plan.pattern.fixed = true,
+                        'w' => plan.pattern.word = true,
                         'c' => plan.count = true,
                         'v' => plan.invert = true,
-                        'E' | 'P' => plan.extended = true,
-                        'G' => plan.extended = false,
+                        'E' | 'P' => plan.pattern.extended = true,
+                        'G' => plan.pattern.extended = false,
                         'n' | 'H' => {}
                         _ => return None,
                     }
@@ -67,7 +69,7 @@ pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
     let (Some(mut plan), Kind::Builtin(identity)) = (plan(&grep.argv[1..]), &cat.kind) else {
         return false;
     };
-    if plan.matcher().is_err() {
+    if plan.pattern.matcher().is_err() {
         return false;
     }
     if !plan.count

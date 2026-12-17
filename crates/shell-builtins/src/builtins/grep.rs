@@ -14,8 +14,8 @@ use shell_value::{
 };
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, Window, check_killed, grep_matcher, hashline_rows,
-    push_hashline_row, resolve_path,
+    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, push_hashline_row,
+    resolve_path,
 };
 use super::fs_ops::{describe, fail, fail_io};
 use crate::args::Args;
@@ -24,26 +24,42 @@ use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 record! { struct FileRow<'a> { file: &'a str } }
 record! { struct CountRow<'a> { file: &'a str, count: u64 } }
 
+#[derive(Clone, Copy)]
+enum Output {
+    Quiet,
+    Count,
+    Files,
+    Lines { numbered: bool },
+}
+
 enum Found {
+    Quiet(bool),
     Lines(Rows),
     Files(Rows),
     Counts(Rows),
 }
 
 impl Found {
-    fn new(opts: &GrepOpts) -> Self {
-        if opts.count_only {
-            Found::Counts(Rows::of::<CountRow>(0))
-        } else if opts.files_only {
-            Found::Files(Rows::of::<FileRow>(0))
-        } else {
-            Found::Lines(hashline_rows(64))
+    fn new(output: Output) -> Self {
+        match output {
+            Output::Quiet => Found::Quiet(false),
+            Output::Count => Found::Counts(Rows::of::<CountRow>(0)),
+            Output::Files => Found::Files(Rows::of::<FileRow>(0)),
+            Output::Lines { .. } => Found::Lines(hashline_rows(64)),
         }
     }
 
-    fn finish(self) -> RecordBatch {
-        let (Found::Lines(rows) | Found::Files(rows) | Found::Counts(rows)) = self;
-        rows.finish()
+    fn done(&self) -> bool {
+        matches!(self, Found::Quiet(true))
+    }
+
+    fn finish(self, session: &mut Session) -> Run {
+        match self {
+            Found::Quiet(hit) => Ok(quiet_result(session, hit)),
+            Found::Lines(rows) | Found::Files(rows) | Found::Counts(rows) => {
+                Ok(Value::from_batch(rows.finish()))
+            }
+        }
     }
 }
 
@@ -79,6 +95,10 @@ fn search_target_file(
     found: &mut Found,
 ) {
     match found {
+        Found::Quiet(hit) => source.search(searcher, matcher, |_, _| {
+            *hit = true;
+            Ok(false)
+        }),
         Found::Counts(rows) => {
             let mut count: u64 = 0;
             source.search(searcher, matcher, |_, _| {
@@ -108,11 +128,11 @@ fn search_target_file(
     }
 }
 
-fn quiet_result(session: &mut Session, hit: bool) -> Run {
+fn quiet_result(session: &mut Session, hit: bool) -> Value {
     if !hit {
         session.report_status(Status::FAILURE);
     }
-    Ok(Value::Empty)
+    Value::Empty
 }
 
 static SIGNATURE: Signature = Signature {
@@ -178,44 +198,18 @@ static SIGNATURE: Signature = Signature {
 
 builtin!(Grep, &SIGNATURE, run, reads_input = reads_input);
 
-fn pattern_of(opts: &GrepOpts) -> Result<&String, StructuredDiagnostic> {
-    opts.positional.first().ok_or_else(|| {
-        StructuredDiagnostic::new(
-            Code::Args,
-            "grep requires a search pattern",
-            None,
-            Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
-        )
-    })
-}
-
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let opts = parse_grep_opts(args)?;
-    let pattern = pattern_of(&opts)?;
-    let matcher = grep_matcher(
-        pattern,
-        opts.case_insensitive,
-        opts.fixed_strings,
-        opts.word_match,
-        opts.extended,
-    )?;
+    let matcher = opts.pattern.matcher()?;
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
-    if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
+    if opts.paths.is_empty() && !(opts.recursive && matches!(input, Value::Empty)) {
         let bytes = match input {
             Value::Batch(batch) if batch.schema().text_form().is_none() => {
                 return grep_table(session, &opts, &matcher, batch);
             }
             text => text.into_text_bytes(),
         };
-        if opts.quiet {
-            let mut hit = false;
-            Source::Bytes(&bytes).search(&mut searcher, &matcher, |_, _| {
-                hit = true;
-                Ok(false)
-            });
-            return quiet_result(session, hit);
-        }
-        let mut found = Found::new(&opts);
+        let mut found = Found::new(opts.output);
         search_target_file(
             &mut searcher,
             &matcher,
@@ -223,16 +217,15 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             "<stdin>",
             &mut found,
         );
-        return Ok(Value::from_batch(found.finish()));
+        return found.finish(session);
     }
-    let paths: Vec<&str> = if opts.positional.len() > 1 {
-        opts.positional[1..].iter().map(String::as_str).collect()
-    } else {
+    let paths: Vec<&str> = if opts.paths.is_empty() {
         vec!["."]
+    } else {
+        opts.paths.iter().map(String::as_str).collect()
     };
-    let mut found = Found::new(&opts);
-    let mut hit = false;
-    for path_arg in paths {
+    let mut found = Found::new(opts.output);
+    'paths: for path_arg in paths {
         let target = resolve_path(session, path_arg);
         let unusable = match std::fs::metadata(&target) {
             Err(e) => Some(describe(&e)),
@@ -259,54 +252,35 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             }
             let path = entry.path();
             session.record_read(path);
-            if opts.quiet {
-                Source::Path(path).search(&mut searcher, &matcher, |_, _| {
-                    hit = true;
-                    Ok(false)
-                });
-            } else {
-                let label = path.to_string_lossy();
-                search_target_file(
-                    &mut searcher,
-                    &matcher,
-                    Source::Path(path),
-                    &label,
-                    &mut found,
-                );
-            }
-            if hit {
-                break;
+            let label = path.to_string_lossy();
+            search_target_file(
+                &mut searcher,
+                &matcher,
+                Source::Path(path),
+                &label,
+                &mut found,
+            );
+            if found.done() {
+                break 'paths;
             }
         }
-        if hit {
-            break;
-        }
     }
-    if opts.quiet {
-        return quiet_result(session, hit);
-    }
-    Ok(Value::from_batch(found.finish()))
+    found.finish(session)
 }
 
 fn reads_input(args: &[String]) -> bool {
-    !parse_grep_opts(args).is_ok_and(|o| o.positional.len() > 1 || o.recursive)
+    !parse_grep_opts(args).is_ok_and(|o| !o.paths.is_empty() || o.recursive)
 }
 
 struct GrepOpts {
-    case_insensitive: bool,
-    extended: bool,
-    fixed_strings: bool,
-    word_match: bool,
+    pattern: Pattern,
     invert: bool,
-    files_only: bool,
-    count_only: bool,
-    quiet: bool,
-    line_numbers: bool,
+    output: Output,
     recursive: bool,
     no_messages: bool,
     includes: Option<GlobSet>,
     excludes: Option<GlobSet>,
-    positional: Vec<String>,
+    paths: Vec<String>,
 }
 
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, StructuredDiagnostic> {
@@ -325,21 +299,42 @@ fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, StructuredDiagn
 fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     let args = Args::parse(&SIGNATURE, args)?;
     let globs = |key: &str| args.values(key).map(str::to_string).collect::<Vec<_>>();
+    let includes = build_globset(&globs("include"))?;
+    let excludes = build_globset(&globs("exclude"))?;
+    let Some((text, paths)) = args.operands.split_first() else {
+        return Err(StructuredDiagnostic::new(
+            Code::Args,
+            "grep requires a search pattern",
+            None,
+            Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
+        ));
+    };
+    let output = if args.has("quiet") || args.has("silent") {
+        Output::Quiet
+    } else if args.has("count") {
+        Output::Count
+    } else if args.has("files-with-matches") {
+        Output::Files
+    } else {
+        Output::Lines {
+            numbered: args.has("line-number"),
+        }
+    };
     Ok(GrepOpts {
-        case_insensitive: args.has("ignore-case"),
-        extended: args.last_of(&["E", "G", "P"]).is_some_and(|f| f != "G"),
-        fixed_strings: args.has("fixed-strings"),
-        word_match: args.has("word-regexp"),
+        pattern: Pattern {
+            text: (*text).to_string(),
+            ignore_case: args.has("ignore-case"),
+            fixed: args.has("fixed-strings"),
+            extended: args.last_of(&["E", "G", "P"]).is_some_and(|f| f != "G"),
+            word: args.has("word-regexp"),
+        },
         invert: args.has("invert-match"),
-        files_only: args.has("files-with-matches"),
-        count_only: args.has("count"),
-        line_numbers: args.has("line-number"),
-        quiet: args.has("quiet") || args.has("silent"),
+        output,
         recursive: args.has("recursive") || args.has("R"),
         no_messages: args.has("no-messages"),
-        includes: build_globset(&globs("include"))?,
-        excludes: build_globset(&globs("exclude"))?,
-        positional: args.operands.iter().map(|&s| s.to_string()).collect(),
+        includes,
+        excludes,
+        paths: paths.iter().map(|&s| s.to_string()).collect(),
     })
 }
 
@@ -370,6 +365,7 @@ fn grep_table(
         .text_column()
         .or_else(|| batch.col_index("text"))
         .map_or(0..batch.ncols(), |col| col..col + 1);
+    let numbered = matches!(opts.output, Output::Lines { numbered: true });
     let mut line = Vec::new();
     let mut scratch = String::new();
     let mut seen = 0u64;
@@ -388,52 +384,52 @@ fn grep_table(
         let kept = matcher.is_match(bytes).is_ok_and(|hit| hit) != opts.invert;
         if kept {
             matched = true;
-            if opts.line_numbers {
+            if numbered {
                 numbers.push(seen);
             }
         }
         kept
     });
-    if opts.quiet {
-        return quiet_result(session, matched);
-    }
-    if opts.count_only {
-        let mut counts = Rows::of::<CountRow>(0);
-        counts.push(&CountRow {
-            file: "<input>",
-            count: batch.nrows() as u64,
-        });
-        return Ok(Value::from_batch(counts.finish()));
-    }
-    if opts.files_only {
-        let file_col = batch.col_index("file");
-        let mut files = Rows::of::<FileRow>(0);
-        let mut named = FxHashSet::default();
-        for row in batch.rows() {
-            let file = file_col.and_then(|col| row.get(col).as_str());
-            if named.insert(file) {
-                files.push(&FileRow {
-                    file: file.unwrap_or("<input>"),
+    match opts.output {
+        Output::Quiet => Ok(quiet_result(session, matched)),
+        Output::Count => {
+            let mut counts = Rows::of::<CountRow>(0);
+            counts.push(&CountRow {
+                file: "<input>",
+                count: batch.nrows() as u64,
+            });
+            Ok(Value::from_batch(counts.finish()))
+        }
+        Output::Files => {
+            let file_col = batch.col_index("file");
+            let mut files = Rows::of::<FileRow>(0);
+            let mut named = FxHashSet::default();
+            for row in batch.rows() {
+                let file = file_col.and_then(|col| row.get(col).as_str());
+                if named.insert(file) {
+                    files.push(&FileRow {
+                        file: file.unwrap_or("<input>"),
+                    });
+                }
+            }
+            Ok(Value::from_batch(files.finish()))
+        }
+        Output::Lines { .. } if numbered && batch.col_index("line").is_none() => {
+            let mut columns = vec![Column::new("line")];
+            columns.extend(batch.schema().columns().iter().cloned());
+            let mut rows = Rows::new(Schema::from(columns));
+            for (row, number) in batch.rows().zip(numbers) {
+                rows.push_with(|out| {
+                    out.put(Datum::UInt(number));
+                    for cell in row.iter() {
+                        out.put(cell);
+                    }
                 });
             }
+            Ok(Value::from_batch(rows.finish()))
         }
-        return Ok(Value::from_batch(files.finish()));
+        Output::Lines { .. } => Ok(Value::from_batch(batch)),
     }
-    if opts.line_numbers && batch.col_index("line").is_none() {
-        let mut columns = vec![Column::new("line")];
-        columns.extend(batch.schema().columns().iter().cloned());
-        let mut rows = Rows::new(Schema::from(columns));
-        for (row, number) in batch.rows().zip(numbers) {
-            rows.push_with(|out| {
-                out.put(Datum::UInt(number));
-                for cell in row.iter() {
-                    out.put(cell);
-                }
-            });
-        }
-        return Ok(Value::from_batch(rows.finish()));
-    }
-    Ok(Value::from_batch(batch))
 }
 
 const CHUNK: usize = 256 * 1024;
@@ -602,7 +598,7 @@ impl Scan<'_> {
 }
 
 pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan) -> Run {
-    let matcher = plan.matcher()?;
+    let matcher = plan.pattern.matcher()?;
     let mut scan = Scan {
         matcher: &matcher,
         searcher: SearcherBuilder::new()
