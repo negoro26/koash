@@ -338,4 +338,4 @@ shutil.rmtree(root)
 checked = len(READS) + len(FAILS) + len(USAGE) + len(TREES) + len(RAW) + len(FINDS) + TABLE_FORMS
 checked += len(LS_ORDERS) + len(LS_FALLBACKS) + len(GLOB_ARGS) + len(GLOB_ASSIGNED) + len(GLOB_TREES)
 checked += len(BACKGROUND) + 4
-finish("checked {checked} flag forms against GNU")
+finish(f"checked {checked} flag forms against GNU")
