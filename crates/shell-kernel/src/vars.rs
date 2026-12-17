@@ -329,16 +329,28 @@ impl Vars {
         self.table_mut().entry(name.into()).or_default()
     }
 
-    fn writable(&mut self, name: &Name) -> Result<&mut Variable, VarError> {
-        if self
-            .store
-            .table
-            .get(name.as_str())
-            .is_some_and(|v| v.readonly)
-        {
-            return Err(VarError::Readonly(name.to_string()));
-        }
-        Ok(self.slot(name.as_str()))
+    fn modify<R>(
+        &mut self,
+        name: &Name,
+        f: impl FnOnce(&mut Variable) -> Result<R, VarError>,
+    ) -> Result<R, VarError> {
+        let key = name.as_str();
+        self.journal(key, FrameKind::Isolated);
+        let table = self.table_mut();
+        let (result, exported) = if let Some(var) = table.get_mut(key) {
+            if var.readonly {
+                return Err(VarError::Readonly(name.to_string()));
+            }
+            let exported = var.exported;
+            (f(var), exported)
+        } else {
+            let mut var = Variable::default();
+            let result = f(&mut var);
+            table.insert(key.into(), var);
+            (result, false)
+        };
+        self.touch_env(exported);
+        result
     }
 
     fn put(&mut self, name: Box<str>, var: Option<Variable>) {
@@ -355,31 +367,37 @@ impl Vars {
     }
 
     pub fn assign(&mut self, name: &Name, value: VarValue) -> Result<(), VarError> {
-        self.writable(name)?.value = value;
-        Ok(())
+        self.modify(name, |var| {
+            var.value = value;
+            Ok(())
+        })
     }
 
     pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {
-        match &mut self.writable(name)?.value {
-            VarValue::Indexed(map) => {
-                map.insert(0, value);
+        self.modify(name, |var| {
+            match &mut var.value {
+                VarValue::Indexed(map) => {
+                    map.insert(0, value);
+                }
+                VarValue::Assoc(map) => {
+                    map.insert("0".to_string(), value);
+                }
+                other => *other = VarValue::Scalar(value),
             }
-            VarValue::Assoc(map) => {
-                map.insert("0".to_string(), value);
-            }
-            other => *other = VarValue::Scalar(value),
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn append_scalar(&mut self, name: &Name, suffix: &str) -> Result<(), VarError> {
-        match &mut self.writable(name)?.value {
-            VarValue::Indexed(map) => map.entry(0).or_default().push_str(suffix),
-            VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(suffix),
-            VarValue::Scalar(s) => s.push_str(suffix),
-            other => *other = VarValue::Scalar(suffix.to_string()),
-        }
-        Ok(())
+        self.modify(name, |var| {
+            match &mut var.value {
+                VarValue::Indexed(map) => map.entry(0).or_default().push_str(suffix),
+                VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(suffix),
+                VarValue::Scalar(s) => s.push_str(suffix),
+                other => *other = VarValue::Scalar(suffix.to_string()),
+            }
+            Ok(())
+        })
     }
 
     pub fn set_element(
@@ -389,31 +407,32 @@ impl Vars {
         value: String,
         append: bool,
     ) -> Result<(), VarError> {
-        let var = self.writable(name)?;
         let wrong = || VarError::WrongArrayKind(name.to_string());
-        let put = |slot: &mut String| {
-            if append {
-                slot.push_str(&value);
-            } else {
-                *slot = value;
-            }
-        };
-        match (&mut var.value, key) {
-            (VarValue::Assoc(map), Key::Text(k)) => put(map.entry(k).or_default()),
-            (VarValue::Indexed(map), Key::Index(i)) => put(map.entry(i).or_default()),
-            (VarValue::Assoc(_), Key::Index(_))
-            | (VarValue::Indexed(_), Key::Text(_))
-            | (_, Key::Text(_)) => return Err(wrong()),
-            (slot, Key::Index(i)) => {
-                let mut map = BTreeMap::new();
-                if let VarValue::Scalar(old) = std::mem::take(slot) {
-                    map.insert(0, old);
+        self.modify(name, |var| {
+            let put = |slot: &mut String| {
+                if append {
+                    slot.push_str(&value);
+                } else {
+                    *slot = value;
                 }
-                put(map.entry(i).or_default());
-                *slot = VarValue::Indexed(map);
+            };
+            match (&mut var.value, key) {
+                (VarValue::Assoc(map), Key::Text(k)) => put(map.entry(k).or_default()),
+                (VarValue::Indexed(map), Key::Index(i)) => put(map.entry(i).or_default()),
+                (VarValue::Assoc(_), Key::Index(_))
+                | (VarValue::Indexed(_), Key::Text(_))
+                | (_, Key::Text(_)) => return Err(wrong()),
+                (slot, Key::Index(i)) => {
+                    let mut map = BTreeMap::new();
+                    if let VarValue::Scalar(old) = std::mem::take(slot) {
+                        map.insert(0, old);
+                    }
+                    put(map.entry(i).or_default());
+                    *slot = VarValue::Indexed(map);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn unset(&mut self, name: &Name) -> Result<(), VarError> {
@@ -426,18 +445,19 @@ impl Vars {
     }
 
     pub fn unset_element(&mut self, name: &Name, key: &Key) -> Result<(), VarError> {
-        let var = self.writable(name)?;
-        match (&mut var.value, key) {
-            (VarValue::Indexed(map), Key::Index(i)) => {
-                map.remove(i);
+        self.modify(name, |var| {
+            match (&mut var.value, key) {
+                (VarValue::Indexed(map), Key::Index(i)) => {
+                    map.remove(i);
+                }
+                (VarValue::Assoc(map), Key::Text(k)) => {
+                    map.remove(k);
+                }
+                (VarValue::Scalar(_), Key::Index(0)) => var.value = VarValue::Unset,
+                _ => {}
             }
-            (VarValue::Assoc(map), Key::Text(k)) => {
-                map.remove(k);
-            }
-            (VarValue::Scalar(_), Key::Index(0)) => var.value = VarValue::Unset,
-            _ => {}
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn restore(&mut self, name: &Name, previous: Option<Variable>) {
