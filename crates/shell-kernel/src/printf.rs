@@ -11,7 +11,8 @@ const INV: &str = "invalid number";
 const INV_OCT: &str = "invalid octal number";
 const INV_HEX: &str = "invalid hex number";
 const TOO_LARGE: &str = "Result too large";
-const WIDTH_CAP: usize = 1 << 30;
+const OUTPUT_CAP: usize = 1 << 26;
+const FIELD_MAX: usize = OUTPUT_CAP + 1;
 const EXACT_DIGITS: usize = 1100;
 const QUOTE_ESCAPES: [(char, &str); 10] = [
     ('\n', "\\n"),
@@ -55,6 +56,9 @@ pub fn format(fmt: &str, args: &[String]) -> Printed {
     loop {
         let before = sc.cursor;
         sc.pass(fmt);
+        if sc.out.len() > OUTPUT_CAP {
+            sc.too_long();
+        }
         if sc.stop || sc.cursor == before || sc.cursor >= args.len() {
             break;
         }
@@ -301,23 +305,6 @@ fn quote(s: &str) -> String {
     out
 }
 
-fn emit(out: &mut Vec<u8>, spec: &Spec, head: &str, body: &[u8], zero: bool) {
-    let fill = spec
-        .width
-        .unwrap_or(0)
-        .saturating_sub(head.len() + body.len());
-    let (lead, mid, trail) = match (zero, spec.left) {
-        (true, _) => (0, fill, 0),
-        (false, true) => (0, 0, fill),
-        (false, false) => (fill, 0, 0),
-    };
-    out.resize(out.len() + lead, b' ');
-    out.extend_from_slice(head.as_bytes());
-    out.resize(out.len() + mid, b'0');
-    out.extend_from_slice(body);
-    out.resize(out.len() + trail, b' ');
-}
-
 fn sign(negative: bool, spec: &Spec) -> &'static str {
     match (negative, spec.plus, spec.space) {
         (true, ..) => "-",
@@ -371,7 +358,7 @@ fn g_form(value: f64, prec: usize, alt: bool) -> String {
 fn number(b: &[u8], i: &mut usize) -> Option<usize> {
     let len = b[*i..].iter().take_while(|c| c.is_ascii_digit()).count();
     let value = b[*i..*i + len].iter().fold(0usize, |v, c| {
-        (v.saturating_mul(10) + usize::from(c - b'0')).min(WIDTH_CAP)
+        (v.saturating_mul(10) + usize::from(c - b'0')).min(FIELD_MAX)
     });
     *i += len;
     (len > 0).then_some(value)
@@ -448,7 +435,7 @@ impl<'a> Scanner<'a> {
             i += 1;
             let v = self.star_arg();
             spec.left |= v < 0;
-            spec.width = Some(v.unsigned_abs().min(WIDTH_CAP as u64) as usize);
+            spec.width = Some(v.unsigned_abs().min(FIELD_MAX as u64) as usize);
         } else {
             spec.width = number(b, &mut i);
         }
@@ -456,7 +443,9 @@ impl<'a> Scanner<'a> {
             i += 1;
             if b.get(i) == Some(&b'*') {
                 i += 1;
-                spec.prec = Some(self.star_arg()).filter(|v| *v > 0).map(|v| v as usize);
+                spec.prec = Some(self.star_arg())
+                    .filter(|v| *v > 0)
+                    .map(|v| v.min(FIELD_MAX as i64) as usize);
             } else {
                 let pneg = b.get(i) == Some(&b'-');
                 i += usize::from(pneg || b.get(i) == Some(&b'+'));
@@ -490,6 +479,39 @@ impl<'a> Scanner<'a> {
     fn fail(&mut self, message: String) {
         self.errors.push(message);
         self.stop = true;
+    }
+
+    fn emit(&mut self, spec: &Spec, head: &str, body: &[u8], zero: bool) {
+        let fill = spec
+            .width
+            .unwrap_or(0)
+            .saturating_sub(head.len() + body.len());
+        if self
+            .out
+            .len()
+            .saturating_add(fill + head.len() + body.len())
+            > OUTPUT_CAP
+        {
+            self.too_long();
+            return;
+        }
+        let (lead, mid, trail) = match (zero, spec.left) {
+            (true, _) => (0, fill, 0),
+            (false, true) => (0, 0, fill),
+            (false, false) => (fill, 0, 0),
+        };
+        let out = &mut self.out;
+        out.resize(out.len() + lead, b' ');
+        out.extend_from_slice(head.as_bytes());
+        out.resize(out.len() + mid, b'0');
+        out.extend_from_slice(body);
+        out.resize(out.len() + trail, b' ');
+    }
+
+    fn too_long(&mut self) {
+        self.fail(format!(
+            "printf: output over the limit of {OUTPUT_CAP} bytes"
+        ));
     }
 
     fn time_conversion(&mut self, fmt: &str, start: usize, open: usize) -> usize {
@@ -532,7 +554,7 @@ impl<'a> Scanner<'a> {
         if conv != b'c' {
             bytes.truncate(spec.prec.unwrap_or(usize::MAX));
         }
-        emit(&mut self.out, spec, "", &bytes, false);
+        self.emit(spec, "", &bytes, false);
     }
 
     fn conv_int(&mut self, spec: &Spec, conv: u8) {
@@ -575,7 +597,7 @@ impl<'a> Scanner<'a> {
             head.push('0');
         }
         let zero = spec.zero && !spec.left && spec.prec.is_none();
-        emit(&mut self.out, spec, &head, digits.as_bytes(), zero);
+        self.emit(spec, &head, digits.as_bytes(), zero);
     }
 
     fn conv_float(&mut self, spec: &Spec, conv: u8) {
@@ -596,7 +618,7 @@ impl<'a> Scanner<'a> {
         }
         let head = sign(value.is_sign_negative(), spec);
         let zero = spec.zero && !spec.left && value.is_finite();
-        emit(&mut self.out, spec, head, body.as_bytes(), zero);
+        self.emit(spec, head, body.as_bytes(), zero);
     }
 }
 #[cfg(test)]
@@ -1295,6 +1317,26 @@ mod tests {
             (b"\xF0\x9F\x98\x80".to_vec(), false)
         );
         assert_eq!(decode_escapes("plain", true), (b"plain".to_vec(), false));
+    }
+
+    #[test]
+    fn widths_precisions_and_totals_over_the_output_cap_are_refused() {
+        let over = format!("printf: output over the limit of {OUTPUT_CAP} bytes");
+        for (fmt, args) in [
+            ("%.*f", vec!["99999999999", "1"]),
+            ("%.*d", vec!["99999999999", "1"]),
+            ("%*s", vec!["99999999999", "a"]),
+            ("%99999999999s", vec!["a"]),
+            ("%33554432s%33554432s%1s", vec!["a", "b", "c"]),
+        ] {
+            let printed = run(fmt, &args);
+            assert_eq!(printed.errors, std::slice::from_ref(&over), "{fmt}");
+            assert!(printed.stop && printed.bytes.len() <= OUTPUT_CAP, "{fmt}");
+        }
+        assert_eq!(
+            run("%33554432s%33554432s", &["a", "b"]).bytes.len(),
+            OUTPUT_CAP
+        );
     }
 
     #[test]
