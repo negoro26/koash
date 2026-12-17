@@ -38,6 +38,10 @@ for _ in $(seq 1 30); do
   run 'for f in txt/*.txt; do wc -l "$f" >/dev/null; done; echo ok'
   run 'cd files; ls | where kind == file | sort-by name | first 1'
   run 'cat lines.txt | last 1'
+  run 'cat lines.txt | grep 99999 | first 1'
+  run 'cat lines.txt | grep -c 7'
+  run 's=; for i in $(seq 1 2000); do s="${s}x"; t=${s%x}; case $i in *7) :;; esac; done; echo ${#s}'
+  run 'f(){ return 0; }; for i in $(seq 1 2000); do f $i; [ $i -gt 0 ]; done'
 done
 
 python3 - "$koa" <<'PY'
