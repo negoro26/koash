@@ -621,9 +621,9 @@ impl<'a> Expander<'a> {
 
     fn param(&mut self, p: &ParamExpansion, quoted: bool, out: &mut dyn Out) -> Expanded<()> {
         if let (ParamOp::Get, Param::Named(name)) = (&p.op, &p.param) {
-            match self.session.vars.get_scalar(name.as_str()) {
+            match self.session.vars.scalar(name.as_str()) {
                 Some(text) => {
-                    out.text(text, if quoted { Kind::Quoted } else { Kind::Value });
+                    out.text(&text, if quoted { Kind::Quoted } else { Kind::Value });
                     return Ok(());
                 }
                 None if !self.session.options.nounset => return Ok(()),
