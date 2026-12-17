@@ -14,9 +14,11 @@ shopt dotglob
 shopt -u dotglob
 shopt dotglob
 #### shopt-set-without-names-lists-enabled-options
+## koa-divergence: globstar defaults on in koa so ** expands recursively, as in zsh; bash defaults it off
 shopt -s | grep -v expand_aliases
 
 #### shopt-unset-without-names-lists-disabled-options
+## koa-divergence: globstar defaults on in koa so ** expands recursively, as in zsh; bash defaults it off
 shopt -u | grep -v expand_aliases
 
 #### shopt-listing-follows-changes
