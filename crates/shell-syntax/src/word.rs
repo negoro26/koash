@@ -715,11 +715,9 @@ impl<'a> Parser<'a> {
                 (Some(b'*' | b'@'), Param::Named(_))
                     if self.byte_at(self.pos + 1) == Some(b'}') =>
                 {
-                    return Err(self.unsupported_param(
-                        start,
-                        "`${!prefix*}` name listing is not supported",
-                        "list variables with `compgen -v prefix` or run it explicitly with `bash -c '...'`",
-                    ));
+                    let joined = self.byte() == Some(b'*');
+                    self.pos += 2;
+                    ParamOp::Prefixed { joined }
                 }
                 _ => {
                     param = Param::Indirect(Box::new(param));

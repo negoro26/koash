@@ -305,6 +305,9 @@ pub enum ParamOp {
     Get,
     Length,
     Keys,
+    Prefixed {
+        joined: bool,
+    },
     Default {
         kind: DefaultKind,
         null_too: bool,

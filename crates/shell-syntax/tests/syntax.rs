@@ -44,6 +44,7 @@ fn param_shape(p: &ParamExpansion) -> String {
         ParamOp::Get => "get".to_string(),
         ParamOp::Length => "len".to_string(),
         ParamOp::Keys => "keys".to_string(),
+        ParamOp::Prefixed { joined } => format!("prefixed:{joined}"),
         ParamOp::Default {
             kind,
             null_too,
@@ -362,6 +363,7 @@ fn word_parts_table() {
             "${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r} ${x/p} ${x//\\//_} => P(x|replace:First:L(p):L(r)) P(x|replace:All:L(p):L(r)) P(x|replace:Prefix:L(p):L(r)) P(x|replace:Suffix:L(p):L(r)) P(x|replace:First:L(p):) P(x|replace:All:E(/):L(_))",
             "${x:1} ${x:1:2} ${x: -1} ${x:$a+1:b*2} => P(x|slice:1:-) P(x|slice:1:2) P(x|slice:(-1):-) P(x|slice:($a|get + 1):(b * 2))",
             "${x^} ${x^^} ${x,} ${x,,} ${x@Q} => P(x|case:true:false:) P(x|case:true:true:) P(x|case:false:false:) P(x|case:false:true:) P(x|quote)",
+            "${!pre*} ${!pre@} => P(pre|prefixed:true) P(pre|prefixed:false)",
             "${!x:-d} ${!1-} ${!x#p} ${!a[i]:+w} ${!x:1} => P(!x|Use:true:L(d)) P(!1|Use:false:) P(!x|trimp:false:L(p)) P(!a[L(i)]|Alternative:true:L(w)) P(!x|slice:1:-)",
             "${x^[a-z]} ${x,,$p} => P(x|case:true:false:L([a-z])) P(x|case:false:true:P(p|get))",
             "~ ~/x ~root ~root/x a~ \\~ '~' x=~/b:~u/c => T() T()L(/x) T(root) T(root)L(/x) L(a~) E(~) S(~) L(x=)T()L(/b:)T(u)L(/c)",
@@ -665,8 +667,6 @@ fn where_glue_and_unsupported_constructs() {
         "echo ${x/@(a)/b}",
         "echo {fd}>file",
         "echo {fd}<file",
-        "echo ${!pre*}",
-        "echo ${!pre@}",
         "echo ${x@U}",
     ] {
         assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");

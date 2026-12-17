@@ -150,8 +150,11 @@ fn sole_list(parts: &[WordPart]) -> bool {
     matches!(
         parts,
         [WordPart::Param(p)] if matches!(
-            p.param,
-            Param::Special(Special::All) | Param::Element { index: Subscript::All, .. }
+            (&p.param, &p.op),
+            (
+                Param::Special(Special::All) | Param::Element { index: Subscript::All, .. },
+                _
+            ) | (_, ParamOp::Prefixed { joined: false })
         )
     )
 }
@@ -195,7 +198,7 @@ fn scalar_param(p: &ParamExpansion) -> bool {
                 replacement,
                 ..
             } => pure_word(pattern) && pure_word(replacement),
-            ParamOp::Keys | ParamOp::Slice { .. } => false,
+            ParamOp::Keys | ParamOp::Prefixed { .. } | ParamOp::Slice { .. } => false,
         }
 }
 
@@ -665,7 +668,18 @@ impl<'a> Expander<'a> {
                 let keys = keys.map(|v| v.value.keys()).unwrap_or_default();
                 return self.emit(Val::Many(keys, false), quoted, out);
             }
-            (ParamOp::Keys, _) => return Err(error("E_PARAM", "bad substitution")),
+            (ParamOp::Prefixed { joined }, Param::Named(prefix)) => {
+                let names = self.session.vars.snapshot().vars;
+                let names = names
+                    .into_iter()
+                    .filter(|(k, v)| k.starts_with(prefix.as_str()) && v.value.is_set())
+                    .map(|(k, _)| k)
+                    .collect();
+                return self.emit(Val::Many(names, *joined), quoted, out);
+            }
+            (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
+                return Err(error("E_PARAM", "bad substitution"));
+            }
             (_, param) => self.lookup(param)?,
         };
         if matches!(val, Val::Unset)
@@ -676,7 +690,7 @@ impl<'a> Expander<'a> {
             return Err(unbound(param_name(&p.param)));
         }
         let val = match &p.op {
-            ParamOp::Get | ParamOp::Keys => val,
+            ParamOp::Get | ParamOp::Keys | ParamOp::Prefixed { .. } => val,
             ParamOp::Length => Val::One(
                 match &val {
                     Val::Unset => 0,

@@ -457,6 +457,30 @@ printf '[%s]\n' "${!ref:-d}"
 (set -u; unset y; echo "${!x-ok}")
 (set -u; unset y; echo "${!x}"; echo reached) || echo "rc=$?"
 
+#### indirect-prefix-names
+set -euo pipefail
+zz1=1
+zz2=
+zy=3
+declare -a zza=(1 2)
+unset zz1
+zz1=a
+printf '[%s]\n' ${!zz*}
+printf '[%s]\n' "${!zz@}"
+printf '[%s]\n' "${!zz*}"
+printf '[%s]\n' ${!zy*} "${!nomatch*}" "${!nomatch@}"
+IFS=:
+printf '[%s]\n' "${!zz*}" ${!zz@}
+unset IFS
+set -- ${!zz*}
+echo $#
+set -- "${!zz@}"
+echo $#
+set -- "${!zz*}"
+echo $#
+for n in "${!zz@}"; do echo "<$n>"; done
+(set -u; echo "${!qq*}" ${!qq@}; echo reached)
+
 #### indirect-arith
 set -euo pipefail
 x='42'

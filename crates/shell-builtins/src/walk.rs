@@ -185,9 +185,11 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
             arith(offset, visit)?;
             length.iter().try_for_each(|l| arith(l, visit))
         }
-        ParamOp::Get | ParamOp::Length | ParamOp::Keys | ParamOp::Quote => {
-            ControlFlow::Continue(())
-        }
+        ParamOp::Get
+        | ParamOp::Length
+        | ParamOp::Keys
+        | ParamOp::Prefixed { .. }
+        | ParamOp::Quote => ControlFlow::Continue(()),
     }
 }
 
