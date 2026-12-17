@@ -89,86 +89,128 @@ pub(super) fn protected_root(session: &Session, path: &Path) -> Option<&'static 
     }
 }
 
-pub(super) fn remove(
-    session: &mut Session,
+pub(super) struct Remover<'a> {
+    session: &'a mut Session,
     code: Code,
-    path: &Path,
-    label: &str,
     verbose: bool,
-    out: &mut Vec<u8>,
-    recursive: bool,
-) -> bool {
-    let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-    if !is_dir || !recursive {
-        return remove_path(session, code, path, label, verbose, out, is_dir);
-    }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(e) => return fail_io(session, code, format!("cannot remove '{label}'"), &e),
-    };
-    let mut ok = true;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                ok = fail_io(session, code, format!("cannot remove '{label}'"), &e);
-                continue;
-            }
-        };
-        let child_label = format!(
-            "{}/{}",
-            label.trim_end_matches('/'),
-            entry.file_name().to_string_lossy()
-        );
-        ok &= remove(
-            session,
-            code,
-            &entry.path(),
-            &child_label,
-            verbose,
-            out,
-            true,
-        );
-    }
-    ok && remove_path(session, code, path, label, verbose, out, true)
+    out: &'a mut Vec<u8>,
 }
 
-fn remove_path(
-    session: &mut Session,
-    code: Code,
-    path: &Path,
-    label: &str,
-    verbose: bool,
-    out: &mut Vec<u8>,
-    dir: bool,
-) -> bool {
-    let removed = if dir {
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    };
-    match removed {
-        Ok(()) => {
-            session.record_mutation(path.to_string_lossy().to_string());
-            if verbose {
-                let noun = if dir { " directory" } else { "" };
-                out.extend_from_slice(format!("removed{noun} '{label}'\n").as_bytes());
-            }
-            true
+impl<'a> Remover<'a> {
+    pub(super) fn new(
+        session: &'a mut Session,
+        code: Code,
+        verbose: bool,
+        out: &'a mut Vec<u8>,
+    ) -> Self {
+        Self {
+            session,
+            code,
+            verbose,
+            out,
         }
-        Err(e) => fail_io(session, code, format!("cannot remove '{label}'"), &e),
     }
+
+    fn fail_io(&mut self, label: &str, err: &io::Error) -> bool {
+        fail_io(
+            self.session,
+            self.code,
+            format!("cannot remove '{label}'"),
+            err,
+        )
+    }
+
+    pub(super) fn remove(&mut self, path: &Path, label: &str, recursive: bool) -> bool {
+        let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+        if !is_dir || !recursive {
+            return self.remove_path(path, label, is_dir);
+        }
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) => return self.fail_io(label, &e),
+        };
+        let mut ok = true;
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let child = child_label(label, &entry.file_name().to_string_lossy());
+                    ok &= self.remove(&entry.path(), &child, true);
+                }
+                Err(e) => ok = self.fail_io(label, &e),
+            }
+        }
+        ok && self.remove_path(path, label, true)
+    }
+
+    fn remove_path(&mut self, path: &Path, label: &str, dir: bool) -> bool {
+        let removed = if dir {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match removed {
+            Ok(()) => {
+                self.session
+                    .record_mutation(path.to_string_lossy().to_string());
+                if self.verbose {
+                    let noun = if dir { " directory" } else { "" };
+                    self.out
+                        .extend_from_slice(format!("removed{noun} '{label}'\n").as_bytes());
+                }
+                true
+            }
+            Err(e) => self.fail_io(label, &e),
+        }
+    }
+}
+
+pub(super) fn child_label(parent: &str, name: &str) -> String {
+    format!("{}/{name}", parent.trim_end_matches('/'))
+}
+
+fn kind_clash(src_dir: bool, dest_dir: bool, src_label: &str, dest_label: &str) -> Option<String> {
+    match (src_dir, dest_dir) {
+        (false, true) => Some(format!(
+            "cannot overwrite directory '{dest_label}' with non-directory"
+        )),
+        (true, false) => Some(format!(
+            "cannot overwrite non-directory '{dest_label}' with directory '{src_label}'"
+        )),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overwrite {
+    Replace,
+    Force,
+    Skip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Follow {
+    Never,
+    Operands,
+    All,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct CopyOpts {
     pub recursive: bool,
-    pub no_clobber: bool,
-    pub force: bool,
     pub preserve: bool,
-    pub dereference: bool,
-    pub follow_operands: bool,
     pub verbose: bool,
+    pub overwrite: Overwrite,
+    pub follow: Follow,
+}
+
+impl CopyOpts {
+    const MOVE_FALLBACK: Self = Self {
+        recursive: true,
+        preserve: true,
+        verbose: false,
+        overwrite: Overwrite::Force,
+        follow: Follow::Never,
+    };
 }
 
 struct Copy<'a> {
@@ -200,7 +242,11 @@ impl Copy<'_> {
         (src_label, dest_label): (&str, &str),
         operand: bool,
     ) -> bool {
-        let follow = self.opts.dereference || (operand && self.opts.follow_operands);
+        let follow = match self.opts.follow {
+            Follow::All => true,
+            Follow::Operands => operand,
+            Follow::Never => false,
+        };
         let stat = if follow {
             fs::metadata(src)
         } else {
@@ -241,11 +287,11 @@ impl Copy<'_> {
             return self.fail(format!("cannot copy cyclic symbolic link '{src_label}'"));
         }
         match fs::symlink_metadata(dest) {
-            Ok(existing) if existing.is_dir() || is_dir(dest) => {}
-            Ok(_) => {
-                return self.fail(format!(
-                    "cannot overwrite non-directory '{dest_label}' with directory '{src_label}'"
-                ));
+            Ok(existing) => {
+                let dest_dir = existing.is_dir() || is_dir(dest);
+                if let Some(clash) = kind_clash(true, dest_dir, src_label, dest_label) {
+                    return self.fail(clash);
+                }
             }
             Err(_) => {
                 self.session.record_preimage(dest);
@@ -285,8 +331,8 @@ impl Copy<'_> {
             };
             let name = entry.file_name();
             let name_text = name.to_string_lossy();
-            let child_src = format!("{}/{}", src_label.trim_end_matches('/'), name_text);
-            let child_dest = format!("{}/{}", dest_label.trim_end_matches('/'), name_text);
+            let child_src = child_label(src_label, &name_text);
+            let child_dest = child_label(dest_label, &name_text);
             ok &= self.entry(
                 &entry.path(),
                 &dest.join(&name),
@@ -310,17 +356,15 @@ impl Copy<'_> {
     ) -> bool {
         let dest_meta = fs::symlink_metadata(dest).ok();
         if let Some(existing) = &dest_meta {
-            if existing.is_dir() {
-                return self.fail(format!(
-                    "cannot overwrite directory '{dest_label}' with non-directory"
-                ));
+            if let Some(clash) = kind_clash(false, existing.is_dir(), src_label, dest_label) {
+                return self.fail(clash);
             }
             if same_file(src, dest, !meta.file_type().is_symlink()) {
                 return self.fail(format!(
                     "'{src_label}' and '{dest_label}' are the same file"
                 ));
             }
-            if self.opts.no_clobber {
+            if self.opts.overwrite == Overwrite::Skip {
                 return true;
             }
         }
@@ -332,7 +376,7 @@ impl Copy<'_> {
             copy_regular(
                 src,
                 dest,
-                self.opts.force && dest_meta.is_some(),
+                self.opts.overwrite == Overwrite::Force && dest_meta.is_some(),
                 self.session.umask,
             )
         };
@@ -465,11 +509,7 @@ pub(super) fn plan_transfers(
             let (dest, dest_label) = match (into_dir, Path::new(label).file_name()) {
                 (true, Some(name)) => (
                     target.join(name),
-                    format!(
-                        "{}/{}",
-                        target_label.trim_end_matches('/'),
-                        name.to_string_lossy()
-                    ),
+                    child_label(target_label, &name.to_string_lossy()),
                 ),
                 _ => (target.clone(), target_label.to_string()),
             };
@@ -522,15 +562,8 @@ pub(super) fn move_operand(
         if opts.no_clobber {
             return true;
         }
-        if existing.is_dir() != src_is_dir {
-            let message = if existing.is_dir() {
-                format!("cannot overwrite directory '{dest_label}' with non-directory")
-            } else {
-                format!(
-                    "cannot overwrite non-directory '{dest_label}' with directory '{src_label}'"
-                )
-            };
-            return fail(session, code, message);
+        if let Some(clash) = kind_clash(src_is_dir, existing.is_dir(), src_label, dest_label) {
+            return fail(session, code, clash);
         }
     }
     if src_is_dir && is_inside(src, dest) {
@@ -586,18 +619,10 @@ fn move_across_devices(
             format!("cannot move '{src_label}' to '{dest_label}': Directory not empty"),
         );
     }
-    let opts = CopyOpts {
-        recursive: true,
-        no_clobber: false,
-        force: true,
-        preserve: true,
-        dereference: false,
-        follow_operands: false,
-        verbose: false,
-    };
+    let opts = CopyOpts::MOVE_FALLBACK;
     if !copy_operand(session, code, src, dest, (src_label, dest_label), opts, out) {
         return false;
     }
     let mut sink = Vec::new();
-    remove(session, code, src, src_label, false, &mut sink, src_is_dir)
+    Remover::new(session, code, false, &mut sink).remove(src, src_label, src_is_dir)
 }
