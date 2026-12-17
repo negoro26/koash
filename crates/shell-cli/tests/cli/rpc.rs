@@ -653,3 +653,396 @@ fn a_stream_rule_stops_output_where_it_matches_and_fails_the_exec() -> Test {
     assert_eq!(completed(&rows)?["exit_code"], 0, "{rows:?}");
     Ok(())
 }
+
+fn blocked(events: &[Value]) -> bool {
+    mentions(events, "policy_blocked")
+}
+
+fn pinned(
+    rpc: &mut RpcClient,
+    dir: &std::path::Path,
+    sid: &str,
+    policy: Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let created = exec_with(
+        rpc,
+        sid,
+        "true",
+        json!({"auto_create": true, "initial_cwd": dir, "policy": policy}),
+    )?;
+    assert!(!blocked(&created), "{created:?}");
+    Ok(())
+}
+
+#[test]
+fn an_exec_without_a_policy_inherits_the_ceiling_and_can_only_narrow_it() -> Test {
+    let dir = Scratch::new("rpc-ceiling")?;
+    let inside = dir.join("box");
+    std::fs::create_dir(&inside)?;
+    let outside = dir.join("outside");
+    let mut rpc = RpcClient::start(&dir)?;
+    pinned(
+        &mut rpc,
+        &dir,
+        "pinned",
+        json!({"writable_paths": [inside]}),
+    )?;
+    let write_outside = format!("echo x > {}", outside.display());
+    for (label, extra) in [
+        ("no policy", json!({})),
+        ("empty policy", json!({"policy": {}})),
+        (
+            "wider roots",
+            json!({"policy": {"writable_paths": [dir.to_path_buf()]}}),
+        ),
+        (
+            "relative escape",
+            json!({"policy": {"writable_paths": [inside.join("..")]}}),
+        ),
+    ] {
+        let events = exec_with(&mut rpc, "pinned", &write_outside, extra)?;
+        assert!(blocked(&events), "{label}: {events:?}");
+        assert!(!outside.exists(), "{label} wrote outside the ceiling");
+    }
+    let external = exec_with(
+        &mut rpc,
+        "pinned",
+        &format!("/usr/bin/touch {}", outside.display()),
+        json!({}),
+    )?;
+    assert_ne!(completed(&external)?["exit_code"], 0, "{external:?}");
+    assert!(!outside.exists(), "an external child left the ceiling");
+    let kept = exec_with(&mut rpc, "pinned", "echo x > box/ok", json!({}))?;
+    assert!(!blocked(&kept), "{kept:?}");
+    assert!(inside.join("ok").exists());
+    let narrowed = exec_with(
+        &mut rpc,
+        "pinned",
+        "echo x > box/no",
+        json!({"policy": {"dry_run": true}}),
+    )?;
+    assert!(blocked(&narrowed), "{narrowed:?}");
+    assert!(!inside.join("no").exists());
+    let deeper = exec_with(
+        &mut rpc,
+        "pinned",
+        "mkdir box/deep; echo x > box/deep/ok",
+        json!({"policy": {"writable_paths": [inside.join("deep")]}}),
+    )?;
+    assert!(blocked(&deeper), "{deeper:?}");
+    Ok(())
+}
+
+#[test]
+fn a_session_created_with_a_policy_and_its_forks_keep_that_ceiling() -> Test {
+    let dir = Scratch::new("rpc-ceiling-create")?;
+    let outside = dir.join("outside");
+    let mut rpc = RpcClient::start(&dir)?;
+    let created = rpc.request("session.create", json!({"policy": {"dry_run": true}}))?;
+    let sid = created
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("session.create reply")?
+        .to_string();
+    let forked = rpc.request("session.fork", json!({"session_id": sid}))?;
+    let child = forked
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("session.fork reply")?
+        .to_string();
+    for session in [&sid, &child] {
+        for extra in [json!({}), json!({"policy": {"dry_run": false}})] {
+            let events = exec_with(
+                &mut rpc,
+                session,
+                &format!("echo x > {}", outside.display()),
+                extra,
+            )?;
+            assert!(blocked(&events), "{session}: {events:?}");
+            assert!(!outside.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_fields_in_params_or_policy_are_errors_and_nothing_runs() -> Test {
+    let dir = Scratch::new("rpc-unknown")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for (label, extra) in [
+        ("policy typo", json!({"policy": {"dry_runn": true}})),
+        (
+            "policy path typo",
+            json!({"policy": {"writable_path": [dir.to_path_buf()]}}),
+        ),
+        ("param typo", json!({"polcy": {"dry_run": true}})),
+    ] {
+        let events = exec_with(&mut rpc, &sid, "echo x > ran", extra)?;
+        assert!(mentions(&events, "E_RPC_PARAMS"), "{label}: {events:?}");
+        assert!(!dir.join("ran").exists(), "{label} still ran");
+    }
+    let fork = rpc.request("session.fork", json!({"session_id": sid, "isolatd": true}))?;
+    assert!(mentions(&fork, "E_RPC_PARAMS"), "{fork:?}");
+    Ok(())
+}
+
+fn koa_with(
+    dir: &std::path::Path,
+    script: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<crate::common::Run, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new("timeout");
+    cmd.args(["20", KOA, "-c", script])
+        .current_dir(dir)
+        .env_remove("KOA_SOCK")
+        .env_remove("KOA_SESSION")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd.output()?.into())
+}
+
+#[test]
+fn attach_never_runs_locally_when_a_policy_variable_is_set_and_the_server_is_gone() -> Test {
+    let dir = Scratch::new("attach-closed")?;
+    let dead = dir.join("none.sock");
+    for (var, value) in [
+        ("KOA_DRY_RUN", "1"),
+        ("KOA_WRITABLE_PATHS", "/nonexistent"),
+        ("KOA_ALLOW_NETWORK", "0"),
+        ("KOA_TIMEOUT_MS", "5000"),
+        ("KOA_MAX_OUTPUT_BYTES", "100"),
+    ] {
+        let run = koa_with(
+            &dir,
+            "echo x > f",
+            &[("KOA_SOCK", dead.as_os_str()), (var, value.as_ref())],
+        )?;
+        assert_eq!(run.code, 2, "{var}: {}", run.stderr);
+        assert!(!dir.join("f").exists(), "{var} ran the command unconfined");
+        let unset = koa_with(&dir, "echo x > f", &[(var, value.as_ref())])?;
+        assert_eq!(unset.code, 2, "{var} without a socket: {}", unset.stderr);
+        assert!(
+            !dir.join("f").exists(),
+            "{var} without a socket ran locally"
+        );
+    }
+    let plain = koa_with(&dir, "echo fallback", &[("KOA_SOCK", dead.as_os_str())])?;
+    assert_eq!((plain.code, plain.stdout.as_str()), (0, "fallback\n"));
+    Ok(())
+}
+
+#[test]
+fn attach_rejects_unparseable_policy_values_even_with_a_live_server() -> Test {
+    let dir = Scratch::new("attach-strict")?;
+    let (_server, sock) = serve(&dir)?;
+    connect(&sock)?;
+    for (var, value) in [
+        ("KOA_DRY_RUN", "y"),
+        ("KOA_ALLOW_NETWORK", "deny"),
+        ("KOA_TIMEOUT_MS", "30s"),
+        ("KOA_MAX_OUTPUT_BYTES", "1M"),
+    ] {
+        let run = koa_with(
+            &dir,
+            "echo x > f",
+            &[("KOA_SOCK", sock.as_os_str()), (var, value.as_ref())],
+        )?;
+        assert_eq!(run.code, 2, "{var}={value}: {}", run.stderr);
+        assert!(run.stderr.contains(var), "{var}: {}", run.stderr);
+        assert!(!dir.join("f").exists(), "{var}={value} ran the command");
+    }
+    Ok(())
+}
+
+#[test]
+fn attach_to_a_busy_session_with_a_policy_fails_instead_of_running_locally() -> Test {
+    let dir = Scratch::new("attach-busy")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut holder = Peer::connect(&sock)?;
+    holder.send(&json!({"id": 1, "method": "exec", "params": {
+        "session_id": "held", "command": "sleep 3", "auto_create": true}}))?;
+    holder.until_mentions("process_spawned")?;
+    let held = std::ffi::OsStr::new("held");
+    let run = koa_with(
+        &dir,
+        "echo x > f",
+        &[
+            ("KOA_SOCK", sock.as_os_str()),
+            ("KOA_SESSION", held),
+            ("KOA_DRY_RUN", "1".as_ref()),
+        ],
+    )?;
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert!(
+        !dir.join("f").exists(),
+        "a busy session ran the command unconfined"
+    );
+    let run = koa_with(
+        &dir,
+        "echo local",
+        &[("KOA_SOCK", sock.as_os_str()), ("KOA_SESSION", held)],
+    )?;
+    assert_eq!(
+        (run.code, run.stdout.as_str()),
+        (0, "local\n"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+fn fake_server(
+    sock: &std::path::Path,
+    reply: &'static str,
+) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+    let listener = std::os::unix::net::UnixListener::bind(sock)?;
+    Ok(std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap_or_else(|_| unreachable!()))
+                .read_line(&mut line);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    }))
+}
+
+#[test]
+fn a_completed_event_without_an_exit_code_is_an_error_for_the_client() -> Test {
+    let dir = Scratch::new("attach-exit")?;
+    let sock = dir.join("fake.sock");
+    let server = fake_server(&sock, "{\"event\":\"completed\",\"id\":1}\n")?;
+    let run = koa_with(&dir, "echo x", &[("KOA_SOCK", sock.as_os_str())])?;
+    server.join().map_err(|_| "fake server panicked")?;
+    assert_ne!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("exit_code"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_server_that_dies_after_accepting_the_command_never_causes_a_second_local_run() -> Test {
+    let dir = Scratch::new("attach-double")?;
+    let sock = dir.join("fake.sock");
+    let spawned = "{\"event\":\"process_spawned\",\"id\":1,\"pid\":1,\"argv\":[],\"cwd\":\"/\"}\n";
+    let server = fake_server(&sock, spawned)?;
+    let run = koa_with(&dir, "echo x > marker", &[("KOA_SOCK", sock.as_os_str())])?;
+    server.join().map_err(|_| "fake server panicked")?;
+    assert_ne!(run.code, 0, "{}", run.stderr);
+    assert!(
+        !dir.join("marker").exists(),
+        "the command ran a second time locally"
+    );
+    Ok(())
+}
+
+fn server_run(
+    dir: &std::path::Path,
+    sock: &std::path::Path,
+) -> Result<crate::common::Run, Box<dyn std::error::Error>> {
+    Ok(Command::new("timeout")
+        .args(["3", KOA, "--socket"])
+        .arg(sock)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()?
+        .into())
+}
+
+#[test]
+fn a_second_server_refuses_a_live_socket_and_leaves_the_first_serving() -> Test {
+    let dir = Scratch::new("sock-live")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut first = Peer::connect(&sock)?;
+    let run = server_run(&dir, &sock)?;
+    assert!(
+        run.code != 0 && run.code != 124,
+        "the second server did not refuse: {} {}",
+        run.code,
+        run.stderr
+    );
+    let sid = first.session(1)?;
+    assert!(sid.starts_with("sess-"));
+    Peer::connect(&sock)?.session(1)?;
+    Ok(())
+}
+
+#[test]
+fn a_server_never_unlinks_a_non_socket_at_its_path() -> Test {
+    let dir = Scratch::new("sock-file")?;
+    let sock = dir.join("koa.sock");
+    std::fs::write(&sock, "precious")?;
+    let run = server_run(&dir, &sock)?;
+    assert!(
+        run.code != 0 && run.code != 124,
+        "{} {}",
+        run.code,
+        run.stderr
+    );
+    assert_eq!(std::fs::read_to_string(&sock)?, "precious");
+    Ok(())
+}
+
+#[test]
+fn a_stale_socket_file_is_replaced() -> Test {
+    let dir = Scratch::new("sock-stale")?;
+    let sock = dir.join("koa.sock");
+    drop(std::os::unix::net::UnixListener::bind(&sock)?);
+    let (_server, sock) = serve(&dir)?;
+    Peer::connect(&sock)?.session(1)?;
+    Ok(())
+}
+
+#[test]
+fn the_socket_is_private_and_a_shared_directory_is_refused() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("sock-mode")?;
+    let (_server, sock) = serve(&dir)?;
+    connect(&sock)?;
+    assert_eq!(mode_of(&dir, "koa.sock")?, 0o600);
+    let shared = Scratch::new("sock-shared")?;
+    std::fs::set_permissions(&*shared, std::fs::Permissions::from_mode(0o755))?;
+    let run = server_run(&shared, &shared.join("koa.sock"))?;
+    assert!(
+        run.code != 0 && run.code != 124,
+        "{} {}",
+        run.code,
+        run.stderr
+    );
+    assert!(!shared.join("koa.sock").exists());
+    Ok(())
+}
+
+#[test]
+fn a_confined_command_cannot_attach_to_the_socket_of_the_server_that_runs_it() -> Test {
+    let dir = Scratch::new("sock-confined")?;
+    let boxed = dir.join("box");
+    std::fs::create_dir(&boxed)?;
+    let (_server, sock) = serve(&dir)?;
+    let abi = Peer::connect(&sock)?.call(1, json!({"id": 1, "method": "session.create"}))?;
+    let abi: Value = serde_json::from_str(abi.last().ok_or("session.create reply")?)?;
+    if abi["result"]["landlock_abi"].as_u64().unwrap_or(0) < 9 {
+        eprintln!("skipped: the kernel has no Landlock unix socket scope (ABI 9)");
+        return Ok(());
+    }
+    let escaped = dir.join("escaped");
+    let nested = format!(
+        "KOA_SESSION=x KOA_SOCK={} {KOA} -c 'touch {}'",
+        sock.display(),
+        escaped.display()
+    );
+    let run = koa_with(
+        &dir,
+        &nested,
+        &[
+            ("KOA_SOCK", sock.as_os_str()),
+            ("KOA_WRITABLE_PATHS", boxed.as_os_str()),
+        ],
+    )?;
+    assert!(
+        !escaped.exists(),
+        "the confined command escaped: {}",
+        run.stderr
+    );
+    Ok(())
+}

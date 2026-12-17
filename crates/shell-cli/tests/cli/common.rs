@@ -17,7 +17,8 @@ impl Scratch {
     pub fn new(name: &str) -> Result<Self, Box<dyn Error>> {
         let dir = std::env::temp_dir().join(format!("koa-cli-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir)?;
         Ok(Self(dir.canonicalize()?))
     }
 }
