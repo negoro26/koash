@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read as _, Seek, SeekFrom};
+use std::io::{ErrorKind, Read as _, Seek, SeekFrom};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
 use shell_syntax::ast::Name;
-use shell_value::Value;
+use shell_value::{StructuredDiagnostic, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -25,6 +30,7 @@ static SIGNATURE: Signature = Signature {
         Flag::valued('n', "chars", "read at most N characters"),
         Flag::valued('p', "prompt", "write PROMPT before reading"),
         Flag::switch('s', "silent", "do not echo what is typed"),
+        Flag::valued('t', "timeout", "give up after SECONDS (status 142)"),
     ],
     tx: TxPolicy::Skip,
     strict_options: true,
@@ -36,6 +42,7 @@ pub(super) enum ScanEnd {
     Delim,
     Limit,
     Eof,
+    Timeout,
 }
 
 pub(super) struct Record {
@@ -51,6 +58,7 @@ pub(super) struct FileSource {
     at: usize,
     eof: bool,
     regular: bool,
+    deadline: Option<Instant>,
 }
 
 impl FileSource {
@@ -64,11 +72,15 @@ impl FileSource {
             at: 0,
             eof: false,
             regular,
+            deadline: None,
         })
     }
 
     fn next(&mut self) -> std::io::Result<Option<u8>> {
         if self.at >= self.buf.len() && !self.eof {
+            if let Some(deadline) = self.deadline.filter(|_| !self.regular) {
+                wait_readable(self.file.as_fd(), deadline)?;
+            }
             let cap = if self.regular { 8192 } else { 1 };
             self.buf.clear();
             self.buf.resize(cap, 0);
@@ -94,7 +106,7 @@ pub(super) enum Source<'a> {
     Slice(&'a [u8], usize),
     Buffered(&'a ByteSource),
     File(FileSource),
-    Tty(std::io::StdinLock<'a>),
+    Tty(std::io::StdinLock<'a>, Option<Instant>),
     Dead,
 }
 
@@ -108,8 +120,21 @@ impl Source<'_> {
             }
             Self::Buffered(src) => Ok(src.read_byte()),
             Self::File(file) => file.next(),
-            Self::Tty(stdin) => stdin.bytes().next().transpose(),
+            Self::Tty(stdin, deadline) => {
+                if let Some(deadline) = *deadline {
+                    wait_readable(stdin.as_fd(), deadline)?;
+                }
+                stdin.bytes().next().transpose()
+            }
             Self::Dead => Ok(None),
+        }
+    }
+
+    fn set_deadline(&mut self, at: Instant) {
+        match self {
+            Self::File(file) => file.deadline = Some(at),
+            Self::Tty(_, deadline) => *deadline = Some(at),
+            _ => {}
         }
     }
 
@@ -136,9 +161,25 @@ pub(super) fn open_source<'a>(
             let file = File::from(fd.try_clone()?);
             Source::File(FileSource::new(file)?)
         }
-        Endpoint::Tty(Stream::In) => Source::Tty(stdin.lock()),
+        Endpoint::Tty(Stream::In) => Source::Tty(stdin.lock(), None),
         _ => Source::Dead,
     })
+}
+
+fn wait_readable(fd: BorrowedFd<'_>, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
+        match poll(
+            &mut [PollFd::new(fd, PollFlags::POLLIN)],
+            PollTimeout::from(ms),
+        ) {
+            Ok(0) if left.is_zero() => return Err(ErrorKind::TimedOut.into()),
+            Ok(0) | Err(Errno::EINTR) => {}
+            Ok(_) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
@@ -198,7 +239,16 @@ pub(super) fn scan_record(
     let mut pending = false;
     let mut esc_cont = false;
     let mut end = ScanEnd::Eof;
-    while let Some(b) = source.next_byte()? {
+    loop {
+        let b = match source.next_byte() {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(err) if err.kind() == ErrorKind::TimedOut => {
+                end = ScanEnd::Timeout;
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         if esc_cont && b & 0xC0 == 0x80 {
             bytes.push(b);
             escaped.push(true);
@@ -355,6 +405,25 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         },
     };
 
+    let timeout = match args.value("timeout") {
+        None => None,
+        Some(v) => match v
+            .parse::<f64>()
+            .ok()
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        {
+            Some(limit) => Some(limit),
+            None => {
+                fail(
+                    session,
+                    "E_READ",
+                    format!("read: {v}: invalid timeout specification"),
+                );
+                return Ok(Value::Empty);
+            }
+        },
+    };
+
     let tty_in = matches!(session.fds.get(0), Some(Endpoint::Tty(Stream::In)))
         && nix::unistd::isatty(0).unwrap_or(false);
     if let Some(prompt) = args.value("prompt")
@@ -385,6 +454,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         Some(bytes) => Source::Slice(bytes, 0),
         None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
     };
+    if let Some(limit) = timeout {
+        source.set_deadline(Instant::now() + limit);
+    }
     let scanned = scan_record(&mut source, delim, max_chars, raw);
     let mut record = match scanned {
         Ok(record) => record,
@@ -453,8 +525,19 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         }
     }
 
-    if record.end == ScanEnd::Eof {
-        fail(session, "E_READ_EOF", "read: end of input".to_string());
+    match record.end {
+        ScanEnd::Eof => {
+            fail(session, "E_READ_EOF", "read: end of input".to_string());
+        }
+        ScanEnd::Timeout => {
+            return Err(StructuredDiagnostic::new(
+                "E_READ_TIMEOUT",
+                "read: timed out",
+                None,
+                None,
+            ));
+        }
+        _ => {}
     }
     Ok(Value::Empty)
 }

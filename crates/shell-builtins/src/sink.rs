@@ -129,6 +129,9 @@ impl Sink {
     }
 
     pub fn diag(&self, diag: &StructuredDiagnostic) {
+        if is_status_only(diag) {
+            return;
+        }
         match &self.fds[2] {
             Endpoint::Rpc(rpc) if rpc.stream == Stream::Err => {
                 let _ = rpc.tx.send(Chunk::Diag(Box::new(diag.clone())));
@@ -142,6 +145,7 @@ pub fn diag_status(diag: &StructuredDiagnostic) -> i32 {
     match diag.code.as_str() {
         "E_ARGS" | "E_LS" => 2,
         "E_KILLED" => 124,
+        "E_READ_TIMEOUT" => 142,
         _ => 1,
     }
 }
@@ -149,6 +153,6 @@ pub fn diag_status(diag: &StructuredDiagnostic) -> i32 {
 pub fn is_status_only(diag: &StructuredDiagnostic) -> bool {
     matches!(
         diag.code.as_str(),
-        "E_READ_EOF" | "E_SHIFT_RANGE" | "E_GETOPTS_END"
+        "E_READ_EOF" | "E_READ_TIMEOUT" | "E_SHIFT_RANGE" | "E_GETOPTS_END"
     )
 }
