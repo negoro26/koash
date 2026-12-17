@@ -1822,12 +1822,16 @@ fn growth_while(
     Ok((events, after.saturating_sub(before)))
 }
 
-fn assert_refused_cheaply(command: &str, dir: &std::path::Path) -> Test {
+fn assert_refused_under(command: &str, dir: &std::path::Path, limit_kib: u64) -> Test {
     let (events, grew) = growth_while(command, dir)?;
     let text = events.concat();
     assert!(text.contains("E_EXPANSION"), "{:.300}", text);
-    assert!(grew < 300 * 1024, "server grew {grew} KiB before refusing");
+    assert!(grew < limit_kib, "server grew {grew} KiB before refusing");
     Ok(())
+}
+
+fn assert_refused_cheaply(command: &str, dir: &std::path::Path) -> Test {
+    assert_refused_under(command, dir, 300)
 }
 
 #[test]
@@ -1854,6 +1858,57 @@ fn one_command_has_one_glob_budget_across_brace_words() -> Test {
     }
     let words = "f*".to_string() + &"{,}".repeat(11);
     assert_refused_cheaply(&format!("echo {words} | wc -c"), &dir)
+}
+
+#[test]
+fn a_quoted_part_repeated_by_a_brace_is_charged_for_every_copy() -> Test {
+    let dir = Scratch::new("rpc-brace-quoted")?;
+    let big = "x".repeat(1 << 20);
+    assert_refused_under(&format!("echo {{1..500}}'{big}' | wc -c"), &dir, 64 * 1024)
+}
+
+#[test]
+fn a_variable_repeated_by_a_brace_is_charged_for_its_value() -> Test {
+    let dir = Scratch::new("rpc-brace-variable")?;
+    assert_refused_under(
+        "x=$(printf '%1048576s' a); echo {1..500}$x | wc -c",
+        &dir,
+        64 * 1024,
+    )
+}
+
+#[test]
+fn the_stages_of_one_pipeline_share_one_expansion_budget() -> Test {
+    let dir = Scratch::new("rpc-pipeline-budget")?;
+    let stages = vec!["echo {1..1000000}"; 100].join(" | ");
+    assert_refused_under(&format!("{stages} | wc -c"), &dir, 700 * 1024)
+}
+
+#[test]
+fn nested_command_substitutions_share_one_expansion_budget() -> Test {
+    let dir = Scratch::new("rpc-subst-budget")?;
+    let mut command = "echo x".to_string();
+    for _ in 0..30 {
+        command = format!("echo {{1..1000000}} $({command})");
+    }
+    assert_refused_under(&format!("{command} | wc -c"), &dir, 700 * 1024)
+}
+
+#[test]
+fn printf_precision_and_total_output_are_bounded_without_aborting_the_server() -> Test {
+    let dir = Scratch::new("rpc-printf-bounds")?;
+    let wide = "%1073741824s".repeat(8);
+    for command in [
+        "printf '%.*f' 99999999999 1".to_string(),
+        "printf '%.*d' 99999999999 1".to_string(),
+        format!("printf '{wide}' a b c d e f g h | wc -c"),
+    ] {
+        let (events, grew) = growth_while(&command, &dir)?;
+        let text = events.concat();
+        assert!(text.contains("E_PRINTF"), "`{command}`: {:.300}", text);
+        assert!(grew < 400 * 1024, "`{command}` grew {grew} KiB");
+    }
+    Ok(())
 }
 
 #[test]
