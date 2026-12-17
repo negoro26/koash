@@ -11,6 +11,8 @@ import tempfile
 CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posix-cases")
 TIMEOUT = 5
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"}
+if "LLVM_PROFILE_FILE" in os.environ:
+    ENV["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
 
 
 def parse_cases(path):

@@ -64,12 +64,6 @@ p.stdin.close()
 p.wait()
 PY
 
-{
-  echo '#!/bin/sh'
-  echo "export LLVM_PROFILE_FILE=$PWD/target/pgo-profiles/corpus_%m_%p.profraw"
-  echo "exec $koa \"\$@\""
-} >"$work/koa-pgo"
-chmod +x "$work/koa-pgo"
-python3 scripts/verify-posix.py "$work/koa-pgo" || true
+python3 scripts/verify-posix.py "$koa" || true
 
 RUSTFLAGS=$rustflags cargo pgo optimize -- --target "$target" --bin koa --locked
