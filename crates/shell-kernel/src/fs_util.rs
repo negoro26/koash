@@ -3,12 +3,12 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{FcntlArg, OFlag, fcntl, openat};
-use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
+use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat};
+use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 const FICLONE: nix::libc::c_ulong = 0x4004_9409;
@@ -142,6 +142,23 @@ impl DirFd {
         for name in self.names() {
             let _ = self.remove_file(&name);
         }
+    }
+
+    pub(crate) fn remove_stale_files(&self, max_age: Duration) -> usize {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let stale = |name: &String| {
+            fstatat(self.raw(), name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFREG.bits()
+                    && now.saturating_sub(stat.st_mtime.max(0) as u64) > max_age.as_secs()
+            })
+        };
+        self.names()
+            .iter()
+            .filter(|name| stale(name))
+            .filter(|name| self.remove_file(name).is_ok())
+            .count()
     }
 
     fn untouched_for(&self) -> Option<Duration> {
@@ -306,6 +323,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
         assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sweep_unlinks_through_the_held_directory_even_after_its_path_is_swapped() {
+        let dir = scratch("sweep");
+        let held = dir.join("spills");
+        let elsewhere = dir.join("elsewhere");
+        for d in [&held, &elsewhere] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("stale"), "x").unwrap();
+            std::fs::write(d.join("fresh"), "x").unwrap();
+            let stale = File::options().write(true).open(d.join("stale")).unwrap();
+            stale
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+        symlink(elsewhere.join("stale"), held.join("link")).unwrap();
+        std::fs::create_dir(held.join("sub")).unwrap();
+        let handle = DirFd::open(&held).unwrap();
+        std::fs::rename(&held, dir.join("moved")).unwrap();
+        symlink(&elsewhere, &held).unwrap();
+
+        let removed = handle.remove_stale_files(Duration::from_secs(3600));
+
+        assert_eq!(removed, 1);
+        assert!(
+            elsewhere.join("stale").exists(),
+            "a file outside was unlinked"
+        );
+        assert!(!dir.join("moved/stale").exists());
+        assert!(dir.join("moved/fresh").exists());
+        assert!(dir.join("moved/sub").is_dir());
+        assert!(std::fs::symlink_metadata(dir.join("moved/link")).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

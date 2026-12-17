@@ -35,23 +35,7 @@ pub fn write(bytes: &[u8], ext: &str) -> io::Result<PathBuf> {
 }
 
 pub fn sweep_stale(max_age: Duration) -> usize {
-    let Ok(entries) = dir().and_then(|(path, _)| std::fs::read_dir(path)) else {
-        return 0;
-    };
-    let stale = |entry: &std::fs::DirEntry| {
-        entry.file_type().is_ok_and(|t| t.is_file())
-            && entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                > Some(max_age)
-    };
-    entries
-        .flatten()
-        .filter(stale)
-        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
-        .count()
+    dir().map_or(0, |(_, handle)| handle.remove_stale_files(max_age))
 }
 
 #[cfg(test)]
