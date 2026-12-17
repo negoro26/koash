@@ -191,7 +191,7 @@ pub(crate) fn count_newlines(s: &mut dyn ReadSeek, before: u64) -> io::Result<u6
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Window {
+pub enum Window {
     First(u64),
     Last(u64),
     From(u64),

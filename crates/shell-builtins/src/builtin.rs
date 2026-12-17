@@ -1,6 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{Column, StructuredDiagnostic, Value};
 
+use crate::builtins::common::Window;
 use crate::sink::Sink;
 
 pub type Run = Result<Value, StructuredDiagnostic>;
@@ -119,6 +120,17 @@ macro_rules! builtin {
     (@reads_input $hook:path) => {
         fn reads_input(&self, args: &[String]) -> bool {
             $hook(args)
+        }
+    };
+    (@windowed $hook:path) => {
+        fn run_windowed(
+            &self,
+            session: &mut shell_kernel::Session,
+            args: &[String],
+            window: $crate::builtins::common::Window,
+            input: shell_value::Value,
+        ) -> $crate::builtin::Run {
+            $hook(session, args, Some(window), input)
         }
     };
     (@text_writes $hook:path) => {
@@ -250,6 +262,16 @@ pub trait Builtin: Sync {
         args: &[String],
         input: Value,
     ) -> Result<Value, StructuredDiagnostic>;
+
+    fn run_windowed(
+        &self,
+        session: &mut Session,
+        args: &[String],
+        _window: Window,
+        input: Value,
+    ) -> Result<Value, StructuredDiagnostic> {
+        self.run(session, args, input)
+    }
 
     fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> i32 {
         2

@@ -1,34 +1,6 @@
 use crate::builtins::common::Window;
 use crate::pipeline::{Kind, Stage};
 
-const TAG: &str = "\0window:";
-
-pub(crate) fn tag(window: Window) -> String {
-    match window {
-        Window::First(n) => format!("{TAG}first:{n}"),
-        Window::Last(n) => format!("{TAG}last:{n}"),
-        Window::From(n) => format!("{TAG}from:{n}"),
-    }
-}
-
-pub(crate) fn untag(args: &[String]) -> (Option<Window>, &[String]) {
-    let tagged = args.split_first().and_then(|(head, rest)| {
-        let (kind, n) = head.strip_prefix(TAG)?.split_once(':')?;
-        let n = n.parse().ok()?;
-        let window = match kind {
-            "first" => Window::First(n),
-            "last" => Window::Last(n),
-            "from" => Window::From(n),
-            _ => return None,
-        };
-        Some((window, rest))
-    });
-    match tagged {
-        Some((window, rest)) => (Some(window), rest),
-        None => (None, args),
-    }
-}
-
 fn count(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -82,7 +54,7 @@ pub(crate) fn apply(stages: &mut [Stage<'_>]) {
     let Some((window, rewrite)) = window_of(next) else {
         return;
     };
-    cat.argv.insert(1, tag(window));
+    cat.window = Some(window);
     if let Some(args) = rewrite {
         next.argv.truncate(1);
         next.argv.extend(args.iter().map(|a| (*a).to_string()));
@@ -99,20 +71,21 @@ mod tests {
         Some(Stage::new(Kind::Builtin(lookup(words[0])?), argv))
     }
 
-    fn fused(first: &[&str], second: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    fn fused(first: &[&str], second: &[&str]) -> Option<(Stage<'static>, Stage<'static>)> {
         let mut stages = [stage(first)?, stage(second)?];
         apply(&mut stages);
         let [a, b] = stages;
-        Some((a.argv, b.argv))
+        Some((a, b))
     }
 
     fn unchanged(first: &[&str], second: &[&str]) -> bool {
-        fused(first, second)
-            .is_some_and(|(a, b)| a.iter().eq(first.iter()) && b.iter().eq(second.iter()))
+        fused(first, second).is_some_and(|(a, b)| {
+            a.window.is_none() && a.argv.iter().eq(first.iter()) && b.argv.iter().eq(second.iter())
+        })
     }
 
     #[test]
-    fn windows_are_tagged_onto_cat() {
+    fn windows_are_carried_by_the_cat_stage() {
         let cases: [(&[&str], Window); 8] = [
             (&["last", "3"], Window::Last(3)),
             (&["last"], Window::Last(1)),
@@ -124,18 +97,19 @@ mod tests {
             (&["tail", "-n", "+5"], Window::From(5)),
         ];
         for (verb, window) in cases {
-            let (cat, _) = fused(&["cat", "a", "b"], verb).unwrap_or_default();
-            assert_eq!(untag(&cat[1..]), (Some(window), &cat[2..]), "{verb:?}");
-            assert_eq!(cat[2..], ["a", "b"]);
+            let cat = fused(&["cat", "a", "b"], verb).map(|(cat, _)| (cat.window, cat.argv));
+            let argv = ["cat", "a", "b"].map(String::from).to_vec();
+            assert_eq!(cat, Some((Some(window), argv)), "{verb:?}");
         }
     }
 
     #[test]
     fn skip_windows_leave_an_identity_stage_behind() {
-        let (_, skip) = fused(&["cat", "a"], &["skip", "5"]).unwrap_or_default();
-        assert_eq!(skip, ["skip", "0"]);
-        let (_, tail) = fused(&["cat", "a"], &["tail", "-n", "+5"]).unwrap_or_default();
-        assert_eq!(tail, ["tail", "-n", "+1"]);
+        let skip = fused(&["cat", "a"], &["skip", "5"]).map(|(_, next)| next.argv);
+        assert_eq!(skip, Some(vec!["skip".to_string(), "0".to_string()]));
+        let tail = fused(&["cat", "a"], &["tail", "-n", "+5"]).map(|(_, next)| next.argv);
+        let want = ["tail", "-n", "+1"].map(String::from).to_vec();
+        assert_eq!(tail, Some(want));
     }
 
     #[test]

@@ -35,10 +35,19 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(Cat, &SIGNATURE, run, reads_input = reads_input);
+builtin!(
+    Cat,
+    &SIGNATURE,
+    run,
+    reads_input = reads_input,
+    windowed = read
+);
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
-    let (window, args) = crate::fuse::untag(args);
+    read(session, args, None, input)
+}
+
+fn read(session: &mut Session, args: &[String], window: Option<Window>, input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let raw = args.has("raw");
     let number = args.has("number") && raw;
@@ -248,4 +257,24 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
         push_hashline_rows(&mut rows, part.label, part.first, text_lines(&part.bytes));
     }
     Value::from_batch(rows.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn former_window_tag_text_is_an_ordinary_operand() {
+        let dir = std::env::temp_dir().join(format!("koa-cat-tag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        let mut session = Session::new(false).unwrap();
+        let args: Vec<String> = ["-r", "\0window:first:1", file.to_str().unwrap()]
+            .map(String::from)
+            .to_vec();
+        let out = run(&mut session, &args, Value::from_bytes(Vec::new())).unwrap();
+        assert_eq!(out.into_raw_bytes(), b"a\nb\nc\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

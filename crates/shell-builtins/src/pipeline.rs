@@ -17,7 +17,7 @@ use shell_value::{StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
 use crate::builtin::{Builtin, Placement, TxPolicy};
-use crate::builtins::common::{is_hashline, resolve_path};
+use crate::builtins::common::{Window, is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::compound;
 use crate::detach;
@@ -72,6 +72,7 @@ pub(crate) struct Stage<'a> {
     pub assigns: &'a [Assignment],
     pub arrays: Vec<Assignment>,
     pub then_exit: bool,
+    pub window: Option<Window>,
 }
 
 impl<'a> Stage<'a> {
@@ -84,6 +85,7 @@ impl<'a> Stage<'a> {
             assigns: &[],
             arrays: Vec::new(),
             then_exit: false,
+            window: None,
         }
     }
 
@@ -783,7 +785,11 @@ fn run_native(
         apply_arrays(session, ctx, stage);
     }
     let outer = std::mem::replace(&mut session.fds, fds.clone());
-    let result = builtin.run(session, &stage.argv[1..], value);
+    let args = &stage.argv[1..];
+    let result = match stage.window {
+        Some(window) => builtin.run_windowed(session, args, window, value),
+        None => builtin.run(session, args, value),
+    };
     session.fds = outer;
     if !before {
         apply_arrays(session, ctx, stage);
