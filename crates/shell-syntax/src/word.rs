@@ -689,7 +689,11 @@ impl<'a> Parser<'a> {
         let prefix = match self.byte() {
             None => return Err(self.unclosed_brace(start)),
             Some(b'#')
-                if next.is_some_and(|n| n.is_ascii_alphanumeric() || b"_@*".contains(&n)) =>
+                if next.is_some_and(|n| {
+                    n.is_ascii_alphanumeric()
+                        || b"_@*".contains(&n)
+                        || (b"-?$!".contains(&n) && self.byte_at(self.pos + 2) == Some(b'}'))
+                }) =>
             {
                 Some(b'#')
             }

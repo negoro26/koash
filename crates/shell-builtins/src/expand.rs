@@ -569,7 +569,7 @@ impl<'a> Expander<'a> {
                 Special::Count => Val::One(session.vars.positional().len().to_string()),
                 Special::All => Val::Many(positional(), false),
                 Special::Joined => Val::Many(positional(), true),
-                Special::Flags => Val::One(self.flags()),
+                Special::Flags => Val::One(session.flag_string()),
                 Special::LastBackground => session
                     .vars
                     .last_background()
@@ -594,20 +594,6 @@ impl<'a> Expander<'a> {
             (Some(VarValue::Scalar(s)), Key::Index(0)) => Some(s.clone()),
             _ => None,
         }
-    }
-
-    fn flags(&self) -> String {
-        let s = &*self.session;
-        [
-            (s.options.errexit, 'e'),
-            (s.options.noglob, 'f'),
-            (s.options.nounset, 'u'),
-            (s.interactive, 'i'),
-        ]
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, c)| *c)
-        .collect()
     }
 
     pub(crate) fn is_assoc(&self, name: &Name) -> bool {
@@ -695,6 +681,16 @@ impl<'a> Expander<'a> {
             }
             (_, param) => self.lookup(param)?,
         };
+        if let (ParamOp::Length, Param::Element { name, index }) = (&p.op, &p.param)
+            && !matches!(index, Subscript::Key(_))
+            && self.session.options.nounset
+            && self.session.vars.get(name.as_str()).is_none()
+        {
+            return Err(ExpandError {
+                failure: Failure::Plain,
+                ..unbound(name.to_string())
+            });
+        }
         if matches!(val, Val::Unset)
             && self.session.options.nounset
             && !matches!(p.op, ParamOp::Default { .. })

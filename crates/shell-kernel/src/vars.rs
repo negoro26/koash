@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, OnceCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use shell_syntax::ast::Name;
 
 const DEFAULT_IFS: &str = " \t\n";
+const BASH_VERSION: &str = "5.3.0(1)-release";
 
 type EnvPairs = Arc<[(OsString, OsString)]>;
 
@@ -150,6 +151,15 @@ impl Store {
                 )),
             }
         }
+        for (name, value) in [("IFS", DEFAULT_IFS), ("BASH_VERSION", BASH_VERSION)] {
+            store.table.insert(
+                name.into(),
+                Variable {
+                    value: VarValue::Scalar(value.into()),
+                    ..Variable::default()
+                },
+            );
+        }
         store
     }
 }
@@ -221,6 +231,8 @@ impl Dynamic {
 pub struct Vars {
     store: LazyCell<Store>,
     pipestatus: Variable,
+    call_names: Vec<Box<str>>,
+    funcname: OnceCell<Variable>,
     frames: Vec<Frame>,
     positional: Vec<String>,
     script_name: String,
@@ -235,6 +247,8 @@ impl Clone for Vars {
         let mut vars = Self {
             store: LazyCell::new(Store::default),
             pipestatus: self.pipestatus.clone(),
+            call_names: self.call_names.clone(),
+            funcname: OnceCell::new(),
             frames: self.frames.clone(),
             positional: self.positional.clone(),
             script_name: self.script_name.clone(),
@@ -265,6 +279,8 @@ impl Vars {
         Self {
             store: LazyCell::new(Store::default),
             pipestatus: Variable::default(),
+            call_names: Vec::new(),
+            funcname: OnceCell::new(),
             frames: Vec::new(),
             positional: Vec::new(),
             script_name: "koa".to_string(),
@@ -290,6 +306,19 @@ impl Vars {
     pub fn get(&self, name: &str) -> Option<&Variable> {
         if name == "PIPESTATUS" {
             return self.pipestatus.value.is_set().then_some(&self.pipestatus);
+        }
+        if name == "FUNCNAME" {
+            return (!self.call_names.is_empty()).then(|| {
+                self.funcname.get_or_init(|| {
+                    let names = self.call_names.iter().rev().map(|n| n.to_string());
+                    Variable {
+                        value: VarValue::Indexed(
+                            (0..).zip(names.chain(["main".to_string()])).collect(),
+                        ),
+                        ..Variable::default()
+                    }
+                })
+            });
         }
         self.store.table.get(name)
     }
@@ -326,6 +355,16 @@ impl Vars {
 
     pub fn set_script_name(&mut self, name: impl Into<String>) {
         self.script_name = name.into();
+    }
+
+    pub fn set_bash_source(&mut self, file: &str) {
+        self.table_mut().insert(
+            "BASH_SOURCE".into(),
+            Variable {
+                value: VarValue::Indexed(BTreeMap::from([(0, file.to_string())])),
+                ..Variable::default()
+            },
+        );
     }
 
     pub fn positional(&self) -> &[String] {
@@ -572,6 +611,12 @@ impl Vars {
         Ok(())
     }
 
+    pub fn push_function(&mut self, name: &str) {
+        self.push_frame(FrameKind::Function);
+        self.call_names.push(name.into());
+        self.funcname = OnceCell::new();
+    }
+
     pub fn push_frame(&mut self, kind: FrameKind) {
         self.frames.push(Frame {
             kind,
@@ -583,6 +628,10 @@ impl Vars {
         let Some(frame) = self.frames.pop() else {
             return;
         };
+        if frame.kind == FrameKind::Function {
+            self.call_names.pop();
+            self.funcname = OnceCell::new();
+        }
         for (name, old) in frame.saved {
             let exported = [self.store.table.get(&name), old.as_ref()]
                 .into_iter()

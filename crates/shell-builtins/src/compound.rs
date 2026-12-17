@@ -1,5 +1,5 @@
 use shell_kernel::pattern::Pattern;
-use shell_kernel::{FrameKind, Function, Session};
+use shell_kernel::{Function, Session};
 use shell_surface::SurfaceMode;
 use shell_syntax::ast::{
     Arith, CaseEnd, Compound, CompoundKind, ListItem, Name, Redirection, Word,
@@ -293,7 +293,7 @@ pub(crate) fn call(
         };
     }
     let saved = session.vars.replace_positional(args.to_vec());
-    session.vars.push_frame(FrameKind::Function);
+    session.vars.push_function(function.def.name.as_str());
     session.begin_call();
     let ctx = Ctx::new(mode, &function.source);
     let out = run(session, &function.def.body, &ctx);

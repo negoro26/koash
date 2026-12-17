@@ -132,6 +132,7 @@ pub fn execute(run: Run) -> ExitCode {
     session.owns_process = true;
     if matches!(run.input, Input::Command(_)) {
         session.options.unbound_status = 127;
+        session.options.command = true;
     }
     match run.state_fd {
         Some(fd) => {
@@ -151,6 +152,9 @@ pub fn execute(run: Run) -> ExitCode {
         }
     }
     if let Some(name) = run.name {
+        if matches!(run.input, Input::File(_)) {
+            session.vars.set_bash_source(&name);
+        }
         session.vars.set_script_name(name);
     }
     if !run.args.is_empty() {

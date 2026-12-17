@@ -6,8 +6,8 @@ use regex_automata::meta::Regex;
 use rustc_hash::FxHashMap;
 use shell_kernel::pattern::Pattern;
 use shell_kernel::test_eval::{TestContext, binary, unary};
-use shell_kernel::{Session, VarValue};
-use shell_syntax::ast::{BinaryTest, Name, TestExpr, Word};
+use shell_kernel::{Key, Session, VarValue};
+use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
 use shell_value::StructuredDiagnostic;
 
 use crate::pipeline::{Ctx, Outcome, Run, expand, report};
@@ -50,6 +50,34 @@ fn failed(session: &Session, ctx: &Ctx<'_>, code: &str, message: String) -> Outc
         &StructuredDiagnostic::new(code, message, None, None),
     );
     Outcome::of(2)
+}
+
+fn subscripted_is_set(session: &mut Session, ctx: &Ctx<'_>, operand: &str) -> Run<Option<bool>> {
+    let Some((name, subscript)) = operand.strip_suffix(']').and_then(|o| o.split_once('[')) else {
+        return Ok(None);
+    };
+    let Some(name) = Name::parse(name) else {
+        return Ok(None);
+    };
+    if matches!(subscript, "@" | "*") {
+        let populated = session
+            .vars
+            .get(name.as_str())
+            .is_some_and(|v| v.value.count() > 0);
+        return Ok(Some(populated));
+    }
+    expand(session, ctx, true, |e| {
+        let key = if e.is_assoc(&name) {
+            Key::Text(subscript.to_string())
+        } else {
+            let n = e.arith_text(subscript)?;
+            match e.index_key(&name, n) {
+                Ok(key) => key,
+                Err(_) => return Ok(Some(false)),
+            }
+        };
+        Ok(Some(e.element(name.as_str(), &key).is_some()))
+    })
 }
 
 const REGEX_CACHE: usize = 64;
@@ -104,6 +132,11 @@ pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run
         TestExpr::NonEmpty(word) => Ok(!string(session, ctx, word)?.is_empty()),
         TestExpr::Unary(op, word) => {
             let operand = string(session, ctx, word)?;
+            if *op == UnaryTest::VarSet
+                && let Some(set) = subscripted_is_set(session, ctx, &operand)?
+            {
+                return Ok(set);
+            }
             Ok(with_context(session, |tc| unary(*op, &operand, tc)))
         }
         TestExpr::Binary(op, left, right) => {

@@ -171,6 +171,8 @@ pub struct Options {
     pub nullglob: bool,
     pub nounset: bool,
     pub unbound_status: i32,
+    #[serde(default)]
+    pub command: bool,
 }
 
 impl Default for Options {
@@ -182,6 +184,7 @@ impl Default for Options {
             nullglob: false,
             nounset: false,
             unbound_status: 1,
+            command: false,
         }
     }
 }
@@ -393,6 +396,22 @@ impl Session {
                 .set_scalar(&name, self.cwd.to_string_lossy().into_owned());
             self.vars.set_exported(&name, true);
         }
+    }
+
+    pub fn flag_string(&self) -> String {
+        let o = &self.options;
+        [
+            (o.errexit, 'e'),
+            (o.noglob, 'f'),
+            (true, 'h'),
+            (self.interactive, 'i'),
+            (o.nounset, 'u'),
+            (true, 'B'),
+            (o.command, 'c'),
+        ]
+        .into_iter()
+        .filter_map(|(on, flag)| on.then_some(flag))
+        .collect()
     }
 
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
