@@ -425,6 +425,16 @@ impl Session {
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
         let (cwd, inherited) = startup_cwd()?;
         let mut session = Self::blank(cwd, Vars::from_process_env());
+        let shlvl = session
+            .vars
+            .get_scalar("SHLVL")
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
+            + 1;
+        if let Some(name) = Name::parse("SHLVL") {
+            let _ = session.vars.set_scalar(&name, shlvl.to_string());
+            session.vars.set_exported(&name, true);
+        }
         if !inherited {
             session.publish_pwd();
         }
