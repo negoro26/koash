@@ -180,7 +180,7 @@ fn scalar_param(p: &ParamExpansion) -> bool {
     let scalar = match &p.param {
         Param::Named(_) | Param::Positional(_) => true,
         Param::Special(special) => !matches!(special, Special::All | Special::Joined),
-        Param::Element { .. } => false,
+        Param::Element { .. } | Param::Indirect(_) => false,
     };
     scalar
         && match &p.op {
@@ -195,7 +195,7 @@ fn scalar_param(p: &ParamExpansion) -> bool {
                 replacement,
                 ..
             } => pure_word(pattern) && pure_word(replacement),
-            ParamOp::Indirect | ParamOp::Keys | ParamOp::Slice { .. } => false,
+            ParamOp::Keys | ParamOp::Slice { .. } => false,
         }
 }
 
@@ -223,6 +223,15 @@ fn single_field(parts: &[WordPart], quoted: bool, shape: &mut Shape) -> bool {
         }
         _ => false,
     })
+}
+
+fn param_name(param: &Param) -> String {
+    match param {
+        Param::Named(n) | Param::Element { name: n, .. } => n.to_string(),
+        Param::Positional(n) => n.to_string(),
+        Param::Special(_) => String::new(),
+        Param::Indirect(inner) => param_name(inner),
+    }
 }
 
 fn unbound(name: String) -> ExpandError {
@@ -525,6 +534,7 @@ impl<'a> Expander<'a> {
         let session = &*self.session;
         let positional = || session.vars.positional().to_vec();
         Ok(match param {
+            Param::Indirect(inner) => return self.indirect(inner),
             Param::Named(name) => session
                 .vars
                 .scalar(name.as_str())
@@ -650,9 +660,6 @@ impl<'a> Expander<'a> {
             return Ok(());
         }
         let val = match (&p.op, &p.param) {
-            (ParamOp::Indirect, param) => {
-                return self.indirect(param).and_then(|v| self.emit(v, quoted, out));
-            }
             (ParamOp::Keys, Param::Element { name, .. }) => {
                 let keys = self.session.vars.get(name.as_str());
                 let keys = keys.map(|v| v.value.keys()).unwrap_or_default();
@@ -661,20 +668,15 @@ impl<'a> Expander<'a> {
             (ParamOp::Keys, _) => return Err(error("E_PARAM", "bad substitution")),
             (_, param) => self.lookup(param)?,
         };
-        let name = || match &p.param {
-            Param::Named(n) | Param::Element { name: n, .. } => n.to_string(),
-            Param::Positional(n) => n.to_string(),
-            Param::Special(_) => String::new(),
-        };
         if matches!(val, Val::Unset)
             && self.session.options.nounset
             && !matches!(p.op, ParamOp::Default { .. })
             && !matches!(p.param, Param::Special(_))
         {
-            return Err(unbound(name()));
+            return Err(unbound(param_name(&p.param)));
         }
         let val = match &p.op {
-            ParamOp::Get | ParamOp::Indirect | ParamOp::Keys => val,
+            ParamOp::Get | ParamOp::Keys => val,
             ParamOp::Length => Val::One(
                 match &val {
                     Val::Unset => 0,
@@ -715,7 +717,7 @@ impl<'a> Expander<'a> {
                         return Err(ExpandError {
                             diag: StructuredDiagnostic::new(
                                 "E_PARAM",
-                                format!("{}: {message}", name()),
+                                format!("{}: {message}", param_name(&p.param)),
                                 None,
                                 None,
                             ),
@@ -907,6 +909,7 @@ impl<'a> Expander<'a> {
                 self.session.vars.set_element(name, key, text, false)?;
                 Ok(())
             }
+            Param::Indirect(_) => Ok(()),
             _ => Err(error("E_PARAM", "cannot assign in this way")),
         }
     }

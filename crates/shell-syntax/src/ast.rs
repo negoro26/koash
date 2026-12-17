@@ -278,6 +278,7 @@ pub enum Param {
     Element { name: Name, index: Subscript },
     Positional(u32),
     Special(Special),
+    Indirect(Box<Param>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,7 +304,6 @@ pub enum Special {
 pub enum ParamOp {
     Get,
     Length,
-    Indirect,
     Keys,
     Default {
         kind: DefaultKind,

@@ -695,37 +695,35 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         self.pos += usize::from(prefix.is_some());
-        let param = self.brace_param(start)?;
+        let mut param = self.brace_param(start)?;
         let op = match prefix {
             Some(b'#') => {
                 self.expect_close_brace(start)?;
                 ParamOp::Length
             }
-            Some(_) => match self.byte() {
-                Some(b'}') => {
+            Some(_) => match (self.byte(), &param) {
+                (
+                    Some(b'}'),
+                    Param::Element {
+                        index: Subscript::All | Subscript::Joined,
+                        ..
+                    },
+                ) => {
                     self.pos += 1;
-                    match param {
-                        Param::Element {
-                            index: Subscript::All | Subscript::Joined,
-                            ..
-                        } => ParamOp::Keys,
-                        _ => ParamOp::Indirect,
-                    }
+                    ParamOp::Keys
                 }
-                None => return Err(self.unclosed_brace(start)),
-                Some(b'*' | b'@') => {
+                (Some(b'*' | b'@'), Param::Named(_))
+                    if self.byte_at(self.pos + 1) == Some(b'}') =>
+                {
                     return Err(self.unsupported_param(
                         start,
                         "`${!prefix*}` name listing is not supported",
                         "list variables with `compgen -v prefix` or run it explicitly with `bash -c '...'`",
                     ));
                 }
-                Some(_) => {
-                    return Err(self.unsupported_param(
-                        start,
-                        "an operator after `${!name` is not supported",
-                        "expand the indirection into a variable first, then apply the operator",
-                    ));
+                _ => {
+                    param = Param::Indirect(Box::new(param));
+                    self.brace_op(start, in_dq)?
                 }
             },
             None => self.brace_op(start, in_dq)?,

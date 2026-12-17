@@ -40,7 +40,7 @@ These stop at parse time with `E_UNSUPPORTED`, except process substitution, whic
 - extglob patterns such as `@(a|b)` and `+(x)`, in words, `case` patterns and `[[ ]]`
 - named file descriptors, `{fd}>file`
 - process substitution, `<(cmd)` and `>(cmd)`
-- `${!prefix*}`, `${!prefix@}` and an operator after `${!name`, as in `${!x:-d}`
+- `${!prefix*}` and `${!prefix@}`
 - `${x@op}` other than `@Q`
 
 `set -C` is refused with status 2 so that a script cannot overwrite files it meant to protect. Options that only change output, such as `set -x`, print a warning and are ignored. `declare -n` is rejected.

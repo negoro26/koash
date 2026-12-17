@@ -156,10 +156,14 @@ fn part_node<'a>(part: &'a WordPart, visit: Visit<'_, 'a>) -> ControlFlow<String
 }
 
 fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String> {
+    let param = match &p.param {
+        Param::Indirect(inner) => &**inner,
+        other => other,
+    };
     if let Param::Element {
         index: Subscript::Key(key),
         ..
-    } = &p.param
+    } = param
     {
         word(key, visit)?;
     }
@@ -181,7 +185,7 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
             arith(offset, visit)?;
             length.iter().try_for_each(|l| arith(l, visit))
         }
-        ParamOp::Get | ParamOp::Length | ParamOp::Indirect | ParamOp::Keys | ParamOp::Quote => {
+        ParamOp::Get | ParamOp::Length | ParamOp::Keys | ParamOp::Quote => {
             ControlFlow::Continue(())
         }
     }

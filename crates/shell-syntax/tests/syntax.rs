@@ -23,8 +23,8 @@ fn err_code(src: &str) -> String {
     e.code
 }
 
-fn param_shape(p: &ParamExpansion) -> String {
-    let name = match &p.param {
+fn param_name(param: &Param) -> String {
+    match param {
         Param::Named(n) => n.to_string(),
         Param::Element { name, index } => match index {
             Subscript::All => format!("{name}[@]"),
@@ -33,12 +33,16 @@ fn param_shape(p: &ParamExpansion) -> String {
         },
         Param::Positional(n) => n.to_string(),
         Param::Special(s) => format!("{s:?}"),
-    };
+        Param::Indirect(inner) => format!("!{}", param_name(inner)),
+    }
+}
+
+fn param_shape(p: &ParamExpansion) -> String {
+    let name = param_name(&p.param);
     let sh = |w: &Word| shape(&w.parts);
     let op = match &p.op {
         ParamOp::Get => "get".to_string(),
         ParamOp::Length => "len".to_string(),
-        ParamOp::Indirect => "indirect".to_string(),
         ParamOp::Keys => "keys".to_string(),
         ParamOp::Default {
             kind,
@@ -349,7 +353,7 @@ fn word_parts_table() {
             "$'\\e\\a\\b\\f\\r\\v' => S(\u{1b}\u{7}\u{8}\u{c}\r\u{b})",
             "$x ${x} $1 ${10} $0 => P(x|get) P(x|get) P(1|get) P(10|get) P(ShellName|get)",
             "$@ $* $# $? $- $$ $! => P(All|get) P(Joined|get) P(Count|get) P(Status|get) P(Flags|get) P(ShellPid|get) P(LastBackground|get)",
-            "${#x} ${#} ${!x} ${!a[@]} ${!a[*]} => P(x|len) P(Count|get) P(x|indirect) P(a[@]|keys) P(a[*]|keys)",
+            "${#x} ${#} ${!x} ${!a[@]} ${!a[*]} => P(x|len) P(Count|get) P(!x|get) P(a[@]|keys) P(a[*]|keys)",
             "${a[@]} ${a[*]} ${a[i]} ${a[$i]} ${#a[@]} => P(a[@]|get) P(a[*]|get) P(a[L(i)]|get) P(a[P(i|get)]|get) P(a[@]|len)",
             "${x:-w} ${x-w} ${x:=w} ${x=w} => P(x|Use:true:L(w)) P(x|Use:false:L(w)) P(x|Assign:true:L(w)) P(x|Assign:false:L(w))",
             "${x:?w} ${x?w} ${x:+w} ${x+w} => P(x|Error:true:L(w)) P(x|Error:false:L(w)) P(x|Alternative:true:L(w)) P(x|Alternative:false:L(w))",
@@ -358,6 +362,7 @@ fn word_parts_table() {
             "${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r} ${x/p} ${x//\\//_} => P(x|replace:First:L(p):L(r)) P(x|replace:All:L(p):L(r)) P(x|replace:Prefix:L(p):L(r)) P(x|replace:Suffix:L(p):L(r)) P(x|replace:First:L(p):) P(x|replace:All:E(/):L(_))",
             "${x:1} ${x:1:2} ${x: -1} ${x:$a+1:b*2} => P(x|slice:1:-) P(x|slice:1:2) P(x|slice:(-1):-) P(x|slice:($a|get + 1):(b * 2))",
             "${x^} ${x^^} ${x,} ${x,,} ${x@Q} => P(x|case:true:false:) P(x|case:true:true:) P(x|case:false:false:) P(x|case:false:true:) P(x|quote)",
+            "${!x:-d} ${!1-} ${!x#p} ${!a[i]:+w} ${!x:1} => P(!x|Use:true:L(d)) P(!1|Use:false:) P(!x|trimp:false:L(p)) P(!a[L(i)]|Alternative:true:L(w)) P(!x|slice:1:-)",
             "${x^[a-z]} ${x,,$p} => P(x|case:true:false:L([a-z])) P(x|case:false:true:P(p|get))",
             "~ ~/x ~root ~root/x a~ \\~ '~' x=~/b:~u/c => T() T()L(/x) T(root) T(root)L(/x) L(a~) E(~) S(~) L(x=)T()L(/b:)T(u)L(/c)",
             "$(echo a) `echo a` \"`echo \\`echo a\\``\" $(a; b) $(a | b) $() $( (a) ) $((a); b) => C1 C1 D[C1] C2 C1 C0 C1 C2",
@@ -663,8 +668,6 @@ fn where_glue_and_unsupported_constructs() {
         "echo ${!pre*}",
         "echo ${!pre@}",
         "echo ${x@U}",
-        "echo ${!x:-d}",
-        "echo ${!1-}",
     ] {
         assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");
         assert!(

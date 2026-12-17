@@ -437,6 +437,26 @@ pre1=aa
 pre2=bb
 printf '%s\n' ${!pre*} | sort
 
+#### indirect-operators
+set -euo pipefail
+x=y
+y=hello
+printf '[%s]\n' "${!x:-d}" "${!x-d}" "${!x:+a}" "${!x+a}" "${!x#h}" "${!x%o}" "${!x:1:2}" "${!x/l/L}" "${!x^^}" "${!x@Q}" "${!x:?no}"
+y=
+printf '[%s]\n' "${!x:-d}" "${!x-d}" "${!x:+a}" "${!x+a}"
+unset y
+printf '[%s]\n' "${!x:-d}" "${!x-d}" "${!x:+a}" "${!x+a}"
+set -- x
+y=7
+printf '[%s]\n' "${!1:-q}" "${!1-}" "${!1#7}"
+arr=(p q r)
+ref='arr[1]'
+printf '[%s]\n' "${!ref:-d}" "${!ref#q}"
+unset 'arr[1]'
+printf '[%s]\n' "${!ref:-d}"
+(set -u; unset y; echo "${!x-ok}")
+(set -u; unset y; echo "${!x}"; echo reached) || echo "rc=$?"
+
 #### indirect-arith
 set -euo pipefail
 x='42'
