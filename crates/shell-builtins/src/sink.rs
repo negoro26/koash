@@ -1,6 +1,6 @@
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::Sender;
 
 use shell_kernel::{Chunk, Endpoint, Fds, Stream};
 use shell_surface::{SurfaceMode, render_surface, terminal_width};
@@ -66,7 +66,7 @@ impl Sink {
         }
     }
 
-    pub fn capture(tx: SyncSender<Chunk>) -> Self {
+    pub fn capture(tx: Sender<Chunk>) -> Self {
         Self {
             fds: [
                 Endpoint::Null,

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
 use shell_builtins::{Chunk, Sink, run_program};
@@ -105,7 +105,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
 
     let mut session = Session::new(false).map_err(Violation::harness)?;
     session.cwd = dir.to_path_buf();
-    let (tx, rx) = sync_channel::<Chunk>(4096);
+    let (tx, rx) = channel::<Chunk>();
     let sink = Sink::capture(tx);
 
     let mut author: BTreeMap<&'static str, Author> =

@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::channel;
 
 use shell_builtins::{Chunk, Sink, run_program};
 use shell_kernel::Session;
@@ -35,7 +35,7 @@ fn session(dir: &Scratch) -> Result<Session, Box<dyn Error>> {
 }
 
 fn run(session: &mut Session, script: &str) -> Result<Ran, Box<dyn Error>> {
-    let (tx, rx) = sync_channel(4096);
+    let (tx, rx) = channel();
     let status = run_program(session, &shell_syntax::parse(script)?, &Sink::capture(tx));
     let stdout = rx
         .try_iter()

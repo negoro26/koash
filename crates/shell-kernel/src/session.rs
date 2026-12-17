@@ -856,7 +856,7 @@ impl Session {
     }
 
     pub fn publish_job_groups(&self) {
-        let own = nix::unistd::getpgrp();
+        let own = self.shell_pgid;
         crate::job_signals::publish(
             self.jobs
                 .iter()

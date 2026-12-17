@@ -1,5 +1,5 @@
 use std::os::fd::OwnedFd;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use shell_value::{RecordBatch, StructuredDiagnostic};
@@ -32,7 +32,7 @@ impl Stream {
 #[derive(Debug)]
 pub struct RpcOut {
     pub stream: Stream,
-    pub tx: SyncSender<Chunk>,
+    pub tx: Sender<Chunk>,
 }
 
 #[derive(Debug)]
@@ -99,7 +99,7 @@ impl Endpoint {
         (Self::Buffer(Arc::clone(&buf)), buf)
     }
 
-    pub fn rpc(stream: Stream, tx: SyncSender<Chunk>) -> Self {
+    pub fn rpc(stream: Stream, tx: Sender<Chunk>) -> Self {
         Self::Rpc(Arc::new(RpcOut { stream, tx }))
     }
 
