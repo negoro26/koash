@@ -97,7 +97,7 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 - `completed` lists the files builtins changed in `mutated_files_manifest`.
 - After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, values of 8 bytes or more of variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in the output.
 
-`koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, koa never runs a command itself: an unreachable or busy server, a server run by another user, an unparsable or empty value, `KOA_WRITABLE_PATHS` without a directory, or any invocation that cannot attach (`-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name or stdin) ends with exit code 2 and nothing runs. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
+`koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, koa never runs a command itself: an unreachable or busy server, a server run by another user, an unparsable or empty value, `KOA_WRITABLE_PATHS` without a directory, or any invocation that cannot attach (`-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name or stdin) ends with exit code 2 and nothing runs. Two runs are exempt: the interactive prompt, where a person is typing, and koa's own background children, which carry the policy of the session that started them. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
 
 ## Limits
 
