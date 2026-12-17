@@ -292,7 +292,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_items(&mut self, stop: &[&str]) -> PResult<Vec<ListItem>> {
         self.guarded(|p| {
-            let mut items = Vec::new();
+            let mut items = Vec::with_capacity(1);
             loop {
                 p.skip_newlines()?;
                 if p.at_stop(stop)? {
@@ -418,9 +418,9 @@ impl<'a> Parser<'a> {
             target,
         };
         match command {
-            Command::Simple(c) => c.redirections.push(redirect),
-            Command::Compound(c) => c.redirections.push(redirect),
-            Command::Function(f) => f.body.redirections.push(redirect),
+            Command::Simple(c) => push_exact(&mut c.redirections, redirect),
+            Command::Compound(c) => push_exact(&mut c.redirections, redirect),
+            Command::Function(f) => push_exact(&mut f.body.redirections, redirect),
         }
     }
 
@@ -509,7 +509,7 @@ impl<'a> Parser<'a> {
     fn finish_compound(&mut self, start: usize, kind: CompoundKind) -> PResult<Compound> {
         let mut redirections = Vec::new();
         while self.look()? == Op::Redirect {
-            redirections.push(self.parse_redirection()?);
+            push_exact(&mut redirections, self.parse_redirection()?);
         }
         Ok(Compound {
             kind,
@@ -808,7 +808,7 @@ impl<'a> Parser<'a> {
                         words.push(op);
                         continue;
                     }
-                    redirections.push(self.parse_redirection()?);
+                    push_exact(&mut redirections, self.parse_redirection()?);
                 }
                 _ => break,
             }
@@ -931,6 +931,13 @@ impl<'a> Parser<'a> {
         self.last_end = end;
         Some(self.literal_word(self.slice(start, end), (start, end)))
     }
+}
+
+fn push_exact<T>(list: &mut Vec<T>, item: T) {
+    if list.capacity() == 0 {
+        list.reserve_exact(1);
+    }
+    list.push(item);
 }
 
 fn op_of(kind: &TokenKind) -> Op {

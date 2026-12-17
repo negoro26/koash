@@ -52,36 +52,25 @@ fn is_name_byte(b: u8) -> bool {
     b == b'_' || b.is_ascii_alphanumeric()
 }
 
-const SPECIALS: [(u8, Special); 7] = [
-    (b'@', Special::All),
-    (b'*', Special::Joined),
-    (b'#', Special::Count),
-    (b'?', Special::Status),
-    (b'-', Special::Flags),
-    (b'$', Special::ShellPid),
-    (b'!', Special::LastBackground),
+const SPECIAL_BYTES: &[u8] = b"@*#?-$!";
+
+const SPECIAL_KINDS: [Special; 7] = [
+    Special::All,
+    Special::Joined,
+    Special::Count,
+    Special::Status,
+    Special::Flags,
+    Special::ShellPid,
+    Special::LastBackground,
 ];
 
 fn special_param(b: u8) -> Option<Param> {
-    let (_, special) = SPECIALS.iter().find(|(c, _)| *c == b)?;
-    Some(Param::Special(*special))
+    let at = SPECIAL_BYTES.iter().position(|&c| c == b)?;
+    Some(Param::Special(SPECIAL_KINDS[at]))
 }
 
-const ANSI_ESCAPES: [(u8, u8); 13] = [
-    (b'n', 10),
-    (b't', 9),
-    (b'a', 7),
-    (b'b', 8),
-    (b'e', 27),
-    (b'E', 27),
-    (b'f', 12),
-    (b'r', 13),
-    (b'v', 11),
-    (b'\\', b'\\'),
-    (b'\'', b'\''),
-    (b'"', b'"'),
-    (b'?', b'?'),
-];
+const ANSI_NAMES: &[u8] = b"ntabeEfrv\\'\"?";
+const ANSI_BYTES: [u8; 13] = [10, 9, 7, 8, 27, 27, 12, 13, 11, 92, 39, 34, 63];
 
 const NEW: usize = usize::MAX;
 
@@ -190,8 +179,8 @@ fn ansi_decode(s: &[u8]) -> String {
             continue;
         };
         i += 1;
-        if let Some((_, byte)) = ANSI_ESCAPES.iter().find(|(k, _)| *k == c) {
-            out.push(*byte);
+        if let Some(at) = ANSI_NAMES.iter().position(|&k| k == c) {
+            out.push(ANSI_BYTES[at]);
             continue;
         }
         match c {
