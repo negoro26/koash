@@ -285,7 +285,7 @@ def test_p11_rpc_symlink_escape_blocked():
                 if msg.get("event") == "completed":
                     return events
 
-        resp0 = rpc_call(1, "session.create", {"cwd": box})
+        resp0 = rpc_call(1, "session.create", {})
         sid = resp0["result"]["session_id"]
         policy = {"writable_paths": [box], "allow_network": False}
         for rid, cmd, label in (

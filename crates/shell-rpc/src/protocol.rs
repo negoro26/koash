@@ -3,6 +3,7 @@ use shell_kernel::{LandlockStatus, SandboxPolicy};
 use shell_value::{Records, Status, StructuredDiagnostic};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcRequest {
     pub id: Option<serde_json::Value>,
     pub method: String,
@@ -15,6 +16,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StreamRule {
     pub name: String,
     pub pattern: String,
@@ -43,6 +45,7 @@ impl<'de> Deserialize<'de> for OutputFormat {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecParams {
     pub session_id: String,
     pub command: String,
@@ -51,7 +54,7 @@ pub struct ExecParams {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
-    pub policy: SandboxPolicy,
+    pub policy: Option<SandboxPolicy>,
     #[serde(default)]
     pub stream_rules: Vec<StreamRule>,
     #[serde(default)]
@@ -62,12 +65,21 @@ pub struct ExecParams {
     pub initial_cwd: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateParams {
+    #[serde(default)]
+    pub policy: Option<SandboxPolicy>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionIdParams {
     pub session_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkParams {
     pub session_id: String,
     #[serde(default)]
@@ -75,6 +87,7 @@ pub struct ForkParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreParams {
     pub snapshot: String,
 }

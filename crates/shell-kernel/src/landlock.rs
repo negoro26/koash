@@ -17,6 +17,7 @@ const FS_READ_FILE: u64 = 1 << 2;
 const FS_READ_DIR: u64 = 1 << 3;
 const FS_REFER: u64 = 1 << 13;
 const FS_TRUNCATE: u64 = 1 << 14;
+const FS_RESOLVE_UNIX: u64 = 1 << 16;
 const FS_V1: u64 = (1 << 13) - 1;
 
 const NET_BIND_TCP: u64 = 1 << 0;
@@ -49,6 +50,7 @@ pub enum LandlockStatus {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxPolicy {
     #[serde(default = "allow")]
     pub allow_network: bool,
@@ -174,6 +176,9 @@ impl SandboxPolicy {
         if abi >= 3 {
             handled_fs |= FS_TRUNCATE;
         }
+        if abi >= 9 {
+            handled_fs |= FS_RESOLVE_UNIX;
+        }
         let restrict_net = !self.allow_network && abi >= 4;
         let attr = RulesetAttr {
             handled_access_fs: handled_fs,
@@ -218,7 +223,13 @@ impl SandboxPolicy {
             vec![(Path::new("/"), handled_fs)]
         };
         for (index, (path, access)) in rules.into_iter().enumerate() {
-            if !add_rule(&ruleset, path, access & handled_fs, handled_fs) && index == 0 {
+            if !add_rule(
+                &ruleset,
+                path,
+                access & handled_fs & !FS_RESOLVE_UNIX,
+                handled_fs,
+            ) && index == 0
+            {
                 return (None, LandlockStatus::NotEnforced);
             }
         }

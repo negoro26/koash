@@ -726,10 +726,11 @@ fn an_exec_without_a_policy_inherits_the_ceiling_and_can_only_narrow_it() -> Tes
     let deeper = exec_with(
         &mut rpc,
         "pinned",
-        "mkdir box/deep; echo x > box/deep/ok",
+        "echo x > box/elsewhere",
         json!({"policy": {"writable_paths": [inside.join("deep")]}}),
     )?;
     assert!(blocked(&deeper), "{deeper:?}");
+    assert!(!inside.join("elsewhere").exists());
     Ok(())
 }
 
@@ -770,12 +771,12 @@ fn unknown_fields_in_params_or_policy_are_errors_and_nothing_runs() -> Test {
     let dir = Scratch::new("rpc-unknown")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;
     for (label, extra) in [
-        ("policy typo", json!({"policy": {"dry_runn": true}})),
+        ("policy typo", json!({"policy": {"dry-run": true}})),
         (
             "policy path typo",
             json!({"policy": {"writable_path": [dir.to_path_buf()]}}),
         ),
-        ("param typo", json!({"polcy": {"dry_run": true}})),
+        ("param typo", json!({"policies": {"dry_run": true}})),
     ] {
         let events = exec_with(&mut rpc, &sid, "echo x > ran", extra)?;
         assert!(mentions(&events, "E_RPC_PARAMS"), "{label}: {events:?}");
@@ -834,7 +835,7 @@ fn attach_never_runs_locally_when_a_policy_variable_is_set_and_the_server_is_gon
 }
 
 #[test]
-fn attach_rejects_unparseable_policy_values_even_with_a_live_server() -> Test {
+fn attach_rejects_unparsable_policy_values_even_with_a_live_server() -> Test {
     let dir = Scratch::new("attach-strict")?;
     let (_server, sock) = serve(&dir)?;
     connect(&sock)?;
@@ -1027,7 +1028,7 @@ fn a_confined_command_cannot_attach_to_the_socket_of_the_server_that_runs_it() -
     }
     let escaped = dir.join("escaped");
     let nested = format!(
-        "KOA_SESSION=x KOA_SOCK={} {KOA} -c 'touch {}'",
+        "/usr/bin/env KOA_SESSION=x KOA_SOCK={} {KOA} -c 'touch {}'",
         sock.display(),
         escaped.display()
     );
@@ -1044,5 +1045,51 @@ fn a_confined_command_cannot_attach_to_the_socket_of_the_server_that_runs_it() -
         "the confined command escaped: {}",
         run.stderr
     );
+    Ok(())
+}
+
+#[test]
+fn admitting_a_large_exec_never_holds_the_registry_against_other_sessions() -> Test {
+    let dir = Scratch::new("rpc-admission")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut a = Peer::connect(&sock)?;
+    let mut b = Peer::connect(&sock)?;
+    let busy = a.session(1)?;
+    let idle = b.session(1)?;
+    a.send(&json!({"id": 2, "method": "exec", "params": {
+        "session_id": busy,
+        "command": "echo {1..1000000}",
+        "policy": {"dry_run": true},
+    }}))?;
+    std::thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    let snapshot = b.call(
+        3,
+        json!({"id": 3, "method": "session.snapshot", "params": {"session_id": idle}}),
+    )?;
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "another session waited {:?} while a request was being admitted",
+        start.elapsed()
+    );
+    assert!(
+        snapshot.last().is_some_and(|l| l.contains("snapshot")),
+        "{snapshot:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_confined_child_never_receives_the_socket_path() -> Test {
+    let dir = Scratch::new("rpc-sock-env")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let shown =
+        |policy: Value, rpc: &mut RpcClient| -> Result<String, Box<dyn std::error::Error>> {
+            let events = exec_with_policy(rpc, &sid, "KOA_SOCK=/run/leak /usr/bin/env", policy)?;
+            Ok(stream(&events, "stdout"))
+        };
+    assert!(shown(json!({"allow_network": false}), &mut rpc)?.contains("PATH="));
+    assert!(!shown(json!({"allow_network": false}), &mut rpc)?.contains("KOA_SOCK"));
+    assert!(shown(json!({}), &mut rpc)?.contains("KOA_SOCK=/run/leak"));
     Ok(())
 }

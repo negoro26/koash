@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -23,9 +22,10 @@ use shell_value::{
 };
 
 use crate::protocol::{
-    ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
-    SessionIdParams, StreamRule,
+    CreateParams, ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
+    RpcResponse, SessionIdParams, StreamRule,
 };
+use crate::socket;
 
 const STACK: usize = 256 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
@@ -239,6 +239,11 @@ fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
 fn parse_params<T: serde::de::DeserializeOwned>(
     params: serde_json::Value,
 ) -> Result<T, StructuredDiagnostic> {
+    let params = if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params
+    };
     serde_json::from_value(params).map_err(|e| diag(Code::RpcParams, e.to_string()))
 }
 
@@ -374,7 +379,7 @@ impl Lease {
     }
 
     fn finish(&self, mut session: Box<Session>) -> Phase {
-        session.sandbox = SandboxPolicy::default();
+        session.release_sandbox();
         let mut table = lock(&self.sessions);
         let Some(entry) = table.entries.get_mut(&self.key) else {
             return Phase::Abandoned;
@@ -485,10 +490,12 @@ impl RpcServer {
 
     pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
         self.sweep();
-        let _ = std::fs::remove_file(socket_path);
-        let listener = UnixListener::bind(socket_path).map_err(io_err(Code::SocketBind))?;
+        let listener = socket::bind_private(socket_path)?;
         for stream in listener.incoming() {
             let stream = stream.map_err(io_err(Code::SocketAccept))?;
+            if !socket::same_user(&stream) {
+                continue;
+            }
             let server = self.clone();
             thread::Builder::new()
                 .stack_size(STACK)
@@ -569,7 +576,7 @@ impl RpcServer {
 
     fn handle_request(&self, req: RpcRequest, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
-            "session.create" => respond(writer, req.id.as_ref(), self.create()),
+            "session.create" => self.params_call(req, writer, Self::create),
             "session.fork" => self.params_call(req, writer, Self::fork),
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
             "session.restore" => self.params_call(req, writer, Self::restore),
@@ -611,8 +618,8 @@ impl RpcServer {
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
-    fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
-        Ok(self.register(new_session(None)?))
+    fn create(&self, params: CreateParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        Ok(self.register(new_session(None, params.policy.as_ref())?))
     }
 
     fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -668,7 +675,7 @@ impl RpcServer {
         let entry = match table.entries.entry(key.clone()) {
             btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
             btree_map::Entry::Vacant(vacant) if params.auto_create => {
-                let session = new_session(params.initial_cwd.as_deref())?;
+                let session = new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?;
                 vacant.insert(Entry::ready(session))
             }
             btree_map::Entry::Vacant(_) => return Err(not_found(key)),
@@ -761,7 +768,10 @@ fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), Struc
     Ok(())
 }
 
-fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
+fn new_session(
+    cwd: Option<&str>,
+    ceiling: Option<&SandboxPolicy>,
+) -> Result<Session, StructuredDiagnostic> {
     let mut session = Session::new(false)?;
     if let Some(name) = Name::parse("KOA_SOCK") {
         let _ = session.vars.unset(&name);
@@ -769,22 +779,39 @@ fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
     if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
         session.start_in(dir);
     }
+    if let Some(ceiling) = ceiling {
+        session.pin_ceiling(ceiling);
+    }
     Ok(session)
 }
 
-fn admit(
-    sessions: &Sessions,
+fn take(sessions: &Sessions, key: &str) -> Result<(Box<Session>, Lease), StructuredDiagnostic> {
+    let mut table = lock(sessions);
+    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;
+    if !matches!(entry.slot, Slot::Ready(_)) {
+        return Err(busy(key));
+    }
+    entry.runs += 1;
+    let run = Run {
+        number: entry.runs,
+        phase: Phase::Running,
+    };
+    let Slot::Ready(session) = std::mem::replace(&mut entry.slot, Slot::Running(run)) else {
+        return Err(busy(key));
+    };
+    let lease = Lease {
+        sessions: Arc::clone(sessions),
+        key: key.to_string(),
+        run: run.number,
+    };
+    Ok((session, lease))
+}
+
+fn vet(
+    session: &mut Session,
     params: &ExecParams,
     parsed: Result<Program, SyntaxError>,
-) -> Admission {
-    let key = &params.session_id;
-    let mut table = lock(sessions);
-    let Some(entry) = table.entries.get_mut(key) else {
-        return Admission::Reject(not_found(key));
-    };
-    let Slot::Ready(session) = &mut entry.slot else {
-        return Admission::Reject(busy(key));
-    };
+) -> Result<Program, Admission> {
     session.touch();
     session.mutated_files.clear();
     session.read_files.clear();
@@ -796,44 +823,37 @@ fn admit(
     } else {
         session.parse(&params.command)
     };
-    let program = match parsed {
-        Ok(program) => program,
-        Err(err) => return Admission::Reject(err.into()),
-    };
-    let sandbox = SandboxPolicy {
-        writable_paths: params
-            .policy
-            .writable_paths
-            .iter()
-            .map(|path| {
-                let root = session.origin().join(path);
-                root.canonicalize().unwrap_or(root)
-            })
-            .collect(),
-        ..params.policy.clone()
-    };
-    if let Some(reason) = check_policy(session, &program, &sandbox) {
-        return Admission::Blocked(reason);
+    let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
+    session
+        .narrow_sandbox(params.policy.as_ref())
+        .map_err(|diag| Admission::Blocked(diag.message))?;
+    let sandbox = session.sandbox.clone();
+    match check_policy(session, &program, &sandbox) {
+        Some(reason) => Err(Admission::Blocked(reason)),
+        None => Ok(program),
     }
-    session.sandbox = sandbox;
-    let kill = session.kill.clone();
-    entry.runs += 1;
-    let run = Run {
-        number: entry.runs,
-        phase: Phase::Running,
+}
+
+fn admit(
+    sessions: &Sessions,
+    params: &ExecParams,
+    parsed: Result<Program, SyntaxError>,
+) -> Admission {
+    let (mut session, lease) = match take(sessions, &params.session_id) {
+        Ok(taken) => taken,
+        Err(diag) => return Admission::Reject(diag),
     };
-    match std::mem::replace(&mut entry.slot, Slot::Running(run)) {
-        Slot::Ready(session) => Admission::Run {
+    match vet(&mut session, params, parsed) {
+        Ok(program) => Admission::Run {
+            kill: session.kill.clone(),
             session,
             program,
-            kill,
-            lease: Lease {
-                sessions: Arc::clone(sessions),
-                key: key.clone(),
-                run: run.number,
-            },
+            lease,
         },
-        Slot::Running(_) => Admission::Reject(busy(key)),
+        Err(refused) => {
+            lease.finish(session);
+            refused
+        }
     }
 }
 
@@ -1299,7 +1319,7 @@ mod tests {
     }
 
     fn session_in(server: &RpcServer) -> String {
-        let registered = server.register(new_session(None).unwrap());
+        let registered = server.register(new_session(None, None).unwrap());
         registered["session_id"].as_str().unwrap().to_string()
     }
 

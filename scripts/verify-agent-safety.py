@@ -114,7 +114,7 @@ after = tree_snapshot(root)
 expect(before == after, f"--what-if mutated filesystem! before={before} after={after}")
 
 rpc = RpcClient(allowed)
-created = rpc.call("session.create", {"cwd": allowed})["result"]
+created = rpc.call("session.create", {})["result"]
 sid = created["session_id"]
 abi = created.get("landlock_abi")
 expect(isinstance(sid, str) and sid.startswith("sess-"), f"bad session_id: {created}")

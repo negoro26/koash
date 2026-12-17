@@ -185,6 +185,7 @@ pub struct Session {
     pub mutated_files: Vec<String>,
     pub read_files: Vec<String>,
     pub sandbox: SandboxPolicy,
+    ceiling: SandboxPolicy,
     pub ledger: Ledger,
     pub taint: TaintLevel,
     pub isolation: Option<Isolation>,
@@ -228,6 +229,7 @@ impl Session {
             mutated_files: Vec::new(),
             read_files: Vec::new(),
             sandbox: SandboxPolicy::default(),
+            ceiling: SandboxPolicy::default(),
             ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
             isolation: None,
@@ -483,7 +485,8 @@ impl Session {
             traps: self.traps.clone(),
             shell_pgid: self.shell_pgid,
             taint: self.taint,
-            sandbox: self.sandbox.clone(),
+            sandbox: self.ceiling.clone(),
+            ceiling: self.ceiling.clone(),
             origin: self.origin.clone(),
             idle_ttl: Duration::from_secs(300),
             ..Self::blank(self.cwd.clone(), self.vars.clone())
@@ -549,6 +552,68 @@ impl Session {
             }),
             ..self.fork_detached()
         }
+    }
+
+    fn rooted(&self, policy: &SandboxPolicy) -> SandboxPolicy {
+        SandboxPolicy {
+            writable_paths: policy
+                .writable_paths
+                .iter()
+                .map(|path| {
+                    let root = self.origin.join(path);
+                    root.canonicalize().unwrap_or(root)
+                })
+                .collect(),
+            ..policy.clone()
+        }
+    }
+
+    pub fn pin_ceiling(&mut self, policy: &SandboxPolicy) {
+        self.ceiling = self.rooted(policy);
+        self.sandbox = self.ceiling.clone();
+    }
+
+    pub fn release_sandbox(&mut self) {
+        self.sandbox = self.ceiling.clone();
+    }
+
+    pub fn narrow_sandbox(
+        &mut self,
+        request: Option<&SandboxPolicy>,
+    ) -> Result<(), StructuredDiagnostic> {
+        let Some(request) = request else {
+            self.release_sandbox();
+            return Ok(());
+        };
+        let wanted = self.rooted(request);
+        let ceiling = &self.ceiling;
+        let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();
+        if bounded
+            && let Some(root) = wanted
+                .writable_paths
+                .iter()
+                .find(|r| !ceiling.permits_write(r))
+        {
+            return Err(StructuredDiagnostic::new(
+                Code::Policy,
+                format!(
+                    "writable path `{}` is outside the session's policy",
+                    root.display()
+                ),
+                None,
+                None,
+            ));
+        }
+        self.sandbox = SandboxPolicy {
+            allow_network: ceiling.allow_network && wanted.allow_network,
+            dry_run: ceiling.dry_run || wanted.dry_run,
+            writable_paths: if wanted.writable_paths.is_empty() {
+                ceiling.writable_paths.clone()
+            } else {
+                wanted.writable_paths
+            },
+        };
+        Ok(())
     }
 
     pub fn touch(&mut self) {
