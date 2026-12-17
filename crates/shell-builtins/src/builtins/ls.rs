@@ -6,8 +6,8 @@ use std::path::Path;
 use globset::{Glob, GlobMatcher};
 use shell_kernel::Session;
 use shell_value::{
-    Code, Datum, FileMode, OrBlank, RecordBatch, RowOrder, Rows, StructuredDiagnostic, UnixTime,
-    Value, record,
+    Code, Datum, FileMode, OrBlank, Record, RecordBatch, RowOrder, Rows, StructuredDiagnostic,
+    UnixTime, Value, record,
 };
 
 use super::common::{kind_of, resolve_path, usage_error};
@@ -165,7 +165,7 @@ static SIGNATURE: Signature = Signature {
             "accepted; size stays bytes in data and formats human-readably in tables",
         ),
     ],
-    columns: crate::builtin::columns!["name", "ext", "kind", "size", "modified", "permissions"],
+    columns: <LsRow<'static> as Record>::COLUMNS,
     strict_options: true,
     ..Signature::BASE
 };

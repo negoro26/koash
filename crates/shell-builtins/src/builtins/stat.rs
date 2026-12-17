@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use shell_kernel::Session;
-use shell_value::{Code, FileMode, OrBlank, Rows, UnixTime, Value, record};
+use shell_value::{Code, FileMode, OrBlank, Record, Rows, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
@@ -22,7 +22,7 @@ record! {
 static SIGNATURE: Signature = Signature {
     name: "stat",
     description: "Inspect file or directory metadata",
-    columns: crate::builtin::columns!["path", "kind", "size", "modified", "readonly", "mode"],
+    columns: <StatRow<'static> as Record>::COLUMNS,
     strict_options: true,
     ..Signature::BASE
 };

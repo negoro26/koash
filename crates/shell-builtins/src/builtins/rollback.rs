@@ -1,15 +1,15 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Record, Value};
 
 use super::common::usage_error;
-use super::undo::tx_result;
+use super::undo::{TxRow, tx_result};
 use crate::args::Args;
 use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "rollback",
     description: "Roll back filesystem state to a specific transaction ID",
-    columns: crate::builtin::columns!["tx_id", "restored_files"],
+    columns: <TxRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
 };

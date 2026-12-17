@@ -110,13 +110,6 @@ pub fn flag_spellings(flags: &[Flag]) -> Vec<String> {
     flags.iter().flat_map(Flag::spellings).collect()
 }
 
-macro_rules! columns {
-    ($($name:literal),* $(,)?) => {
-        &[$(::shell_value::Column::new($name)),*]
-    };
-}
-pub(crate) use columns;
-
 macro_rules! builtin {
     (@reads_input $hook:path) => {
         fn reads_input(&self, args: &[String]) -> bool {

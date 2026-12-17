@@ -1,7 +1,7 @@
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
 use shell_kernel::Session;
-use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::{check_killed, resolve_path, usage_error};
 use super::fs_ops::{describe, fail};
@@ -27,7 +27,7 @@ static SIGNATURE: Signature = Signature {
         Flag::predicate("maxdepth", "descend at most N levels"),
         Flag::long_switch("hidden", "include entries whose name starts with a dot"),
     ],
-    columns: crate::builtin::columns!["path", "ext", "kind", "size"],
+    columns: <FindRow<'static> as Record>::COLUMNS,
     strict_options: true,
     ..Signature::BASE
 };

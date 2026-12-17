@@ -216,3 +216,9 @@ st=2
 st=2
 b
 a
+
+#### help tx-log lists every column the table has
+help tx-log | select columns | to compact
+---
+@schema:columns
+command, files, opaque_after, redo, tx_id

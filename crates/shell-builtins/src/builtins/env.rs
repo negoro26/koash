@@ -1,12 +1,12 @@
 use shell_kernel::Session;
-use shell_value::{Rows, Value, record};
+use shell_value::{Record, Rows, Value, record};
 
 use crate::builtin::{Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "env",
     description: "List environment variables",
-    columns: crate::builtin::columns!["key", "value"],
+    columns: <EnvRow<'static> as Record>::COLUMNS,
     ..Signature::BASE
 };
 

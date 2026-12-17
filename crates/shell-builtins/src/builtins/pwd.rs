@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, simple};
@@ -14,7 +14,7 @@ static SIGNATURE: Signature = Signature {
         ),
         Flag::short_switch('P', "print the physical directory, symlinks resolved"),
     ],
-    columns: crate::builtin::columns!["path"],
+    columns: <PwdRow<'static> as Record>::COLUMNS,
     strict_options: true,
     ..Signature::BASE
 };

@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Rows, Value, record};
+use shell_value::{Record, Rows, Value, record};
 
 use super::catalog;
 use crate::builtin::{Run, Signature, flag_spellings, simple};
@@ -17,7 +17,7 @@ record! {
 static SIGNATURE: Signature = Signature {
     name: "help",
     description: "Show builtin commands and flags; other options run the system command",
-    columns: crate::builtin::columns!["command", "description", "flags", "columns"],
+    columns: <HelpRow<'static> as Record>::COLUMNS,
     ..Signature::BASE
 };
 

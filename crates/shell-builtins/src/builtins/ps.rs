@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
 use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
@@ -15,7 +15,7 @@ record! {
 static SIGNATURE: Signature = Signature {
     name: "ps",
     description: "List running processes",
-    columns: crate::builtin::columns!["pid", "name", "state", "cmdline"],
+    columns: <PsRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
 };
