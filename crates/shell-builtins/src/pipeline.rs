@@ -850,7 +850,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         let twin = match stage.kind {
             Kind::Builtin(b)
                 if live_input
-                    && stops_early(b, &stage.argv[1..])
+                    && must_not_buffer_pipe(b, &stage.argv[1..])
                     && b.reads_input(&stage.argv[1..]) =>
             {
                 find_executable(session, &stage.argv[0]).map(|_| Vec::new())
@@ -1090,7 +1090,7 @@ fn record_pipestatus(session: &mut Session, codes: &[i32], last: i32, pipefail: 
     }
 }
 
-fn stops_early(builtin: &dyn Builtin, args: &[String]) -> bool {
+fn must_not_buffer_pipe(builtin: &dyn Builtin, args: &[String]) -> bool {
     let numeric = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
