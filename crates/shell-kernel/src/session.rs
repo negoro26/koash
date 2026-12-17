@@ -14,6 +14,7 @@ use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use shell_value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 
+use crate::budget::Pool;
 use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::landlock::SandboxPolicy;
@@ -163,6 +164,7 @@ pub struct Isolation {
 }
 
 pub struct Session {
+    retained: Pool,
     pub cwd: PathBuf,
     origin: PathBuf,
     pub vars: Vars,
@@ -208,6 +210,7 @@ impl Session {
         let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
         let undo_store = UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id()));
         Self {
+            retained: Pool::default(),
             origin: cwd.clone(),
             cwd,
             vars,
@@ -246,6 +249,10 @@ impl Session {
             umask: with_masks(|masks| masks.inherited),
             soft_limits: BTreeMap::new(),
         }
+    }
+
+    pub fn retained(&self) -> &Pool {
+        &self.retained
     }
 
     pub fn set_cwd(&mut self, dir: PathBuf) {

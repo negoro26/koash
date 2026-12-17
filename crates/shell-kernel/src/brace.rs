@@ -3,7 +3,7 @@ use shell_syntax::ast::{Name, Param, ParamOp, Word, WordPart};
 
 use crate::budget::{Budget, Overrun};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Item<'a> {
     Raw(char),
     Quoted(char),
@@ -12,7 +12,41 @@ enum Item<'a> {
 
 type Alternatives<'a> = Vec<Vec<Item<'a>>>;
 
-pub fn expand(budget: &mut Budget, word: &Word) -> Result<Option<Vec<Word>>, Overrun> {
+#[derive(Debug)]
+pub struct Braced<'a> {
+    items: Alternatives<'a>,
+    span: Span,
+}
+
+impl Braced<'_> {
+    pub fn footprint(&self) -> usize {
+        let item = size_of::<Item>();
+        let list = size_of::<Vec<Item>>();
+        self.items.iter().map(|word| list + word.len() * item).sum()
+    }
+
+    pub fn words(&self) -> impl Iterator<Item = Word> + '_ {
+        self.items.iter().map(|item| Word {
+            parts: rebuild(item, self.span),
+            span: self.span,
+        })
+    }
+}
+
+fn weigh(items: &[Item]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Part(part) => {
+                let span = part.span();
+                span.end.saturating_sub(span.start).max(1)
+            }
+            _ => 1,
+        })
+        .sum()
+}
+
+pub fn expand<'a>(budget: &mut Budget, word: &'a Word) -> Result<Option<Braced<'a>>, Overrun> {
     let has_brace = word
         .parts
         .iter()
@@ -31,21 +65,17 @@ pub fn expand(budget: &mut Budget, word: &Word) -> Result<Option<Vec<Word>>, Ove
         return Ok(None);
     };
     budget.words(expanded.len())?;
-    let words = expanded
-        .into_iter()
-        .map(|item| Word {
-            parts: rebuild(&item, word.span),
-            span: word.span,
-        })
-        .collect();
-    Ok(Some(words))
+    Ok(Some(Braced {
+        items: expanded,
+        span: word.span,
+    }))
 }
 
 fn expand_items<'a>(items: &[Item<'a>], budget: &mut Budget) -> Result<Alternatives<'a>, Overrun> {
     match expand_group(items, budget)? {
         Some(words) => Ok(words),
         None => {
-            budget.word(items.len())?;
+            budget.word(weigh(items))?;
             Ok(vec![items.to_vec()])
         }
     }
@@ -60,11 +90,13 @@ fn expand_group<'a>(
     };
     let suffixes = expand_items(&items[close + 1..], budget)?;
     let count = budget.product(alternatives.len(), suffixes.len())?;
+    let head = weigh(&items[..open]);
     let mut out = Vec::with_capacity(count);
     for alternative in &alternatives {
+        let middle = head + weigh(alternative);
         for suffix in &suffixes {
+            budget.word(middle + weigh(suffix))?;
             let len = open + alternative.len() + suffix.len();
-            budget.word(len)?;
             let mut word = Vec::with_capacity(len);
             word.extend_from_slice(&items[..open]);
             word.extend_from_slice(alternative);
@@ -315,9 +347,9 @@ mod tests {
         }
     }
 
-    fn texts(words: &[Word]) -> Vec<String> {
-        words
-            .iter()
+    fn texts(braced: &Braced) -> Vec<String> {
+        braced
+            .words()
             .map(|word| {
                 word.parts
                     .iter()
@@ -352,17 +384,15 @@ mod tests {
 
     #[test]
     fn a_product_inside_the_limit_expands_in_bash_order() {
-        let words = expand(&mut Budget::default(), &argument("echo x{1..3}{a,b}"))
-            .unwrap()
-            .unwrap();
+        let word = argument("echo x{1..3}{a,b}");
+        let words = expand(&mut Budget::default(), &word).unwrap().unwrap();
         assert_eq!(
             texts(&words),
             ["x1a", "x1b", "x2a", "x2b", "x3a", "x3b"].map(String::from)
         );
-        let many = expand(&mut Budget::default(), &argument("echo {1..200}{1..200}"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(many.len(), 40_000);
+        let word = argument("echo {1..200}{1..200}");
+        let many = expand(&mut Budget::default(), &word).unwrap().unwrap();
+        assert_eq!(many.words().count(), 40_000);
     }
 
     #[test]
@@ -378,13 +408,9 @@ mod tests {
                 "{script}"
             );
         }
-        let words = expand(
-            &mut Budget::default(),
-            &argument("echo {-9223372036854775808..-9223372036854775806}"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(words.len(), 3);
+        let word = argument("echo {-9223372036854775808..-9223372036854775806}");
+        let words = expand(&mut Budget::default(), &word).unwrap().unwrap();
+        assert_eq!(words.words().count(), 3);
     }
 
     #[test]
@@ -398,17 +424,22 @@ mod tests {
     #[test]
     fn widths_beyond_the_formatter_limit_pad_like_bash() {
         let zeros = "0".repeat(70_000);
-        let words = expand(
-            &mut Budget::default(),
-            &argument(&format!("echo {{{zeros}1..2}}")),
-        )
-        .unwrap()
-        .unwrap();
+        let word = argument(&format!("echo {{{zeros}1..2}}"));
+        let words = expand(&mut Budget::default(), &word).unwrap().unwrap();
         assert_eq!(texts(&words), [format!("{zeros}1"), format!("{zeros}2")]);
-        let negative = expand(&mut Budget::default(), &argument("echo {-01..01}"))
-            .unwrap()
-            .unwrap();
+        let word = argument("echo {-01..01}");
+        let negative = expand(&mut Budget::default(), &word).unwrap().unwrap();
         assert_eq!(texts(&negative), ["-01", "000", "001"].map(String::from));
+    }
+
+    #[test]
+    fn a_quoted_part_is_charged_its_size_once_per_word() {
+        let big = "x".repeat(1 << 20);
+        let many = argument(&format!("echo {{1..50}}'{big}'"));
+        let err = expand(&mut Budget::default(), &many).unwrap_err();
+        assert_eq!(err.limit, MAX_ITEMS);
+        let few = argument(&format!("echo {{1..8}}'{big}'"));
+        assert!(expand(&mut Budget::default(), &few).is_ok());
     }
 
     #[test]

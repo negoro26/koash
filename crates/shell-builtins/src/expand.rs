@@ -1,4 +1,4 @@
-use shell_kernel::budget::{Budget, Overrun};
+use shell_kernel::budget::{Budget, Lease, Overrun};
 use shell_kernel::io::decimal;
 use shell_kernel::pathname::{expand as pathname_expand, has_meta};
 use shell_kernel::pattern::Pattern;
@@ -164,6 +164,7 @@ pub(crate) struct Expander<'a> {
     pub(crate) depth: u32,
     subst_status: Option<Status>,
     budget: Budget,
+    lease: Lease,
 }
 
 fn sole_list(parts: &[WordPart]) -> bool {
@@ -279,6 +280,7 @@ pub(crate) fn unbound(name: String) -> ExpandError {
 
 impl<'a> Expander<'a> {
     pub fn new(session: &'a mut Session, ctx: &'a Ctx<'a>) -> Self {
+        let lease = session.retained().lease();
         Self {
             session,
             ctx,
@@ -286,7 +288,13 @@ impl<'a> Expander<'a> {
             depth: 0,
             subst_status: None,
             budget: Budget::default(),
+            lease,
         }
+    }
+
+    pub(crate) fn take_lease(&mut self) -> Lease {
+        let fresh = self.session.retained().lease();
+        std::mem::replace(&mut self.lease, fresh)
     }
 
     pub fn without_effects(session: &'a mut Session, ctx: &'a Ctx<'a>) -> Self {
@@ -362,15 +370,35 @@ impl<'a> Expander<'a> {
     }
 
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
-        if let Some(words) =
-            brace::expand(&mut self.budget, word).map_err(|e| over(e, "brace expansion"))?
-        {
-            for word in &words {
-                self.fields(word, out)?;
-            }
-            return Ok(());
+        let braced =
+            brace::expand(&mut self.budget, word).map_err(|e| over(e, "brace expansion"))?;
+        let Some(braced) = braced else {
+            let start = out.len();
+            self.fields(word, out)?;
+            return self.retain(&out[start..]);
+        };
+        let footprint = braced.footprint();
+        self.lease
+            .charge(footprint)
+            .map_err(|e| over(e, "brace expansion"))?;
+        for word in braced.words() {
+            let start = out.len();
+            self.fields(&word, out)?;
+            let added = &out[start..];
+            self.budget
+                .expanded(added.iter().map(String::len).sum())
+                .map_err(|e| over(e, "brace expansion"))?;
+            self.retain(added)?;
         }
-        self.fields(word, out)
+        self.lease.release(footprint);
+        Ok(())
+    }
+
+    fn retain(&mut self, added: &[String]) -> Expanded<()> {
+        let bytes = added.iter().map(|s| size_of::<String>() + s.len()).sum();
+        self.lease
+            .charge(bytes)
+            .map_err(|e| over(e, "command arguments"))
     }
 
     fn fields(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {

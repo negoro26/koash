@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nix::unistd::Pid;
+use shell_kernel::budget::Lease;
 use shell_kernel::{
     ByteSource, Endpoint, Fds, Function, JobState, Last, Session, SpawnError, Stream, Variable,
     find_executable, reap_background_jobs,
@@ -96,6 +97,7 @@ pub(crate) struct Stage<'a> {
     pub arrays: Vec<Assignment>,
     pub then_exit: bool,
     pub fused: Option<Fused>,
+    pub lease: Option<Lease>,
 }
 
 impl<'a> Stage<'a> {
@@ -109,6 +111,7 @@ impl<'a> Stage<'a> {
             arrays: Vec::new(),
             then_exit: false,
             fused: None,
+            lease: None,
         }
     }
 
@@ -646,6 +649,7 @@ fn build_simple<'a>(
     } else {
         expander.command_words(&simple.words)?
     };
+    let lease = expander.take_lease();
     let mut env = Vec::new();
     if !argv.is_empty() {
         let mut saved = Vec::new();
@@ -720,6 +724,7 @@ fn build_simple<'a>(
     stage.arrays = arrays;
     stage.redirs = &simple.redirections;
     stage.assigns = &simple.assignments;
+    stage.lease = Some(lease);
     Ok(stage)
 }
 

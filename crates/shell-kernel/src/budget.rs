@@ -1,9 +1,12 @@
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MAX_WORDS: usize = 1 << 20;
 pub const MAX_ITEMS: usize = 1 << 24;
 pub const MAX_SCAN: usize = 1 << 26;
 pub const MAX_BYTES: usize = 1 << 27;
+pub const MAX_RETAINED: usize = 1 << 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overrun {
@@ -34,6 +37,7 @@ fn charge(counter: &mut usize, n: usize, limit: usize, unit: &'static str) -> Re
 pub struct Budget {
     words: usize,
     items: usize,
+    expanded: usize,
     scanned: usize,
     paths: usize,
     bytes: usize,
@@ -51,6 +55,7 @@ impl Budget {
         Self {
             words: 0,
             items: 0,
+            expanded: 0,
             scanned: 0,
             paths: 0,
             bytes: 0,
@@ -84,6 +89,10 @@ impl Budget {
         charge(&mut self.items, n, MAX_ITEMS, "characters")
     }
 
+    pub fn expanded(&mut self, n: usize) -> Result<(), Overrun> {
+        charge(&mut self.expanded, n, MAX_ITEMS, "expanded bytes")
+    }
+
     pub fn word(&mut self, len: usize) -> Result<(), Overrun> {
         self.chars(len.saturating_add(1))
     }
@@ -95,5 +104,54 @@ impl Budget {
     pub fn path(&mut self, bytes: usize) -> Result<(), Overrun> {
         charge(&mut self.paths, 1, self.path_limit, "paths")?;
         charge(&mut self.bytes, bytes, MAX_BYTES, "path bytes")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Pool(Arc<AtomicUsize>);
+
+impl Pool {
+    pub fn lease(&self) -> Lease {
+        Lease {
+            pool: self.clone(),
+            held: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Lease {
+    pool: Pool,
+    held: usize,
+}
+
+impl Lease {
+    pub fn charge(&mut self, n: usize) -> Result<(), Overrun> {
+        self.held = self.held.saturating_add(n);
+        let total = self
+            .pool
+            .0
+            .fetch_add(n, Ordering::Relaxed)
+            .saturating_add(n);
+        if total > MAX_RETAINED {
+            Err(Overrun {
+                limit: MAX_RETAINED,
+                unit: "retained bytes",
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn release(&mut self, n: usize) {
+        let n = n.min(self.held);
+        self.held -= n;
+        self.pool.0.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.pool.0.fetch_sub(self.held, Ordering::Relaxed);
     }
 }
