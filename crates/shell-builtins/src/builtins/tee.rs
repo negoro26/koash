@@ -7,22 +7,19 @@ use shell_value::Value;
 use super::common::resolve_path;
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "tee",
-    aliases: &[],
     description: "Write piped output to files (undo-tracked); tables pass through, text runs GNU tee",
     flags: &[Flag::switch(
         'a',
         "append",
         "append to the given files instead of overwriting",
     )],
-    columns: &[],
     input: InputMode::Bytes,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Tee, &SIGNATURE, run, text_writes = text_writes);

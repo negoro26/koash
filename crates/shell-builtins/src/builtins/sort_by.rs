@@ -6,18 +6,16 @@ use shell_value::{Datum, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "sort-by",
     aliases: &["sort_by"],
     description: "Sort structured records by column",
     flags: &[Flag::switch('r', "desc", "sort in descending order")],
-    columns: &[],
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(SortBy, &SIGNATURE, run);

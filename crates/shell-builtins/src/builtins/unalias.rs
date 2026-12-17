@@ -4,17 +4,15 @@ use shell_value::Value;
 use super::common::usage_error;
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "unalias",
-    "Remove command aliases from this session",
-    &[Flag::short_switch('a', "remove every alias")],
-    &[],
-    Placement::Any,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "unalias",
+    description: "Remove command aliases from this session",
+    flags: &[Flag::short_switch('a', "remove every alias")],
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 simple!(Unalias, &SIGNATURE, run_unalias);
 

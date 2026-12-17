@@ -1,7 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
 record! {
     struct PsRow<'a> {
@@ -14,14 +14,10 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "ps",
-    aliases: &[],
     description: "List running processes",
-    flags: &[],
     columns: crate::builtin::columns!["pid", "name", "state", "cmdline"],
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(Ps, &SIGNATURE, run);

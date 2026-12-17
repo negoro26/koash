@@ -216,27 +216,17 @@ pub struct Signature {
 }
 
 impl Signature {
-    pub const fn new(
-        name: &'static str,
-        description: &'static str,
-        flags: &'static [Flag],
-        columns: &'static [Column],
-        placement: Placement,
-        tx: TxPolicy,
-        strict_options: bool,
-    ) -> Self {
-        Self {
-            name,
-            aliases: &[],
-            description,
-            flags,
-            columns,
-            input: InputMode::None,
-            placement,
-            tx,
-            strict_options,
-        }
-    }
+    pub const BASE: Self = Self {
+        name: "",
+        aliases: &[],
+        description: "",
+        flags: &[],
+        columns: &[],
+        input: InputMode::None,
+        placement: Placement::Any,
+        tx: TxPolicy::Track,
+        strict_options: false,
+    };
 
     pub fn column_names(&self) -> impl Iterator<Item = &'static str> {
         self.columns.iter().map(Column::name)

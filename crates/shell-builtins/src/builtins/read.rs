@@ -8,13 +8,13 @@ use shell_value::Value;
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
 use crate::sink::write_endpoint;
 
-static SIGNATURE: Signature = Signature::new(
-    "read",
-    "Read one record from standard input into variables",
-    &[
+static SIGNATURE: Signature = Signature {
+    name: "read",
+    description: "Read one record from standard input into variables",
+    flags: &[
         Flag::switch('r', "raw", "backslashes are literal"),
         Flag::valued('a', "array", "assign the fields to array ARR"),
         Flag::valued(
@@ -26,11 +26,10 @@ static SIGNATURE: Signature = Signature::new(
         Flag::valued('p', "prompt", "write PROMPT before reading"),
         Flag::switch('s', "silent", "do not echo what is typed"),
     ],
-    &[],
-    Placement::Any,
-    TxPolicy::Skip,
-    true,
-);
+    tx: TxPolicy::Skip,
+    strict_options: true,
+    ..Signature::BASE
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanEnd {

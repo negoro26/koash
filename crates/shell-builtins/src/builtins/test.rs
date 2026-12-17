@@ -83,25 +83,21 @@ fn error_message(err: &TestError) -> String {
     }
 }
 
-static TEST_SIG: Signature = Signature::new(
-    "test",
-    "Check file types, compare strings and numbers",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static TEST_SIG: Signature = Signature {
+    name: "test",
+    description: "Check file types, compare strings and numbers",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
-static BRACKET_SIG: Signature = Signature::new(
-    "[",
-    "Check file types, compare strings and numbers",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static BRACKET_SIG: Signature = Signature {
+    name: "[",
+    description: "Check file types, compare strings and numbers",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 pub(super) static TEST: TestCmd = TestCmd {
     kind: Kind::Test,

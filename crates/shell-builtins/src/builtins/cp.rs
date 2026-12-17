@@ -3,11 +3,10 @@ use shell_value::Value;
 
 use super::fs_ops::{CopyOpts, copy_operand, plan_transfers};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "cp",
-    aliases: &[],
     description: "Copy files or directories",
     flags: &[
         Flag::switch('r', "recursive", "copy directories and their contents"),
@@ -19,11 +18,8 @@ static SIGNATURE: Signature = Signature {
         Flag::switch('P', "no-dereference", "copy symlinks as symlinks"),
         Flag::switch('v', "verbose", "say what was copied"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Cp, &SIGNATURE, run);

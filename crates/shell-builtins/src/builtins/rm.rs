@@ -6,11 +6,10 @@ use shell_value::Value;
 use super::common::{resolve_path, usage_error};
 use super::fs_ops::{fail, fail_io, protected_root, remove};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "rm",
-    aliases: &[],
     description: "Remove files or directories",
     flags: &[
         Flag::switch('r', "recursive", "remove directories and their contents"),
@@ -19,11 +18,8 @@ static SIGNATURE: Signature = Signature {
         Flag::switch('d', "dir", "remove empty directories"),
         Flag::switch('v', "verbose", "say what was removed"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Rm, &SIGNATURE, run);

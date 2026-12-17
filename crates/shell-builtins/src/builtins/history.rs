@@ -3,7 +3,7 @@ use shell_value::{Rows, UnixTime, Value, record};
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, TxPolicy, simple};
 
 record! {
     struct HistoryRow<'a> {
@@ -17,14 +17,10 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "history",
-    aliases: &[],
     description: "List the interactive command history, optionally only the last N entries",
-    flags: &[],
     columns: crate::builtin::columns!["n", "time", "cwd", "exit", "command"],
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 simple!(HistoryList, &SIGNATURE, run_history_list);

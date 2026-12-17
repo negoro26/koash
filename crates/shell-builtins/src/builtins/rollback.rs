@@ -4,18 +4,14 @@ use shell_value::Value;
 use super::common::usage_error;
 use super::undo::tx_result;
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "rollback",
-    aliases: &[],
     description: "Roll back filesystem state to a specific transaction ID",
-    flags: &[],
     columns: crate::builtin::columns!["tx_id", "restored_files"],
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(Rollback, &SIGNATURE, run);

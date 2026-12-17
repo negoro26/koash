@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
 use super::common::resolve_path;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 record! {
     struct PatchRow<'a> {
@@ -16,17 +16,13 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "patch",
-    aliases: &[],
     description: "Apply hash-verified line edit using line:hash anchor",
     flags: &[Flag::long_switch(
         "delete",
         "remove the line; written in place of the new text, which may itself start with a dash",
     )],
     columns: crate::builtin::columns!["file", "line", "old_hash", "new_hash", "status"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(Patch, &SIGNATURE, run);

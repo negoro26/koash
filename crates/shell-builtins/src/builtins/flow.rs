@@ -3,35 +3,29 @@ use shell_kernel::{Flow, Session};
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::sink::Sink;
 
-static RETURN: Signature = Signature::new(
-    "return",
-    "Return from a function or sourced script",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static RETURN: Signature = Signature {
+    name: "return",
+    description: "Return from a function or sourced script",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
-static BREAK: Signature = Signature::new(
-    "break",
-    "Leave the innermost enclosing loop, or the n-th",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static BREAK: Signature = Signature {
+    name: "break",
+    description: "Leave the innermost enclosing loop, or the n-th",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
-static CONTINUE: Signature = Signature::new(
-    "continue",
-    "Start the next iteration of the enclosing loop, or the n-th",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static CONTINUE: Signature = Signature {
+    name: "continue",
+    description: "Start the next iteration of the enclosing loop, or the n-th",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 alone!(Return, &RETURN, run_return);
 alone!(Break, &BREAK, run_break);

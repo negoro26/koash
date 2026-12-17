@@ -6,22 +6,20 @@ use shell_value::{StructuredDiagnostic, Value};
 use super::common::usage_error;
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "kill",
-    "Send a signal to a process or a job (%N)",
-    &[Flag::valued(
+static SIGNATURE: Signature = Signature {
+    name: "kill",
+    description: "Send a signal to a process or a job (%N)",
+    flags: &[Flag::valued(
         's',
         "signal",
         "signal name or number; -9 and -15 are shorthand",
     )
     .numeric()],
-    &[],
-    Placement::Any,
-    TxPolicy::Track,
-    true,
-);
+    strict_options: true,
+    ..Signature::BASE
+};
 
 simple!(Kill, &SIGNATURE, run_kill);
 

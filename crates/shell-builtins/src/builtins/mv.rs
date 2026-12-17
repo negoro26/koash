@@ -3,11 +3,10 @@ use shell_value::Value;
 
 use super::fs_ops::{MoveOpts, move_operand, plan_transfers};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "mv",
-    aliases: &[],
     description: "Move or rename files",
     flags: &[
         Flag::switch('n', "no-clobber", "never replace an existing file"),
@@ -18,11 +17,8 @@ static SIGNATURE: Signature = Signature {
         ),
         Flag::switch('v', "verbose", "say what was moved"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Mv, &SIGNATURE, run);

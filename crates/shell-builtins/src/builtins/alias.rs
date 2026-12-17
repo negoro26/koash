@@ -5,20 +5,18 @@ use shell_value::Value;
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "alias",
-    "Define or list command aliases for this session",
-    &[Flag::short_switch(
+static SIGNATURE: Signature = Signature {
+    name: "alias",
+    description: "Define or list command aliases for this session",
+    flags: &[Flag::short_switch(
         'p',
         "print aliases in a form that can be reused as input",
     )],
-    &[],
-    Placement::Any,
-    TxPolicy::Skip,
-    false,
-);
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 simple!(Alias, &SIGNATURE, run_alias);
 

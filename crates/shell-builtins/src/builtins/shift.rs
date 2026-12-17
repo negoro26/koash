@@ -3,17 +3,14 @@ use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::builtin::{Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, TxPolicy, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "shift",
-    "Shift the positional parameters",
-    &[],
-    &[],
-    Placement::Any,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "shift",
+    description: "Shift the positional parameters",
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 simple!(Shift, &SIGNATURE, run_shift);
 

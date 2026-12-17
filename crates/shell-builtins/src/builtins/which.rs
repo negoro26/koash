@@ -1,18 +1,13 @@
 use shell_kernel::Session;
 use shell_value::{Rows, Value, record};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "which",
-    aliases: &[],
     description: "Locate a shell function or an executable in PATH",
-    flags: &[],
     columns: crate::builtin::columns!["name", "path"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 record! { struct WhichRow<'a> { name: &'a str, path: &'a str } }

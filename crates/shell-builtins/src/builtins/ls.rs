@@ -9,7 +9,7 @@ use shell_value::{FileMode, OrBlank, Rows, UnixTime, Value, record};
 use super::common::{kind_of, resolve_path};
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 record! {
     struct LsRow<'a> {
@@ -73,7 +73,6 @@ impl Listing {
 
 static SIGNATURE: Signature = Signature {
     name: "ls",
-    aliases: &[],
     description: "List directory entries as structured records",
     flags: &[
         Flag::switch('a', "all", "include entries whose name starts with a dot"),
@@ -97,10 +96,8 @@ static SIGNATURE: Signature = Signature {
         ),
     ],
     columns: crate::builtin::columns!["name", "ext", "kind", "size", "modified", "permissions"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Ls, &SIGNATURE, run);

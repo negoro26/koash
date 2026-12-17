@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Column, Datum, RecordBatch, Rows, Schema, Value};
 
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 const COLUMNS: &[Column] = &[
     Column::new("column").text(),
@@ -17,12 +17,10 @@ static SIGNATURE: Signature = Signature {
     name: "stats",
     aliases: &["measure"],
     description: "Compute count, sum, min, max, and avg on numeric columns",
-    flags: &[],
     columns: COLUMNS,
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Stats, &SIGNATURE, run);

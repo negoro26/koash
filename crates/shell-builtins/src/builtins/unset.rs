@@ -4,18 +4,15 @@ use shell_kernel::{Key, Session, VarError, VarValue};
 use shell_syntax::ast::Name;
 
 use crate::arith::parse_int;
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "unset",
-    "Remove environment variables",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Track,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "unset",
+    description: "Remove environment variables",
+    placement: Placement::SoleStage,
+    ..Signature::BASE
+};
 
 alone!(Unset, &SIGNATURE, unset_alone);
 

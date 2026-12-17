@@ -7,7 +7,7 @@ use shell_value::Value;
 
 use super::fs_ops::fail;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, simple};
 use crate::expand::{ExpandError, Expander};
 use crate::pipeline::Ctx;
 
@@ -34,11 +34,8 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('f', "display function definitions"),
         Flag::short_switch('F', "display function names only"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 simple!(Declare, &SIGNATURE, run_declare);

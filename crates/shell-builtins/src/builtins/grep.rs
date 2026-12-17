@@ -15,7 +15,7 @@ use super::common::{
 };
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 record! { struct FileRow<'a> { file: &'a str } }
 record! { struct CountRow<'a> { file: &'a str, count: u64 } }
@@ -106,7 +106,6 @@ fn search_target_file(
 
 static SIGNATURE: Signature = Signature {
     name: "grep",
-    aliases: &[],
     description: "Search files or input stream with Hashline anchors",
     flags: &[
         Flag::switch('i', "ignore-case", "case-insensitive match"),
@@ -150,9 +149,8 @@ static SIGNATURE: Signature = Signature {
     ],
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Grep, &SIGNATURE, run, reads_input = reads_input);

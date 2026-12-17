@@ -1,7 +1,7 @@
 use shell_kernel::Session;
 
 use super::declare::{DeclKind, decl_run};
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, simple};
 
 static LOCAL_FLAGS: &[Flag] = &[
     Flag::short_switch('a', "indexed array"),
@@ -11,15 +11,13 @@ static LOCAL_FLAGS: &[Flag] = &[
     Flag::short_switch('r', "read only"),
 ];
 
-static SIGNATURE: Signature = Signature::new(
-    "local",
-    "Declare variables local to a function",
-    LOCAL_FLAGS,
-    &[],
-    Placement::Any,
-    TxPolicy::Track,
-    true,
-);
+static SIGNATURE: Signature = Signature {
+    name: "local",
+    description: "Declare variables local to a function",
+    flags: LOCAL_FLAGS,
+    strict_options: true,
+    ..Signature::BASE
+};
 
 simple!(Local, &SIGNATURE, run_local);
 

@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Rows, Value, record};
 
 use super::catalog;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, flag_spellings, simple};
+use crate::builtin::{Run, Signature, flag_spellings, simple};
 
 record! {
     struct HelpRow<'a> {
@@ -16,14 +16,9 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "help",
-    aliases: &[],
     description: "Show builtin commands and flags; other options run the system command",
-    flags: &[],
     columns: crate::builtin::columns!["command", "description", "flags", "columns"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 simple!(Help, &SIGNATURE, run_help);

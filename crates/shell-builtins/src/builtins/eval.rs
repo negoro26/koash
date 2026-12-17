@@ -4,15 +4,13 @@ use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::pipeline::run_text;
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "eval",
-    "Run the arguments, joined by spaces, as shell code in this shell",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "eval",
+    description: "Run the arguments, joined by spaces, as shell code in this shell",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 alone!(Eval, &SIGNATURE, run_eval);
 

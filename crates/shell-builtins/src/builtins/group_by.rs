@@ -6,7 +6,7 @@ use shell_value::{Record, RecordBatch, Rows, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 record! {
     struct GroupRow<'a> {
@@ -22,9 +22,8 @@ static SIGNATURE: Signature = Signature {
     flags: &[Flag::switch('a', "asc", "sort groups by count ascending")],
     columns: <GroupRow<'static> as Record>::COLUMNS,
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(GroupBy, &SIGNATURE, run);

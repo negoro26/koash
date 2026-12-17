@@ -1,20 +1,18 @@
 use shell_kernel::Session;
 
 use super::declare::{DeclKind, decl_run};
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "export",
-    "Export environment variables",
-    &[
+static SIGNATURE: Signature = Signature {
+    name: "export",
+    description: "Export environment variables",
+    flags: &[
         Flag::short_switch('n', "remove the export attribute"),
         Flag::short_switch('p', "display declarations"),
     ],
-    &[],
-    Placement::Any,
-    TxPolicy::Track,
-    true,
-);
+    strict_options: true,
+    ..Signature::BASE
+};
 
 simple!(Export, &SIGNATURE, run_export);
 

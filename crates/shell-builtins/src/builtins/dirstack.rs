@@ -5,7 +5,7 @@ use super::cd::{enter, resolve};
 use super::common::usage_error;
 use super::fs_ops::describe;
 use crate::args::Args;
-use crate::builtin::{Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, TxPolicy, simple};
 
 record! {
     struct DirRow<'a> {
@@ -16,35 +16,32 @@ record! {
 
 static DIR_COLUMNS: &[Column] = <DirRow<'static> as Record>::COLUMNS;
 
-static PUSHD_SIG: Signature = Signature::new(
-    "pushd",
-    "Push current directory onto the directory stack and change to DIR",
-    &[],
-    DIR_COLUMNS,
-    Placement::Any,
-    TxPolicy::Skip,
-    true,
-);
+static PUSHD_SIG: Signature = Signature {
+    name: "pushd",
+    description: "Push current directory onto the directory stack and change to DIR",
+    columns: DIR_COLUMNS,
+    tx: TxPolicy::Skip,
+    strict_options: true,
+    ..Signature::BASE
+};
 
-static POPD_SIG: Signature = Signature::new(
-    "popd",
-    "Pop top directory from the directory stack and change to it",
-    &[],
-    DIR_COLUMNS,
-    Placement::Any,
-    TxPolicy::Skip,
-    true,
-);
+static POPD_SIG: Signature = Signature {
+    name: "popd",
+    description: "Pop top directory from the directory stack and change to it",
+    columns: DIR_COLUMNS,
+    tx: TxPolicy::Skip,
+    strict_options: true,
+    ..Signature::BASE
+};
 
-static DIRS_SIG: Signature = Signature::new(
-    "dirs",
-    "List the directory stack as a structured table",
-    &[],
-    DIR_COLUMNS,
-    Placement::Any,
-    TxPolicy::Skip,
-    true,
-);
+static DIRS_SIG: Signature = Signature {
+    name: "dirs",
+    description: "List the directory stack as a structured table",
+    columns: DIR_COLUMNS,
+    tx: TxPolicy::Skip,
+    strict_options: true,
+    ..Signature::BASE
+};
 
 simple!(Pushd, &PUSHD_SIG, run_pushd);
 simple!(Popd, &POPD_SIG, run_popd);

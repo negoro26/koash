@@ -2,21 +2,18 @@ use shell_kernel::Session;
 use shell_value::Value;
 
 use crate::args::Args;
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "echo",
-    "Print arguments as raw text",
-    &[
+static SIGNATURE: Signature = Signature {
+    name: "echo",
+    description: "Print arguments as raw text",
+    flags: &[
         Flag::short_switch('n', "do not print the trailing newline"),
         Flag::short_switch('e', "interpret backslash escapes"),
         Flag::short_switch('E', "disable backslash escape interpretation"),
     ],
-    &[],
-    Placement::Any,
-    TxPolicy::Track,
-    false,
-);
+    ..Signature::BASE
+};
 
 simple!(Echo, &SIGNATURE, run_echo);
 

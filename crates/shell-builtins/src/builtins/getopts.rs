@@ -4,17 +4,14 @@ use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::builtin::{Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, TxPolicy, simple};
 
-static SIGNATURE: Signature = Signature::new(
-    "getopts",
-    "Parse option characters from the positional parameters",
-    &[],
-    &[],
-    Placement::Any,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "getopts",
+    description: "Parse option characters from the positional parameters",
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 simple!(Getopts, &SIGNATURE, run_getopts);
 

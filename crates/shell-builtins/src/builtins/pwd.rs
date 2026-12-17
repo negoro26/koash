@@ -2,11 +2,10 @@ use shell_kernel::Session;
 use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "pwd",
-    aliases: &[],
     description: "Print current working directory",
     flags: &[
         Flag::short_switch(
@@ -16,10 +15,8 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('P', "print the physical directory, symlinks resolved"),
     ],
     columns: crate::builtin::columns!["path"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 record! { struct PwdRow<'a> { path: &'a str } }

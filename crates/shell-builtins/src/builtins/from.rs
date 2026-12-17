@@ -5,18 +5,13 @@ use shell_value::{
 };
 
 use super::common::text_lines;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "from",
-    aliases: &[],
     description: "Parse structured input (from json, csv, tsv, lines)",
-    flags: &[],
-    columns: &[],
     input: InputMode::Bytes,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(FromFormat, &SIGNATURE, run);

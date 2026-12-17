@@ -3,7 +3,7 @@ use shell_value::{ColType, Datum, Record, RecordBatch, Rows, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 record! {
     struct SchemaRow<'a> {
@@ -18,12 +18,10 @@ static SIGNATURE: Signature = Signature {
     name: "schema",
     aliases: &["describe"],
     description: "Inspect columns and types of a structured table",
-    flags: &[],
     columns: <SchemaRow<'static> as Record>::COLUMNS,
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(SchemaCmd, &SIGNATURE, run);

@@ -6,7 +6,7 @@ use shell_value::Value;
 use super::fs_ops::fail;
 use super::read::{ScanEnd, Source, indexed_name, open_source, owned_input, scan_record};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "mapfile",
@@ -22,11 +22,9 @@ static SIGNATURE: Signature = Signature {
         Flag::valued('n', "count", "store at most COUNT records"),
         Flag::valued('s', "skip", "skip the first SKIP records"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Mapfile, &SIGNATURE, run);

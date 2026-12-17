@@ -10,11 +10,10 @@ use shell_value::{StructuredDiagnostic, Value};
 use super::common::usage_error;
 use super::fs_ops::describe;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "cd",
-    aliases: &[],
     description: "Change working directory",
     flags: &[
         Flag::short_switch(
@@ -23,11 +22,8 @@ static SIGNATURE: Signature = Signature {
         ),
         Flag::short_switch('P', "resolve symlinks in the new directory"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 const ENOENT: i32 = 2;

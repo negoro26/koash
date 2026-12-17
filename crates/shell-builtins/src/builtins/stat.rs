@@ -6,7 +6,7 @@ use shell_value::{FileMode, OrBlank, Rows, UnixTime, Value, record};
 use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Run, Signature, builtin};
 
 record! {
     struct StatRow<'a> {
@@ -21,14 +21,10 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "stat",
-    aliases: &[],
     description: "Inspect file or directory metadata",
-    flags: &[],
     columns: crate::builtin::columns!["path", "kind", "size", "modified", "readonly", "mode"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Stat, &SIGNATURE, run);

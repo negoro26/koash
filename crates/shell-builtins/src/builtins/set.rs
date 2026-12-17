@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, TxPolicy, simple};
 
 record! {
     struct OptionRow<'a> {
@@ -13,14 +13,10 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "set",
-    aliases: &[],
     description: "Inspect or toggle shell options (-e errexit, -f noglob, -u nounset, -o pipefail)",
-    flags: &[],
     columns: <OptionRow<'static> as Record>::COLUMNS,
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 simple!(Set, &SIGNATURE, run_set);

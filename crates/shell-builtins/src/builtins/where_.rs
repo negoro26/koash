@@ -1,18 +1,13 @@
 use shell_kernel::Session;
 use shell_value::{Datum, StructuredDiagnostic, Value};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "where",
-    aliases: &[],
     description: "Filter structured records by predicate",
-    flags: &[],
-    columns: &[],
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 #[derive(Clone, Copy)]

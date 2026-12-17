@@ -7,11 +7,10 @@ use super::common::{
 };
 use super::fs_ops::fail_io;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "cat",
-    aliases: &[],
     description: "Read file contents with Hashline anchors or raw bytes",
     flags: &[
         Flag::switch(
@@ -27,9 +26,8 @@ static SIGNATURE: Signature = Signature {
     ],
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Cat, &SIGNATURE, run, reads_input = reads_input);

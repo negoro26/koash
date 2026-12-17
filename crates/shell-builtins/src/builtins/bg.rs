@@ -2,18 +2,15 @@ use nix::sys::signal::{Signal, killpg};
 use shell_kernel::{JobState, Session};
 
 use super::common::job_index;
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "bg",
-    "Resume a stopped job in the background",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Track,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "bg",
+    description: "Resume a stopped job in the background",
+    placement: Placement::SoleStage,
+    ..Signature::BASE
+};
 
 alone!(Bg, &SIGNATURE, run_bg);
 

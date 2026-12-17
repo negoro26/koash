@@ -28,15 +28,13 @@ macro_rules! truth {
     ($ident:ident, $name:literal, $status:expr, $description:literal) => {
         pub(super) static $ident: Truth = Truth {
             status: $status,
-            sig: &Signature::new(
-                $name,
-                $description,
-                &[],
-                &[],
-                Placement::SoleStage,
-                TxPolicy::Skip,
-                false,
-            ),
+            sig: &Signature {
+                name: $name,
+                description: $description,
+                placement: Placement::SoleStage,
+                tx: TxPolicy::Skip,
+                ..Signature::BASE
+            },
         };
     };
 }

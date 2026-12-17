@@ -3,7 +3,7 @@ use shell_value::{Column, Datum, Rows, Schema, Value};
 
 use super::common::{text_lines, usage_error};
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 const COLUMNS: &[Column] = &[Column::new("count")];
 
@@ -11,12 +11,10 @@ static SIGNATURE: Signature = Signature {
     name: "count",
     aliases: &["length"],
     description: "Count rows in a structured table or lines in byte input",
-    flags: &[],
     columns: COLUMNS,
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Count, &SIGNATURE, run);

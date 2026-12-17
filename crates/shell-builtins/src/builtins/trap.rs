@@ -7,15 +7,13 @@ use crate::expand::shell_quote;
 use crate::sink::Sink;
 use crate::traps::EXIT;
 
-static SIGNATURE: Signature = Signature::new(
-    "trap",
-    "Run a command when the shell exits (EXIT) or a command fails (ERR)",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "trap",
+    description: "Run a command when the shell exits (EXIT) or a command fails (ERR)",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 alone!(Trap, &SIGNATURE, run_trap);
 

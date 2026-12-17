@@ -5,24 +5,21 @@ use shell_value::{Column, Datum, RecordBatch, Rows, Schema, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
 const COUNT_NAMES: [&str; 2] = ["count", "uniq_count"];
 
 static SIGNATURE: Signature = Signature {
     name: "uniq",
-    aliases: &[],
     description: "Deduplicate table rows by whole row or by column; text runs GNU uniq",
     flags: &[Flag::switch(
         'c',
         "count",
         "include occurrence count per unique row",
     )],
-    columns: &[],
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Uniq, &SIGNATURE, run, text_writes = text_writes);

@@ -7,7 +7,7 @@ use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shell_kernel::{JobState, KillSwitch, Session};
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, alone};
 use crate::pipeline::KILLED_STATUS;
 use crate::sink::Sink;
 
@@ -57,15 +57,12 @@ enum Outcome {
     Killed,
 }
 
-static SIGNATURE: Signature = Signature::new(
-    "wait",
-    "Wait for background jobs to finish",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Track,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "wait",
+    description: "Wait for background jobs to finish",
+    placement: Placement::SoleStage,
+    ..Signature::BASE
+};
 
 alone!(Wait, &SIGNATURE, wait_alone);
 

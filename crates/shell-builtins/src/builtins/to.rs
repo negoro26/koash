@@ -1,18 +1,13 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value, batch_to_compact_sigil};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "to",
-    aliases: &[],
     description: "Serialize structured records (to json, compact, csv, tsv, md)",
-    flags: &[],
-    columns: &[],
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(ToFormat, &SIGNATURE, run);

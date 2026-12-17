@@ -3,20 +3,16 @@ use shell_value::{Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
 record! { struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
 
 static SIGNATURE: Signature = Signature {
     name: "undo",
-    aliases: &[],
     description: "Undo the most recent transactional micro-commit",
-    flags: &[],
     columns: crate::builtin::columns!["tx_id", "restored_files"],
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(Undo, &SIGNATURE, run);

@@ -4,23 +4,21 @@ use shell_value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{Flag, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
 
 const USAGE: &str = "printf [-v var] format [arguments]";
 
-static SIGNATURE: Signature = Signature::new(
-    "printf",
-    "Format and print data",
-    &[Flag::valued(
+static SIGNATURE: Signature = Signature {
+    name: "printf",
+    description: "Format and print data",
+    flags: &[Flag::valued(
         'v',
         "",
         "assign the formatted output to a variable",
     )],
-    &[],
-    Placement::Any,
-    TxPolicy::Skip,
-    false,
-);
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 simple!(Printf, &SIGNATURE, run_printf);
 

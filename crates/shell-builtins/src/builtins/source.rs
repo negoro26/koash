@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use shell_kernel::{Flow, Session};
 
-use crate::builtin::{InputMode, Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::diagnostics::syntax_error_line;
 use crate::pipeline::run_parsed;
 use crate::sink::Sink;
@@ -11,12 +11,9 @@ static SIGNATURE: Signature = Signature {
     name: "source",
     aliases: &["."],
     description: "Run a file as shell code in this shell, with optional positional arguments",
-    flags: &[],
-    columns: &[],
-    input: InputMode::None,
     placement: Placement::SoleStage,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 alone!(Source, &SIGNATURE, run_source);

@@ -3,15 +3,13 @@ use shell_kernel::Session;
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "shopt",
-    "Set (-s), unset (-u) or query (-q) shell options; nullglob is supported",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "shopt",
+    description: "Set (-s), unset (-u) or query (-q) shell options; nullglob is supported",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 alone!(Shopt, &SIGNATURE, shopt_alone);
 

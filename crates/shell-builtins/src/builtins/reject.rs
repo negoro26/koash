@@ -1,18 +1,13 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "reject",
-    aliases: &[],
     description: "Drop specific columns from structured records",
-    flags: &[],
-    columns: &[],
     input: InputMode::Table,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(Reject, &SIGNATURE, run);

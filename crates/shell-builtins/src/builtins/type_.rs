@@ -6,7 +6,7 @@ use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
 use super::common::usage_error;
 use super::lookup;
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
 
 record! {
     struct TypeRow<'a> {
@@ -18,17 +18,15 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "type",
-    aliases: &[],
     description: "Describe how each command name would be interpreted (alias, function, builtin, external)",
     flags: &[Flag::short_switch(
         't',
         "print only the kind: alias, function, builtin or file",
     )],
     columns: <TypeRow<'static> as Record>::COLUMNS,
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(TypeCmd, &SIGNATURE, run);

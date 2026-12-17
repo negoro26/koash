@@ -1,17 +1,14 @@
 use shell_kernel::Session;
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "exit",
-    "Exit the shell with a status",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Track,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "exit",
+    description: "Exit the shell with a status",
+    placement: Placement::SoleStage,
+    ..Signature::BASE
+};
 
 alone!(Exit, &SIGNATURE, run_exit);
 

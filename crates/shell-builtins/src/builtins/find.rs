@@ -6,7 +6,7 @@ use shell_value::{Rows, StructuredDiagnostic, Value, record};
 use super::common::{check_killed, resolve_path, usage_error};
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 record! {
     struct FindRow<'a> {
@@ -19,7 +19,6 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "find",
-    aliases: &[],
     description: "Walk directory tree respecting ignore rules",
     flags: &[
         Flag::predicate("type", "d or dir, f or file").with_short('t'),
@@ -29,10 +28,8 @@ static SIGNATURE: Signature = Signature {
         Flag::long_switch("hidden", "include entries whose name starts with a dot"),
     ],
     columns: crate::builtin::columns!["path", "ext", "kind", "size"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Find, &SIGNATURE, run);

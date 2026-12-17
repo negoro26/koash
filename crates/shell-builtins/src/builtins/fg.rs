@@ -2,19 +2,16 @@ use nix::sys::signal::{Signal, killpg};
 use shell_kernel::Session;
 
 use super::common::job_index;
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
 use crate::wiring::finish_foreground;
 
-static SIGNATURE: Signature = Signature::new(
-    "fg",
-    "Resume a job in the foreground",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Track,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "fg",
+    description: "Resume a job in the foreground",
+    placement: Placement::SoleStage,
+    ..Signature::BASE
+};
 
 alone!(Fg, &SIGNATURE, run_fg);
 

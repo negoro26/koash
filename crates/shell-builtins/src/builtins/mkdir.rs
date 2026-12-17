@@ -7,11 +7,10 @@ use shell_value::{StructuredDiagnostic, Value};
 use super::common::resolve_path;
 use super::fs_ops::{fail, fail_io};
 use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Flag, Run, Signature, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "mkdir",
-    aliases: &[],
     description: "Create directories",
     flags: &[
         Flag::switch(
@@ -21,11 +20,8 @@ static SIGNATURE: Signature = Signature {
         ),
         Flag::switch('v', "verbose", "say what was created"),
     ],
-    columns: &[],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
     strict_options: true,
+    ..Signature::BASE
 };
 
 builtin!(Mkdir, &SIGNATURE, run);

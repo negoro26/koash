@@ -3,7 +3,7 @@ use shell_value::{Rows, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
 record! {
     struct TxLogRow<'a> {
@@ -19,12 +19,9 @@ static SIGNATURE: Signature = Signature {
     name: "tx-log",
     aliases: &["tx_log"],
     description: "List recorded transactional micro-commits",
-    flags: &[],
     columns: crate::builtin::columns!["tx_id", "command", "files", "redo"],
-    input: InputMode::None,
-    placement: Placement::Any,
     tx: TxPolicy::Skip,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 builtin!(TxLog, &SIGNATURE, run);

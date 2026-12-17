@@ -1,7 +1,7 @@
 use shell_kernel::Session;
 use shell_value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, builtin};
+use crate::builtin::{InputMode, Run, Signature, builtin};
 
 pub(super) const fn slice_sig(
     name: &'static str,
@@ -10,14 +10,10 @@ pub(super) const fn slice_sig(
 ) -> Signature {
     Signature {
         name,
-        aliases: &[],
         description,
-        flags: &[],
-        columns: &[],
         input: InputMode::Table,
-        placement: Placement::Any,
-        tx: TxPolicy::Track,
         strict_options: strict,
+        ..Signature::BASE
     }
 }
 

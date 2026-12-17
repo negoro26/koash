@@ -1,17 +1,14 @@
 use shell_kernel::{JobState, Session};
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
+use crate::builtin::{Placement, Signature, alone};
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "jobs",
-    "List background and stopped jobs",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Track,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "jobs",
+    description: "List background and stopped jobs",
+    placement: Placement::SoleStage,
+    ..Signature::BASE
+};
 
 alone!(Jobs, &SIGNATURE, list_jobs);
 

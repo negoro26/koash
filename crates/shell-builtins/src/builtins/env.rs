@@ -1,18 +1,13 @@
 use shell_kernel::Session;
 use shell_value::{Rows, Value, record};
 
-use crate::builtin::{InputMode, Placement, Run, Signature, TxPolicy, simple};
+use crate::builtin::{Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "env",
-    aliases: &[],
     description: "List environment variables",
-    flags: &[],
     columns: crate::builtin::columns!["key", "value"],
-    input: InputMode::None,
-    placement: Placement::Any,
-    tx: TxPolicy::Track,
-    strict_options: false,
+    ..Signature::BASE
 };
 
 record! { struct EnvRow<'a> { key: &'a str, value: &'a str } }

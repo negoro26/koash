@@ -5,15 +5,13 @@ use crate::expand::Expander;
 use crate::pipeline::Ctx;
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "let",
-    "Evaluate arithmetic expressions",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "let",
+    description: "Evaluate arithmetic expressions",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 alone!(Let, &SIGNATURE, run_let);
 

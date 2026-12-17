@@ -4,15 +4,13 @@ use super::lookup;
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::sink::Sink;
 
-static SIGNATURE: Signature = Signature::new(
-    "command",
-    "Run a command without function lookup, or describe how a name resolves (-v, -V)",
-    &[],
-    &[],
-    Placement::SoleStage,
-    TxPolicy::Skip,
-    false,
-);
+static SIGNATURE: Signature = Signature {
+    name: "command",
+    description: "Run a command without function lookup, or describe how a name resolves (-v, -V)",
+    placement: Placement::SoleStage,
+    tx: TxPolicy::Skip,
+    ..Signature::BASE
+};
 
 alone!(Command, &SIGNATURE, run_command);
 
