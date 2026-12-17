@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::cell::{Cell, span};
@@ -101,18 +100,25 @@ impl RecordBatch {
         if redactor.is_empty() {
             return;
         }
+        self.schema.redact_names(redactor);
+        let columns = self.schema.columns();
+        let ncols = columns.len().max(1);
         let mut text = String::with_capacity(self.text.len());
-        for cell in &mut self.cells {
-            let (len, off, is_json) = match *cell {
-                Cell::Str { len, off } => (len, off, false),
-                Cell::Json { len, off } => (len, off, true),
-                _ => continue,
-            };
-            let source = span(&self.text, len, off);
-            let clean: Cow<str> = if is_json {
-                redactor.json_text(source)
-            } else {
-                redactor.text(source)
+        let mut scratch = String::new();
+        for (at, cell) in self.cells.iter_mut().enumerate() {
+            let (clean, is_json) = match *cell {
+                Cell::Str { len, off } => (redactor.text(span(&self.text, len, off)), false),
+                Cell::Json { len, off } => (redactor.json_text(span(&self.text, len, off)), true),
+                Cell::Int(_) | Cell::UInt(_) | Cell::Float(_) => {
+                    let printed = (*cell)
+                        .datum(&self.text, columns, at % ncols)
+                        .text(&mut scratch);
+                    if !redactor.masks(printed) {
+                        continue;
+                    }
+                    (redactor.text(printed), false)
+                }
+                Cell::Null | Cell::Bool(_) => continue,
             };
             let (len, off) = (clean.len() as u32, text.len() as u64);
             text.push_str(&clean);

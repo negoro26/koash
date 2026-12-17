@@ -1512,3 +1512,109 @@ fn a_spill_is_private_to_its_owner() -> Test {
     assert_eq!(std::fs::metadata(path)?.mode() & 0o777, 0o600, "{uri}");
     Ok(())
 }
+
+fn tainted_session_with(
+    dir: &std::path::Path,
+    exports: &str,
+) -> Result<(RpcClient, String), Box<dyn std::error::Error>> {
+    let (mut rpc, sid) = RpcClient::session(dir)?;
+    rpc.exec(
+        &sid,
+        &format!("{exports}; curl --version >/dev/null 2>&1"),
+        None,
+    )?;
+    Ok((rpc, sid))
+}
+
+#[test]
+fn a_secret_unset_or_reassigned_by_the_command_that_prints_it_is_still_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-gone")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let unset = rpc.exec(&sid, "echo $API_TOKEN; unset API_TOKEN", None)?;
+    assert!(!mentions(&unset, SECRET), "{unset:?}");
+    rpc.exec(&sid, &format!("export API_TOKEN={SECRET}"), None)?;
+    let reassigned = rpc.exec(&sid, "echo $API_TOKEN; API_TOKEN=x", None)?;
+    assert!(!mentions(&reassigned, SECRET), "{reassigned:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_in_a_touched_path_is_redacted_from_the_manifests() -> Test {
+    let dir = Scratch::new("rpc-secret-manifest")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let touched = rpc.exec(&sid, "echo hi > \"$API_TOKEN\"; cat \"$API_TOKEN\"", None)?;
+    assert!(!mentions(&touched, SECRET), "{touched:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_in_the_working_directory_is_redacted_from_process_spawned() -> Test {
+    let dir = Scratch::new("rpc-secret-cwd")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    rpc.exec(&sid, "mkdir \"$API_TOKEN\"; cd \"$API_TOKEN\"", None)?;
+    let next = rpc.exec(&sid, "true", None)?;
+    assert!(mentions(&next, "process_spawned"), "{next:?}");
+    assert!(!mentions(&next, SECRET), "{next:?}");
+    Ok(())
+}
+
+#[test]
+fn a_policy_blocked_reason_does_not_echo_a_secret() -> Test {
+    let dir = Scratch::new("rpc-secret-blocked")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let policy = json!({"writable_paths": [dir.join("only-here").to_string_lossy()]});
+    let blocked = exec_with_policy(&mut rpc, &sid, "touch \"$API_TOKEN\"", policy.clone())?;
+    assert!(mentions(&blocked, "policy_blocked"), "{blocked:?}");
+    assert!(!mentions(&blocked, SECRET), "{blocked:?}");
+    let redirected = exec_with_policy(&mut rpc, &sid, ": > \"$API_TOKEN\"", policy)?;
+    assert!(mentions(&redirected, "policy_blocked"), "{redirected:?}");
+    assert!(!mentions(&redirected, SECRET), "{redirected:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_used_as_a_column_name_is_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-column")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    for format in ["json", "text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%s\\nx\\n' \"$API_TOKEN\" | from csv",
+            json!({"format": format}),
+        )?;
+        assert!(!mentions(&table, SECRET), "{format}: {table:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_redacted_in_the_forms_the_shells_own_serializers_write() -> Test {
+    let dir = Scratch::new("rpc-secret-escaped")?;
+    let (mut rpc, sid) = tainted_session_with(
+        &dir,
+        "export PRIV_KEY=$'-----BEGIN-----\\nabcdefgh\"ij\\\\kl|mn\\n-----END-----'",
+    )?;
+    for sink in ["to json", "to csv", "to tsv", "to md"] {
+        let out = rpc.exec(&sid, &format!("env | {sink}"), None)?;
+        assert!(mentions(&out, "PRIV_KEY"), "{sink}: {out:?}");
+        assert!(!mentions(&out, "abcdefgh"), "{sink}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_that_parses_as_a_number_is_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-number")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export DB_PASSWORD=48151623")?;
+    for format in ["json", "text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf 'a\\n%s\\n' \"$DB_PASSWORD\" | from csv",
+            json!({"format": format}),
+        )?;
+        assert!(!mentions(&table, "48151623"), "{format}: {table:?}");
+    }
+    Ok(())
+}

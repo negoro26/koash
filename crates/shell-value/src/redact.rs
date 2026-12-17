@@ -7,42 +7,92 @@ const MASK: &str = "[REDACTED]";
 
 #[derive(Debug, Default, Clone)]
 pub struct Redactor {
-    secrets: Vec<String>,
+    needles: Vec<String>,
+}
+
+fn json_escaped(secret: &str) -> String {
+    let quoted = serde_json::Value::from(secret).to_string();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+fn csv_quoted(secret: &str) -> String {
+    secret.replace('"', "\"\"")
+}
+
+fn markdown_escaped(secret: &str) -> String {
+    secret
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('\n', " ")
+        .replace('\r', "")
+}
+
+fn tsv_escaped(secret: &str) -> String {
+    secret
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 impl Redactor {
     pub fn from_env(env: &BTreeMap<String, String>) -> Self {
-        let mut secrets: Vec<String> = env
-            .iter()
-            .filter(|(name, value)| {
-                let upper = name.to_ascii_uppercase();
-                value.len() >= MIN_SECRET_LEN
-                    && SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
-            })
-            .map(|(_, value)| value.clone())
+        let secrets = env.iter().filter(|(name, value)| {
+            let upper = name.to_ascii_uppercase();
+            value.len() >= MIN_SECRET_LEN && SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
+        });
+        let forms: [fn(&str) -> String; 5] = [
+            str::to_string,
+            json_escaped,
+            csv_quoted,
+            markdown_escaped,
+            tsv_escaped,
+        ];
+        let needles = secrets
+            .flat_map(|(_, value)| forms.iter().map(|form| form(value)))
             .collect();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
-        Self { secrets }
+        Self { needles }.ordered()
+    }
+
+    pub fn union(mut self, other: Self) -> Self {
+        self.needles.extend(other.needles);
+        self.ordered()
+    }
+
+    fn ordered(mut self) -> Self {
+        self.needles
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.needles.dedup();
+        self
     }
 
     pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty()
+        self.needles.is_empty()
+    }
+
+    pub fn overhang(&self) -> usize {
+        self.needles.first().map_or(0, |longest| longest.len() - 1)
+    }
+
+    pub fn masks(&self, text: &str) -> bool {
+        self.needles
+            .iter()
+            .any(|needle| text.contains(needle.as_str()))
     }
 
     pub fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let mut out = Cow::Borrowed(text);
-        for secret in &self.secrets {
-            if out.contains(secret.as_str()) {
-                out = Cow::Owned(out.replace(secret.as_str(), MASK));
+        for needle in &self.needles {
+            if out.contains(needle.as_str()) {
+                out = Cow::Owned(out.replace(needle.as_str(), MASK));
             }
         }
         out
     }
 
     pub fn bytes(&self, bytes: Vec<u8>) -> Vec<u8> {
-        self.secrets.iter().fold(bytes, |bytes, secret| {
-            replace_bytes(&bytes, secret.as_bytes()).unwrap_or(bytes)
+        self.needles.iter().fold(bytes, |bytes, needle| {
+            replace_bytes(&bytes, needle.as_bytes()).unwrap_or(bytes)
         })
     }
 
@@ -62,7 +112,12 @@ impl Redactor {
                     map.insert(self.text(&key).into_owned(), item);
                 }
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::Number(number) => {
+                if self.masks(&number.to_string()) {
+                    *value = Value::String(MASK.to_string());
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
         }
     }
 
@@ -130,5 +185,51 @@ mod tests {
         )]));
         let raw = serde_json::json!({"k": "pa\"ss\\word1"}).to_string();
         assert_eq!(r.json_text(&raw), r#"{"k":"[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn a_secret_is_masked_in_every_form_the_serializers_write_it() {
+        let secret = "-----BEGIN-----\nab\"cd\\ef|gh\t-----END-----";
+        let r = Redactor::from_env(&BTreeMap::from([("K_KEY".into(), secret.into())]));
+        let json = serde_json::to_string(secret)
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
+        for written in [
+            secret.to_string(),
+            json,
+            secret.replace('"', "\"\""),
+            secret
+                .replace('\\', "\\\\")
+                .replace('|', "\\|")
+                .replace('\n', " "),
+            secret
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\t', "\\t"),
+        ] {
+            let line = format!("x={written};");
+            assert_eq!(r.text(&line), "x=[REDACTED];", "{line}");
+        }
+    }
+
+    #[test]
+    fn a_number_that_prints_as_a_secret_is_masked_in_json_and_others_stay() {
+        let r = Redactor::from_env(&BTreeMap::from([("DB_PASSWORD".into(), "48151623".into())]));
+        let mut value = serde_json::json!([48151623, 4815162, "48151623"]);
+        r.json(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!(["[REDACTED]", 4815162, "[REDACTED]"])
+        );
+    }
+
+    #[test]
+    fn redactors_unite_and_keep_the_longest_needle_first() {
+        let a = Redactor::from_env(&BTreeMap::from([("A_TOKEN".into(), "abcdefgh".into())]));
+        let b = Redactor::from_env(&BTreeMap::from([("B_TOKEN".into(), "abcdefghij".into())]));
+        let both = a.union(b);
+        assert_eq!(both.text("abcdefghij abcdefgh"), "[REDACTED] [REDACTED]");
+        assert_eq!(both.overhang(), 9);
     }
 }

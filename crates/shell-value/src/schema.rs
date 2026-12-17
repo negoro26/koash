@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::RecordBatch;
+use crate::{RecordBatch, Redactor};
 
 pub type TextForm = fn(&RecordBatch, &mut Vec<u8>);
 
@@ -130,6 +130,17 @@ impl Schema {
 
     pub fn text_column(&self) -> Option<usize> {
         self.columns.iter().position(Column::is_text)
+    }
+
+    pub(crate) fn redact_names(&mut self, redactor: &Redactor) {
+        if !self.columns.iter().any(|c| redactor.masks(c.name())) {
+            return;
+        }
+        for column in self.columns.to_mut() {
+            if let Cow::Owned(clean) = redactor.text(&column.name) {
+                column.name = Cow::Owned(clean);
+            }
+        }
     }
 
     pub fn project(&self, cols: &[usize]) -> Self {

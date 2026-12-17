@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
@@ -31,9 +32,15 @@ const STACK: usize = 256 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
-const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+const REAPER_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(30)
+};
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONNECTIONS: usize = 64;
+const SPILL_MAX_AGE: Duration = Duration::from_secs(3600);
+const CAPTURE_MAX: usize = shell_kernel::spill::MAX_BYTES - shell_kernel::spill::TRUNCATED.len();
 
 enum Slot {
     Ready(Box<Session>),
@@ -413,6 +420,14 @@ impl Touched {
             landlock: session.sandbox.build_ruleset().1,
         }
     }
+
+    fn redact(&mut self, redactor: &Redactor) {
+        for path in self.mutated.iter_mut().chain(&mut self.read) {
+            if let Cow::Owned(clean) = redactor.text(path) {
+                *path = clean;
+            }
+        }
+    }
 }
 
 fn completed_event(
@@ -447,9 +462,17 @@ fn fire_rule(call: Call, rules: &[StreamRule], text: &str) -> Result<bool, Struc
     Ok(rule.abort_on_match)
 }
 
+fn secrets_in(session: &Session) -> Redactor {
+    Redactor::from_env(&session.vars.environment())
+}
+
 fn redactor_for(session: &Session) -> Redactor {
+    redactor_across(session, Redactor::default())
+}
+
+fn redactor_across(session: &Session, before: Redactor) -> Redactor {
     match session.taint {
-        TaintLevel::UntrustedExternal => Redactor::from_env(&session.vars.environment()),
+        TaintLevel::UntrustedExternal => before.union(secrets_in(session)),
         TaintLevel::TrustedLocal => Redactor::default(),
     }
 }
@@ -753,11 +776,12 @@ impl RpcServer {
         if let Ok(cwd) = std::env::current_dir() {
             let _ = shell_kernel::sweep_orphans(&cwd);
         }
-        let _ = shell_kernel::spill::sweep_stale(Duration::from_secs(3600));
+        let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
         let sessions = Arc::clone(&self.sessions);
         let _ = thread::Builder::new().spawn(move || {
             loop {
                 thread::sleep(REAPER_INTERVAL);
+                let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
                 let mut table = lock(&sessions);
                 table.entries.retain(|_, entry| {
                     entry.pending > 0
@@ -889,10 +913,14 @@ fn vet(
     let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
     session
         .narrow_sandbox(params.policy.as_ref())
-        .map_err(|diag| Admission::Blocked(diag.message))?;
+        .map_err(|diag| {
+            Admission::Blocked(redactor_for(session).text(&diag.message).into_owned())
+        })?;
     let sandbox = session.sandbox.clone();
     match check_policy(session, &program, &sandbox) {
-        Some(reason) => Err(Admission::Blocked(reason)),
+        Some(reason) => Err(Admission::Blocked(
+            redactor_for(session).text(&reason).into_owned(),
+        )),
         None => Ok(program),
     }
 }
@@ -1044,7 +1072,16 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let ran = run_captured(&mut session, &program, &params, call, pid, backlog);
+    let secrets_before = secrets_in(&session);
+    let ran = run_captured(
+        &mut session,
+        &program,
+        &params,
+        call,
+        pid,
+        backlog,
+        &secrets_before,
+    );
     if let Some(done) = done {
         let _ = done.send(());
     }
@@ -1055,8 +1092,9 @@ fn run_job(
             return Err(err);
         }
     };
-    let touched = Touched::take(&mut session);
-    let redactor = redactor_for(&session);
+    let mut touched = Touched::take(&mut session);
+    let redactor = redactor_across(&session, secrets_before);
+    touched.redact(&redactor);
     let exit_code = match lease.finish(session) {
         Phase::Abandoned => return Ok(()),
         Phase::Killing => Status::KILLED,
@@ -1080,12 +1118,18 @@ fn run_captured(
     call: Call,
     pid: u32,
     backlog: bool,
+    secrets_before: &Redactor,
 ) -> Result<(Status, RunOutput), StructuredDiagnostic> {
+    let cwd = session.cwd.to_string_lossy();
+    let cwd = match session.taint {
+        TaintLevel::UntrustedExternal => secrets_before.text(&cwd).into_owned(),
+        TaintLevel::TrustedLocal => cwd.into_owned(),
+    };
     call.send(&RpcEvent::ProcessSpawned {
         id: call.id,
         pid,
         argv: vec![params.command.clone()],
-        cwd: session.cwd.to_string_lossy().to_string(),
+        cwd,
     })?;
     if backlog {
         arm(call.writer);
@@ -1104,13 +1148,10 @@ fn collect_chunks(rx: Receiver<Chunk>) -> RunOutput {
     let mut out = RunOutput::default();
     for chunk in rx {
         match chunk {
-            Chunk::Stdout(bytes) => out.stdout.extend_from_slice(&bytes),
-            Chunk::Stderr(bytes) => out.stderr.push_str(&String::from_utf8_lossy(&bytes)),
+            Chunk::Stdout(bytes) => out.stdout.push(&bytes),
+            Chunk::Stderr(bytes) => out.stderr.push(&bytes),
             Chunk::Batch(batch) => out.batches.push(batch),
-            Chunk::Diag(diag) => {
-                out.stderr.push_str(&diag.to_string());
-                out.stderr.push('\n');
-            }
+            Chunk::Diag(diag) => out.stderr.push(format!("{diag}\n").as_bytes()),
         }
     }
     out
@@ -1209,20 +1250,46 @@ fn check_path(
 }
 
 #[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    clipped: bool,
+}
+
+impl Captured {
+    fn push(&mut self, bytes: &[u8]) {
+        let room = CAPTURE_MAX.saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        self.clipped |= bytes.len() > room;
+    }
+
+    fn redact(&mut self, redactor: &Redactor) {
+        if !redactor.is_empty() {
+            self.bytes = redactor.bytes(std::mem::take(&mut self.bytes));
+        }
+        if self.clipped {
+            let kept = self.bytes.len().saturating_sub(redactor.overhang());
+            self.bytes.truncate(kept);
+            self.bytes
+                .extend_from_slice(shell_kernel::spill::TRUNCATED.as_bytes());
+        }
+    }
+}
+
+#[derive(Default)]
 struct RunOutput {
     batches: Vec<RecordBatch>,
-    stdout: Vec<u8>,
-    stderr: String,
+    stdout: Captured,
+    stderr: Captured,
 }
 
 impl RunOutput {
     fn redact(&mut self, redactor: &Redactor) {
-        if redactor.is_empty() {
-            return;
+        if !redactor.is_empty() {
+            self.batches.iter_mut().for_each(|b| b.redact(redactor));
         }
-        self.batches.iter_mut().for_each(|b| b.redact(redactor));
-        self.stdout = redactor.bytes(std::mem::take(&mut self.stdout));
-        self.stderr = redactor.text(&self.stderr).into_owned();
+        self.stdout.redact(redactor);
+        self.stderr.redact(redactor);
     }
 }
 
@@ -1242,8 +1309,15 @@ impl OutputSummary {
 }
 
 enum Budget {
-    Within { used: usize, kept: usize },
-    Spilling { kept: usize, buf: String },
+    Within {
+        used: usize,
+        kept: usize,
+    },
+    Spilling {
+        kept: usize,
+        buf: String,
+        full: bool,
+    },
 }
 
 impl Budget {
@@ -1257,23 +1331,39 @@ impl Budget {
         if let Self::Within { used, kept } = *self
             && used + line.len() + 1 > max
         {
-            let mut buf = String::new();
+            let mut spilling = Self::Spilling {
+                kept,
+                buf: String::new(),
+                full: false,
+            };
             for earlier in records.json_lines().take(kept) {
-                buf.push_str(&earlier);
-                buf.push('\n');
+                spilling.spill_line(&earlier);
             }
-            *self = Self::Spilling { kept, buf };
+            *self = spilling;
         }
         match self {
             Self::Within { used, kept } => {
                 *used += line.len() + 1;
                 *kept += 1;
             }
-            Self::Spilling { buf, .. } => {
-                buf.push_str(line);
-                buf.push('\n');
-            }
+            Self::Spilling { .. } => self.spill_line(line),
         }
+    }
+
+    fn spill_line(&mut self, line: &str) {
+        let Self::Spilling { buf, full, .. } = self else {
+            return;
+        };
+        if *full {
+            return;
+        }
+        if buf.len() + line.len() + 1 > CAPTURE_MAX {
+            *full = true;
+            buf.push_str(shell_kernel::spill::TRUNCATED);
+            return;
+        }
+        buf.push_str(line);
+        buf.push('\n');
     }
 }
 
@@ -1287,16 +1377,17 @@ fn send_output(
     out.redact(redactor);
     let mut summary = OutputSummary {
         exit_code,
-        truncated: false,
+        truncated: out.stdout.clipped || out.stderr.clipped,
         spill_uri: None,
     };
     let max = params.max_output_bytes.unwrap_or(usize::MAX);
     send_records(call, params, &out.batches, max, &mut summary)?;
     // Chunks are merged per kind, so notices like "running the real ls" must be sent before the output they announce.
-    if !out.stderr.is_empty() {
-        call.send(&call.chunk(Payload::Stderr(out.stderr)))?;
+    if !out.stderr.bytes.is_empty() {
+        let text = String::from_utf8_lossy(&out.stderr.bytes).into_owned();
+        call.send(&call.chunk(Payload::Stderr(text)))?;
     }
-    send_stdout(call, params, &out.stdout, max, &mut summary)?;
+    send_stdout(call, params, &out.stdout.bytes, max, &mut summary)?;
     Ok(summary)
 }
 
@@ -1377,6 +1468,9 @@ fn send_stdout(
     }
     call.send(&call.chunk(Payload::Stdout(String::from_utf8_lossy(kept).into_owned())))
 }
+
+#[cfg(test)]
+mod output_tests;
 
 #[cfg(test)]
 mod tests {
