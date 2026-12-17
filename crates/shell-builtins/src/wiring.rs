@@ -13,6 +13,7 @@ use shell_kernel::{
 };
 use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
+use crate::builtin::ReadBound;
 use crate::detach::STATE_FD;
 use crate::pipeline::{Ctx, Kind, Stage};
 use crate::sink::{Sink, write_endpoint};
@@ -85,10 +86,15 @@ fn feed<'scope, 'env>(
 }
 
 /// Reads on a helper thread: a producer stopped by Ctrl-Z would leave an inline read blocked.
-pub(crate) fn read_all_watching(plan: &Plan, fd: OwnedFd, producers: Pid) -> io::Result<Vec<u8>> {
+pub(crate) fn read_pipe_watching(
+    plan: &Plan,
+    fd: OwnedFd,
+    producers: Pid,
+    bound: Option<ReadBound>,
+) -> io::Result<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().spawn_scoped(plan.scope, move || {
-        let _ = tx.send(read_all(fd));
+        let _ = tx.send(read_bounded(File::from(fd), bound));
     })?;
     loop {
         match rx.recv_timeout(STOP_POLL) {
@@ -128,10 +134,15 @@ fn drain<'scope, 'env>(
     })
 }
 
-pub(crate) fn read_all(fd: OwnedFd) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::from(fd).read_to_end(&mut bytes)?;
-    Ok(bytes)
+pub(crate) fn read_bounded(mut reader: impl Read, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
+    match bound {
+        Some(bound) => bound.read(reader),
+        None => {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+    }
 }
 
 fn child_fd(

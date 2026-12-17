@@ -1,5 +1,4 @@
 use std::cell::Cell;
-use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,7 +16,7 @@ use shell_syntax::ast::{
 use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel, Value};
 
 use crate::args::Args;
-use crate::builtin::{Builtin, Placement, TxPolicy};
+use crate::builtin::{Builtin, Placement, ReadBound, Signature, TxPolicy};
 use crate::builtins::common::{is_hashline, resolve_path};
 use crate::builtins::lookup;
 use crate::compound;
@@ -30,7 +29,8 @@ use crate::sink::Sink;
 use crate::timing;
 use crate::traps;
 use crate::wiring::{
-    Launched, Link, Plan, finish_foreground, launch_external, pipe, read_all, read_all_watching,
+    Launched, Link, Plan, finish_foreground, launch_external, pipe, read_bounded,
+    read_pipe_watching,
 };
 
 pub use shell_kernel::Flow;
@@ -505,6 +505,21 @@ fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
     text
 }
 
+fn streams_non_regular(session: &Session, sig: &'static Signature, argv: &[String]) -> bool {
+    if sig.name != "cat" {
+        return false;
+    }
+    let Ok(parsed) = Args::parse(sig, &argv[1..]) else {
+        return false;
+    };
+    !parsed.has("raw")
+        && parsed.operands.iter().any(|op| {
+            *op != "-"
+                && std::fs::metadata(resolve_path(session, op))
+                    .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+        })
+}
+
 fn defers_to_executable(
     session: &mut Session,
     builtin: &dyn Builtin,
@@ -513,6 +528,9 @@ fn defers_to_executable(
     let sig = builtin.signature();
     if !sig.strict_options {
         return None;
+    }
+    if streams_non_regular(session, sig, argv) && find_executable(session, &argv[0]).is_some() {
+        return Some(None);
     }
     let option = Args::unknown_option(sig, &argv[1..])?;
     let path = find_executable(session, &argv[0])?;
@@ -798,19 +816,13 @@ fn run_assignments(session: &mut Session, stage: &Stage, ctx: &Ctx<'_>, single: 
     }
 }
 
-fn read_endpoint(endpoint: &Endpoint) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+fn read_endpoint(endpoint: &Endpoint, bound: Option<ReadBound>) -> std::io::Result<Vec<u8>> {
     match endpoint {
-        Endpoint::Tty(Stream::In) => {
-            std::io::stdin().lock().read_to_end(&mut bytes)?;
-        }
-        Endpoint::File(fd) => {
-            std::fs::File::from(fd.try_clone()?).read_to_end(&mut bytes)?;
-        }
-        Endpoint::Bytes(source) => bytes = source.take_rest(),
-        _ => {}
+        Endpoint::Tty(Stream::In) => read_bounded(std::io::stdin().lock(), bound),
+        Endpoint::File(fd) => read_bounded(std::fs::File::from(fd.try_clone()?), bound),
+        Endpoint::Bytes(source) => Ok(source.take_rest()),
+        _ => Ok(Vec::new()),
     }
-    Ok(bytes)
 }
 
 fn builtin_input(
@@ -826,21 +838,27 @@ fn builtin_input(
     let stdin = fds.get(0).unwrap_or(&Endpoint::Closed);
     let redirected = !ambient.get(0).is_some_and(|e| e.same(stdin));
     let io_err = |e: std::io::Error| StructuredDiagnostic::from_io(Code::Stdin, &e, None);
-    if redirected && redirects_stdin(stage.redirs) && builtin.reads_input(args) {
-        return read_endpoint(stdin).map(Value::Bytes).map_err(io_err);
+    let reads = builtin.reads_input(args);
+    let bound = builtin.read_bound(args);
+    if redirected && redirects_stdin(stage.redirs) && reads {
+        return read_endpoint(stdin, bound)
+            .map(Value::Bytes)
+            .map_err(io_err);
     }
     match input {
         Link::Value(value) => Ok(value),
+        Link::Pipe(_) if !reads => Ok(Value::Empty),
         Link::Pipe(fd) => match watch {
-            Some(producers) => read_all_watching(plan, fd, producers),
-            None => read_all(fd),
+            Some(producers) => read_pipe_watching(plan, fd, producers, bound),
+            None => read_bounded(std::fs::File::from(fd), bound),
         }
         .map(Value::Bytes)
         .map_err(|e| StructuredDiagnostic::from_io(Code::Pipe, &e, None)),
         Link::None => {
-            if (is_live(stdin) || matches!(stdin, Endpoint::Bytes(_))) && builtin.reads_input(args)
-            {
-                read_endpoint(stdin).map(Value::Bytes).map_err(io_err)
+            if (is_live(stdin) || matches!(stdin, Endpoint::Bytes(_))) && reads {
+                read_endpoint(stdin, bound)
+                    .map(Value::Bytes)
+                    .map_err(io_err)
             } else {
                 Ok(Value::Empty)
             }
@@ -908,19 +926,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         let incoming = std::mem::replace(&mut link, Link::None);
         let reads_table = matches!(&incoming, Link::Value(Value::Batch(b)) if !is_hashline(b))
             && !redirects_stdin(stage.redirs);
-        let live_input = match &incoming {
-            Link::Pipe(_) => true,
-            Link::None => ambient.get(0).is_some_and(is_live),
-            Link::Value(_) => false,
-        };
         let twin = match stage.kind {
-            Kind::Builtin(b)
-                if live_input
-                    && must_not_buffer_pipe(b, &stage.argv[1..])
-                    && b.reads_input(&stage.argv[1..]) =>
-            {
-                find_executable(session, &stage.argv[0]).map(|_| Vec::new())
-            }
             Kind::Builtin(b) => text_twin(session, b, stage, reads_table),
             _ => None,
         };
@@ -1202,25 +1208,6 @@ fn record_pipestatus(
     } else {
         last
     }
-}
-
-fn must_not_buffer_pipe(builtin: &dyn Builtin, args: &[String]) -> bool {
-    let numeric = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let ok = match arg.as_str() {
-            "-n" | "-c" => rest.next().is_some_and(|n| numeric(n)),
-            other => other
-                .strip_prefix("-n")
-                .or_else(|| other.strip_prefix("-c"))
-                .or_else(|| other.strip_prefix('-'))
-                .is_some_and(numeric),
-        };
-        if !ok {
-            return false;
-        }
-    }
-    builtin.signature().name == "head"
 }
 
 fn text_twin(

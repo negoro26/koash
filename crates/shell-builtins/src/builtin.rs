@@ -1,3 +1,5 @@
+use std::io::{self, BufRead, BufReader, Read};
+
 use shell_kernel::Session;
 use shell_value::{Column, Status, StructuredDiagnostic, Value};
 
@@ -121,6 +123,11 @@ macro_rules! builtin {
             $hook(args)
         }
     };
+    (@read_bound $hook:path) => {
+        fn read_bound(&self, args: &[String]) -> Option<$crate::builtin::ReadBound> {
+            $hook(args)
+        }
+    };
     (@text_writes $hook:path) => {
         fn text_writes(&self, args: &[String]) -> Option<Vec<String>> {
             $hook(args)
@@ -233,11 +240,41 @@ impl Signature {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBound {
+    Bytes(u64),
+    Lines(u64),
+}
+
+impl ReadBound {
+    pub(crate) fn read(self, reader: impl Read) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Bytes(n) => {
+                reader.take(n).read_to_end(&mut bytes)?;
+            }
+            Self::Lines(n) => {
+                let mut buf = BufReader::new(reader);
+                for _ in 0..n {
+                    if buf.read_until(b'\n', &mut bytes)? == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
 pub trait Builtin: Sync {
     fn signature(&self) -> &'static Signature;
 
     fn reads_input(&self, _args: &[String]) -> bool {
         self.signature().input != InputMode::None
+    }
+
+    fn read_bound(&self, _args: &[String]) -> Option<ReadBound> {
+        None
     }
 
     fn text_writes(&self, _args: &[String]) -> Option<Vec<String>> {

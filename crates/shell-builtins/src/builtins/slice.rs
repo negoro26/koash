@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, SeekFrom};
+use std::io::{self, Cursor, Read, SeekFrom};
 
 use shell_kernel::Session;
 use shell_value::{Code, StructuredDiagnostic, Value};
@@ -10,7 +10,7 @@ use super::common::{
 };
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
-use crate::builtin::{Flag, Signature};
+use crate::builtin::{Flag, ReadBound, Signature};
 
 const DEFAULT_LINES: u64 = 10;
 
@@ -61,6 +61,43 @@ fn read_fail(session: &mut Session, name: &str, label: &str, e: &io::Error) {
     );
 }
 
+fn selection(
+    sig: &Signature,
+    end: End,
+    args: &Args,
+) -> Result<(Unit, Window), StructuredDiagnostic> {
+    let key = args.last_of(&["n", "c"]).unwrap_or("n");
+    let (unit, what) = if key == "c" {
+        (Unit::Bytes, "bytes")
+    } else {
+        (Unit::Lines, "lines")
+    };
+    let default = DEFAULT_LINES.to_string();
+    parse_window(sig, end, args.value(key).unwrap_or(&default), what).map(|window| (unit, window))
+}
+
+fn first(unit: Unit, n: u64) -> ReadBound {
+    match unit {
+        Unit::Bytes => ReadBound::Bytes(n),
+        Unit::Lines => ReadBound::Lines(n),
+    }
+}
+
+fn bound(unit: Unit, window: Window) -> Option<ReadBound> {
+    match window {
+        Window::First(n) => Some(first(unit, n)),
+        Window::Last(_) | Window::From(_) => None,
+    }
+}
+
+pub(super) fn head_read_bound(sig: &'static Signature, raw_args: &[String]) -> Option<ReadBound> {
+    Args::parse(sig, raw_args)
+        .ok()
+        .and_then(|args| selection(sig, End::Head, &args).ok())
+        .and_then(|(unit, window)| bound(unit, window))
+        .or(Some(ReadBound::Bytes(0)))
+}
+
 pub(super) fn run(
     session: &mut Session,
     sig: &'static Signature,
@@ -69,14 +106,7 @@ pub(super) fn run(
     input: Value,
 ) -> Result<Value, StructuredDiagnostic> {
     let args = Args::parse(sig, raw_args)?;
-    let key = args.last_of(&["n", "c"]).unwrap_or("n");
-    let (unit, what) = if key == "c" {
-        (Unit::Bytes, "bytes")
-    } else {
-        (Unit::Lines, "lines")
-    };
-    let default = DEFAULT_LINES.to_string();
-    let window = parse_window(sig, end, args.value(key).unwrap_or(&default), what)?;
+    let (unit, window) = selection(sig, end, &args)?;
     let raw = args.has("raw") || matches!(unit, Unit::Bytes);
 
     if args.operands.is_empty() {
@@ -94,7 +124,7 @@ pub(super) fn run(
             let bytes = input.take().map(Value::into_raw_bytes).unwrap_or_default();
             ("standard input", Source::Memory(Cursor::new(bytes)))
         } else {
-            match open(session, sig, operand) {
+            match open(session, sig, operand, bound(unit, window)) {
                 Some(source) => (*operand, source),
                 None => continue,
             }
@@ -176,7 +206,12 @@ fn cannot_open(session: &mut Session, name: &str, operand: &str, e: &io::Error) 
     );
 }
 
-fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source> {
+fn open(
+    session: &mut Session,
+    sig: &Signature,
+    operand: &str,
+    bound: Option<ReadBound>,
+) -> Option<Source> {
     let path = resolve_path(session, operand);
     let meta = match fs::metadata(&path) {
         Ok(meta) => meta,
@@ -196,6 +231,8 @@ fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source>
     match File::open(&path).and_then(|mut file| {
         if meta.is_file() {
             Ok(Source::Seekable(file, meta.len()))
+        } else if let Some(bound) = bound {
+            Ok(Source::Stream(file, bound))
         } else {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -216,29 +253,27 @@ fn open(session: &mut Session, sig: &Signature, operand: &str) -> Option<Source>
 enum Source {
     Seekable(File, u64),
     Memory(Cursor<Vec<u8>>),
+    Stream(File, ReadBound),
 }
 
 impl Source {
-    fn with<T>(
-        &mut self,
-        f: impl FnOnce(&mut dyn ReadSeek, u64) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let len = match self {
-            Source::Seekable(_, len) => *len,
-            Source::Memory(cursor) => cursor.get_ref().len() as u64,
-        };
+    fn select(&mut self, unit: Unit, window: Window) -> io::Result<(u64, Vec<u8>)> {
         match self {
-            Source::Seekable(file, _) => f(file, len),
-            Source::Memory(cursor) => f(cursor, len),
+            Source::Seekable(file, len) => select(file, *len, unit, window),
+            Source::Memory(cursor) => {
+                let len = cursor.get_ref().len() as u64;
+                select(cursor, len, unit, window)
+            }
+            Source::Stream(file, bound) => bound.read(file).map(|bytes| (0, bytes)),
         }
     }
 
-    fn select(&mut self, unit: Unit, window: Window) -> io::Result<(u64, Vec<u8>)> {
-        self.with(|s, len| select(s, len, unit, window))
-    }
-
     fn newlines_before(&mut self, offset: u64) -> io::Result<u64> {
-        self.with(|s, _| count_newlines(s, offset))
+        match self {
+            Source::Seekable(file, _) => count_newlines(file, offset),
+            Source::Memory(cursor) => count_newlines(cursor, offset),
+            Source::Stream(..) => Ok(0),
+        }
     }
 }
 
@@ -250,21 +285,7 @@ fn select(
 ) -> io::Result<(u64, Vec<u8>)> {
     s.seek(SeekFrom::Start(0))?;
     let start = match (unit, window) {
-        (Unit::Bytes, Window::First(n)) => {
-            let mut bytes = Vec::new();
-            s.take(n).read_to_end(&mut bytes)?;
-            return Ok((0, bytes));
-        }
-        (Unit::Lines, Window::First(n)) => {
-            let mut reader = BufReader::new(s);
-            let mut bytes = Vec::new();
-            for _ in 0..n {
-                if reader.read_until(b'\n', &mut bytes)? == 0 {
-                    break;
-                }
-            }
-            return Ok((0, bytes));
-        }
+        (_, Window::First(n)) => return first(unit, n).read(s).map(|bytes| (0, bytes)),
         (Unit::Bytes, Window::Last(n)) => len.saturating_sub(n),
         (Unit::Bytes, Window::From(n)) => n.saturating_sub(1).min(len),
         (Unit::Lines, Window::Last(n)) => last_lines_start(s, len, n)?,
