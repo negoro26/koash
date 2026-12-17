@@ -8,6 +8,7 @@ use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
 use shell_syntax::{Code, Status, SyntaxError, parse};
 
+use crate::attach;
 use crate::invocation::{Flag, Input, Run};
 
 fn load_state(fd: i32) -> Result<SessionSnapshot, String> {
@@ -130,6 +131,16 @@ pub fn execute(run: Run) -> ExitCode {
                 ExitCode::from(2)
             }
         };
+    }
+    if let Input::Command(script) = &run.input
+        && run.name.is_none()
+        && run.args.is_empty()
+        && run.flags.is_empty()
+        && run.state_fd.is_none()
+        && !run.tsp
+        && let Some(code) = attach::try_attach_socket(script)
+    {
+        return code;
     }
     let mut session = Session::new(false).unwrap_or_else(|diag| {
         eprintln!("koa: {diag}");

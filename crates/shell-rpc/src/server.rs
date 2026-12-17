@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -15,11 +15,11 @@ use shell_builtins::{
     flag_spellings, run_program, writes_file,
 };
 use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
-use shell_syntax::ast::{Redirection, SimpleCommand};
+use shell_syntax::ast::{Name, Redirection, SimpleCommand};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
-    Code, RecordBatch, Records, Status, StructuredDiagnostic, TaintLevel, batch_to_compact_sigil,
-    redact_secrets,
+    Code, RecordBatch, Records, Status, StructuredDiagnostic, TaintLevel, Value,
+    batch_to_compact_sigil, redact_secrets,
 };
 
 use crate::protocol::{
@@ -67,7 +67,7 @@ struct ExecRequest {
 enum Incoming {
     Exec(
         Option<serde_json::Value>,
-        Result<ExecRequest, StructuredDiagnostic>,
+        Result<Box<ExecRequest>, StructuredDiagnostic>,
     ),
     Other(RpcRequest),
 }
@@ -500,7 +500,7 @@ impl RpcServer {
     }
 
     fn create(&self) -> Result<serde_json::Value, StructuredDiagnostic> {
-        Ok(self.register(Session::new(false)?))
+        Ok(self.register(new_session(None)?))
     }
 
     fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -539,15 +539,16 @@ impl RpcServer {
     fn handle_exec(
         &self,
         id: Option<serde_json::Value>,
-        exec: ExecRequest,
+        exec: Box<ExecRequest>,
         writer: &Writer,
         tx: &Sender<Job>,
     ) -> Result<(), StructuredDiagnostic> {
-        let ExecRequest { params, program } = exec;
+        let ExecRequest { params, program } = *exec;
         let refused = {
             let slots = lock(&self.sessions);
             match slots.get(&params.session_id) {
                 _ if self.sessions.queued.load(Ordering::SeqCst) > 0 => None,
+                None if params.auto_create => None,
                 None => Some(not_found(&params.session_id)),
                 Some(Slot::Busy(watch)) if watch.abandoned.load(Ordering::Relaxed) => {
                     Some(busy(&params.session_id))
@@ -605,10 +606,10 @@ enum Admission {
     Blocked(String),
 }
 
-fn exec_request(params: serde_json::Value) -> Result<ExecRequest, StructuredDiagnostic> {
+fn exec_request(params: serde_json::Value) -> Result<Box<ExecRequest>, StructuredDiagnostic> {
     let params = parse_params::<ExecParams>(params)?;
     let program = shell_syntax::parse(&params.command);
-    Ok(ExecRequest { params, program })
+    Ok(Box::new(ExecRequest { params, program }))
 }
 
 fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), StructuredDiagnostic> {
@@ -638,6 +639,17 @@ fn unqueue(sessions: &Sessions) {
     }
 }
 
+fn new_session(cwd: Option<&str>) -> Result<Session, StructuredDiagnostic> {
+    let mut session = Session::new(false)?;
+    if let Some(name) = Name::parse("KOA_SOCK") {
+        let _ = session.vars.unset(&name);
+    }
+    if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
+        session.set_cwd(dir);
+    }
+    Ok(session)
+}
+
 fn admit(
     sessions: &Sessions,
     params: &ExecParams,
@@ -648,6 +660,12 @@ fn admit(
     let mut slots = lock(sessions);
     if sessions.queued.fetch_sub(1, Ordering::SeqCst) == 1 {
         wake(sessions);
+    }
+    if params.auto_create && !slots.contains_key(key) {
+        match new_session(params.initial_cwd.as_deref()) {
+            Ok(session) => slots.insert(key.clone(), Slot::Ready(Box::new(session))),
+            Err(diag) => return Admission::Reject(diag),
+        };
     }
     let Some(slot) = slots.get_mut(key) else {
         return Admission::Reject(not_found(key));
@@ -1044,11 +1062,27 @@ fn send_output(
             spill_uri = write_spill_file(spill_buf.as_bytes(), "ndjson");
         }
         if kept > 0 {
-            let event = if params.format.as_deref() == Some("compact") {
-                let sigil = batch_to_compact_sigil(&RecordBatch::merged(&out.batches, kept));
-                stream_chunk(id, None, Some(redact(sigil, redact_env)), None, None)
-            } else {
-                stream_chunk(id, Some(records.take(kept)), None, None, None)
+            let event = match params.format.as_deref() {
+                Some("compact") => {
+                    let sigil = batch_to_compact_sigil(&RecordBatch::merged(&out.batches, kept));
+                    stream_chunk(id, None, Some(redact(sigil, redact_env)), None, None)
+                }
+                Some("text") => {
+                    let mut text = Vec::new();
+                    let mut left = kept;
+                    for batch in &out.batches {
+                        if left == 0 {
+                            break;
+                        }
+                        let mut batch = batch.clone();
+                        batch.truncate_rows(left);
+                        left -= batch.nrows();
+                        Value::from_batch(batch).render_tty(&mut text, false, None);
+                    }
+                    let text = String::from_utf8_lossy(&text).into_owned();
+                    stream_chunk(id, None, None, Some(redact(text, redact_env)), None)
+                }
+                _ => stream_chunk(id, Some(records.take(kept)), None, None, None),
             };
             send(writer, &event)?;
         }

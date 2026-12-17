@@ -398,6 +398,10 @@ fn run_pipeline(
     }
     let alone = match stages.as_slice() {
         [stage] => match &stage.kind {
+            Kind::Inline(inline @ (Inline::Function(_) | Inline::Compound(_))) => {
+                let label = stage.argv.first().map_or("compound", String::as_str);
+                Some(session.in_tx(label, |s| run_inline(s, inline, stage, ctx)))
+            }
             Kind::Inline(inline) => Some(run_inline(session, inline, stage, ctx)),
             Kind::Assign(_) if stage.redirs.is_empty() => {
                 Some(run_assignments(session, stage, ctx, true))

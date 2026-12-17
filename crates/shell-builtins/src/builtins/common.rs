@@ -105,12 +105,58 @@ pub(crate) fn push_hashline_rows<'a>(
     }
 }
 
+pub(crate) fn basic_to_extended_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars();
+    let mut bracket_len = None::<usize>;
+    while let Some(c) = chars.next() {
+        if let Some(len) = bracket_len.as_mut() {
+            out.push(c);
+            let closes = c == ']' && *len > 0 && !(*len == 1 && out.ends_with("^]"));
+            if closes {
+                bracket_len = None;
+            } else {
+                *len += 1;
+            }
+            continue;
+        }
+        match c {
+            '[' => {
+                bracket_len = Some(0);
+                out.push(c);
+            }
+            '\\' => match chars.next() {
+                Some(next @ ('|' | '(' | ')' | '+' | '?' | '{' | '}')) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '|' | '(' | ')' | '+' | '?' | '{' | '}' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn grep_matcher(
     pattern: &str,
     ignore_case: bool,
     fixed: bool,
     word: bool,
+    extended: bool,
 ) -> Result<RegexMatcher, StructuredDiagnostic> {
+    let translated;
+    let pattern = if fixed || extended {
+        pattern
+    } else {
+        translated = basic_to_extended_regex(pattern);
+        &translated
+    };
     RegexMatcherBuilder::new()
         .case_insensitive(ignore_case)
         .fixed_strings(fixed)
@@ -124,6 +170,7 @@ pub struct GrepPlan {
     pub pattern: String,
     pub ignore_case: bool,
     pub fixed: bool,
+    pub extended: bool,
     pub word: bool,
     pub invert: bool,
     pub count: bool,
@@ -132,7 +179,13 @@ pub struct GrepPlan {
 
 impl GrepPlan {
     pub fn matcher(&self) -> Result<RegexMatcher, StructuredDiagnostic> {
-        grep_matcher(&self.pattern, self.ignore_case, self.fixed, self.word)
+        grep_matcher(
+            &self.pattern,
+            self.ignore_case,
+            self.fixed,
+            self.word,
+            self.extended,
+        )
     }
 }
 

@@ -144,12 +144,19 @@ echo changed > f; ls .koa/undo | count | select count | to compact
 
 #### evicting a ledger entry deletes its snapshot
 ## setup: echo original > f
-for i in $(seq 1 60); do echo $i > f; done
+eval "$(printf 'echo %s > f\n' $(seq 1 60))"
 find .koa/undo -type f | where path =~ snap- | count | to compact; undo > /dev/null; cat --raw f
 ---
 @schema:count
 50
 59
+
+#### a loop is one transaction
+## setup: echo original > f
+for i in 1 2 3; do echo $i > f; done; undo | /usr/bin/cut -f2; cat --raw f
+---
+tx_001
+original
 
 #### undo refuses after an external ran with nothing recorded before it
 ## setup: echo original > f

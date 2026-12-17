@@ -606,3 +606,71 @@ help rm | select flags | to compact; help find | select flags | to compact
 -r --recursive -R -f --force -d --dir -v --verbose --what-if
 @schema:flags
 -t -type -name -iname -maxdepth --hidden
+
+#### cat -L emits a 1-based inclusive line range of each file
+## setup: printf 'l1\nl2\nl3\nl4\nl5\n' > f
+cat -r -L 2:3 f; cat -r -n -L 4: f; cat -r --lines ,2 f; cat -L 3 f | to compact
+---
+l2
+l3
+     4	l4
+     5	l5
+l1
+l2
+@schema:file|line|hash|text
+f¦3¦b28¦l3
+
+#### cat -L rejects an empty or backwards range
+## stderr: invalid line range
+cat -L 4:2 f; echo st=$?
+---
+st=2
+
+#### patch replaces an anchored range with standard input
+## setup: printf 'a\nb\nc\nd\n' > f
+h2=$(cat -L 2:2 f | select hash | to compact | tail -n 1); h3=$(cat -L 3:3 f | select hash | to compact | tail -n 1); printf 'X\nY\nZ\n' | patch --stdin f 2:$h2..3:$h3 | select status | to compact; cat -r f
+---
+@schema:status
+patched
+a
+X
+Y
+Z
+d
+
+#### patch --what-if previews a range without writing
+## setup: printf 'a\nb\nc\n' > f
+h1=$(cat -L 1:1 f | select hash | to compact | tail -n 1); h2=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch --what-if f 1:$h1..2:$h2 --delete | select action detail | to compact; cat -r f
+---
+@schema:action|detail
+patch¦delete lines 1..2
+a
+b
+c
+
+#### where combines clauses with and, or
+## setup: echo xx > a; echo xxxxxxxxxxxx > b; echo x > c; mkdir d
+ls | where size > 5 and kind == file | select name | to compact; ls | where name == a or kind == dir | select name | to compact
+---
+@schema:name
+b
+@schema:name
+a
+d
+
+#### grep reads basic regular expressions unless -E or -P
+## setup: printf 'alpha\nbeta(1)\ngamma|x\nab+c\n' > f
+grep 'alpha\|gamma' f | count | to compact; grep -E 'alpha|gamma' f | count | to compact; grep 'gamma|x' f | count | to compact; grep 'beta(' f | count | to compact; grep 'ab+c' f | count | to compact; grep 'ab\+c' f | count | to compact
+---
+@schema:count
+2
+@schema:count
+2
+@schema:count
+1
+@schema:count
+1
+@schema:count
+1
+@schema:count
+0

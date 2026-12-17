@@ -134,7 +134,17 @@ static SIGNATURE: Signature = Signature {
         Flag::switch(
             'E',
             "extended-regexp",
-            "accepted; patterns are always extended regular expressions",
+            "interpret the pattern as an extended regular expression",
+        ),
+        Flag::switch(
+            'G',
+            "basic-regexp",
+            "interpret the pattern as a basic regular expression (the default)",
+        ),
+        Flag::switch(
+            'P',
+            "perl-regexp",
+            "interpret the pattern as a Perl-style regular expression",
         ),
         Flag::switch('F', "fixed-strings", "match the pattern as plain text"),
         Flag::switch('w', "word-regexp", "match whole words only"),
@@ -187,6 +197,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         opts.case_insensitive,
         opts.fixed_strings,
         opts.word_match,
+        opts.extended,
     )?;
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
     if opts.positional.len() == 1 && !(opts.recursive && matches!(input, Value::Empty)) {
@@ -283,6 +294,7 @@ fn reads_input(args: &[String]) -> bool {
 
 struct GrepOpts {
     case_insensitive: bool,
+    extended: bool,
     fixed_strings: bool,
     word_match: bool,
     invert: bool,
@@ -315,6 +327,7 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     let globs = |key: &str| args.values(key).map(str::to_string).collect::<Vec<_>>();
     Ok(GrepOpts {
         case_insensitive: args.has("ignore-case"),
+        extended: args.last_of(&["E", "G", "P"]).is_some_and(|f| f != "G"),
         fixed_strings: args.has("fixed-strings"),
         word_match: args.has("word-regexp"),
         invert: args.has("invert-match"),

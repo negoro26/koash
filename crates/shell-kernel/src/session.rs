@@ -351,6 +351,7 @@ pub struct Session {
     undo_store: UndoStore,
     pub next_tx_id: usize,
     tx_open: bool,
+    tx_scope: u32,
     tx_command: String,
     tx_pending_opaque: Option<String>,
     pub taint: TaintLevel,
@@ -401,6 +402,7 @@ impl Session {
             opaque_floor: None,
             next_tx_id: 1,
             tx_open: false,
+            tx_scope: 0,
             tx_command: String::new(),
             tx_pending_opaque: None,
             taint: TaintLevel::TrustedLocal,
@@ -416,6 +418,11 @@ impl Session {
             options: Options::default(),
             umask: with_masks(|masks| masks.inherited),
         }
+    }
+
+    pub fn set_cwd(&mut self, dir: PathBuf) {
+        self.cwd = dir;
+        self.publish_pwd();
     }
 
     fn publish_pwd(&mut self) {
@@ -652,10 +659,21 @@ impl Session {
     }
 
     pub fn begin_tx(&mut self, command: &str) {
+        if self.tx_scope == 0 {
+            self.close_tx();
+            self.tx_open = true;
+            self.tx_command.clear();
+            self.tx_command.push_str(command);
+        }
+    }
+
+    pub fn in_tx<R>(&mut self, command: &str, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.begin_tx(command);
+        self.tx_scope += 1;
+        let out = body(self);
+        self.tx_scope -= 1;
         self.finish_tx();
-        self.tx_open = true;
-        self.tx_command.clear();
-        self.tx_command.push_str(command);
+        out
     }
 
     fn materialize_tx(&mut self) {
@@ -740,6 +758,12 @@ impl Session {
     }
 
     pub fn finish_tx(&mut self) {
+        if self.tx_scope == 0 {
+            self.close_tx();
+        }
+    }
+
+    fn close_tx(&mut self) {
         if self.tx_open {
             self.tx_open = false;
             if let Some(what) = self.tx_pending_opaque.take() {
@@ -821,7 +845,7 @@ impl Session {
     }
 
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
-        self.finish_tx();
+        self.close_tx();
         let Some(record) = self.redo_log.last() else {
             return Ok(None);
         };
@@ -851,7 +875,7 @@ impl Session {
         &mut self,
         force: bool,
     ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
-        self.finish_tx();
+        self.close_tx();
         let opaque = |message: String| tx_error(Code::TxOpaque, message);
         let Some(last) = self.tx_log.last() else {
             return self.opaque_floor.as_ref().map_or(Ok(None), |cmd| {

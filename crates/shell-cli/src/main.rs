@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use shell_rpc::RpcServer;
 
+mod attach;
 mod invocation;
 mod rc;
 mod repl;

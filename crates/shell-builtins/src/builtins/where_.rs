@@ -50,36 +50,85 @@ impl Cmp {
 
 builtin!(Where, &SIGNATURE, run);
 
+struct Clause<'a> {
+    field: &'a str,
+    predicate: Predicate<'a>,
+}
+
+fn usage() -> StructuredDiagnostic {
+    StructuredDiagnostic::new(
+        Code::Args,
+        "where requires `<field> <op> <value> [(and|or) <field> <op> <value>]*`",
+        None,
+        Some("example: ls | where size > 10kb and kind == file".to_string()),
+    )
+}
+
+fn parse(args: &[String]) -> Result<Vec<Vec<Clause<'_>>>, StructuredDiagnostic> {
+    if args.len() % 4 != 3 {
+        return Err(usage());
+    }
+    let mut any: Vec<Vec<Clause<'_>>> = vec![Vec::new()];
+    for (index, chunk) in args.chunks(4).enumerate() {
+        if index > 0 {
+            match args[index * 4 - 1].as_str() {
+                "and" => {}
+                "or" => any.push(Vec::new()),
+                other => {
+                    return Err(StructuredDiagnostic::new(
+                        Code::Args,
+                        format!("where: expected `and` or `or`, got `{other}`"),
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+        let [field, op, rhs, ..] = chunk else {
+            return Err(usage());
+        };
+        let Some(cmp) = Cmp::parse(op) else {
+            return Err(StructuredDiagnostic::new(
+                Code::Args,
+                format!("where: unknown operator `{op}`"),
+                None,
+                Some("operators: == != < <= > >= =~".to_string()),
+            ));
+        };
+        let clause = Clause {
+            field,
+            predicate: Predicate::new(cmp, rhs),
+        };
+        if let Some(all) = any.last_mut() {
+            all.push(clause);
+        }
+    }
+    Ok(any)
+}
+
 pub(super) fn reads_only(args: &[String], columns: &[&str]) -> bool {
-    matches!(args, [field, op, _] if columns.contains(&field.as_str()) && Cmp::parse(op).is_some())
+    parse(args).is_ok_and(|any| {
+        any.iter()
+            .flatten()
+            .all(|clause| columns.contains(&clause.field))
+    })
 }
 
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
-    let [field, op, rhs_raw] = args else {
-        return Err(StructuredDiagnostic::new(
-            Code::Args,
-            "where requires `<field> <op> <value>`",
-            None,
-            Some("example: ls | where size > 10kb".to_string()),
-        ));
-    };
-    let Some(cmp) = Cmp::parse(op) else {
-        return Err(StructuredDiagnostic::new(
-            Code::Args,
-            format!("where: unknown operator `{op}`"),
-            None,
-            Some("operators: == != < <= > >= =~".to_string()),
-        ));
-    };
+    let any = parse(args)?;
     let mut batch = input.into_batch();
-    let Some(col_idx) = batch.col_index(field) else {
-        batch.truncate_rows(0);
-        return Ok(Value::from_batch(batch));
-    };
-
-    let predicate = Predicate::new(cmp, rhs_raw);
+    let columns: Vec<Vec<Option<usize>>> = any
+        .iter()
+        .map(|all| all.iter().map(|c| batch.col_index(c.field)).collect())
+        .collect();
     let mut scratch = String::new();
-    batch.retain_rows(|row| predicate.matches(row.get(col_idx), &mut scratch));
+    batch.retain_rows(|row| {
+        any.iter().zip(&columns).any(|(all, cols)| {
+            all.iter().zip(cols).all(|(clause, col)| {
+                col.is_some_and(|i| clause.predicate.matches(row.get(i), &mut scratch))
+            })
+        })
+    });
     Ok(Value::from_batch(batch))
 }
 

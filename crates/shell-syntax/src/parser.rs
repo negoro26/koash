@@ -864,8 +864,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Op::Redirect => {
-                    if words.len() == 2
-                        && words.first().and_then(plain_text) == Some("where")
+                    if expects_where_operator(&words)
                         && let Some(op) = self.where_operator()
                     {
                         words.push(op);
@@ -994,6 +993,14 @@ impl<'a> Parser<'a> {
         self.last_end = end;
         Some(self.literal_word(self.slice(start, end), (start, end)))
     }
+}
+
+fn expects_where_operator(words: &[Word]) -> bool {
+    words.first().and_then(plain_text) == Some("where")
+        && (words.len() == 2
+            || (words.len() >= 6
+                && words.len() % 4 == 2
+                && matches!(plain_text(&words[words.len() - 2]), Some("and" | "or"))))
 }
 
 fn push_exact<T>(list: &mut Vec<T>, item: T) {

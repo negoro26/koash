@@ -3,11 +3,11 @@ use std::io::{self, Cursor, Read, SeekFrom};
 use std::path::Path;
 
 use shell_kernel::Session;
-use shell_value::{Code, Value};
+use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, ReadSeek, Window, count_newlines, hashline_rows,
-    operands_read_stdin, push_hashline_rows, resolve_path, text_lines,
+    operands_read_stdin, push_hashline_rows, resolve_path, text_lines, usage_error,
 };
 use super::fs_ops::fail_io;
 use super::grep::grep_files;
@@ -29,6 +29,11 @@ static SIGNATURE: Signature = Signature {
             "number",
             "number the lines of raw output (Hashline rows always carry line numbers)",
         ),
+        Flag::valued(
+            'L',
+            "lines",
+            "emit only the lines in the 1-based inclusive range START:END of each file",
+        ),
     ],
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
@@ -37,6 +42,36 @@ static SIGNATURE: Signature = Signature {
 };
 
 builtin!(Cat, &SIGNATURE, run, reads_input = reads_input);
+
+fn parse_line_range(spec: &str) -> Result<(u64, u64), StructuredDiagnostic> {
+    let invalid = || {
+        usage_error(
+            format!("cat: invalid line range '{spec}'"),
+            "cat [-r] [-n] [-L START:END] [FILE]...",
+        )
+    };
+    let bound = |text: &str, open: u64| match text.trim() {
+        "" => Ok(open),
+        digits => digits.parse::<u64>().map_err(|_| invalid()),
+    };
+    let spec = spec.trim();
+    let (start, end) = match spec
+        .split_once(':')
+        .or_else(|| spec.split_once(".."))
+        .or_else(|| spec.split_once(','))
+    {
+        Some((start, end)) => (bound(start, 1)?, bound(end, u64::MAX)?),
+        None if spec.is_empty() => return Err(invalid()),
+        None => {
+            let line = bound(spec, 0)?;
+            (line, line)
+        }
+    };
+    if start == 0 || start > end {
+        return Err(invalid());
+    }
+    Ok((start, end))
+}
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     read(session, args, None, input)
@@ -51,7 +86,8 @@ pub(crate) fn read(
     let args = Args::parse(&SIGNATURE, args)?;
     let raw = args.has("raw");
     let number = args.has("number") && raw;
-    if args.operands.is_empty() && !number {
+    let range = args.value("lines").map(parse_line_range).transpose()?;
+    if args.operands.is_empty() && !number && range.is_none() {
         return Ok(input);
     }
     let operands: &[&str] = if args.operands.is_empty() {
@@ -89,12 +125,23 @@ pub(crate) fn read(
     let mut rows = hashline_rows(total / 16 + 16);
     let mut numbered = 0u64;
     for (label, bytes) in sources {
+        let (start, end) = range.unwrap_or((1, u64::MAX));
         if !raw {
-            push_hashline_rows(&mut rows, label, 1, text_lines(&bytes));
-        } else if number {
-            for line in bytes.split_inclusive(|b| *b == b'\n') {
-                numbered += 1;
-                out.extend_from_slice(format!("{numbered:>6}\t").as_bytes());
+            let lines = text_lines(&bytes)
+                .skip(start as usize - 1)
+                .take((end - start).saturating_add(1) as usize);
+            push_hashline_rows(&mut rows, label, start, lines);
+        } else if number || range.is_some() {
+            let lines = bytes.split_inclusive(|b| *b == b'\n').zip(1u64..);
+            for (line, at) in lines
+                .skip(start as usize - 1)
+                .take_while(|(_, at)| *at <= end)
+            {
+                if number {
+                    numbered += 1;
+                    let shown = if range.is_some() { at } else { numbered };
+                    out.extend_from_slice(format!("{shown:>6}\t").as_bytes());
+                }
                 out.extend_from_slice(line);
             }
         } else {

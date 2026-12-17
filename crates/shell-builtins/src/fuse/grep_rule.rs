@@ -19,6 +19,7 @@ fn plan(args: &[String]) -> Option<GrepPlan> {
         pattern: pattern.clone(),
         ignore_case: false,
         fixed: false,
+        extended: false,
         word: false,
         invert: false,
         count: false,
@@ -31,7 +32,9 @@ fn plan(args: &[String]) -> Option<GrepPlan> {
             Some("word-regexp") => plan.word = true,
             Some("count") => plan.count = true,
             Some("invert-match") => plan.invert = true,
-            Some("line-number" | "extended-regexp" | "with-filename") => {}
+            Some("extended-regexp" | "perl-regexp") => plan.extended = true,
+            Some("basic-regexp") => plan.extended = false,
+            Some("line-number" | "with-filename") => {}
             Some(_) => return None,
             None => {
                 let shorts = flag.strip_prefix('-').filter(|s| !s.is_empty())?;
@@ -42,7 +45,9 @@ fn plan(args: &[String]) -> Option<GrepPlan> {
                         'w' => plan.word = true,
                         'c' => plan.count = true,
                         'v' => plan.invert = true,
-                        'n' | 'E' | 'H' => {}
+                        'E' | 'P' => plan.extended = true,
+                        'G' => plan.extended = false,
+                        'n' | 'H' => {}
                         _ => return None,
                     }
                 }
@@ -108,7 +113,7 @@ mod tests {
             &["grep", "-"],
             &["grep", "--", "-x"],
             &["grep", "-i"],
-            &["grep", "("],
+            &["grep", "\\("],
         ] {
             assert_eq!(fuses(shape), Some(false), "{shape:?}");
         }
