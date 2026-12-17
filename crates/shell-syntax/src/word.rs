@@ -646,10 +646,9 @@ impl<'a> Parser<'a> {
         map.push(self.coords.at(self.pos));
         self.pos += 1;
         let mut child = self.child(&text, Coords::Map(map));
-        let result = child.parse_items(NO_STOP);
-        self.incomplete |= child.incomplete;
+        let body = child.parse_items(NO_STOP)?;
         Ok(WordPart::CommandSubst {
-            body: result?,
+            body,
             span: self.sp(start, self.pos),
         })
     }
@@ -672,7 +671,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn unclosed_brace(&mut self, start: usize) -> Box<SyntaxError> {
+    fn unclosed_brace(&self, start: usize) -> Box<SyntaxError> {
         self.err(
             true,
             Code::UnclosedBrace,
@@ -682,7 +681,7 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn bad_subst(&mut self, start: usize) -> Box<SyntaxError> {
+    fn bad_subst(&self, start: usize) -> Box<SyntaxError> {
         let end = self.pos + self.char_at(self.pos).map_or(0, char::len_utf8);
         self.err(
             false,
@@ -693,7 +692,7 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn unsupported_param(&mut self, start: usize, what: &str, hint: &str) -> Box<SyntaxError> {
+    fn unsupported_param(&self, start: usize, what: &str, hint: &str) -> Box<SyntaxError> {
         self.err(false, Code::Unsupported, what, (start, self.pos), hint)
     }
 

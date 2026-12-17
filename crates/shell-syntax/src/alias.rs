@@ -40,7 +40,6 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
         let mut text = String::with_capacity(src.len());
         let mut copied = 0;
         let mut eligible = true;
-        let mut redirect_target = false;
         let mut cases: Vec<CaseState> = Vec::new();
         loop {
             let Ok(token) = lexer.next_token() else {
@@ -64,12 +63,12 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                 | TokenKind::Semi
                 | TokenKind::Amp
                 | TokenKind::Newline
-                | TokenKind::LParen => (eligible, redirect_target) = (true, false),
+                | TokenKind::LParen => eligible = true,
                 TokenKind::CaseEnd(_) => {
                     if let Some(state) = cases.last_mut() {
                         *state = CaseState::Patterns;
                     }
-                    (eligible, redirect_target) = (false, false);
+                    eligible = false;
                 }
                 TokenKind::RParen => {
                     eligible = state == Some(CaseState::Patterns);
@@ -77,9 +76,9 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                         *state = CaseState::Body;
                     }
                 }
-                TokenKind::Redirect { .. } => redirect_target = true,
+                TokenKind::Redirect { .. } => {}
                 TokenKind::Word(word) => {
-                    if std::mem::take(&mut redirect_target) {
+                    if token.redirect_target {
                         continue;
                     }
                     let raw = span.slice(src);

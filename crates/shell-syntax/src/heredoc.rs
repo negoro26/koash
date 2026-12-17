@@ -115,14 +115,8 @@ impl<'a> Parser<'a> {
             });
         }
         let mut child = self.child(&text, coords);
-        let parts = child
-            .word_parts(Mode::Heredoc, false)
-            .map(|(parts, _)| parts);
-        self.incomplete |= child.incomplete;
-        Ok(Word {
-            parts: parts?,
-            span,
-        })
+        let (parts, _) = child.word_parts(Mode::Heredoc, false)?;
+        Ok(Word { parts, span })
     }
 }
 

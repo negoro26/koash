@@ -3,7 +3,7 @@ use shell_syntax::ast::{
     ListOp, Param, ParamExpansion, ParamOp, RedirectKind, Redirection, SimpleCommand, Subscript,
     TestExpr, Word, WordPart,
 };
-use shell_syntax::{Program, expand_aliases, line_continues, parse, parse_arith, tokenize};
+use shell_syntax::{Program, expand_aliases, needs_more_input, parse, parse_arith, tokenize};
 
 const BINARY: [&str; 20] = [
     ",", "||", "&&", "|", "^", "&", "==", "!=", "<", "<=", ">", ">=", "<<", ">>", "+", "-", "*",
@@ -783,7 +783,7 @@ fn line_continuation_and_tokenizer() {
         "echo $((1 +",
         "echo \"a $(echo",
     ] {
-        assert!(line_continues(src), "{src:?} should continue");
+        assert!(needs_more_input(src), "{src:?} should continue");
     }
     for src in [
         "echo a",
@@ -798,11 +798,23 @@ fn line_continuation_and_tokenizer() {
         "echo a;",
         "echo a &",
     ] {
-        assert!(!line_continues(src), "{src:?} should not continue");
+        assert!(!needs_more_input(src), "{src:?} should not continue");
     }
     assert_eq!(tokenize("a | b && c || d ; e & f\n").unwrap().len(), 13);
     assert_eq!(tokenize("cat <<EOF\nbody $x\nEOF\necho").unwrap().len(), 6);
     assert!(tokenize("echo 'x").is_err());
+}
+
+#[test]
+fn lexer_marks_redirect_targets() {
+    let src = "cat >out 2>&1 <<EOF x\nbody\nEOF\nls";
+    let targets: Vec<_> = tokenize(src)
+        .unwrap()
+        .iter()
+        .filter(|t| t.redirect_target)
+        .map(|t| t.span.slice(src))
+        .collect();
+    assert_eq!(targets, ["out", "1", "EOF"]);
 }
 
 #[test]

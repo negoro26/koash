@@ -82,7 +82,7 @@ fn number_value(token: &str) -> Option<i64> {
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn arith_error(&mut self, message: &str) -> Box<SyntaxError> {
+    pub(crate) fn arith_error(&self, message: &str) -> Box<SyntaxError> {
         let end = self.pos + self.char_at(self.pos).map_or(0, char::len_utf8);
         let eof = self.byte().is_none();
         let (code, what, hint) = if eof {
@@ -136,7 +136,6 @@ impl<'a> Parser<'a> {
         };
         let mut child = self.child(self.slice(start, close), self.coords.sub(start, close));
         let word = child.word(Mode::Heredoc)?;
-        self.incomplete |= child.incomplete;
         self.pos = close + 2;
         Ok(Arith::Expand(word))
     }

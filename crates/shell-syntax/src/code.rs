@@ -112,7 +112,6 @@ codes! {
     TxOpaque => "E_TX_OPAQUE",
     Umask => "E_UMASK",
     Unbound => "E_UNBOUND",
-    Unclosed => "E_UNCLOSED",
     UnclosedArith => "E_UNCLOSED_ARITH",
     UnclosedBacktick => "E_UNCLOSED_BACKTICK",
     UnclosedBrace => "E_UNCLOSED_BRACE",

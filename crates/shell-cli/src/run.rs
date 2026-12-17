@@ -6,7 +6,7 @@ use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_builtins::{STATE_FD, Sink, finish, run_program};
 use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
-use shell_syntax::{Code, Status, SyntaxError, parse};
+use shell_syntax::{Status, SyntaxError, parse};
 
 use crate::attach;
 use crate::invocation::{Input, Run};
@@ -54,27 +54,6 @@ fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
     }
 }
 
-fn is_incomplete(err: &SyntaxError, chunk: &str) -> bool {
-    let at_end = err.span.start >= chunk.trim_end().len();
-    match err.code {
-        Code::UnexpectedEof
-        | Code::UnterminatedHeredoc
-        | Code::Unclosed
-        | Code::UnclosedArith
-        | Code::UnclosedBacktick
-        | Code::UnclosedBrace
-        | Code::UnclosedDoubleQuote
-        | Code::UnclosedSingleQuote
-        | Code::UnclosedSubst => true,
-        Code::ExpectedCommand
-        | Code::ExpectedPipeCmd
-        | Code::ExpectedRedirTarget
-        | Code::FuncBody
-        | Code::TestSyntax => at_end,
-        _ => false,
-    }
-}
-
 fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<Status> {
     let mut chunk = String::new();
     let mut first_line = 1;
@@ -97,7 +76,7 @@ fn run_stdin(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Opt
                     return None;
                 }
             }
-            Err(err) if is_incomplete(&err, &chunk) => {}
+            Err(err) if err.at_eof => {}
             Err(err) => return Some(report_syntax(label, &chunk, first_line, &err)),
         }
     }

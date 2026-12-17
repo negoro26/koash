@@ -26,7 +26,7 @@ pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<Status> {
     let mut lines = text.lines().enumerate();
     while let Some((index, first)) = lines.next() {
         let mut command = first.to_string();
-        while shell_syntax::line_continues(&command)
+        while shell_syntax::needs_more_input(&command)
             && let Some((_, next)) = lines.next()
         {
             command.pop();
