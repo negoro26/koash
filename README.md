@@ -56,7 +56,7 @@ On a terminal a table fits the screen. The widest columns are cut first and a cu
 
 Off a terminal a table becomes text: a pipe into a program, a file written with `>` or `>>`, or redirected stdout. The text is the one column marked as the line text (`name` for `ls`, `path` for `find`, `text` for `cat`). Without a marked column it is every cell, tab-separated, with no header. `ls | wc -l` counts files, `cat a > b` copies a file, and `ls | to json > files.json` writes JSON. `select` clears the mark, so picked columns arrive as picked.
 
-`grep` on a table matches each row's text and keeps the whole row. `uniq` and `tee` work on tables. With text input they run the system programs.
+`grep` on a table matches each row's text and keeps the whole row. `uniq` and `tee` work on tables. With text input they run the system programs. `ps` with any option or operand (`ps -p PID`, `ps -o pid`, `ps aux`) runs the system `ps`, and there is no `which` builtin: use `command -v`, `type -P` or the system `which`.
 
 ## Undo
 

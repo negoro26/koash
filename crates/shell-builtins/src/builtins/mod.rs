@@ -73,7 +73,6 @@ mod uniq;
 mod unset;
 mod wait;
 mod where_;
-mod which;
 
 use std::sync::LazyLock;
 
@@ -104,7 +103,6 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &patch::Patch,
     &ps::Ps,
     &kill::Kill,
-    &which::Which,
     &type_::TypeCmd,
     &mkdir::Mkdir,
     &rm::Rm,
