@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# PGO: build the instrumented koa, train it on the shell workloads and the
-# POSIX corpus, then rebuild the optimized static binary at
-# target/<target>/release/koa. Requires cargo-pgo and llvm-profdata on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,10 +10,6 @@ esac
 
 if ! cargo pgo --version >/dev/null 2>&1; then
   cargo install cargo-pgo --version 0.3.0
-fi
-if ! command -v llvm-profdata >/dev/null 2>&1; then
-  echo "llvm-profdata not on PATH; run: rustup component add llvm-tools-preview" >&2
-  exit 1
 fi
 
 # The profiling runtime does not link against static glibc, so the
