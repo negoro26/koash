@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +18,29 @@ use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
 use crate::vars::Vars;
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+fn startup_cwd() -> Result<(PathBuf, bool), StructuredDiagnostic> {
+    let logical = std::env::var_os("PWD").map(PathBuf::from).filter(|pwd| {
+        pwd.is_absolute()
+            && pwd
+                .components()
+                .all(|c| !matches!(c, Component::CurDir | Component::ParentDir))
+            && same_directory(pwd, Path::new("."))
+    });
+    match logical {
+        Some(pwd) => Ok((pwd, true)),
+        None => std::env::current_dir()
+            .map(|cwd| (cwd, false))
+            .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None)),
+    }
+}
 
 fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io("E_ROLLBACK", &e, None)
@@ -324,10 +347,21 @@ impl Session {
         }
     }
 
+    fn publish_pwd(&mut self) {
+        if let Some(name) = Name::parse("PWD") {
+            let _ = self
+                .vars
+                .set_scalar(&name, self.cwd.to_string_lossy().into_owned());
+            self.vars.set_exported(&name, true);
+        }
+    }
+
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
-        let cwd = std::env::current_dir()
-            .map_err(|e| StructuredDiagnostic::from_io("E_GETCWD", &e, None))?;
+        let (cwd, inherited) = startup_cwd()?;
         let mut session = Self::blank(cwd, Vars::from_process_env());
+        if !inherited {
+            session.publish_pwd();
+        }
         if interactive && isatty(0).unwrap_or(false) {
             session.claim_terminal()?;
         }

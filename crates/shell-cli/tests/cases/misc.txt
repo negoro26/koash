@@ -301,3 +301,22 @@ rc=0
 $KOA -nc 'if true'; echo rc=$?
 ---
 rc=2
+
+#### PWD is set at startup from the physical directory when the environment has none
+/usr/bin/env -i PATH=/usr/bin:/bin $KOA -c 'echo $PWD; cd /; echo $PWD $OLDPWD'
+---
+$PWD
+/ $PWD
+
+#### PWD is replaced at startup when it does not name the current directory
+PWD=/tmp $KOA -c 'echo $PWD'
+---
+$PWD
+
+#### PWD keeps the symlinked spelling at startup when it names the current directory
+## setup: mkdir real; ln -s real link
+cd link; PWD=$PWD $KOA -c 'echo $PWD; pwd; pwd -P'
+---
+$PWD/link
+$PWD/link
+$PWD/real
