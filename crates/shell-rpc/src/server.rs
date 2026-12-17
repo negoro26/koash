@@ -462,17 +462,25 @@ fn fire_rule(call: Call, rules: &[StreamRule], text: &str) -> Result<bool, Struc
     Ok(rule.abort_on_match)
 }
 
-fn secrets_in(session: &Session) -> Redactor {
-    Redactor::from_env(&session.vars.environment())
+fn known_secrets(session: &Session) -> Redactor {
+    let current = Redactor::from_env(&session.vars.environment());
+    session.seen_secrets.clone().union(current)
 }
 
 fn redactor_for(session: &Session) -> Redactor {
-    redactor_across(session, Redactor::default())
+    match session.taint {
+        TaintLevel::UntrustedExternal => known_secrets(session),
+        TaintLevel::TrustedLocal => Redactor::default(),
+    }
 }
 
-fn redactor_across(session: &Session, before: Redactor) -> Redactor {
+fn remember_secrets(session: &mut Session, before: Redactor) -> Redactor {
     match session.taint {
-        TaintLevel::UntrustedExternal => before.union(secrets_in(session)),
+        TaintLevel::UntrustedExternal => {
+            let seen = before.union(known_secrets(session));
+            session.seen_secrets = seen.clone();
+            seen
+        }
         TaintLevel::TrustedLocal => Redactor::default(),
     }
 }
@@ -1072,7 +1080,7 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let secrets_before = secrets_in(&session);
+    let secrets_before = known_secrets(&session);
     let ran = run_captured(
         &mut session,
         &program,
@@ -1085,6 +1093,7 @@ fn run_job(
     if let Some(done) = done {
         let _ = done.send(());
     }
+    let redactor = remember_secrets(&mut session, secrets_before);
     let (code, out) = match ran {
         Ok(ran) => ran,
         Err(err) => {
@@ -1093,7 +1102,6 @@ fn run_job(
         }
     };
     let mut touched = Touched::take(&mut session);
-    let redactor = redactor_across(&session, secrets_before);
     touched.redact(&redactor);
     let exit_code = match lease.finish(session) {
         Phase::Abandoned => return Ok(()),

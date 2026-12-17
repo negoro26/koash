@@ -1618,3 +1618,44 @@ fn a_secret_that_parses_as_a_number_is_redacted() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn a_secret_carried_out_of_the_environment_stays_redacted_in_later_execs() -> Test {
+    let dir = Scratch::new("rpc-secret-carried")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    rpc.exec(
+        &sid,
+        "LEAK=$API_TOKEN; echo $API_TOKEN > leak.txt; unset API_TOKEN",
+        None,
+    )?;
+    let echoed = rpc.exec(&sid, "echo $LEAK; echo $LEAK >&2; cat leak.txt", None)?;
+    assert!(mentions(&echoed, "[REDACTED]"), "{echoed:?}");
+    assert!(!mentions(&echoed, SECRET), "{echoed:?}");
+
+    let snapshot = rpc.request("session.snapshot", json!({"session_id": sid}))?;
+    assert!(!mentions(&snapshot, SECRET), "{snapshot:?}");
+
+    let policy = json!({"writable_paths": [dir.join("only-here").to_string_lossy()]});
+    let blocked = exec_with_policy(&mut rpc, &sid, "touch \"$LEAK\"", policy)?;
+    assert!(mentions(&blocked, "policy_blocked"), "{blocked:?}");
+    assert!(!mentions(&blocked, SECRET), "{blocked:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_redacted_in_the_quoting_the_builtins_write_it_in() -> Test {
+    let dir = Scratch::new("rpc-secret-quoted")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, r#"export A_PASSWORD='zq9$xk'\''wv!ut s'"#)?;
+    for command in [
+        "declare -p A_PASSWORD",
+        "declare -x",
+        "export -p",
+        "set",
+        "printf '%q\\n' \"$A_PASSWORD\"",
+        "echo ${A_PASSWORD@Q}",
+    ] {
+        let out = rpc.exec(&sid, command, None)?;
+        assert!(!mentions(&out, "zq9"), "{command}: {out:?}");
+    }
+    Ok(())
+}

@@ -12,7 +12,7 @@ use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
-use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel};
+use shell_value::{Code, Redactor, Status, StructuredDiagnostic, TaintLevel};
 
 use crate::io::Fds;
 use crate::kill::KillSwitch;
@@ -188,6 +188,7 @@ pub struct Session {
     ceiling: SandboxPolicy,
     pub ledger: Ledger,
     pub taint: TaintLevel,
+    pub seen_secrets: Redactor,
     pub isolation: Option<Isolation>,
     pub last_active_at: Instant,
     pub idle_ttl: Duration,
@@ -232,6 +233,7 @@ impl Session {
             ceiling: SandboxPolicy::default(),
             ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
+            seen_secrets: Redactor::default(),
             isolation: None,
             last_active_at: Instant::now(),
             idle_ttl: Duration::from_secs(900),
@@ -485,6 +487,7 @@ impl Session {
             traps: self.traps.clone(),
             shell_pgid: self.shell_pgid,
             taint: self.taint,
+            seen_secrets: self.seen_secrets.clone(),
             sandbox: self.ceiling.clone(),
             ceiling: self.ceiling.clone(),
             origin: self.origin.clone(),
