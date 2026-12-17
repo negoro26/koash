@@ -20,7 +20,7 @@ pub use batch::{RecordBatch, Row, RowOrder};
 pub use datum::Datum;
 pub use fit::{TableStyle, render_fitted};
 pub use json::{Records, StructuredRecord};
-pub use redact::Redactor;
+pub use redact::{Redactor, SeenSecrets};
 pub use rows::{CellValue, Record, RowSink, Rows};
 pub use schema::{ColType, Column, Schema, TextForm};
 pub use text::{batch_to_compact_sigil, render_batch_table};

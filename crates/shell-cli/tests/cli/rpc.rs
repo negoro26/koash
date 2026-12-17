@@ -63,7 +63,7 @@ fn a_timeout_kills_the_whole_process_group_and_frees_the_session() -> Test {
 #[test]
 fn a_server_with_policy_variables_in_its_environment_still_runs_its_detached_children() -> Test {
     let dir = Scratch::new("rpc-env-policy")?;
-    let mut rpc = RpcClient::start_with(&dir, &[("KOA_DRY_RUN", "1")])?;
+    let mut rpc = RpcClient::start_with_env(&dir, &[("KOA_DRY_RUN", "1".as_ref())])?;
     let sid = new_session(&mut rpc)?;
     let out = rpc.exec(&sid, "cat <(echo detached)", None)?;
     assert_eq!(stream(&out, "stdout"), "detached\n", "{out:?}");
@@ -1657,5 +1657,65 @@ fn a_secret_is_redacted_in_the_quoting_the_builtins_write_it_in() -> Test {
         let out = rpc.exec(&sid, command, None)?;
         assert!(!mentions(&out, "zq9"), "{command}: {out:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_secret_unset_before_the_taint_is_still_redacted_from_the_server_environment() -> Test {
+    let dir = Scratch::new("rpc-process-env")?;
+    let (mut rpc, sid) =
+        RpcClient::session_with_env(&dir, &[("API_TOKEN", std::ffi::OsStr::new(SECRET))])?;
+    rpc.exec(&sid, "unset API_TOKEN", None)?;
+    rpc.exec(&sid, "curl --version >/dev/null 2>&1", None)?;
+    let environ = rpc.exec(&sid, "cat /proc/$$/environ", None)?;
+    assert!(mentions(&environ, "API_TOKEN="), "{environ:?}");
+    assert!(!mentions(&environ, SECRET), "{environ:?}");
+    Ok(())
+}
+
+#[test]
+fn server_environment_secrets_with_odd_names_or_bytes_are_redacted() -> Test {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Scratch::new("rpc-process-env-odd")?;
+    let (mut rpc, sid) = RpcClient::session_with_env(
+        &dir,
+        &[
+            ("my-svc_TOKEN", std::ffi::OsStr::new("svc-secret-value")),
+            (
+                "RAW_TOKEN",
+                std::ffi::OsStr::from_bytes(b"\xffraw-secret-bytes"),
+            ),
+        ],
+    )?;
+    rpc.exec(&sid, "curl --version >/dev/null 2>&1", None)?;
+    let out = rpc.exec(
+        &sid,
+        "cat /proc/$$/environ; /usr/bin/printenv my-svc_TOKEN",
+        None,
+    )?;
+    assert!(mentions(&out, "RAW_TOKEN="), "{out:?}");
+    assert!(!mentions(&out, "svc-secret-value"), "{out:?}");
+    assert!(!mentions(&out, "raw-secret-bytes"), "{out:?}");
+    Ok(())
+}
+
+#[test]
+fn the_remembered_secrets_are_bounded_and_the_oldest_are_forgotten_first() -> Test {
+    let dir = Scratch::new("rpc-secret-bound")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let loop_over = |body: &str| format!("i=0; while [ $i -lt 300 ]; do {body}; i=$((i+1)); done");
+    rpc.exec(&sid, &loop_over("export A${i}_TOKEN=aaaa-value-$i"), None)?;
+    rpc.exec(
+        &sid,
+        &loop_over("unset A${i}_TOKEN; export B${i}_TOKEN=bbbb-value-$i"),
+        None,
+    )?;
+    rpc.exec(&sid, &loop_over("unset B${i}_TOKEN"), None)?;
+    let out = rpc.exec(&sid, "echo aaaa-value-0 bbbb-value-299", None)?;
+    assert_eq!(
+        stream(&out, "stdout"),
+        "aaaa-value-0 [REDACTED]\n",
+        "{out:?}"
+    );
     Ok(())
 }

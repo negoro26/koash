@@ -2,10 +2,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,8 @@ use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_lan
 use shell_syntax::ast::{Name, Redirection, SimpleCommand};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
-    Code, RecordBatch, Records, Redactor, Status, StructuredDiagnostic, TaintLevel, Value,
-    batch_to_compact_sigil,
+    Code, RecordBatch, Records, Redactor, SeenSecrets, Status, StructuredDiagnostic, TaintLevel,
+    Value, batch_to_compact_sigil,
 };
 
 use crate::protocol::{
@@ -462,24 +463,61 @@ fn fire_rule(call: Call, rules: &[StreamRule], text: &str) -> Result<bool, Struc
     Ok(rule.abort_on_match)
 }
 
-fn known_secrets(session: &Session) -> Redactor {
-    let current = Redactor::from_env(&session.vars.environment());
-    session.seen_secrets.clone().union(current)
+static PROCESS_SECRETS: LazyLock<Vec<Box<[u8]>>> = LazyLock::new(|| {
+    std::env::vars_os()
+        .filter(|(name, value)| Redactor::is_secret(name.as_bytes(), value.as_bytes()))
+        .map(|(_, value)| value.into_vec().into_boxed_slice())
+        .collect()
+});
+
+struct HeldSecrets {
+    seen: Arc<SeenSecrets>,
+    env: BTreeMap<String, String>,
 }
 
-fn redactor_for(session: &Session) -> Redactor {
-    match session.taint {
-        TaintLevel::UntrustedExternal => known_secrets(session),
-        TaintLevel::TrustedLocal => Redactor::default(),
+impl HeldSecrets {
+    fn redactor(&self) -> Redactor {
+        redactor_over(&self.seen, &self.env, std::iter::empty())
     }
 }
 
-fn remember_secrets(session: &mut Session, before: Redactor) -> Redactor {
+fn held_secrets(session: &Session) -> Option<HeldSecrets> {
+    match session.taint {
+        TaintLevel::UntrustedExternal => Some(HeldSecrets {
+            seen: Arc::clone(&session.seen_secrets),
+            env: session.vars.environment(),
+        }),
+        TaintLevel::TrustedLocal => None,
+    }
+}
+
+fn redactor_over<'a>(
+    seen: &'a SeenSecrets,
+    env: &'a BTreeMap<String, String>,
+    extra: impl Iterator<Item = &'a [u8]>,
+) -> Redactor {
+    Redactor::from_values(
+        PROCESS_SECRETS
+            .iter()
+            .map(|secret| &**secret)
+            .chain(seen.iter())
+            .chain(Redactor::secrets_in(env))
+            .chain(extra),
+    )
+}
+
+fn remember_secrets(session: &mut Session, env_before: &BTreeMap<String, String>) -> Redactor {
     match session.taint {
         TaintLevel::UntrustedExternal => {
-            let seen = before.union(known_secrets(session));
-            session.seen_secrets = seen.clone();
-            seen
+            let env = session.vars.environment();
+            let kept: HashSet<&[u8]> = Redactor::secrets_in(&env).collect();
+            let departed = Redactor::secrets_in(env_before).filter(|secret| !kept.contains(secret));
+            Arc::make_mut(&mut session.seen_secrets).remember(departed);
+            redactor_over(
+                &session.seen_secrets,
+                &env,
+                Redactor::secrets_in(env_before),
+            )
         }
         TaintLevel::TrustedLocal => Redactor::default(),
     }
@@ -538,6 +576,7 @@ impl Default for RpcServer {
 
 impl RpcServer {
     pub fn new() -> Self {
+        LazyLock::force(&PROCESS_SECRETS);
         Self {
             sessions: Arc::new(Registry {
                 slots: Mutex::new(Table::default()),
@@ -718,12 +757,14 @@ impl RpcServer {
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let (snapshot, redactor) = self.with_session(&params.session_id, |session| {
-            Ok((session.snapshot(), redactor_for(session)))
+        let (snapshot, held) = self.with_session(&params.session_id, |session| {
+            Ok((session.snapshot(), held_secrets(session)))
         })?;
         let mut value =
             serde_json::to_value(&snapshot).map_err(|e| diag(Code::Snapshot, e.to_string()))?;
-        redactor.json(&mut value);
+        if let Some(held) = held {
+            held.redactor().json(&mut value);
+        }
         Ok(serde_json::json!({ "snapshot": value.to_string() }))
     }
 
@@ -820,7 +861,7 @@ enum Admission {
         lease: Lease,
     },
     Reject(StructuredDiagnostic),
-    Blocked(String),
+    Blocked(String, Option<HeldSecrets>),
 }
 
 fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
@@ -921,14 +962,10 @@ fn vet(
     let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
     session
         .narrow_sandbox(params.policy.as_ref())
-        .map_err(|diag| {
-            Admission::Blocked(redactor_for(session).text(&diag.message).into_owned())
-        })?;
+        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
     let sandbox = session.sandbox.clone();
     match check_policy(session, &program, &sandbox) {
-        Some(reason) => Err(Admission::Blocked(
-            redactor_for(session).text(&reason).into_owned(),
-        )),
+        Some(reason) => Err(Admission::Blocked(reason, held_secrets(session))),
         None => Ok(program),
     }
 }
@@ -1058,7 +1095,13 @@ fn run_job(
             lease,
         } => (session, program, kill, lease),
         Admission::Reject(diag) => return respond(writer, id.as_ref(), Err(diag)),
-        Admission::Blocked(reason) => return blocked(call, &params, started, reason),
+        Admission::Blocked(reason, held) => {
+            let reason = match held {
+                Some(held) => held.redactor().text(&reason).into_owned(),
+                None => reason,
+            };
+            return blocked(call, &params, started, reason);
+        }
     };
     let done = match params
         .timeout_ms
@@ -1080,7 +1123,8 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let secrets_before = known_secrets(&session);
+    let env_before = session.vars.environment();
+    let secrets_before = redactor_over(&session.seen_secrets, &env_before, std::iter::empty());
     let ran = run_captured(
         &mut session,
         &program,
@@ -1093,7 +1137,7 @@ fn run_job(
     if let Some(done) = done {
         let _ = done.send(());
     }
-    let redactor = remember_secrets(&mut session, secrets_before);
+    let redactor = remember_secrets(&mut session, &env_before);
     let (code, out) = match ran {
         Ok(ran) => ran,
         Err(err) => {

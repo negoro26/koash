@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -67,7 +68,7 @@ impl Drop for KillOnDrop {
     }
 }
 
-pub fn piped(program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> Command {
+pub fn piped(program: impl AsRef<OsStr>, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
@@ -102,10 +103,10 @@ pub struct RpcClient {
 
 impl RpcClient {
     pub fn start(cwd: &Path) -> Result<Self, Box<dyn Error>> {
-        Self::start_with(cwd, &[])
+        Self::start_with_env(cwd, &[])
     }
 
-    pub fn start_with(cwd: &Path, env: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
+    pub fn start_with_env(cwd: &Path, env: &[(&str, &OsStr)]) -> Result<Self, Box<dyn Error>> {
         let mut child = Command::new(KOA)
             .arg("--rpc")
             .current_dir(cwd)
@@ -131,7 +132,14 @@ impl RpcClient {
     }
 
     pub fn session(cwd: &Path) -> Result<(Self, String), Box<dyn Error>> {
-        let mut rpc = Self::start(cwd)?;
+        Self::session_with_env(cwd, &[])
+    }
+
+    pub fn session_with_env(
+        cwd: &Path,
+        env: &[(&str, &OsStr)],
+    ) -> Result<(Self, String), Box<dyn Error>> {
+        let mut rpc = Self::start_with_env(cwd, env)?;
         let created = rpc.request("session.create", json!({}))?;
         let id = created
             .last()

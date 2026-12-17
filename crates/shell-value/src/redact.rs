@@ -1,14 +1,43 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::fmt::Write;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt::{self, Write};
 
 const SECRET_SUFFIXES: [&str; 4] = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"];
 const MIN_SECRET_LEN: usize = 8;
 const MASK: &str = "[REDACTED]";
 
-#[derive(Debug, Default, Clone)]
+const FORMS: [fn(&str) -> String; 12] = [
+    str::to_string,
+    json_escaped,
+    json_ascii,
+    csv_quoted,
+    markdown_escaped,
+    tsv_escaped,
+    compact_escaped,
+    double_quoted,
+    single_quoted,
+    ansi_c_ascii,
+    ansi_c_printf,
+    printf_quoted,
+];
+
+#[derive(Default, Clone)]
 pub struct Redactor {
     needles: Vec<String>,
+    raw: Vec<Box<[u8]>>,
+}
+
+impl fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Redactor")
+            .field("needles", &(self.needles.len() + self.raw.len()))
+            .finish()
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SeenSecrets {
+    values: VecDeque<Box<[u8]>>,
 }
 
 fn json_escaped(secret: &str) -> String {
@@ -113,50 +142,62 @@ fn printf_quoted(secret: &str) -> String {
 }
 
 impl Redactor {
-    pub fn from_env(env: &BTreeMap<String, String>) -> Self {
-        let secrets = env.iter().filter(|(name, value)| {
-            let upper = name.to_ascii_uppercase();
-            value.len() >= MIN_SECRET_LEN && SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
-        });
-        let forms: [fn(&str) -> String; 12] = [
-            str::to_string,
-            json_escaped,
-            json_ascii,
-            csv_quoted,
-            markdown_escaped,
-            tsv_escaped,
-            compact_escaped,
-            double_quoted,
-            single_quoted,
-            ansi_c_ascii,
-            ansi_c_printf,
-            printf_quoted,
-        ];
-        let needles = secrets
-            .flat_map(|(_, value)| forms.iter().map(|form| form(value)))
-            .filter(|needle| needle.len() >= MIN_SECRET_LEN)
-            .collect();
-        Self { needles }.ordered()
+    pub fn is_secret(name: &[u8], value: &[u8]) -> bool {
+        value.len() >= MIN_SECRET_LEN
+            && SECRET_SUFFIXES.iter().any(|suffix| {
+                name.len() >= suffix.len()
+                    && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+            })
     }
 
-    pub fn union(mut self, other: Self) -> Self {
-        self.needles.extend(other.needles);
-        self.ordered()
+    pub fn secrets_in(env: &BTreeMap<String, String>) -> impl Iterator<Item = &[u8]> {
+        env.iter()
+            .filter(|(name, value)| Self::is_secret(name.as_bytes(), value.as_bytes()))
+            .map(|(_, value)| value.as_bytes())
+    }
+
+    pub fn from_env(env: &BTreeMap<String, String>) -> Self {
+        Self::from_values(Self::secrets_in(env))
+    }
+
+    pub fn from_values<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut distinct = HashSet::new();
+        let mut needles = Vec::new();
+        let mut raw = Vec::new();
+        for value in values {
+            if value.len() < MIN_SECRET_LEN || !distinct.insert(value) {
+                continue;
+            }
+            let text = match std::str::from_utf8(value) {
+                Ok(text) => Cow::Borrowed(text),
+                Err(_) => {
+                    raw.push(Box::from(value));
+                    String::from_utf8_lossy(value)
+                }
+            };
+            needles.extend(FORMS.iter().map(|form| form(&text)));
+        }
+        needles.retain(|needle| needle.len() >= MIN_SECRET_LEN);
+        Self { needles, raw }.ordered()
     }
 
     fn ordered(mut self) -> Self {
         self.needles
             .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         self.needles.dedup();
+        self.raw
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         self
     }
 
     pub fn is_empty(&self) -> bool {
-        self.needles.is_empty()
+        self.needles.is_empty() && self.raw.is_empty()
     }
 
     pub fn overhang(&self) -> usize {
-        self.needles.first().map_or(0, |longest| longest.len() - 1)
+        let longest = self.needles.first().map(String::len);
+        let longest_raw = self.raw.first().map(|raw| raw.len());
+        longest.max(longest_raw).map_or(0, |longest| longest - 1)
     }
 
     pub fn masks(&self, text: &str) -> bool {
@@ -176,8 +217,13 @@ impl Redactor {
     }
 
     pub fn bytes(&self, bytes: Vec<u8>) -> Vec<u8> {
-        self.needles.iter().fold(bytes, |bytes, needle| {
-            replace_bytes(&bytes, needle.as_bytes()).unwrap_or(bytes)
+        let needles = self
+            .raw
+            .iter()
+            .map(|raw| &**raw)
+            .chain(self.needles.iter().map(String::as_bytes));
+        needles.fold(bytes, |bytes, needle| {
+            replace_bytes(&bytes, needle).unwrap_or(bytes)
         })
     }
 
@@ -226,6 +272,33 @@ impl Redactor {
             }
             Err(_) => self.text(text),
         }
+    }
+}
+
+impl SeenSecrets {
+    pub const MAX_VALUES: usize = 256;
+    pub const MAX_BYTES: usize = 64 * 1024;
+
+    pub fn remember<'a>(&mut self, values: impl IntoIterator<Item = &'a [u8]>) {
+        let held: HashSet<&[u8]> = self.values.iter().map(|value| &**value).collect();
+        let mut fresh = HashSet::new();
+        let added: Vec<Box<[u8]>> = values
+            .into_iter()
+            .filter(|value| !held.contains(value) && fresh.insert(*value))
+            .map(Box::from)
+            .collect();
+        self.values.extend(added);
+        let mut bytes: usize = self.values.iter().map(|value| value.len()).sum();
+        while self.values.len() > Self::MAX_VALUES || bytes > Self::MAX_BYTES {
+            let Some(oldest) = self.values.pop_front() else {
+                break;
+            };
+            bytes -= oldest.len();
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.values.iter().map(|value| &**value)
     }
 }
 
@@ -335,7 +408,10 @@ mod tests {
             "DB_PASSWORD".into(),
             "18446744073709551617".into(),
         )]));
-        assert!(!r.json_text(r#"{"a":18446744073709551617}"#).contains("18446744073709551617"));
+        assert!(
+            !r.json_text(r#"{"a":18446744073709551617}"#)
+                .contains("18446744073709551617")
+        );
     }
 
     fn masked_when_written_as(secret: &str, written: &[&str]) {
@@ -388,11 +464,72 @@ mod tests {
     }
 
     #[test]
-    fn redactors_unite_and_keep_the_longest_needle_first() {
-        let a = Redactor::from_env(&BTreeMap::from([("A_TOKEN".into(), "abcdefgh".into())]));
-        let b = Redactor::from_env(&BTreeMap::from([("B_TOKEN".into(), "abcdefghij".into())]));
-        let both = a.union(b);
+    fn the_longest_needle_goes_first_so_a_shorter_one_cannot_split_it() {
+        let both = Redactor::from_values([&b"abcdefgh"[..], &b"abcdefghij"[..]]);
         assert_eq!(both.text("abcdefghij abcdefgh"), "[REDACTED] [REDACTED]");
         assert_eq!(both.overhang(), 9);
+    }
+
+    #[test]
+    fn a_value_that_is_not_utf8_is_masked_as_bytes_and_as_the_text_koa_decodes_it_to() {
+        let r = Redactor::from_values([&b"\xffraw-secret-bytes"[..]]);
+        assert_eq!(
+            r.bytes(b"x=\xffraw-secret-bytes;".to_vec()),
+            b"x=[REDACTED];"
+        );
+        assert_eq!(r.text("x=\u{fffd}raw-secret-bytes;"), "x=[REDACTED];");
+    }
+
+    #[test]
+    fn a_name_that_is_not_an_identifier_still_marks_a_secret() {
+        assert!(Redactor::is_secret(b"my-svc_token", b"12345678"));
+        assert!(Redactor::is_secret(b"\xffa_PASSWORD", b"12345678"));
+        assert!(!Redactor::is_secret(b"TOKEN", b"12345678"));
+        assert!(!Redactor::is_secret(b"A_TOKEN", b"1234567"));
+    }
+
+    #[test]
+    fn debug_output_names_the_needle_count_and_never_a_secret() {
+        let shown = format!("{:?}", redactor());
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("needles"), "{shown}");
+    }
+
+    #[test]
+    fn remembered_secrets_are_capped_by_count_and_by_bytes_dropping_the_oldest() {
+        let values: Vec<String> = (0..SeenSecrets::MAX_VALUES + 5)
+            .map(|n| format!("value-{n:04}"))
+            .collect();
+        let mut seen = SeenSecrets::default();
+        seen.remember(values.iter().map(|v| v.as_bytes()));
+        let kept: Vec<&[u8]> = seen.iter().collect();
+        assert_eq!(kept.len(), SeenSecrets::MAX_VALUES);
+        assert_eq!(kept[0], b"value-0005");
+        assert_eq!(kept.last(), Some(&&b"value-0260"[..]));
+
+        let big = vec![b'x'; SeenSecrets::MAX_BYTES / 2 + 1];
+        let other = vec![b'y'; SeenSecrets::MAX_BYTES / 2 + 1];
+        let mut seen = SeenSecrets::default();
+        seen.remember([&big[..], &other[..]]);
+        assert_eq!(seen.iter().collect::<Vec<_>>(), [&other[..]]);
+    }
+
+    #[test]
+    fn remembering_a_value_twice_keeps_one_copy_in_its_first_place() {
+        let mut seen = SeenSecrets::default();
+        seen.remember([
+            &b"first-value"[..],
+            &b"second-value"[..],
+            &b"first-value"[..],
+        ]);
+        seen.remember([&b"second-value"[..], &b"third-value"[..]]);
+        assert_eq!(
+            seen.iter().collect::<Vec<_>>(),
+            [
+                &b"first-value"[..],
+                &b"second-value"[..],
+                &b"third-value"[..]
+            ]
+        );
     }
 }
