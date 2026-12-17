@@ -17,7 +17,7 @@ use crate::fs_util::reflink_or_copy;
 use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
-use crate::vars::{Vars, VarsSnapshot};
+use crate::vars::Vars;
 
 fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io("E_ROLLBACK", &e, None)
@@ -123,6 +123,19 @@ pub struct Options {
     pub unbound_status: i32,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            errexit: false,
+            pipefail: false,
+            noglob: false,
+            nullglob: false,
+            nounset: false,
+            unbound_status: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
     Running,
@@ -139,14 +152,6 @@ pub struct Job {
     pub last_status: Option<i32>,
     pub command: String,
     pub state: JobState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionSnapshot {
-    pub cwd: PathBuf,
-    pub vars: VarsSnapshot,
-    pub last_status: i32,
-    pub mutated_files: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -280,7 +285,7 @@ pub struct Session {
 }
 
 impl Session {
-    fn blank(cwd: PathBuf, vars: Vars) -> Self {
+    pub(crate) fn blank(cwd: PathBuf, vars: Vars) -> Self {
         let uid = next_session_uid();
         Self {
             undo_store: UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id())),
@@ -505,19 +510,15 @@ impl Session {
 
     pub fn fork_detached(&self) -> Self {
         let mut child = Self {
-            functions: Arc::clone(&self.functions),
             traps: self.traps.clone(),
-            last_status: self.last_status,
             shell_pgid: self.shell_pgid,
             next_tx_id: self.next_tx_id,
             taint: self.taint,
             idle_ttl: Duration::from_secs(300),
             ephemeral: true,
-            aliases: self.aliases.clone(),
-            dir_stack: self.dir_stack.clone(),
             ..Self::blank(self.cwd.clone(), self.vars.clone())
         };
-        child.set_options(self.options());
+        child.set_state(self.state());
         child
     }
 
@@ -535,27 +536,6 @@ impl Session {
 
     pub fn is_expired(&self) -> bool {
         self.jobs.is_empty() && self.last_active_at.elapsed() > self.idle_ttl
-    }
-
-    pub fn snapshot(&self) -> Result<String, StructuredDiagnostic> {
-        let snap = SessionSnapshot {
-            cwd: self.cwd.clone(),
-            vars: self.vars.snapshot(),
-            last_status: self.last_status,
-            mutated_files: self.mutated_files.clone(),
-        };
-        serde_json::to_string(&snap)
-            .map_err(|e| StructuredDiagnostic::new("E_SNAPSHOT", e.to_string(), None, None))
-    }
-
-    pub fn restore(json: &str) -> Result<Self, StructuredDiagnostic> {
-        let snap: SessionSnapshot = serde_json::from_str(json)
-            .map_err(|e| StructuredDiagnostic::new("E_RESTORE", e.to_string(), None, None))?;
-        Ok(Self {
-            last_status: snap.last_status,
-            mutated_files: snap.mutated_files,
-            ..Self::blank(snap.cwd, Vars::from_snapshot(snap.vars))
-        })
     }
 
     pub fn begin_tx(&mut self, command: impl Into<String>) -> String {

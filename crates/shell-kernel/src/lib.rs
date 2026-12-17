@@ -19,13 +19,13 @@ pub use exec::{
     find_executable, group_stopped, prepare_child, reap_background_jobs, replace_process,
     resume_group, spawn_external, wait_foreground,
 };
-pub use history::{History, HistoryEntry};
 pub use fs_util::{sweep_orphans, sweep_stale_spills};
+pub use history::{History, HistoryEntry};
 pub use io::{ByteSource, Chunk, Endpoint, Fds, RpcOut, Stream};
 pub use job_signals::forward_to_jobs;
 pub use kill::KillSwitch;
 pub use pathname::{Kind, Sym};
-pub use scope::ChildState;
+pub use scope::SessionSnapshot;
 pub use session::{Flow, Function, Job, JobState, Options, Preimage, Session, TxRecord};
 pub use undo_store::Snapshot;
 pub use vars::{FrameKind, Key, VarError, VarValue, Variable, Vars, VarsSnapshot};

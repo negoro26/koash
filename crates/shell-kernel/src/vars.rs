@@ -113,6 +113,8 @@ pub struct VarsSnapshot {
     pub vars: BTreeMap<String, Variable>,
     pub positional: Vec<String>,
     pub script_name: String,
+    #[serde(default)]
+    pub last_background: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -525,6 +527,7 @@ impl Vars {
                 .collect(),
             positional: self.positional.clone(),
             script_name: self.script_name.clone(),
+            last_background: self.last_background,
         }
     }
 
@@ -538,6 +541,7 @@ impl Vars {
             .collect();
         vars.positional = snapshot.positional;
         vars.script_name = snapshot.script_name;
+        vars.last_background = snapshot.last_background;
         vars
     }
 }

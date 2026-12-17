@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -8,34 +7,70 @@ use shell_value::StructuredDiagnostic;
 
 use crate::io::Fds;
 use crate::session::{Flow, Function, Options, Session};
-use crate::vars::{FrameKind, VarsSnapshot};
+use crate::vars::{FrameKind, Vars, VarsSnapshot};
 
-struct Saved {
-    positional: Vec<String>,
-    functions: Arc<BTreeMap<Name, Function>>,
-    cwd: PathBuf,
-    dir_stack: Vec<PathBuf>,
-    aliases: BTreeMap<String, String>,
-    traps: BTreeMap<String, String>,
-    fds: Fds,
-    options: Options,
-    exit_request: Option<i32>,
-    owns_process: bool,
+mod function_text {
+    use super::*;
+    use serde::de::Error;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        functions: &Arc<BTreeMap<Name, Function>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let text: String = functions
+            .values()
+            .flat_map(|function| [function.text(), "\n"])
+            .collect();
+        serializer.serialize_str(&text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<BTreeMap<Name, Function>>, D::Error> {
+        let program =
+            shell_syntax::parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)?;
+        let source: Arc<str> = Arc::from(program.source.as_str());
+        Ok(Arc::new(
+            program
+                .items
+                .iter()
+                .flat_map(|item| &item.pipeline.commands)
+                .filter_map(|command| match command {
+                    Command::Function(def) => Some((
+                        def.name.clone(),
+                        Function {
+                            def: Arc::new(def.clone()),
+                            source: Arc::clone(&source),
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect(),
+        ))
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChildState {
-    vars: VarsSnapshot,
-    functions: String,
-    cwd: PathBuf,
-    dir_stack: Vec<PathBuf>,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SessionState {
+    cwd: std::path::PathBuf,
+    dir_stack: Vec<std::path::PathBuf>,
     aliases: BTreeMap<String, String>,
     options: Options,
     last_status: i32,
-    last_background: Option<i32>,
+    #[serde(with = "function_text")]
+    functions: Arc<BTreeMap<Name, Function>>,
 }
 
-impl ChildState {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    #[serde(flatten)]
+    state: SessionState,
+    vars: VarsSnapshot,
+}
+
+impl SessionSnapshot {
     pub fn write_to(&self, writer: impl std::io::Write) -> Result<(), StructuredDiagnostic> {
         serde_json::to_writer(writer, self)
             .map_err(|e| StructuredDiagnostic::new("E_STATE", e.to_string(), None, None))
@@ -47,17 +82,42 @@ impl ChildState {
     }
 }
 
+struct Saved {
+    state: SessionState,
+    positional: Vec<String>,
+    traps: BTreeMap<String, String>,
+    fds: Fds,
+    exit_request: Option<i32>,
+    owns_process: bool,
+}
+
 impl Session {
-    fn enter_scope(&mut self) -> Saved {
-        let saved = Saved {
-            positional: self.vars.positional().to_vec(),
-            functions: Arc::clone(&self.functions),
+    pub(crate) fn state(&self) -> SessionState {
+        SessionState {
             cwd: self.cwd.clone(),
             dir_stack: self.dir_stack.clone(),
             aliases: self.aliases.clone(),
+            options: self.options(),
+            last_status: self.last_status,
+            functions: Arc::clone(&self.functions),
+        }
+    }
+
+    pub(crate) fn set_state(&mut self, state: SessionState) {
+        self.cwd = state.cwd;
+        self.dir_stack = state.dir_stack;
+        self.aliases = state.aliases;
+        self.set_options(state.options);
+        self.last_status = state.last_status;
+        self.functions = state.functions;
+    }
+
+    fn enter_scope(&mut self) -> Saved {
+        let saved = Saved {
+            state: self.state(),
+            positional: self.vars.positional().to_vec(),
             traps: std::mem::take(&mut self.traps),
             fds: self.fds.clone(),
-            options: self.options(),
             exit_request: self.exit_request.take(),
             owns_process: std::mem::replace(&mut self.owns_process, false),
         };
@@ -68,13 +128,9 @@ impl Session {
     fn leave_scope(&mut self, saved: Saved, status: i32) {
         self.vars.pop_frame();
         self.vars.set_positional(saved.positional);
-        self.functions = saved.functions;
-        self.cwd = saved.cwd;
-        self.dir_stack = saved.dir_stack;
-        self.aliases = saved.aliases;
+        self.set_state(saved.state);
         self.traps = saved.traps;
         self.fds = saved.fds;
-        self.set_options(saved.options);
         self.exit_request = saved.exit_request;
         self.owns_process = saved.owns_process;
         self.flow = Flow::Next;
@@ -88,49 +144,21 @@ impl Session {
         status
     }
 
-    pub fn child_state(&self) -> ChildState {
-        let mut functions = String::new();
-        for function in self.functions.values() {
-            functions.push_str(function.text());
-            functions.push('\n');
-        }
-        ChildState {
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            state: self.state(),
             vars: self.vars.snapshot(),
-            functions,
-            cwd: self.cwd.clone(),
-            dir_stack: self.dir_stack.clone(),
-            aliases: self.aliases.clone(),
-            options: self.options(),
-            last_status: self.last_status,
-            last_background: self.vars.last_background(),
         }
     }
 
-    pub fn adopt_state(&mut self, state: ChildState) -> Result<(), StructuredDiagnostic> {
-        let definitions = shell_syntax::parse(&state.functions)?;
-        let source: Arc<str> = Arc::from(definitions.source.as_str());
-        for item in &definitions.items {
-            for command in &item.pipeline.commands {
-                if let Command::Function(def) = command {
-                    self.define_function(
-                        def.name.clone(),
-                        Function {
-                            def: Arc::new(def.clone()),
-                            source: Arc::clone(&source),
-                        },
-                    );
-                }
-            }
-        }
-        self.vars = crate::vars::Vars::from_snapshot(state.vars);
-        if let Some(pid) = state.last_background {
-            self.vars.set_last_background(pid);
-        }
-        self.cwd = state.cwd;
-        self.dir_stack = state.dir_stack;
-        self.aliases = state.aliases;
-        self.set_options(state.options);
-        self.last_status = state.last_status;
-        Ok(())
+    pub fn adopt(&mut self, snapshot: SessionSnapshot) {
+        self.vars = Vars::from_snapshot(snapshot.vars);
+        self.set_state(snapshot.state);
+    }
+
+    pub fn restore(snapshot: SessionSnapshot) -> Self {
+        let mut session = Self::blank(snapshot.state.cwd.clone(), Vars::new());
+        session.adopt(snapshot);
+        session
     }
 }

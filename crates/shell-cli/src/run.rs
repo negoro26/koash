@@ -4,15 +4,15 @@ use std::process::ExitCode;
 
 use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_builtins::{STATE_FD, Sink, finish, run_program};
-use shell_kernel::{ChildState, Session};
+use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
 use shell_syntax::SyntaxError;
 
 use crate::invocation::{Flag, Input, Run};
 
-fn load_state(fd: i32) -> Result<ChildState, String> {
+fn load_state(fd: i32) -> Result<SessionSnapshot, String> {
     let file = File::open(format!("/proc/self/fd/{fd}")).map_err(|e| format!("state: {e}"))?;
-    let state = ChildState::read_from(file).map_err(|d| d.to_string());
+    let state = SessionSnapshot::read_from(file).map_err(|d| d.to_string());
     shell_kernel::close_inherited(fd);
     state
 }
@@ -127,11 +127,12 @@ pub fn execute(run: Run) -> ExitCode {
     match run.state_fd {
         Some(fd) => {
             debug_assert_eq!(fd, STATE_FD);
-            let adopted = load_state(fd)
-                .and_then(|state| session.adopt_state(state).map_err(|d| d.to_string()));
-            if let Err(message) = adopted {
-                eprintln!("koa: {message}");
-                return ExitCode::from(1);
+            match load_state(fd) {
+                Ok(snapshot) => session.adopt(snapshot),
+                Err(message) => {
+                    eprintln!("koa: {message}");
+                    return ExitCode::from(1);
+                }
             }
         }
         None => {

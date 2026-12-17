@@ -336,12 +336,16 @@ impl RpcServer {
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        self.with_session(&params.session_id, |session| session.snapshot())
-            .map(|snapshot| serde_json::json!({ "snapshot": snapshot }))
+        let snapshot = self.with_session(&params.session_id, |session| Ok(session.snapshot()))?;
+        let json =
+            serde_json::to_string(&snapshot).map_err(|e| diag("E_SNAPSHOT", e.to_string()))?;
+        Ok(serde_json::json!({ "snapshot": json }))
     }
 
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let session = Session::restore(&params.snapshot)?;
+        let snapshot =
+            serde_json::from_str(&params.snapshot).map_err(|e| diag("E_RESTORE", e.to_string()))?;
+        let session = Session::restore(snapshot);
         let sid = self.alloc_session_id();
         lock(&self.sessions).insert(sid.clone(), Slot::Ready(Box::new(session)));
         Ok(serde_json::json!({ "session_id": sid }))

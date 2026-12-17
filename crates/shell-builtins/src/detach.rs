@@ -19,7 +19,7 @@ fn state_file(session: &Session) -> Result<OwnedFd, StructuredDiagnostic> {
     let fd = memfd_create(c"koa-state", MemFdCreateFlag::MFD_CLOEXEC)
         .map_err(|e| handoff_error("state handoff", &e))?;
     let mut file = File::from(fd);
-    session.child_state().write_to(&mut file)?;
+    session.snapshot().write_to(&mut file)?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| handoff_error("state handoff", &e))?;
     Ok(file.into())
