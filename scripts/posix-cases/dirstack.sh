@@ -64,7 +64,6 @@ show() { [ $1 -eq 0 ] && echo rc=0 || echo rc=nonzero; echo "$PWD|$OLDPWD"; pwd;
 chmod 700 noperm
 
 #### dirstack CDPATH 1
-## koa-divergence: koa's pushd ignores CDPATH
 R=$PWD
 mkdir -p a/sub b c 'dir with space' noperm; : > file; : > x; chmod 755 x; chmod 0 noperm; ln -s a link
 norm() { /usr/bin/sed "s|$R|ROOT|g"; }
@@ -73,10 +72,23 @@ show() { [ $1 -eq 0 ] && echo rc=0 || echo rc=nonzero; echo "$PWD|$OLDPWD"; pwd;
 chmod 700 noperm
 
 #### dirstack CDPATH 2
-## koa-divergence: koa's pushd ignores CDPATH
 R=$PWD
 mkdir -p a/sub b c 'dir with space' noperm; : > file; : > x; chmod 755 x; chmod 0 noperm; ln -s a link
 norm() { /usr/bin/sed "s|$R|ROOT|g"; }
 show() { [ $1 -eq 0 ] && echo rc=0 || echo rc=nonzero; echo "$PWD|$OLDPWD"; pwd; while popd > /dev/null 2>&1; do pwd; done; }
 ( { CDPATH=$PWD/a; cd b; pushd sub; popd; } > /dev/null 2>&1; show $? ) | norm
 chmod 700 noperm
+
+#### dirstack cd and pushd search CDPATH and cd prints the directory it chose
+R=$PWD
+mkdir -p a/sub b/sub x
+norm() { /usr/bin/sed "s|$R|ROOT|g"; }
+( CDPATH=$R/a; cd b; cd sub; echo "$PWD|$OLDPWD" ) | norm
+( CDPATH=$R/a:; cd b; cd sub; echo "$PWD" ) | norm
+( CDPATH=:$R/a; cd b; cd sub; echo "$PWD" ) | norm
+( CDPATH=$R/missing:$R/a; cd b; cd sub; echo "$PWD" ) | norm
+( CDPATH=$R/a; cd b; cd ./sub; echo "$PWD" ) | norm
+( CDPATH=$R/a; cd b; pushd sub > /dev/null; echo "$PWD|$OLDPWD"; popd > /dev/null; echo "$PWD" ) | norm
+( CDPATH=$R/a; cd b; pushd ./sub > /dev/null; echo "$PWD" ) | norm
+( CDPATH=$R/a; pushd x > /dev/null 2>&1; echo "rc=$? $PWD" ) | norm
+( CDPATH=$R/a; pushd nowhere > /dev/null 2>&1; echo "rc=$? $PWD" ) | norm

@@ -86,7 +86,7 @@ fn run_pushd(session: &mut Session, args: &[String]) -> Run {
         _ => return Err(usage_error("pushd: too many arguments", "pushd [DIR]")),
     };
     let old = session.cwd.clone();
-    change_dir(session, "pushd", &target, false)?;
+    change_dir(session, "pushd", &target)?;
     match swap_top {
         true => {
             if let Some(slot) = session.dir_stack.last_mut() {
@@ -111,7 +111,7 @@ fn run_popd(session: &mut Session, args: &[String]) -> Run {
             None,
         ));
     };
-    change_dir(session, "popd", &top, false)?;
+    change_dir(session, "popd", &top)?;
     session.dir_stack.pop();
     render_stack(session)
 }
@@ -134,13 +134,8 @@ fn dir_error(message: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new("E_CD", message, None, None)
 }
 
-fn change_dir(
-    session: &mut Session,
-    who: &str,
-    dir: &str,
-    search_cdpath: bool,
-) -> Result<(), StructuredDiagnostic> {
-    let resolved = resolve(session, dir, search_cdpath, false)
+fn change_dir(session: &mut Session, who: &str, dir: &str) -> Result<(), StructuredDiagnostic> {
+    let resolved = resolve(session, dir, true, false)
         .map_err(|e| dir_error(format!("{who}: {dir}: {}", describe(&e))))?;
     enter(session, resolved.path);
     Ok(())
