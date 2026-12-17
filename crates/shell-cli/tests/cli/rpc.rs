@@ -1,0 +1,307 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::common::{KOA, RpcClient, Scratch, Test, completed, stream};
+
+fn processes_with_cmdline(needle: &str) -> Result<usize, std::io::Error> {
+    let mut found = 0;
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(raw) = std::fs::read(entry?.path().join("cmdline")) else {
+            continue;
+        };
+        found += String::from_utf8_lossy(&raw)
+            .replace('\0', " ")
+            .contains(needle) as usize;
+    }
+    Ok(found)
+}
+
+fn mentions(events: &[Value], needle: &str) -> bool {
+    events.iter().any(|e| e.to_string().contains(needle))
+}
+
+#[test]
+fn external_output_arrives_inside_protocol_messages() -> Test {
+    let dir = Scratch::new("rpc-leak")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = rpc.exec(&sid, "/bin/echo LEAKED", None)?;
+    assert_eq!(stream(&events, "stdout"), "LEAKED\n", "{events:?}");
+    Ok(())
+}
+
+#[test]
+fn a_timeout_kills_the_whole_process_group_and_frees_the_session() -> Test {
+    let dir = Scratch::new("rpc-timeout")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for (n, (command, timeout_ms)) in [
+        ("/bin/sleep {marker}", 200),
+        ("/bin/sh -c '/bin/sleep {marker} & echo started'", 500),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = format!("3{n}.{}", std::process::id());
+        let start = Instant::now();
+        let events = rpc.exec(
+            &sid,
+            &command.replace("{marker}", &marker),
+            Some(timeout_ms),
+        )?;
+        assert!(start.elapsed() < Duration::from_secs(3), "{command}");
+        assert_eq!(completed(&events)?["exit_code"], 124, "{events:?}");
+        let next = rpc.exec(&sid, "echo next", None)?;
+        assert_eq!(stream(&next, "stdout"), "next\n", "{next:?}");
+        assert_eq!(processes_with_cmdline(&format!("sleep {marker}"))?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_session_stays_busy_until_a_detached_child_releases_it() -> Test {
+    let dir = Scratch::new("rpc-busy")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let timed_out = rpc.exec(
+        &sid,
+        "/bin/sh -c '/usr/bin/setsid -f /bin/sleep 3; exec /bin/sleep 10'",
+        Some(1000),
+    )?;
+    assert!(mentions(&timed_out, "\"exit_code\":124"), "{timed_out:?}");
+    let busy = rpc.exec(&sid, "echo too-soon", None)?;
+    assert!(mentions(&busy, "E_SESSION_BUSY"), "{busy:?}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !mentions(&rpc.exec(&sid, "echo back", None)?, "back") {
+        assert!(Instant::now() < deadline, "session never became ready");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+#[test]
+fn dry_run_blocks_every_construct_that_would_mutate() -> Test {
+    let dir = Scratch::new("rpc-policy")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for command in [
+        "rm victim.txt $(true)",
+        "f() { rm victim.txt; }",
+        "for i in 1; do rm victim.txt; done",
+        "if true; then rm victim.txt; fi",
+        "echo $(rm victim.txt)",
+        "{ rm victim.txt; } 2>/dev/null",
+        "while rm victim.txt; do break; done",
+        "case x in x) rm victim.txt;; esac",
+        "(rm victim.txt)",
+        "x=$(rm victim.txt)",
+        "eval 'rm victim.txt'",
+        "command rm victim.txt",
+    ] {
+        std::fs::write(dir.join("victim.txt"), "keep me\n")?;
+        let events = rpc.request(
+            "exec",
+            json!({"session_id": sid, "command": command, "policy": {"dry_run": true}}),
+        )?;
+        assert!(
+            mentions(&events, "policy_blocked"),
+            "`{command}`: {events:?}"
+        );
+        assert!(
+            dir.join("victim.txt").exists(),
+            "`{command}` removed the victim"
+        );
+    }
+    let free = rpc.exec(&sid, "echo got-$(echo sub)", None)?;
+    assert!(
+        !mentions(&free, "policy_blocked") && mentions(&free, "got-sub"),
+        "{free:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_child_cannot_read_the_protocol_stdin_and_exit_ends_only_its_exec() -> Test {
+    let dir = Scratch::new("rpc-stdin")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let first = rpc.exec(&sid, "/usr/bin/head -n 1", None)?;
+    assert!(mentions(&first, "\"completed\""), "{first:?}");
+    let second = rpc.exec(&sid, "echo still-alive", None)?;
+    assert_eq!(stream(&second, "stdout"), "still-alive\n", "{second:?}");
+    rpc.exec(&sid, "exit 0", None)?;
+    let after = rpc.exec(&sid, "/bin/false; echo st=$?", None)?;
+    assert_eq!(stream(&after, "stdout"), "st=1\n", "{after:?}");
+    Ok(())
+}
+
+#[test]
+fn rm_r_refuses_the_workspace_root_of_an_isolated_fork() -> Test {
+    let dir = Scratch::new("rpc-workspace-root")?;
+    std::fs::write(dir.join("keep.txt"), "precious")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    let fork = rpc.request(
+        "session.fork",
+        json!({"session_id": parent, "isolated": true}),
+    )?;
+    let sid = fork
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("fork session_id")?
+        .to_string();
+    for root in [dir.display().to_string(), format!("{}/", dir.display())] {
+        let events = rpc.exec(&sid, &format!("rm -r '{root}'"), None)?;
+        assert_eq!(completed(&events)?["exit_code"], 1, "{root}: {events:?}");
+        let stderr = stream(&events, "stderr");
+        assert!(
+            stderr.contains("E_RM") && stderr.contains("workspace root"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("filesystem root"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt"))?, "precious");
+    }
+    Ok(())
+}
+
+#[test]
+fn help_and_schemas_list_pipeline_commands_and_leave_out_shell_control() -> Test {
+    let dir = Scratch::new("rpc-catalog")?;
+    let helped = crate::common::koa(&dir, "help | select command | to compact")?.stdout;
+    let mut rpc = RpcClient::start(&dir)?;
+    let reply = rpc.request("session.schemas", json!({}))?;
+    let schemas: Vec<&str> = reply
+        .last()
+        .and_then(|v| v["result"]["schemas"].as_array())
+        .ok_or("schemas")?
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    let helped: Vec<&str> = helped.lines().skip(1).collect();
+    for (source, names) in [("help", helped), ("session.schemas", schemas)] {
+        for known in ["ls", "cat", "undo"] {
+            assert!(names.contains(&known), "{source} lacks `{known}`");
+        }
+        for hidden in ["unset", "exit", "jobs", "fg", "bg"] {
+            assert!(!names.contains(&hidden), "{source} lists `{hidden}`");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fallback_notice_is_a_stderr_chunk_before_the_text_output() -> Test {
+    let dir = Scratch::new("rpc-fallback")?;
+    std::fs::write(dir.join("a"), "")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = rpc.exec(&sid, "ls -X .", None)?;
+    assert!(stream(&events, "stderr").contains("koa: ls: '-X' is not built in, running /"));
+    assert_eq!(stream(&events, "stdout"), "a\n", "{events:?}");
+    assert!(events.iter().all(|e| e["records"].is_null()), "{events:?}");
+    assert_eq!(completed(&events)?["exit_code"], 0, "{events:?}");
+    let at = |key: &str| events.iter().position(|e| e[key].is_string());
+    assert!(
+        at("stderr") < at("stdout"),
+        "notice must come first: {events:?}"
+    );
+    Ok(())
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn socket_exec(
+    stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    id: u64,
+    request: Value,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    writeln!(stream, "{request}")?;
+    let mut out = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(out);
+        }
+        let event: Value = serde_json::from_str(line.trim_end())?;
+        let done = event["id"] == id
+            && (event["event"] == "completed"
+                || event.get("error").is_some()
+                || event.get("result").is_some());
+        out.push(line);
+        if done {
+            return Ok(out);
+        }
+    }
+}
+
+fn connect(sock: &std::path::Path) -> Result<UnixStream, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                return Ok(stream);
+            }
+            Err(e) => assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "socket never came up: {e}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_client_hangup_after_exec_does_not_leave_the_session_busy() -> Test {
+    let dir = Scratch::new("rpc-hangup")?;
+    let sock = dir.join("koa.sock");
+    let _server = KillOnDrop(
+        Command::new(KOA)
+            .arg("--socket")
+            .arg(&sock)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut first = connect(&sock)?;
+    let mut reader = BufReader::new(first.try_clone()?);
+    let created = socket_exec(
+        &mut first,
+        &mut reader,
+        1,
+        json!({"id": 1, "method": "session.create"}),
+    )?;
+    let created: Value = serde_json::from_str(created.last().ok_or("session.create reply")?)?;
+    let sid = created["result"]["session_id"]
+        .as_str()
+        .ok_or("session id")?
+        .to_string();
+    let exec = |id: u64, command: &str| json!({"id": id, "method": "exec", "params": {"session_id": sid, "command": command}});
+    socket_exec(&mut first, &mut reader, 2, exec(2, "echo warmup"))?;
+    writeln!(first, "{}", exec(3, "echo bye"))?;
+    drop(reader);
+    drop(first);
+
+    let mut second = connect(&sock)?;
+    let mut reader = BufReader::new(second.try_clone()?);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for id in 10.. {
+        let lines = socket_exec(&mut second, &mut reader, id, exec(id, "echo from-b"))?;
+        if lines.iter().any(|l| l.contains("from-b")) {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned exec left the session busy: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}

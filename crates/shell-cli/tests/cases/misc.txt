@@ -1,0 +1,267 @@
+#### a failed builtin sets the status and || recovers
+## stderr: nope.txt
+cat nope.txt || echo recovered; cat nope.txt; echo status=$?
+---
+recovered
+status=1
+
+#### an unknown command is 127 and named on stderr
+## stderr: definitely-not-a-cmd-xyz
+definitely-not-a-cmd-xyz; echo $?
+---
+127
+
+#### SIGPIPE terminates the upstream quietly
+## stderr: !Broken pipe
+/usr/bin/yes | /usr/bin/head -n 1; echo $?
+---
+y
+0
+
+#### a builtin to external to builtin pipeline streams input larger than the pipe buffer
+## setup: seq 1 50000 > big.txt
+cat big.txt | /bin/cat | last 1 | to compact
+---
+@schema:line
+50000
+
+#### an external in a deleted directory reports the directory
+## stderr: E_CWD
+## stderr: $PWD/d
+## stderr: !E_NOT_FOUND
+mkdir d; cd d; /bin/rm -r ../d; /bin/echo still-works; echo $?
+---
+1
+
+#### structured pipelines still work
+## setup: echo x > a.txt; echo x > b.txt; mkdir d
+ls | where kind == file | sort-by name | select name | to compact; ls | where kind == file | first 1 | count | to compact
+---
+@schema:name
+a.txt
+b.txt
+@schema:count
+1
+
+#### where supports every comparison operator
+## setup: printf 123 > a.txt; printf 1234567890 > b.txt
+echo '>= 10:' $(ls | where size >= 10 | select name | to compact | /usr/bin/tail -n +2)
+echo '>=10:' $(ls | where size >=10 | select name | to compact | /usr/bin/tail -n +2)
+echo '> 10:' $(ls | where size > 10 | select name | to compact | /usr/bin/tail -n +2)
+echo '> 3:' $(ls | where size > 3 | select name | to compact | /usr/bin/tail -n +2)
+echo '<= 3:' $(ls | where size <= 3 | select name | to compact | /usr/bin/tail -n +2)
+echo '< 3:' $(ls | where size < 3 | select name | to compact | /usr/bin/tail -n +2)
+echo '< 10:' $(ls | where size < 10 | select name | to compact | /usr/bin/tail -n +2)
+echo '== 3:' $(ls | where size == 3 | select name | to compact | /usr/bin/tail -n +2)
+echo '!= 3:' $(ls | where size != 3 | select name | to compact | /usr/bin/tail -n +2)
+echo 'name !=:' $(ls | where name != a.txt | select name | to compact | /usr/bin/tail -n +2)
+echo 'name =~:' $(ls | where name =~ b. | select name | to compact | /usr/bin/tail -n +2)
+---
+>= 10: b.txt
+>=10: b.txt
+> 10:
+> 3: b.txt
+<= 3: a.txt
+< 3:
+< 10: a.txt
+== 3: a.txt
+!= 3: b.txt
+name !=: b.txt
+name =~: b.txt
+
+#### where rejects unknown operators and malformed expressions
+## setup: printf 123 > a.txt
+## stderr: E_ARGS
+ls | where size ~~ 5; echo $?; ls | where size >> 5; echo $?; ls | where size; echo $?; ls | where size > 5 extra; echo $?
+---
+2
+2
+2
+2
+
+#### redirects still work around where syntax
+## setup: printf 123 > a.txt; printf 1234567890 > b.txt
+echo hi > f; cat --raw f; echo more >> f; /bin/cat f; /bin/sh -c 'echo e >&2' 2>&1 | /bin/cat; ls | where size >= 5 > out.txt; /bin/cat out.txt | /usr/bin/grep -c b.txt
+---
+hi
+hi
+more
+e
+1
+
+#### underscore spellings are accepted for hyphenated commands
+## setup: : > a; : > b
+rm a; tx_log | where command == rm | select tx_id | to compact; tx-log | where command == rm | select tx_id | to compact
+ls | sort-by --desc name | select name | to compact; ls | sort_by --desc name | select name | to compact
+---
+@schema:tx_id
+tx_001
+@schema:tx_id
+tx_001
+@schema:name
+b
+@schema:name
+b
+
+#### unexported variables stay out of children and a temporary assignment reaches only its command
+X=1; export Y=2; Z=3; export Z; /bin/sh -c 'echo x=${X-unset} y=${Y-unset} z=${Z-unset}'
+T=once /bin/sh -c 'echo in=${T-unset}'; /bin/sh -c 'echo after=${T-unset}'; echo shell=$T
+---
+x=unset y=2 z=3
+in=once
+after=unset
+shell=
+
+#### redirections apply left to right
+/bin/sh -c 'echo out; echo err >&2' 2>&1 >first; cat --raw first
+/bin/sh -c 'echo out; echo err >&2' >second 2>&1; /usr/bin/sort second
+---
+err
+out
+err
+out
+
+#### builtin diagnostics follow stderr redirections
+## stderr: !missing-file
+cat missing-file 2>errors; echo status=$?; [ -s errors ] && echo logged
+---
+status=1
+logged
+
+#### unquoted expansions split on the default IFS and quoted ones do not
+v='  a  b   c '; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
+v='a  b'; set -- "$v"; /usr/bin/printf '[%s]' "$@"; echo
+IFS=:; v=a:b::c:; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
+IFS=': '; v='a : b'; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
+IFS=; v='a b'; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
+---
+[a][b][c]
+[a  b]
+[a][b][][c]
+[a][b]
+[a b]
+
+#### quoted @ keeps each parameter, empty expansions vanish unless quoted, * joins on IFS
+set -- 'a b' '' c; set -- "$@"; /usr/bin/printf '[%s]' "$@"; echo
+set -- 'a b' c; set -- $@; /usr/bin/printf '[%s]' "$@"; echo
+set --; set -- "$@" x; /usr/bin/printf '[%s]' "$@"; echo
+e=; set -- $e x "$e" ''; /usr/bin/printf '[%s]' "$@"; echo
+set -- a b c; IFS=-; echo "$*"; IFS=; echo "$*"
+---
+[a b][][c]
+[a][b][c]
+[x]
+[x][][]
+a-b-c
+abc
+
+#### PIPESTATUS read as a scalar is the first status, and exit status is the last command's
+/bin/sh -c 'exit 3' | /bin/sh -c 'exit 2' | /bin/true; echo $PIPESTATUS; exit 7
+---
+3
+
+#### set -o lists the four options and pipefail makes a failing builtin stage fail the pipeline
+## stderr: nope
+set -o | to compact; cat nope | first 1; echo $PIPESTATUS; set -o pipefail; cat nope | first 1; echo $?
+---
+@schema:option|enabled
+errexit¦false
+noglob¦false
+nounset¦false
+pipefail¦false
+1
+1
+
+#### ls | reject drops the named columns
+## setup: echo x > a.txt
+ls | reject mode mtime type size modified permissions | first 1 | to compact
+---
+@schema:ext|kind|name
+txt¦file¦a.txt
+
+#### set -o shows exactly the enabled options after any set sequence
+(set -o | where enabled == true | select option | to compact); echo --
+(set -e; set -o | where enabled == true | select option | to compact); echo --
+(set -f; set -o | where enabled == true | select option | to compact); echo --
+(set -o pipefail; set -o | where enabled == true | select option | to compact); echo --
+(set -e; set -f; set -o pipefail; set +e; set -o | where enabled == true | select option | to compact); echo --
+(set -eo pipefail; set -o | where enabled == true | select option | to compact); echo --
+(set -ef; set -o | where enabled == true | select option | to compact); echo --
+(set -e; set +o errexit; set -o | where enabled == true | select option | to compact); echo --
+(set -o noglob; set +f; set -o | where enabled == true | select option | to compact); echo --
+---
+--
+@schema:option
+errexit
+--
+@schema:option
+noglob
+--
+@schema:option
+pipefail
+--
+@schema:option
+noglob
+pipefail
+--
+@schema:option
+errexit
+pipefail
+--
+@schema:option
+errexit
+noglob
+--
+--
+--
+
+#### options koa ignores prints exactly one notice and still runs
+## stderr: xtrace
+## stderr: monitor
+## stderr: allexport, keyword
+set -x; echo hi; set -ex; echo hi; set -o monitor; echo hi; set -euxo pipefail; echo hi; set -o allexport -o keyword; echo hi
+---
+hi
+hi
+hi
+hi
+hi
+
+#### set -C is not implemented and stops before the redirect
+## setup: : > a.txt
+## stderr: noclobber
+(set -C; echo hi > a.txt); echo rc=$?; (set -o noclobber; echo hi > a.txt); echo rc=$?; cat --raw a.txt
+---
+rc=2
+rc=2
+
+#### pushd popd and type refuse unsupported options with a usage error
+pushd +0 2>/dev/null; echo $?; pushd +1 2>/dev/null; echo $?; pushd -1 2>/dev/null; echo $?; popd +1 2>/dev/null; echo $?; popd -1 2>/dev/null; echo $?
+type -a echo 2>/dev/null; echo $?; type -p sh 2>/dev/null; echo $?; type -P sh 2>/dev/null; echo $?
+---
+2
+2
+2
+2
+2
+2
+2
+2
+
+#### a failed pushd leaves the stack and the directory alone
+## setup: mkdir a b
+pushd a > /dev/null; pushd ../b > /dev/null; rm -r ../a; pushd > /dev/null 2>&1 || echo failed; echo "$PWD|$OLDPWD"; pwd; dirs
+---
+failed
+$PWD/b|$PWD/a
+$PWD/b
+$PWD/b
+$PWD/a
+$PWD
+
+#### exec with only redirections keeps descriptors for later commands
+## stderr: Bad file descriptor
+exec 3>three; echo through-three >&3; exec 3>&-; echo after-close >&3; echo rc=$?; cat --raw three
+---
+rc=1
+through-three

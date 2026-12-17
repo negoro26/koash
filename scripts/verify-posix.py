@@ -17,15 +17,17 @@ def parse_cases(path):
     cases = []
     title = None
     divergence = None
+    stdin = False
     body = []
     started = False
     for line in open(path, encoding="utf-8"):
         line = line.rstrip("\n")
         if line.startswith("#### "):
             if title is not None:
-                cases.append((title, divergence, "\n".join(body) + "\n"))
+                cases.append((title, divergence, stdin, "\n".join(body) + "\n"))
             title = line[5:].strip()
             divergence = None
+            stdin = False
             body = []
             started = False
         elif title is None:
@@ -36,22 +38,27 @@ def parse_cases(path):
             key, _, value = line[3:].partition(":")
             if key.strip() == "koa-divergence":
                 divergence = value.strip()
+            elif key.strip() == "stdin":
+                stdin = True
         else:
             started = True
             body.append(line)
     if title is not None:
-        cases.append((title, divergence, "\n".join(body) + "\n"))
+        cases.append((title, divergence, stdin, "\n".join(body) + "\n"))
     return cases
 
 
-def run_case(argv, body):
+def run_case(argv, body, stdin):
     root = tempfile.mkdtemp(prefix="koa-posix-")
     script = os.path.join(root, "case.sh")
-    env = dict(ENV, HOME=root)
+    env = dict(ENV, HOME=root, PWD=root)
     try:
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(body)
-        proc = subprocess.run(argv + [script], cwd=root, env=env, capture_output=True, timeout=TIMEOUT)
+        if stdin:
+            proc = subprocess.run(argv, input=body.encode(), cwd=root, env=env, capture_output=True, timeout=TIMEOUT)
+        else:
+            proc = subprocess.run(argv + [script], cwd=root, env=env, capture_output=True, timeout=TIMEOUT)
         return {"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr, "timeout": False}
     except subprocess.TimeoutExpired:
         return {"rc": None, "out": b"", "err": b"", "timeout": True}
@@ -105,12 +112,12 @@ def main():
     checked = passed = failed = diverged = 0
     for path in sorted(glob.glob(os.path.join(CASES_DIR, "*.sh"))):
         name = os.path.basename(path)
-        for title, divergence, body in parse_cases(path):
+        for title, divergence, stdin, body in parse_cases(path):
             if pattern and pattern not in name.lower() and pattern not in title.lower():
                 continue
             checked += 1
-            want = run_case(["bash"], body)
-            got = run_case([koa], body)
+            want = run_case(["bash", "-O", "expand_aliases"], body, stdin)
+            got = run_case([koa], body, stdin)
             reasons = differences(want, got)
             if divergence is not None:
                 if reasons:

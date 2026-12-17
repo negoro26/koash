@@ -1,5 +1,3 @@
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
@@ -90,12 +88,22 @@ struct Violation {
     trace: Vec<String>,
 }
 
+impl Violation {
+    fn harness(error: impl std::fmt::Display) -> Self {
+        Self {
+            property: "harness",
+            detail: error.to_string(),
+            trace: Vec::new(),
+        }
+    }
+}
+
 fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
     let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).expect("scratch dir");
-    std::fs::write(dir.join("a"), "init\n").expect("seed a");
+    std::fs::create_dir_all(dir).map_err(Violation::harness)?;
+    std::fs::write(dir.join("a"), "init\n").map_err(Violation::harness)?;
 
-    let mut session = Session::new(false).expect("session");
+    let mut session = Session::new(false).map_err(Violation::harness)?;
     session.cwd = dir.to_path_buf();
     let (tx, rx) = sync_channel::<Chunk>(4096);
     let sink = Sink::capture(tx);
@@ -121,7 +129,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
             )
         });
 
-        let program = shell_syntax::parse(&text).expect("parse");
+        let program = shell_syntax::parse(&text).map_err(Violation::harness)?;
         let status = run_program(&mut session, &program, &sink);
         let diags: Vec<String> = rx
             .try_iter()
@@ -294,6 +302,9 @@ fn undo_is_safe_for_every_command_sequence_up_to_depth() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
     let all: Vec<Vec<Op>> = sequences(depth).collect();
+    let root = std::env::temp_dir().join(format!("koa-undo-verify-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::env::set_current_dir(&root).unwrap();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = Arc::new(Mutex::new(0usize));
     let found: Arc<Mutex<Option<(usize, Violation)>>> = Arc::new(Mutex::new(None));
@@ -303,9 +314,8 @@ fn undo_is_safe_for_every_command_sequence_up_to_depth() {
             let all = &all;
             let next = Arc::clone(&next);
             let found = Arc::clone(&found);
+            let dir = root.join(format!("w{w}"));
             scope.spawn(move || {
-                let dir = std::env::temp_dir()
-                    .join(format!("koa-undo-verify-{}-{w}", std::process::id()));
                 loop {
                     let i = {
                         let mut n = next.lock().unwrap();
@@ -329,6 +339,7 @@ fn undo_is_safe_for_every_command_sequence_up_to_depth() {
         }
     });
 
+    let _ = std::fs::remove_dir_all(&root);
     if let Some((_, v)) = found.lock().unwrap().take() {
         panic!(
             "\n{}\n{}\nStart: a=\"init\" b=<absent>\n{}\n",
