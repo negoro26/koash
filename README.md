@@ -30,7 +30,7 @@ The interactive shell parses one line at a time, so put multi-line `if`, loops a
 
 Before the first prompt it runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file, an empty `KOA_RC` runs none, and `--norc` skips it. `-c`, scripts and the RPC servers never read it. A syntax error prints `file:line:` and the rest of the file still runs.
 
-Functions, arrays, `case`, `[[ ]]`, `(( ))`, here-documents, traps, `source` and `eval` all run inside koa. `$(...)` and `( )` run on a saved copy of the shell state. Programs that are not builtins run from `PATH`. A builtin that gets an option it does not implement runs the system program of the same name instead and prints one `koa: cmd: '-x' is not built in, running /path` notice per command.
+Functions, arrays, `case`, `[[ ]]`, `(( ))`, here-documents, traps, `source` and `eval` all run inside koa. `$(...)` and `( )` run on a saved copy of the shell state. Programs that are not builtins run from `PATH`. A builtin that gets an option it does not implement runs the system program of the same name instead; only an interactive session prints one `koa: cmd: '-x' is not built in, running /path` notice per command.
 
 ### Unsupported bash
 

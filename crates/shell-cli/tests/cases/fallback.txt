@@ -1,6 +1,6 @@
 #### an option ls lacks runs the real ls
 ## setup: : > a; : > b
-## stderr: koa: ls: '-X' is not built in, running /
+## stderr: !is not built in
 ls -X .
 ---
 a
@@ -47,13 +47,12 @@ h=$(cat f | select hash | to compact | /usr/bin/tail -n 1); PATH=$PWD/bin; patch
 not-run
 -x
 
-#### the notice is printed once per command per session
+#### the fallback notice is silent outside interactive sessions
 ## setup: mkdir d; echo payload > d/a
-{ ls -X d; ls -X d; ls -v d; cp -a d/a d/b; } 2> err; /usr/bin/grep -o "koa: [a-z]*: '-.' is not built in, running" err; cat --raw d/b
+{ ls -X d; ls -X d; ls -v d; cp -a d/a d/b; } 2> err; [ -s err ] && echo noisy || echo quiet; cat --raw d/b
 ---
 a
 a
 a
-koa: ls: '-X' is not built in, running
-koa: cp: '-a' is not built in, running
+quiet
 payload

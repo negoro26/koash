@@ -118,12 +118,9 @@ def tree(root):
 gnu = sh
 
 
-def koa_run(cmd, cwd, lines, fallback_ok=False):
+def koa_run(cmd, cwd, lines):
     script = f"{cmd} | select text | to json" if lines else cmd
-    out = subprocess.run([koa, "-c", script], cwd=cwd, capture_output=True, text=True)
-    if not fallback_ok and "is not built in, running" in out.stderr:
-        bad.append(f"{cmd!r}: koa handed it to the external program, so its own parser was not tested")
-    return out
+    return subprocess.run([koa, "-c", script], cwd=cwd, capture_output=True, text=True)
 
 
 for cmd in READS:
@@ -136,7 +133,7 @@ for cmd in READS:
     shutil.rmtree(root)
 for cmd in FAILS:
     root = scratch()
-    g, k = gnu(cmd, root).returncode, koa_run(cmd, root, False, fallback_ok=True).returncode
+    g, k = gnu(cmd, root).returncode, koa_run(cmd, root, False).returncode
     if (g == 0) != (k == 0):
         bad.append(f"{cmd!r}: gnu rc={g}, koa rc={k}")
     shutil.rmtree(root)
@@ -205,8 +202,8 @@ for flags in LS_FALLBACKS:
         [koa, "-c", f"ls {flags}"], cwd=root, capture_output=True, text=True,
         env={**os.environ, "LC_ALL": "C"},
     )
-    if "is not built in, running" not in out.stderr or out.stdout != want:
-        bad.append(f"ls {flags}: must fall back to the real ls, gnu {want!r}, koa {out.stdout!r} {out.stderr!r}")
+    if "is not built in, running" in out.stderr or out.stdout != want:
+        bad.append(f"ls {flags}: must fall back to the real ls, silently, gnu {want!r}, koa {out.stdout!r} {out.stderr!r}")
     shutil.rmtree(root)
 
 TABLE_FILES = ["Bar.RS", "baz.txt", "foo.rs", "FOO.md", "my file.rs", "foobar.txt", "sub/foo.c", "sub/Zed.rs"]

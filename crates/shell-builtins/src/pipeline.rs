@@ -513,6 +513,9 @@ fn defers_to_executable(
     }
     let option = Args::unknown_option(sig, &argv[1..])?;
     let path = find_executable(session, &argv[0])?;
+    if !session.interactive {
+        return Some(None);
+    }
     Some(session.first_fallback(&argv[0]).then(|| {
         format!(
             "koa: {}: '{option}' is not built in, running {}",

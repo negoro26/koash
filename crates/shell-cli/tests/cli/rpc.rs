@@ -188,20 +188,18 @@ fn help_and_schemas_list_pipeline_commands_and_leave_out_shell_control() -> Test
 }
 
 #[test]
-fn a_fallback_notice_is_a_stderr_chunk_before_the_text_output() -> Test {
+fn a_fallback_is_silent_over_rpc_and_still_runs_the_external() -> Test {
     let dir = Scratch::new("rpc-fallback")?;
     std::fs::write(dir.join("a"), "")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;
     let events = rpc.exec(&sid, "ls -X .", None)?;
-    assert!(stream(&events, "stderr").contains("koa: ls: '-X' is not built in, running /"));
+    assert!(
+        !stream(&events, "stderr").contains("is not built in"),
+        "{events:?}"
+    );
     assert_eq!(stream(&events, "stdout"), "a\n", "{events:?}");
     assert!(events.iter().all(|e| e["records"].is_null()), "{events:?}");
     assert_eq!(completed(&events)?["exit_code"], 0, "{events:?}");
-    let at = |key: &str| events.iter().position(|e| e[key].is_string());
-    assert!(
-        at("stderr") < at("stdout"),
-        "notice must come first: {events:?}"
-    );
     Ok(())
 }
 
