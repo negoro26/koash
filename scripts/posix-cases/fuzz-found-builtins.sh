@@ -98,3 +98,25 @@ dirs | wc -l
 #### ls-missing-file-status
 ls nonexistent-file 2>/dev/null
 echo "rc=$?"
+
+#### exit-non-numeric-argument-does-not-exit
+exit abc 2>/dev/null
+echo "still running rc=$?"
+exit 3
+
+#### exit-too-many-arguments-does-not-exit
+exit 5 6 2>/dev/null
+echo "rc=$?"
+
+#### exit-overflowing-argument-is-not-numeric
+exit 99999999999999999999 2>/dev/null
+echo "rc=$?"
+
+#### times-prints-two-lines-of-cpu-times
+times | sed 's/[0-9]/N/g'
+
+#### printf-malformed-time-conversion-prints-literally
+printf '%(T\n' 2>/dev/null
+printf 'a%(b)\n' 2>/dev/null
+printf '%5(T\n' 2>/dev/null
+printf '%('; echo " rc=$?"

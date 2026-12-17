@@ -62,6 +62,7 @@ mod stats;
 mod tail;
 mod tee;
 mod test;
+mod times;
 mod to;
 mod trap;
 mod truth;
@@ -163,6 +164,7 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &mapfile::Mapfile,
     &read::Read,
     &shift::Shift,
+    &times::Times,
     &umask::Umask,
     &ulimit::Ulimit,
 ];
