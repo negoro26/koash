@@ -1,11 +1,11 @@
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, SeekFrom};
+use std::io::{self, SeekFrom};
 
 use shell_kernel::Session;
 use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
-    ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
+    Opened, ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
     resolve_path, skip_lines, text_lines, usage_error,
 };
 use super::fs_ops::{describe, fail};
@@ -122,7 +122,7 @@ pub(super) fn run(
     for operand in &args.operands {
         let (label, mut source) = if *operand == "-" {
             let bytes = input.take().map(Value::into_raw_bytes).unwrap_or_default();
-            ("standard input", Source::Memory(Cursor::new(bytes)))
+            ("standard input", Source::Opened(Opened::from_bytes(bytes)))
         } else {
             match open(session, sig, operand, bound(unit, window)) {
                 Some(source) => (*operand, source),
@@ -182,7 +182,7 @@ fn from_input(input: Value, unit: Unit, window: Window) -> Result<Value, Structu
             Ok(Value::from_batch(batch))
         }
         other => {
-            let mut source = Source::Memory(Cursor::new(other.into_raw_bytes()));
+            let mut source = Opened::from_bytes(other.into_raw_bytes());
             let (_, bytes) = source
                 .select(unit, window)
                 .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None))?;
@@ -228,17 +228,13 @@ fn open(
         );
         return None;
     }
-    match File::open(&path).and_then(|mut file| {
-        if meta.is_file() {
-            Ok(Source::Seekable(file, meta.len()))
-        } else if let Some(bound) = bound {
-            Ok(Source::Stream(file, bound))
-        } else {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(Source::Memory(Cursor::new(bytes)))
+    let source = match bound {
+        Some(bound) if !Opened::seekable(&meta) => {
+            File::open(&path).map(|file| Source::Stream(file, bound))
         }
-    }) {
+        _ => Opened::new(&path).map(Source::Opened),
+    };
+    match source {
         Ok(source) => {
             session.record_read(&path);
             Some(source)
@@ -251,29 +247,29 @@ fn open(
 }
 
 enum Source {
-    Seekable(File, u64),
-    Memory(Cursor<Vec<u8>>),
+    Opened(Opened),
     Stream(File, ReadBound),
 }
 
 impl Source {
     fn select(&mut self, unit: Unit, window: Window) -> io::Result<(u64, Vec<u8>)> {
         match self {
-            Source::Seekable(file, len) => select(file, *len, unit, window),
-            Source::Memory(cursor) => {
-                let len = cursor.get_ref().len() as u64;
-                select(cursor, len, unit, window)
-            }
+            Source::Opened(opened) => opened.select(unit, window),
             Source::Stream(file, bound) => bound.read(file).map(|bytes| (0, bytes)),
         }
     }
 
     fn newlines_before(&mut self, offset: u64) -> io::Result<u64> {
         match self {
-            Source::Seekable(file, _) => count_newlines(file, offset),
-            Source::Memory(cursor) => count_newlines(cursor, offset),
+            Source::Opened(opened) => opened.with(|s, _| count_newlines(s, offset)),
             Source::Stream(..) => Ok(0),
         }
+    }
+}
+
+impl Opened {
+    fn select(&mut self, unit: Unit, window: Window) -> io::Result<(u64, Vec<u8>)> {
+        self.with(|s, len| select(s, len, unit, window))
     }
 }
 

@@ -1,4 +1,5 @@
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -220,6 +221,45 @@ const CHUNK: usize = 64 * 1024;
 
 pub(crate) trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
+
+pub(crate) enum Opened {
+    Seekable(File, u64),
+    Memory(Cursor<Vec<u8>>),
+}
+
+impl Opened {
+    pub(crate) fn seekable(meta: &std::fs::Metadata) -> bool {
+        meta.is_file() && meta.len() > 0
+    }
+
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if Self::seekable(&meta) {
+            return Ok(Self::Seekable(file, meta.len()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::Memory(Cursor::new(bytes))
+    }
+
+    pub(crate) fn with<T>(
+        &mut self,
+        f: impl FnOnce(&mut dyn ReadSeek, u64) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match self {
+            Self::Seekable(file, len) => f(file, *len),
+            Self::Memory(cursor) => {
+                let len = cursor.get_ref().len() as u64;
+                f(cursor, len)
+            }
+        }
+    }
+}
 
 pub(crate) fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Result<u64> {
     if n == 0 {
