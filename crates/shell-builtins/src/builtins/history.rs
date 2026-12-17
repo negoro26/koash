@@ -1,5 +1,5 @@
 use shell_kernel::{History, Session};
-use shell_value::{Code, Rows, UnixTime, Value, record};
+use shell_value::{Code, Record, Rows, UnixTime, Value, record};
 
 use super::fs_ops::fail;
 use crate::args::Args;
@@ -18,7 +18,7 @@ record! {
 static SIGNATURE: Signature = Signature {
     name: "history",
     description: "List the interactive command history, optionally only the last N entries",
-    columns: crate::builtin::columns!["n", "time", "cwd", "exit", "command"],
+    columns: <HistoryRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
 };

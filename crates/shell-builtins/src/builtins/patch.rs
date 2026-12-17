@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Code, Rows, StructuredDiagnostic, Value, hashline_tag, record};
+use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
 use super::common::{resolve_path, what_if};
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
@@ -28,7 +28,7 @@ static SIGNATURE: Signature = Signature {
             "verify the anchors and preview the edit without writing",
         ),
     ],
-    columns: crate::builtin::columns!["file", "line", "old_hash", "new_hash", "status"],
+    columns: <PatchRow<'static> as Record>::COLUMNS,
     input: InputMode::Lines,
     ..Signature::BASE
 };

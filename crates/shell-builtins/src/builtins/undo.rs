@@ -1,11 +1,11 @@
 use shell_kernel::Session;
-use shell_value::{Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
 
-record! { struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
+record! { pub(super) struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
 
 static SIGNATURE: Signature = Signature {
     name: "undo",
@@ -15,7 +15,7 @@ static SIGNATURE: Signature = Signature {
         "force",
         "undo even when a command ran or changed the files after the transaction",
     )],
-    columns: crate::builtin::columns!["tx_id", "restored_files"],
+    columns: <TxRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
 };

@@ -1,10 +1,12 @@
-use globset::GlobBuilder;
+use std::path::Path;
+
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use shell_kernel::Session;
-use shell_value::{Code, Rows, StructuredDiagnostic, Value, record};
+use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::{check_killed, resolve_path, usage_error};
-use super::fs_ops::{describe, fail};
+use super::fs_ops::{child_label, describe, fail};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
 
@@ -14,6 +16,49 @@ record! {
         kind: &'a str,
         #[text] path: &'a str,
         size: u64,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Dir,
+    File,
+}
+
+impl Kind {
+    fn of(is_dir: bool) -> Self {
+        if is_dir { Self::Dir } else { Self::File }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Dir => "dir",
+            Self::File => "file",
+        }
+    }
+}
+
+struct Filter {
+    kind: Option<Kind>,
+    name: Option<GlobMatcher>,
+}
+
+impl Filter {
+    fn accepts(&self, kind: Kind, name: &str) -> bool {
+        self.kind.is_none_or(|want| want == kind)
+            && self.name.as_ref().is_none_or(|glob| glob.is_match(name))
+    }
+}
+
+fn row(display: &str, kind: Kind, size: u64) -> FindRow<'_> {
+    FindRow {
+        ext: Path::new(display)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(""),
+        kind: kind.text(),
+        path: display,
+        size,
     }
 }
 
@@ -27,7 +72,7 @@ static SIGNATURE: Signature = Signature {
         Flag::predicate("maxdepth", "descend at most N levels"),
         Flag::long_switch("hidden", "include entries whose name starts with a dot"),
     ],
-    columns: crate::builtin::columns!["path", "ext", "kind", "size"],
+    columns: <FindRow<'static> as Record>::COLUMNS,
     strict_options: true,
     ..Signature::BASE
 };
@@ -43,16 +88,16 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     } else {
         &args.operands
     };
-    let want_dir = match args.value("type") {
+    let kind = match args.value("type") {
         None => None,
-        Some("d" | "dir") => Some(true),
-        Some("f" | "file") => Some(false),
+        Some("d" | "dir") => Some(Kind::Dir),
+        Some("f" | "file") => Some(Kind::File),
         Some(other) => {
             return Err(usage_error(format!("find: unknown type '{other}'"), usage));
         }
     };
     let max_depth = args.number::<usize>(&SIGNATURE, "maxdepth")?;
-    let name_matcher = match args.value("iname").or(args.value("name")) {
+    let name = match args.value("iname").or(args.value("name")) {
         None => None,
         Some(pattern) => {
             let glob = GlobBuilder::new(pattern)
@@ -62,6 +107,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             Some(glob.compile_matcher())
         }
     };
+    let filter = Filter { kind, name };
     let mut rows = Rows::of::<FindRow>(0);
     for &label in roots {
         let root = resolve_path(session, label);
@@ -76,25 +122,13 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                 continue;
             }
         };
-        let is_dir = meta.is_dir();
-        let root_name = std::path::Path::new(label)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| (*label).to_string());
-        if want_dir.is_none_or(|want| want == is_dir)
-            && name_matcher
-                .as_ref()
-                .is_none_or(|matcher| matcher.is_match(root_name.as_str()))
-        {
-            rows.push(&FindRow {
-                ext: std::path::Path::new(label)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or(""),
-                kind: if is_dir { "dir" } else { "file" },
-                path: label,
-                size: meta.len(),
-            });
+        let root_name = Path::new(label).file_name().map_or_else(
+            || label.to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let root_kind = Kind::of(meta.is_dir());
+        if filter.accepts(root_kind, &root_name) {
+            rows.push(&row(label, root_kind, meta.len()));
         }
         session.record_read(&root);
         let mut builder = WalkBuilder::new(&root);
@@ -110,35 +144,16 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             if entry.path() == root {
                 continue;
             }
-            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            if want_dir.is_some_and(|want| want != is_dir) {
-                continue;
-            }
-            if let Some(matcher) = &name_matcher
-                && !matcher.is_match(entry.file_name().to_string_lossy().as_ref())
-            {
+            let kind = Kind::of(entry.file_type().is_some_and(|t| t.is_dir()));
+            if !filter.accepts(kind, &entry.file_name().to_string_lossy()) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let rel = entry
-                .path()
-                .strip_prefix(&root)
-                .unwrap_or(entry.path())
-                .to_string_lossy()
-                .to_string();
-            let display_path = format!("{}/{rel}", label.trim_end_matches('/'));
-            rows.push(&FindRow {
-                ext: entry
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or(""),
-                kind: if is_dir { "dir" } else { "file" },
-                path: &display_path,
-                size: meta.len(),
-            });
+            let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+            let display = child_label(label, &rel.to_string_lossy());
+            rows.push(&row(&display, kind, meta.len()));
         }
     }
     Ok(Value::from_batch(rows.finish_or_empty()))

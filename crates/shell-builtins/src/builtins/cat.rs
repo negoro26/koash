@@ -1,12 +1,10 @@
-use std::fs::File;
-use std::io::{self, Cursor, Read, SeekFrom};
-use std::path::Path;
+use std::io::{self, SeekFrom};
 
 use shell_kernel::Session;
 use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, ReadSeek, Window, count_newlines, hashline_rows,
+    GrepPlan, HASHLINE_COLUMNS, Opened, ReadSeek, Window, count_newlines, hashline_rows,
     operands_read_stdin, push_hashline_rows, resolve_path, text_lines, usage_error,
 };
 use super::fs_ops::fail_io;
@@ -162,37 +160,6 @@ pub(crate) fn grepped(session: &mut Session, args: &[String], plan: &GrepPlan) -
 
 fn reads_input(args: &[String]) -> bool {
     operands_read_stdin(&SIGNATURE, args)
-}
-
-enum Opened {
-    Seekable(File, u64),
-    Memory(Cursor<Vec<u8>>),
-}
-
-impl Opened {
-    fn new(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let meta = file.metadata()?;
-        if meta.is_file() && meta.len() > 0 {
-            return Ok(Self::Seekable(file, meta.len()));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(Self::Memory(Cursor::new(bytes)))
-    }
-
-    fn with<T>(
-        &mut self,
-        f: impl FnOnce(&mut dyn ReadSeek, u64) -> io::Result<T>,
-    ) -> io::Result<T> {
-        match self {
-            Self::Seekable(file, len) => f(file, *len),
-            Self::Memory(cursor) => {
-                let len = cursor.get_ref().len() as u64;
-                f(cursor, len)
-            }
-        }
-    }
 }
 
 struct Part<'a> {

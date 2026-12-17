@@ -45,6 +45,12 @@ pub(super) enum ScanEnd {
     Timeout,
 }
 
+enum ScanState {
+    Plain,
+    AfterBackslash,
+    EscapedTail,
+}
+
 pub(super) struct Record {
     pub(super) bytes: Vec<u8>,
     pub(super) escaped: Vec<bool>,
@@ -161,7 +167,7 @@ impl Source<'_> {
     }
 }
 
-pub(super) fn open_source<'a>(
+fn open_source<'a>(
     endpoint: &'a Endpoint,
     stdin: &'a std::io::Stdin,
 ) -> std::io::Result<Source<'a>> {
@@ -202,11 +208,46 @@ fn poll_ready(fd: BorrowedFd<'_>) -> bool {
     )
 }
 
-pub(super) fn owned_input(input: Value) -> Option<Vec<u8>> {
-    match input {
-        Value::Empty => None,
-        other => Some(other.into_text_bytes()),
+pub(super) struct Input {
+    owned: Option<Vec<u8>>,
+    endpoint: Endpoint,
+}
+
+impl Input {
+    pub(super) fn new(session: &Session, input: Value) -> Self {
+        Self {
+            owned: match input {
+                Value::Empty => None,
+                other => Some(other.into_text_bytes()),
+            },
+            endpoint: session.fds.get(0).cloned().unwrap_or(Endpoint::Closed),
+        }
     }
+
+    pub(super) fn source<'a>(&'a self, stdin: &'a std::io::Stdin) -> Source<'a> {
+        match &self.owned {
+            Some(bytes) => Source::Slice(bytes, 0),
+            None => open_source(&self.endpoint, stdin).unwrap_or(Source::Dead),
+        }
+    }
+}
+
+pub(super) fn option_value<T>(
+    session: &mut Session,
+    code: Code,
+    cmd: &str,
+    text: Option<&str>,
+    complaint: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Option<Option<T>> {
+    let Some(text) = text else {
+        return Some(None);
+    };
+    let parsed = parse(text);
+    if parsed.is_none() {
+        fail(session, code, format!("{cmd}: {text}: {complaint}"));
+    }
+    parsed.map(Some)
 }
 
 pub(super) fn indexed_name(
@@ -256,8 +297,7 @@ pub(super) fn scan_record(
     let mut bytes: Vec<u8> = Vec::new();
     let mut escaped: Vec<bool> = Vec::new();
     let mut chars = 0usize;
-    let mut pending = false;
-    let mut esc_cont = false;
+    let mut state = ScanState::Plain;
     let mut end = ScanEnd::Eof;
     loop {
         let b = match source.next_byte() {
@@ -269,29 +309,33 @@ pub(super) fn scan_record(
             }
             Err(err) => return Err(err),
         };
-        if esc_cont && b & 0xC0 == 0x80 {
-            bytes.push(b);
-            escaped.push(true);
-            continue;
-        }
-        esc_cont = false;
-        if pending {
-            pending = false;
-            if b == b'\n' || b == 0 {
+        match state {
+            ScanState::EscapedTail if b & 0xC0 == 0x80 => {
+                bytes.push(b);
+                escaped.push(true);
                 continue;
             }
-            bytes.push(b);
-            escaped.push(true);
-            esc_cont = b >= 0xC0;
-            chars += 1;
-            if max_chars.is_some_and(|m| chars >= m) {
-                end = ScanEnd::Limit;
-                break;
+            ScanState::AfterBackslash => {
+                state = ScanState::Plain;
+                if b == b'\n' || b == 0 {
+                    continue;
+                }
+                bytes.push(b);
+                escaped.push(true);
+                if b >= 0xC0 {
+                    state = ScanState::EscapedTail;
+                }
+                chars += 1;
+                if max_chars.is_some_and(|m| chars >= m) {
+                    end = ScanEnd::Limit;
+                    break;
+                }
+                continue;
             }
-            continue;
+            ScanState::Plain | ScanState::EscapedTail => state = ScanState::Plain,
         }
         if !raw && b == b'\\' {
-            pending = true;
+            state = ScanState::AfterBackslash;
             continue;
         }
         if delim.is_some_and(|d| b == d) {
@@ -414,34 +458,29 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         Some(d) => d.bytes().next(),
     };
     let whole = delim_spec.is_some_and(|d| d.is_empty());
-    let max_chars = match args.value("chars") {
-        None => None,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) => Some(n),
-            Err(_) => {
-                fail(session, Code::Read, format!("read: {v}: invalid number"));
-                return Ok(Value::Empty);
-            }
-        },
+    let Some(max_chars) = option_value(
+        session,
+        Code::Read,
+        "read",
+        args.value("chars"),
+        "invalid number",
+        |v| v.parse::<usize>().ok(),
+    ) else {
+        return Ok(Value::Empty);
     };
-
-    let timeout = match args.value("timeout") {
-        None => None,
-        Some(v) => match v
-            .parse::<f64>()
-            .ok()
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
-        {
-            Some(limit) => Some(limit),
-            None => {
-                fail(
-                    session,
-                    Code::Read,
-                    format!("read: {v}: invalid timeout specification"),
-                );
-                return Ok(Value::Empty);
-            }
+    let Some(timeout) = option_value(
+        session,
+        Code::Read,
+        "read",
+        args.value("timeout"),
+        "invalid timeout specification",
+        |v| {
+            v.parse::<f64>()
+                .ok()
+                .and_then(|s| Duration::try_from_secs_f64(s).ok())
         },
+    ) else {
+        return Ok(Value::Empty);
     };
 
     let tty_in = matches!(session.fds.get(0), Some(Endpoint::Tty(Stream::In)))
@@ -454,30 +493,11 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     }
 
     let stdin = std::io::stdin();
-    let mut saved_termios = None;
-    if silent
-        && tty_in
-        && let Ok(termios) = nix::sys::termios::tcgetattr(&stdin)
-    {
-        let mut quiet = termios.clone();
-        quiet.local_flags &= !nix::sys::termios::LocalFlags::ECHO;
-        if nix::sys::termios::tcsetattr(&stdin, nix::sys::termios::SetArg::TCSADRAIN, &quiet)
-            .is_ok()
-        {
-            saved_termios = Some(termios);
-        }
-    }
-
-    let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
-    let owned = owned_input(input);
-    let mut source = match &owned {
-        Some(bytes) => Source::Slice(bytes, 0),
-        None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
-    };
+    let _echo = EchoOff::new(&stdin, silent && tty_in);
+    let input = Input::new(session, input);
+    let mut source = input.source(&stdin);
     if timeout.is_some_and(|limit| limit.is_zero()) {
-        let ready = source.ready_now();
-        restore_echo(&stdin, saved_termios);
-        if !ready {
+        if !source.ready_now() {
             session.report_status(Status::FAILURE);
         }
         return Ok(Value::Empty);
@@ -489,13 +509,11 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let mut record = match scanned {
         Ok(record) => record,
         Err(_) => {
-            restore_echo(&stdin, saved_termios);
             fail(session, Code::Read, "read: input error".to_string());
             return Ok(Value::Empty);
         }
     };
     let _ = source.rewind();
-    restore_echo(&stdin, saved_termios);
 
     if whole && record.end == ScanEnd::Eof && record.bytes.last() == Some(&b'\n') {
         record.bytes.pop();
@@ -561,8 +579,34 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     Ok(Value::Empty)
 }
 
-fn restore_echo(stdin: &std::io::Stdin, saved: Option<nix::sys::termios::Termios>) {
-    if let Some(termios) = saved {
-        let _ = nix::sys::termios::tcsetattr(stdin, nix::sys::termios::SetArg::TCSADRAIN, &termios);
+struct EchoOff<'a> {
+    stdin: &'a std::io::Stdin,
+    saved: Option<nix::sys::termios::Termios>,
+}
+
+impl<'a> EchoOff<'a> {
+    fn new(stdin: &'a std::io::Stdin, wanted: bool) -> Self {
+        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+        let mut saved = None;
+        if wanted && let Ok(termios) = tcgetattr(stdin) {
+            let mut quiet = termios.clone();
+            quiet.local_flags &= !LocalFlags::ECHO;
+            if tcsetattr(stdin, SetArg::TCSADRAIN, &quiet).is_ok() {
+                saved = Some(termios);
+            }
+        }
+        Self { stdin, saved }
+    }
+}
+
+impl Drop for EchoOff<'_> {
+    fn drop(&mut self) {
+        if let Some(termios) = &self.saved {
+            let _ = nix::sys::termios::tcsetattr(
+                self.stdin,
+                nix::sys::termios::SetArg::TCSADRAIN,
+                termios,
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@ use shell_kernel::Session;
 use shell_value::{Code, Value};
 
 use super::common::what_if;
-use super::fs_ops::{CopyOpts, copy_operand, plan_transfers};
+use super::fs_ops::{CopyOpts, Follow, Overwrite, copy_operand, plan_transfers};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
 
@@ -40,16 +40,21 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         return Ok(what_if(plan));
     }
     let recursive = args.has("r") || args.has("R");
-    let deref = args.last_of(&["L", "P"]);
-    let nf = args.last_of(&["n", "f"]);
     let opts = CopyOpts {
         recursive,
-        no_clobber: nf == Some("n"),
-        force: nf == Some("f"),
         preserve: args.has("p"),
-        dereference: deref == Some("L"),
-        follow_operands: deref == Some("L") || (deref.is_none() && !recursive),
         verbose: args.has("v"),
+        overwrite: match args.last_of(&["n", "f"]) {
+            Some("n") => Overwrite::Skip,
+            Some(_) => Overwrite::Force,
+            None => Overwrite::Replace,
+        },
+        follow: match args.last_of(&["L", "P"]) {
+            Some("L") => Follow::All,
+            Some(_) => Follow::Never,
+            None if recursive => Follow::Never,
+            None => Follow::Operands,
+        },
     };
     let mut out = Vec::new();
     for t in &transfers {

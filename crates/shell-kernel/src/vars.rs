@@ -75,6 +75,14 @@ pub struct Variable {
     pub integer: bool,
     #[serde(default)]
     pub case: CaseAttr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub getopts: Option<GetoptsCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetoptsCursor {
+    pub optind: usize,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -670,6 +678,14 @@ impl Vars {
 
     pub fn set_integer(&mut self, name: &Name, on: bool) {
         self.slot(name.as_str()).integer = on;
+    }
+
+    pub fn getopts_cursor(&self) -> Option<GetoptsCursor> {
+        self.get("OPTIND").and_then(|var| var.getopts)
+    }
+
+    pub fn set_getopts_cursor(&mut self, cursor: Option<GetoptsCursor>) {
+        self.slot("OPTIND").getopts = cursor;
     }
 
     pub fn set_case(&mut self, name: &Name, case: CaseAttr) {

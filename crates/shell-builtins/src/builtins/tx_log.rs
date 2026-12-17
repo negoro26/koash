@@ -1,5 +1,5 @@
 use shell_kernel::Session;
-use shell_value::{Rows, Value, record};
+use shell_value::{Record, Rows, Value, record};
 
 use super::common::usage_error;
 use crate::args::Args;
@@ -19,7 +19,7 @@ static SIGNATURE: Signature = Signature {
     name: "tx-log",
     aliases: &["tx_log"],
     description: "List recorded transactional micro-commits",
-    columns: crate::builtin::columns!["tx_id", "command", "files", "redo"],
+    columns: <TxLogRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
 };

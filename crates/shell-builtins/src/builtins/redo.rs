@@ -1,13 +1,13 @@
 use shell_kernel::Session;
-use shell_value::Value;
+use shell_value::{Record, Value};
 
-use super::undo::ledger_step;
+use super::undo::{TxRow, ledger_step};
 use crate::builtin::{Run, Signature, TxPolicy, builtin};
 
 static SIGNATURE: Signature = Signature {
     name: "redo",
     description: "Re-apply the transactional micro-commit most recently undone",
-    columns: crate::builtin::columns!["tx_id", "restored_files"],
+    columns: <TxRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
 };

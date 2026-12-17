@@ -6,8 +6,8 @@ use std::path::Path;
 use globset::{Glob, GlobMatcher};
 use shell_kernel::Session;
 use shell_value::{
-    Code, Datum, FileMode, OrBlank, RecordBatch, RowOrder, Rows, StructuredDiagnostic, UnixTime,
-    Value, record,
+    Code, Datum, FileMode, OrBlank, Record, RecordBatch, RowOrder, Rows, StructuredDiagnostic,
+    UnixTime, Value, record,
 };
 
 use super::common::{kind_of, resolve_path, usage_error};
@@ -36,7 +36,7 @@ record! {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SortBy {
     Name,
     Time,
@@ -44,6 +44,14 @@ enum SortBy {
 }
 
 impl SortBy {
+    fn of(args: &Args<'_>) -> Self {
+        match args.last_of(&["t", "S"]) {
+            Some("t") => Self::Time,
+            Some("S") => Self::Size,
+            _ => Self::Name,
+        }
+    }
+
     fn key(self, meta: &Metadata) -> i128 {
         match self {
             Self::Name => 0,
@@ -64,6 +72,8 @@ fn extension(name: &[u8]) -> &str {
 
 struct Options {
     show_all: bool,
+    sort: SortBy,
+    reverse: bool,
     recurse: bool,
     max_depth: Option<usize>,
     only_files: bool,
@@ -90,7 +100,9 @@ impl Options {
             })
             .transpose()?;
         Ok(Self {
-            show_all: shows_hidden(args),
+            show_all: args.has("all") || args.has("almost-all") || args.has("force"),
+            sort: SortBy::of(args),
+            reverse: args.has("reverse"),
             recurse: args.has("recurse") || max_depth.is_some(),
             max_depth,
             only_files: args.has("file"),
@@ -104,10 +116,6 @@ impl Options {
             && (!self.only_dirs || meta.is_dir())
             && self.filter.as_ref().is_none_or(|m| m.is_match(base_name))
     }
-}
-
-fn shows_hidden(args: &Args<'_>) -> bool {
-    args.has("all") || args.has("almost-all") || args.has("force")
 }
 
 struct Listing {
@@ -165,7 +173,7 @@ static SIGNATURE: Signature = Signature {
             "accepted; size stays bytes in data and formats human-readably in tables",
         ),
     ],
-    columns: crate::builtin::columns!["name", "ext", "kind", "size", "modified", "permissions"],
+    columns: <LsRow<'static> as Record>::COLUMNS,
     strict_options: true,
     ..Signature::BASE
 };
@@ -180,15 +188,10 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     } else {
         args.operands.clone()
     };
-    let sort = match args.last_of(&["t", "S"]) {
-        Some("t") => SortBy::Time,
-        Some("S") => SortBy::Size,
-        _ => SortBy::Name,
-    };
     let mut listing = Listing {
         rows: Rows::of::<LsRow>(0),
         keys: Vec::new(),
-        sort,
+        sort: opts.sort,
     };
     for target in targets {
         let resolved = resolve_path(session, target);
@@ -217,7 +220,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         SortBy::Name => name_order(&batch),
         _ => batch.order_by_index(|i, row| (keys[i], row.get(name).as_str().unwrap_or(""))),
     };
-    if args.has("reverse") {
+    if opts.reverse {
         order = order.reverse();
     }
     batch.take_rows(order);
@@ -317,7 +320,7 @@ pub(crate) fn fuses_args(args: &[String]) -> bool {
     const PLAIN_LISTING: [&str; 6] = ["recurse", "depth", "file", "dir", "filter", "name"];
     Args::parse(&SIGNATURE, args).is_ok_and(|a| {
         a.operands.len() <= 1
-            && a.last_of(&["t", "S"]).is_none()
+            && SortBy::of(&a) == SortBy::Name
             && !PLAIN_LISTING.iter().any(|flag| a.has(flag))
     })
 }
@@ -354,7 +357,7 @@ struct Catalog {
 
 fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
     let args = Args::parse(&SIGNATURE, args).ok()?;
-    let show_all = shows_hidden(&args);
+    let opts = Options::parse(&args).ok()?;
     let dir = resolve_path(session, args.operands.first().copied().unwrap_or("."));
     if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return None;
@@ -366,7 +369,7 @@ fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
         let entry = entry.ok()?;
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
-        if !show_all && name.starts_with('.') {
+        if !opts.show_all && name.starts_with('.') {
             continue;
         }
         rows.push(&BaseRow {
@@ -379,7 +382,7 @@ fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
     }
     let mut base = rows.finish_or_empty();
     let mut order = name_order(&base);
-    if args.has("reverse") {
+    if opts.reverse {
         order = order.reverse();
     }
     base.take_rows(order);

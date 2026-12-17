@@ -1,12 +1,12 @@
 use shell_kernel::Session;
-use shell_value::{Rows, Value, record};
+use shell_value::{Record, Rows, Value, record};
 
 use crate::builtin::{Run, Signature, simple};
 
 static SIGNATURE: Signature = Signature {
     name: "which",
     description: "Locate a shell function or an executable in PATH",
-    columns: crate::builtin::columns!["name", "path"],
+    columns: <WhichRow<'static> as Record>::COLUMNS,
     ..Signature::BASE
 };
 

@@ -4,7 +4,7 @@ use shell_kernel::Session;
 use shell_value::{Code, Value};
 
 use super::common::{resolve_path, usage_error, what_if};
-use super::fs_ops::{allow_write, fail, fail_io, protected_root, remove};
+use super::fs_ops::{Remover, allow_write, fail, fail_io, protected_root};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
 
@@ -87,7 +87,7 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     };
     if !meta.is_dir() {
         session.record_tree(&path);
-        remove(session, Code::Rm, &path, operand, opts.verbose, out, false);
+        Remover::new(session, Code::Rm, opts.verbose, out).remove(&path, operand, false);
         return;
     }
     if names_dot_or_dotdot(operand) {
@@ -112,10 +112,10 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     }
     if opts.recursive {
         session.record_tree(&path);
-        remove(session, Code::Rm, &path, operand, opts.verbose, out, true);
+        Remover::new(session, Code::Rm, opts.verbose, out).remove(&path, operand, true);
     } else if opts.dir {
         session.record_preimage(&path);
-        remove(session, Code::Rm, &path, operand, opts.verbose, out, false);
+        Remover::new(session, Code::Rm, opts.verbose, out).remove(&path, operand, false);
     } else {
         fail(
             session,

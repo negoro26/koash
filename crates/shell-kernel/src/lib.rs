@@ -32,4 +32,4 @@ pub use ledger::{Ledger, TxRecord};
 pub use pathname::{Kind, Sym};
 pub use scope::SessionSnapshot;
 pub use session::{Flow, Function, Isolation, Job, JobState, Last, Reports, Session};
-pub use vars::{CaseAttr, FrameKind, Key, VarError, VarValue, Variable};
+pub use vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};

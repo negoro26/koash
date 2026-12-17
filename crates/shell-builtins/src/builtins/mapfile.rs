@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use shell_kernel::{Endpoint, Session, VarValue};
+use shell_kernel::{Session, VarValue};
 use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
-use super::read::{ScanEnd, Source, indexed_name, open_source, owned_input, scan_record};
+use super::read::{Input, ScanEnd, indexed_name, option_value, scan_record};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
 
@@ -36,47 +36,36 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let Some(name) = indexed_name(session, "mapfile", Code::Mapfile, name_word) else {
         return Ok(Value::Empty);
     };
-    let count = match args.value("count") {
-        None => None,
-        Some(v) => match v.parse::<usize>() {
-            Ok(0) => None,
-            Ok(n) => Some(n),
-            Err(_) => {
-                fail(
-                    session,
-                    Code::Mapfile,
-                    format!("mapfile: {v}: invalid line count"),
-                );
-                return Ok(Value::Empty);
-            }
-        },
+    let Some(count) = option_value(
+        session,
+        Code::Mapfile,
+        "mapfile",
+        args.value("count"),
+        "invalid line count",
+        |v| v.parse::<usize>().ok(),
+    ) else {
+        return Ok(Value::Empty);
     };
-    let skip = match args.value("skip") {
-        None => 0,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => {
-                fail(
-                    session,
-                    Code::Mapfile,
-                    format!("mapfile: {v}: invalid skip count"),
-                );
-                return Ok(Value::Empty);
-            }
-        },
+    let count = count.filter(|&n| n > 0);
+    let Some(skip) = option_value(
+        session,
+        Code::Mapfile,
+        "mapfile",
+        args.value("skip"),
+        "invalid skip count",
+        |v| v.parse::<usize>().ok(),
+    ) else {
+        return Ok(Value::Empty);
     };
+    let skip = skip.unwrap_or(0);
     let delim = match args.value("delim") {
         None => Some(b'\n'),
         Some(d) => d.bytes().next(),
     };
 
     let stdin = std::io::stdin();
-    let endpoint = session.fds.get(0).cloned().unwrap_or(Endpoint::Closed);
-    let owned = owned_input(input);
-    let mut source = match &owned {
-        Some(bytes) => Source::Slice(bytes, 0),
-        None => open_source(&endpoint, &stdin).unwrap_or(Source::Dead),
-    };
+    let input = Input::new(session, input);
+    let mut source = input.source(&stdin);
 
     let mut records: Vec<String> = Vec::new();
     let mut stored = 0usize;

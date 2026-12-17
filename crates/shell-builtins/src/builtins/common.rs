@@ -1,4 +1,5 @@
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -143,50 +144,39 @@ pub(crate) fn basic_to_extended_regex(pattern: &str) -> String {
     out
 }
 
-pub(crate) fn grep_matcher(
-    pattern: &str,
-    ignore_case: bool,
-    fixed: bool,
-    word: bool,
-    extended: bool,
-) -> Result<RegexMatcher, StructuredDiagnostic> {
-    let translated;
-    let pattern = if fixed || extended {
-        pattern
-    } else {
-        translated = basic_to_extended_regex(pattern);
-        &translated
-    };
-    RegexMatcherBuilder::new()
-        .case_insensitive(ignore_case)
-        .fixed_strings(fixed)
-        .word(word)
-        .build(pattern)
-        .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))
-}
-
 #[derive(Clone, Debug)]
-pub struct GrepPlan {
-    pub pattern: String,
+pub struct Pattern {
+    pub text: String,
     pub ignore_case: bool,
     pub fixed: bool,
     pub extended: bool,
     pub word: bool,
+}
+
+impl Pattern {
+    pub fn matcher(&self) -> Result<RegexMatcher, StructuredDiagnostic> {
+        let translated;
+        let text = if self.fixed || self.extended {
+            &self.text
+        } else {
+            translated = basic_to_extended_regex(&self.text);
+            &translated
+        };
+        RegexMatcherBuilder::new()
+            .case_insensitive(self.ignore_case)
+            .fixed_strings(self.fixed)
+            .word(self.word)
+            .build(text)
+            .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GrepPlan {
+    pub pattern: Pattern,
     pub invert: bool,
     pub count: bool,
     pub window: Window,
-}
-
-impl GrepPlan {
-    pub fn matcher(&self) -> Result<RegexMatcher, StructuredDiagnostic> {
-        grep_matcher(
-            &self.pattern,
-            self.ignore_case,
-            self.fixed,
-            self.word,
-            self.extended,
-        )
-    }
 }
 
 pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> StructuredDiagnostic {
@@ -231,6 +221,45 @@ const CHUNK: usize = 64 * 1024;
 
 pub(crate) trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
+
+pub(crate) enum Opened {
+    Seekable(File, u64),
+    Memory(Cursor<Vec<u8>>),
+}
+
+impl Opened {
+    pub(crate) fn seekable(meta: &std::fs::Metadata) -> bool {
+        meta.is_file() && meta.len() > 0
+    }
+
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if Self::seekable(&meta) {
+            return Ok(Self::Seekable(file, meta.len()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::Memory(Cursor::new(bytes))
+    }
+
+    pub(crate) fn with<T>(
+        &mut self,
+        f: impl FnOnce(&mut dyn ReadSeek, u64) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match self {
+            Self::Seekable(file, len) => f(file, *len),
+            Self::Memory(cursor) => {
+                let len = cursor.get_ref().len() as u64;
+                f(cursor, len)
+            }
+        }
+    }
+}
 
 pub(crate) fn last_lines_start(s: &mut dyn ReadSeek, len: u64, n: u64) -> io::Result<u64> {
     if n == 0 {
