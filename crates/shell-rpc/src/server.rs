@@ -14,7 +14,7 @@ use shell_builtins::{
     Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, expand_words_without_effects,
     flag_spellings, run_program, writes_file,
 };
-use shell_kernel::{CowWorkspace, KillSwitch, Session};
+use shell_kernel::{KillSwitch, Session};
 use shell_syntax::Program;
 use shell_syntax::ast::{Redirection, SimpleCommand};
 use shell_value::{
@@ -277,8 +277,6 @@ impl RpcServer {
         match req.method.as_str() {
             "session.create" => respond(writer, req.id, self.create()),
             "session.fork" => self.params_call(req, writer, Self::fork),
-            "session.diff" => self.params_call(req, writer, Self::diff),
-            "session.merge" => self.params_call(req, writer, Self::merge),
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
             "session.restore" => self.params_call(req, writer, Self::restore),
             "session.schemas" => {
@@ -327,40 +325,14 @@ impl RpcServer {
     fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
         let new_sid = self.alloc_session_id();
         let forked = self.with_session(&params.session_id, |session| {
-            if params.isolated {
-                session.fork_isolated(Some(params.session_id.clone()), &new_sid)
+            Ok(if params.isolated {
+                session.fork_isolated(params.session_id.clone())
             } else {
-                Ok(session.fork_detached())
-            }
+                session.fork_detached()
+            })
         })?;
         lock(&self.sessions).insert(new_sid.clone(), Slot::Ready(Box::new(forked)));
         Ok(serde_json::json!({ "session_id": new_sid }))
-    }
-
-    fn diff(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        self.with_session(&params.session_id, |session| {
-            let changes = session
-                .cow
-                .as_ref()
-                .map(|cow| {
-                    cow.diff()
-                        .into_iter()
-                        .map(|(path, state)| serde_json::json!({ "path": path, "state": state }))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Ok(serde_json::json!({ "changes": changes }))
-        })
-    }
-
-    fn merge(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        self.with_session(&params.session_id, |session| {
-            let files = match session.cow.as_mut() {
-                Some(cow) => cow.merge()?,
-                None => Vec::new(),
-            };
-            Ok(serde_json::json!({ "merged": files }))
-        })
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -442,9 +414,9 @@ impl RpcServer {
 
     fn sweep(&self) {
         if let Ok(cwd) = std::env::current_dir() {
-            let _ = CowWorkspace::sweep_orphans(&cwd);
+            let _ = shell_kernel::sweep_orphans(&cwd);
         }
-        let _ = CowWorkspace::sweep_stale_spills(Duration::from_secs(3600));
+        let _ = shell_kernel::sweep_stale_spills(Duration::from_secs(3600));
         let sessions = Arc::clone(&self.sessions);
         let _ = thread::Builder::new().spawn(move || {
             loop {

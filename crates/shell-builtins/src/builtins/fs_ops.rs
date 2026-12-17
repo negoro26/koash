@@ -73,7 +73,7 @@ pub(super) fn protected_root(session: &Session, path: &Path) -> Option<&'static 
     let real = path.canonicalize().ok()?;
     if real.parent().is_none() {
         Some("the filesystem root")
-    } else if session.cow.as_ref().is_some_and(|c| real == c.root) {
+    } else if session.protected_root.as_ref() == Some(&real) {
         Some("the workspace root")
     } else {
         None

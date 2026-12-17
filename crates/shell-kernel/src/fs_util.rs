@@ -92,13 +92,37 @@ fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
 }
 
-pub(crate) fn state_subdir(root: &Path, child: &str) -> Option<PathBuf> {
+pub fn sweep_orphans(root: &Path) -> usize {
     let state = root.join(".koa");
-    let dir = state.join(child);
-    (is_real_dir(&state) && is_real_dir(&dir)).then_some(dir)
+    let undo = state.join("undo");
+    if is_real_dir(&state) && is_real_dir(&undo) {
+        sweep_unleased_dirs(&undo)
+    } else {
+        0
+    }
 }
 
-/// The `.gitignore` keeps undo snapshots and session copies out of `git add -A`.
+pub fn sweep_stale_spills(max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return 0;
+    };
+    let stale = |entry: &std::fs::DirEntry| {
+        let age = entry.metadata().and_then(|m| m.modified()).ok();
+        let age = age.and_then(|modified| SystemTime::now().duration_since(modified).ok());
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("koa-spill-")
+            && age.is_some_and(|age| age > max_age)
+    };
+    entries
+        .flatten()
+        .filter(stale)
+        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
+/// The `.gitignore` keeps undo snapshots out of `git add -A`.
 pub(crate) fn state_dir(root: &Path) -> io::Result<PathBuf> {
     let dir = root.join(".koa");
     std::fs::create_dir_all(&dir)?;

@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{FunctionDef, Name};
 use shell_value::{StructuredDiagnostic, TaintLevel};
 
-use crate::cow::CowWorkspace;
 use crate::fs_util::reflink_or_copy;
 use crate::io::Fds;
 use crate::kill::KillSwitch;
@@ -261,7 +260,7 @@ pub struct Session {
     undo_store: UndoStore,
     pub next_tx_id: usize,
     pub taint: TaintLevel,
-    pub cow: Option<CowWorkspace>,
+    pub protected_root: Option<PathBuf>,
     pub last_active_at: Instant,
     pub idle_ttl: Duration,
     pub ephemeral: bool,
@@ -310,7 +309,7 @@ impl Session {
             opaque_floor: None,
             next_tx_id: 1,
             taint: TaintLevel::TrustedLocal,
-            cow: None,
+            protected_root: None,
             last_active_at: Instant::now(),
             idle_ttl: Duration::from_secs(900),
             ephemeral: false,
@@ -522,15 +521,12 @@ impl Session {
         child
     }
 
-    pub fn fork_isolated(
-        &self,
-        parent_id: Option<String>,
-        new_id: &str,
-    ) -> Result<Self, StructuredDiagnostic> {
-        let mut child = self.fork_detached();
-        child.parent_id = parent_id;
-        child.cow = Some(CowWorkspace::new(&self.cwd, new_id)?);
-        Ok(child)
+    pub fn fork_isolated(&self, parent_id: String) -> Self {
+        Self {
+            parent_id: Some(parent_id),
+            protected_root: Some(self.cwd.clone()),
+            ..self.fork_detached()
+        }
     }
 
     pub fn touch(&mut self) {

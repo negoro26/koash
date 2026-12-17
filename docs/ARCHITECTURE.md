@@ -16,7 +16,7 @@ This document maps the code. Read it before changing the executor or adding a co
   `Records` is the one JSON encoder: `to json`, ACP, TSP and RPC records all use it, with sorted keys and no null cells.
   An external stage gets `RecordBatch::write_lines` instead: the column a `record!` field marks `#[text]` (`text` for Hashline rows, `name` for `ls`, `path` for `find`), else a lone column, else tab-separated cells with `\t`, `\n`, `\r` and `\\` escaped. `select` clears the mark, so picked columns arrive as picked. A `>` redirect still writes JSON lines.
   The builtin `grep` matches a table row against that same text (`Row::write_line`), with a column named `text` standing in when none is marked, and keeps whole matching rows.
-- `shell-kernel` owns `Session`: cwd, environment, jobs, the kill switch, the tx ledger, and the copy-on-write overlay.
+- `shell-kernel` owns `Session`: cwd, environment, jobs, the kill switch, and the tx ledger.
   It also spawns and waits for process groups, and owns `History`, the `~/.koa_history` file the line editor appends to and the `history` builtin lists.
 - `shell-builtins` is the executor and every builtin command.
 - `shell-surface` renders a `Value` for a terminal, for TSP frames, and in the compact sigil format.
@@ -141,12 +141,12 @@ With an empty ledger there is no entry to mark, so the session keeps the marker 
 ### Snapshots
 
 A preimage of a file is a snapshot file on disk, never bytes in memory.
-The store is `<start cwd>/.koa/undo/<pid>-<session uid>/`, created on the first snapshot, in the directory that the CoW workspaces already use.
+The store is `<start cwd>/.koa/undo/<pid>-<session uid>/`, created on the first snapshot.
 `undo_store::UndoStore` makes each snapshot with a reflink (`FICLONE`), which shares blocks and costs the same for a 1 MB file and a 10 GB file. Where the filesystem cannot clone (tmpfs, another mount), it copies instead.
 Only copied bytes count against the 64 MiB per-record limit, and a record holds at most 10,000 paths. Over either limit the record is marked `opaque_after`, so `undo` refuses instead of restoring less than it should.
 A `Snapshot` deletes its file when dropped, so evicting a record from the 50-entry ledger frees its snapshots.
 The store holds an exclusive `flock` for the life of the session and is removed when the `Session` drops.
-`CowWorkspace::sweep_orphans` removes the stores and CoW directories of dead processes. The CLI and the RPC servers call it at startup.
+`sweep_orphans` removes the stores of dead processes. The CLI and the RPC servers call it at startup.
 If the store cannot be created, the record is marked `opaque_after`; capture is never skipped silently.
 
 ### Redo

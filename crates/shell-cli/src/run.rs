@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_builtins::{STATE_FD, Sink, finish, run_program};
-use shell_kernel::{ChildState, CowWorkspace, Session};
+use shell_kernel::{ChildState, Session};
 use shell_surface::SurfaceMode;
 use shell_syntax::SyntaxError;
 
@@ -136,7 +136,7 @@ pub fn execute(run: Run) -> ExitCode {
         }
         None => {
             if let Ok(cwd) = std::env::current_dir() {
-                CowWorkspace::sweep_orphans(&cwd);
+                shell_kernel::sweep_orphans(&cwd);
             }
         }
     }
