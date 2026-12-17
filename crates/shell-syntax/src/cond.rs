@@ -131,7 +131,7 @@ impl<'a> Parser<'a> {
                     let pattern = self.word(Mode::Regex)?;
                     if pattern.parts.is_empty() {
                         return Err(self.err(
-                            false,
+                            self.byte().is_none(),
                             Code::TestSyntax,
                             "expected a regular expression after `=~`",
                             (start, start),

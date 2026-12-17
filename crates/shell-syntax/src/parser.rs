@@ -465,7 +465,7 @@ impl<'a> Parser<'a> {
             Op::Redirect => self.parse_simple(),
             Op::LParen => self.parse_paren_command().map(Command::Compound),
             Op::Eof => Err(self.err(
-                false,
+                true,
                 Code::ExpectedCommand,
                 "expected a command",
                 self.front(),
@@ -942,7 +942,7 @@ impl<'a> Parser<'a> {
         };
         if self.look()? != Op::Word {
             return Err(self.err(
-                false,
+                self.front_op() == Op::Eof,
                 Code::ExpectedRedirTarget,
                 "expected a target after the redirection operator",
                 (op.start, op.end.max(self.front().1)),
