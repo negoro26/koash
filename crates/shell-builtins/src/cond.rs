@@ -12,15 +12,9 @@ use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::pipeline::{Ctx, Outcome, Run, expand, report};
 
-fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
+pub(crate) fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
     let var_is_set = |name: &str| session.vars.is_set(name);
-    let option = |name: &str| match name {
-        "errexit" => session.options.errexit,
-        "noglob" => session.options.noglob,
-        "nounset" => session.options.nounset,
-        "pipefail" => session.options.pipefail,
-        _ => false,
-    };
+    let option = |name: &str| session.options.is_set_named(name);
     f(&TestContext {
         cwd: &session.cwd,
         var_is_set: &var_is_set,

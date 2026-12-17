@@ -6,6 +6,7 @@ pub mod io;
 mod job_signals;
 pub mod kill;
 pub mod landlock;
+pub mod options;
 pub mod pathname;
 pub mod pattern;
 mod postimage;

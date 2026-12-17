@@ -6,7 +6,8 @@ use shell_syntax::ast::{Command, FunctionName};
 use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::io::Fds;
-use crate::session::{Flow, Function, Options, Session};
+use crate::options::Options;
+use crate::session::{Flow, Function, Session};
 use crate::vars::{FrameKind, Vars, VarsSnapshot};
 
 mod function_text {

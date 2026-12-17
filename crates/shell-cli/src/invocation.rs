@@ -1,17 +1,15 @@
 use std::path::PathBuf;
 
+use shell_kernel::options::{Effect, OptionId, Scope};
+
 pub enum Input {
     Command(String),
     File(PathBuf),
     Stdin,
 }
 
-#[derive(Clone, Copy)]
-pub enum Flag {
-    Errexit,
-    Nounset,
-    Noglob,
-    Pipefail,
+fn live_option(id: Option<OptionId>) -> Option<OptionId> {
+    id.filter(|id| matches!(id.def().effect, Effect::Live(_)))
 }
 
 pub struct Run {
@@ -19,7 +17,7 @@ pub struct Run {
     pub name: Option<String>,
     pub args: Vec<String>,
     pub tsp: bool,
-    pub flags: Vec<Flag>,
+    pub flags: Vec<OptionId>,
     pub state_fd: Option<i32>,
     pub noexec: bool,
 }
@@ -68,13 +66,9 @@ impl Invocation {
                 }
                 "-o" => {
                     let name = args.next().ok_or("-o requires an option name")?;
-                    flags.push(match name.as_str() {
-                        "errexit" => Flag::Errexit,
-                        "nounset" => Flag::Nounset,
-                        "noglob" => Flag::Noglob,
-                        "pipefail" => Flag::Pipefail,
-                        other => return Err(format!("-o {other}: unsupported option name")),
-                    });
+                    let id = live_option(OptionId::find(&name, Scope::Set))
+                        .ok_or_else(|| format!("-o {name}: unsupported option name"))?;
+                    flags.push(id);
                 }
                 short if short.starts_with('-') && !short.starts_with("--") && short.len() > 1 => {
                     for letter in short[1..].chars() {
@@ -82,11 +76,11 @@ impl Invocation {
                             'c' => command = true,
                             's' => stdin = true,
                             'n' => noexec = true,
-                            'e' => flags.push(Flag::Errexit),
-                            'u' => flags.push(Flag::Nounset),
-                            'f' => flags.push(Flag::Noglob),
                             'l' | 'i' => {}
-                            other => return Err(format!("-{other}: invalid option")),
+                            other => flags.push(
+                                live_option(OptionId::by_letter(other))
+                                    .ok_or_else(|| format!("-{other}: invalid option"))?,
+                            ),
                         }
                     }
                 }

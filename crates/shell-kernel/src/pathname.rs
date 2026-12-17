@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::options::Options;
 use crate::pattern::Pattern;
-use crate::session::Options;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {

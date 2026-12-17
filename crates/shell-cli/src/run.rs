@@ -9,7 +9,7 @@ use shell_surface::SurfaceMode;
 use shell_syntax::{Code, Status, SyntaxError, parse};
 
 use crate::attach;
-use crate::invocation::{Flag, Input, Run};
+use crate::invocation::{Input, Run};
 
 fn load_state(fd: i32) -> Result<SessionSnapshot, String> {
     let file = File::open(format!("/proc/self/fd/{fd}")).map_err(|e| format!("state: {e}"))?;
@@ -178,13 +178,8 @@ pub fn execute(run: Run) -> ExitCode {
     if !run.args.is_empty() {
         session.vars.set_positional(run.args);
     }
-    for flag in run.flags {
-        match flag {
-            Flag::Errexit => session.options.errexit = true,
-            Flag::Nounset => session.options.nounset = true,
-            Flag::Noglob => session.options.noglob = true,
-            Flag::Pipefail => session.options.pipefail = true,
-        }
+    for id in run.flags {
+        session.options.set(id, true);
     }
     let sink = Sink::tty(SurfaceMode::detect(run.tsp));
     let failed = match run.input {

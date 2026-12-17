@@ -1,9 +1,10 @@
 use shell_kernel::Session;
-use shell_kernel::test_eval::{TestContext, TestError, run_test};
+use shell_kernel::test_eval::{TestError, run_test};
 use shell_value::{Status, Value};
 
 use super::common::sole_stage_only;
 use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
+use crate::cond::with_context;
 use crate::sink::Sink;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,20 +47,7 @@ impl Builtin for TestCmd {
                 }
             },
         };
-        let var_is_set = |name: &str| session.vars.is_set(name);
-        let option_is_set = |name: &str| match name {
-            "errexit" => session.options.errexit,
-            "noglob" => session.options.noglob,
-            "nounset" => session.options.nounset,
-            "pipefail" => session.options.pipefail,
-            _ => false,
-        };
-        let ctx = TestContext {
-            cwd: &session.cwd,
-            var_is_set: &var_is_set,
-            option_is_set: &option_is_set,
-        };
-        match run_test(tested, &ctx) {
+        match with_context(session, |ctx| run_test(tested, ctx)) {
             Ok(ok) => Status::from_success(ok),
             Err(err) => {
                 sink.stderr_line(&format!(

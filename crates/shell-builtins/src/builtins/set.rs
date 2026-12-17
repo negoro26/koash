@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+use shell_kernel::options::{Effect, OptionId, Scope};
 use shell_kernel::{Session, VarValue};
 use shell_value::{
     Code, Datum, Record, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
@@ -43,29 +44,21 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
     }
     if args == ["-o"] {
         let mut rows = Rows::new(Schema::of(OptionRow::COLUMNS).with_text_form(option_lines));
-        for (option, enabled) in [
-            ("errexit", session.options.errexit),
-            ("noclobber", session.options.noclobber),
-            ("noglob", session.options.noglob),
-            ("nounset", session.options.nounset),
-            ("pipefail", session.options.pipefail),
-        ] {
-            rows.push(&OptionRow { option, enabled });
+        for id in OptionId::all(Scope::Set) {
+            rows.push(&OptionRow {
+                option: id.def().name,
+                enabled: session.options.get(id),
+            });
         }
         return Ok(Value::from_batch(rows.finish()));
     }
 
     let (changes, positional, deferred) = parse(args)?;
     let mut ignored = Vec::new();
-    for (option, enable) in changes {
-        match option.support {
-            Support::Errexit => session.options.errexit = enable,
-            Support::Noclobber => session.options.noclobber = enable,
-            Support::Noglob => session.options.noglob = enable,
-            Support::Nounset => session.options.nounset = enable,
-            Support::Pipefail => session.options.pipefail = enable,
-            Support::Ignored => ignored.push(option.name),
-            Support::Refused => {}
+    for (id, enable) in changes {
+        session.options.set(id, enable);
+        if matches!(id.def().effect, Effect::Inert { .. }) {
+            ignored.push(id.def().name);
         }
     }
     if let Some(params) = positional {
@@ -85,64 +78,9 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Support {
-    Errexit,
-    Noclobber,
-    Noglob,
-    Nounset,
-    Pipefail,
-    Ignored,
-    Refused,
-}
-
-struct ShellOption {
-    name: &'static str,
-    letter: Option<char>,
-    support: Support,
-}
-
-const fn opt(name: &'static str, letter: Option<char>, support: Support) -> ShellOption {
-    ShellOption {
-        name,
-        letter,
-        support,
-    }
-}
-
-static OPTIONS: [ShellOption; 27] = [
-    opt("allexport", Some('a'), Support::Ignored),
-    opt("braceexpand", Some('B'), Support::Ignored),
-    opt("emacs", None, Support::Ignored),
-    opt("errexit", Some('e'), Support::Errexit),
-    opt("errtrace", Some('E'), Support::Ignored),
-    opt("functrace", Some('T'), Support::Ignored),
-    opt("hashall", Some('h'), Support::Ignored),
-    opt("histexpand", Some('H'), Support::Ignored),
-    opt("history", None, Support::Ignored),
-    opt("ignoreeof", None, Support::Ignored),
-    opt("interactive-comments", None, Support::Ignored),
-    opt("keyword", Some('k'), Support::Ignored),
-    opt("monitor", Some('m'), Support::Ignored),
-    opt("noclobber", Some('C'), Support::Noclobber),
-    opt("noexec", Some('n'), Support::Refused),
-    opt("noglob", Some('f'), Support::Noglob),
-    opt("nolog", None, Support::Ignored),
-    opt("notify", Some('b'), Support::Ignored),
-    opt("nounset", Some('u'), Support::Nounset),
-    opt("onecmd", Some('t'), Support::Refused),
-    opt("physical", Some('P'), Support::Ignored),
-    opt("pipefail", None, Support::Pipefail),
-    opt("posix", None, Support::Ignored),
-    opt("privileged", Some('p'), Support::Ignored),
-    opt("verbose", Some('v'), Support::Ignored),
-    opt("vi", None, Support::Ignored),
-    opt("xtrace", Some('x'), Support::Ignored),
-];
-
 const USAGE: &str = "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]";
 
-type Changes = Vec<(&'static ShellOption, bool)>;
+type Changes = Vec<(OptionId, bool)>;
 type Parsed = (Changes, Option<Vec<String>>, Option<StructuredDiagnostic>);
 
 fn parse(args: &[String]) -> Result<Parsed, StructuredDiagnostic> {
@@ -170,24 +108,21 @@ fn parse(args: &[String]) -> Result<Parsed, StructuredDiagnostic> {
                             let diag = usage_error("set: -o/+o requires an option name", USAGE);
                             return Ok((changes, None, Some(diag)));
                         };
-                        let Some(option) = OPTIONS.iter().find(|o| o.name == name) else {
+                        let Some(option) = OptionId::find(name, Scope::Set) else {
                             let diag =
                                 usage_error(format!("set: {name}: invalid option name"), USAGE);
                             return Ok((changes, None, Some(diag)));
                         };
                         option
                     } else {
-                        OPTIONS
-                            .iter()
-                            .find(|o| o.letter == Some(letter))
-                            .ok_or_else(|| {
-                                let sign = if enable { '-' } else { '+' };
-                                usage_error(format!("set: {sign}{letter}: invalid option"), USAGE)
-                            })?
+                        OptionId::by_letter(letter).ok_or_else(|| {
+                            let sign = if enable { '-' } else { '+' };
+                            usage_error(format!("set: {sign}{letter}: invalid option"), USAGE)
+                        })?
                     };
-                    if option.support == Support::Refused {
+                    if option.def().effect == Effect::Refused {
                         return Err(usage_error(
-                            format!("set: {} is not supported", option.name),
+                            format!("set: {} is not supported", option.def().name),
                             USAGE,
                         ));
                     }

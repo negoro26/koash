@@ -10,7 +10,6 @@ use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{Termios, tcgetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
-use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use shell_value::{Code, Status, StructuredDiagnostic, TaintLevel};
 
@@ -18,6 +17,7 @@ use crate::fs_util::reflink_or_copy;
 use crate::io::Fds;
 use crate::kill::KillSwitch;
 use crate::landlock::SandboxPolicy;
+use crate::options::Options;
 use crate::postimage::Postimages;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
 use crate::vars::Vars;
@@ -162,45 +162,6 @@ pub struct Function {
 impl Function {
     pub fn text(&self) -> &str {
         self.def.span.slice(&self.source)
-    }
-}
-
-fn default_globstar() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Options {
-    pub errexit: bool,
-    pub pipefail: bool,
-    pub noglob: bool,
-    pub nullglob: bool,
-    #[serde(default)]
-    pub dotglob: bool,
-    #[serde(default = "default_globstar")]
-    pub globstar: bool,
-    pub nounset: bool,
-    pub unbound_status: Status,
-    #[serde(default)]
-    pub command: bool,
-    #[serde(default)]
-    pub noclobber: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            errexit: false,
-            pipefail: false,
-            noglob: false,
-            nullglob: false,
-            dotglob: false,
-            globstar: true,
-            nounset: false,
-            unbound_status: Status::FAILURE,
-            command: false,
-            noclobber: false,
-        }
     }
 }
 
