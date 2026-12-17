@@ -25,9 +25,9 @@ impl Builtin for Truth {
 }
 
 macro_rules! truth {
-    ($ident:ident, $name:literal, $status:expr, $description:literal) => {
+    ($ident:ident, $name:literal, $success:literal, $description:literal) => {
         pub(super) static $ident: Truth = Truth {
-            status: $status,
+            status: Status::from_success($success),
             sig: &Signature {
                 name: $name,
                 description: $description,
@@ -39,16 +39,6 @@ macro_rules! truth {
     };
 }
 
-truth!(TRUE, "true", Status::OK, "Return a successful status");
-truth!(
-    FALSE,
-    "false",
-    Status::FAILURE,
-    "Return an unsuccessful status"
-);
-truth!(
-    COLON,
-    ":",
-    Status::OK,
-    "Do nothing, return a successful status"
-);
+truth!(TRUE, "true", true, "Return a successful status");
+truth!(FALSE, "false", false, "Return an unsuccessful status");
+truth!(COLON, ":", true, "Do nothing, return a successful status");

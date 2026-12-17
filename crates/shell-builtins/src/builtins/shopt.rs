@@ -129,15 +129,11 @@ fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
             "-s" => set_option(session, name, true),
             "-u" => set_option(session, name, false),
             "-q" => {
-                if !option_state(session, name, default) {
-                    status = Status::FAILURE;
-                }
+                status = status.max(Status::from_success(option_state(session, name, default)));
             }
             _ => {
                 let on = option_state(session, name, default);
-                if !on {
-                    status = Status::FAILURE;
-                }
+                status = status.max(Status::from_success(on));
                 listing.push_str(&format!("{name:<20}\t{}\n", if on { "on" } else { "off" }));
             }
         }
