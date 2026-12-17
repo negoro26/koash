@@ -135,6 +135,12 @@ pub(crate) fn invoked_path(session: &Session) -> String {
 }
 
 pub fn execute(run: Run) -> ExitCode {
+    if !run.noexec
+        && run.attachable_command().is_none()
+        && let Some(code) = attach::refuse_unattachable()
+    {
+        return code;
+    }
     let (text, label) = read_input(&run.input).unwrap_or_else(|message| {
         eprintln!("koa: {message}");
         std::process::exit(127);
@@ -148,12 +154,7 @@ pub fn execute(run: Run) -> ExitCode {
             }
         };
     }
-    if let Input::Command(script) = &run.input
-        && run.name.is_none()
-        && run.args.is_empty()
-        && run.flags.is_empty()
-        && run.state_fd.is_none()
-        && !run.tsp
+    if let Some(script) = run.attachable_command()
         && let Some(code) = attach::try_attach_socket(script)
     {
         return code;

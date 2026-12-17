@@ -63,6 +63,20 @@ pub(crate) fn bind_private(path: &Path) -> Result<UnixListener, StructuredDiagno
     Ok(listener)
 }
 
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    getsockopt(stream, PeerCredentials)
+        .ok()
+        .map(|peer| peer.uid())
+}
+
 pub(crate) fn same_user(stream: &UnixStream) -> bool {
-    getsockopt(stream, PeerCredentials).is_ok_and(|peer| peer.uid() == geteuid().as_raw())
+    peer_uid(stream) == Some(geteuid().as_raw())
+}
+
+pub fn check_server(stream: &UnixStream) -> Result<(), String> {
+    match peer_uid(stream) {
+        Some(uid) if uid == geteuid().as_raw() => Ok(()),
+        Some(uid) => Err(format!("is served by uid {uid}, not by you")),
+        None => Err("has a server whose credentials cannot be read".to_string()),
+    }
 }

@@ -10,8 +10,19 @@ fn env_text(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|value| !value.is_empty())
 }
 
+fn policy_text(key: &str) -> Result<Option<String>, String> {
+    match std::env::var(key) {
+        Ok(value) if value.is_empty() => Err(format!(
+            "{key} is set but empty; unset it or give it a value"
+        )),
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key} is not valid UTF-8")),
+    }
+}
+
 fn env_flag(key: &str) -> Result<Option<bool>, String> {
-    match env_text(key)
+    match policy_text(key)?
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
@@ -25,12 +36,27 @@ fn env_flag(key: &str) -> Result<Option<bool>, String> {
 }
 
 fn env_number(key: &str) -> Result<Option<u64>, String> {
-    env_text(key)
+    policy_text(key)?
         .map(|v| {
             v.parse::<u64>()
                 .map_err(|_| format!("{key}={v} is not a non-negative integer"))
         })
         .transpose()
+}
+
+fn writable_paths() -> Result<Vec<String>, String> {
+    let Some(raw) = policy_text("KOA_WRITABLE_PATHS")? else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = raw
+        .split(':')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    if paths.is_empty() {
+        return Err(format!("KOA_WRITABLE_PATHS={raw} names no directory"));
+    }
+    Ok(paths)
 }
 
 const POLICY_VARIABLES: [&str; 5] = [
@@ -40,6 +66,20 @@ const POLICY_VARIABLES: [&str; 5] = [
     "KOA_TIMEOUT_MS",
     "KOA_MAX_OUTPUT_BYTES",
 ];
+
+fn policy_variable_set() -> Option<&'static str> {
+    POLICY_VARIABLES
+        .into_iter()
+        .find(|key| std::env::var_os(key).is_some())
+}
+
+pub(crate) fn refuse_unattachable() -> Option<ExitCode> {
+    let key = policy_variable_set()?;
+    eprintln!(
+        "koa: {key} is set but this invocation cannot attach to a server; refusing to run it without the policy"
+    );
+    Some(ExitCode::from(2))
+}
 
 struct Settings {
     writable_paths: Vec<String>,
@@ -53,17 +93,12 @@ struct Settings {
 impl Settings {
     fn from_env() -> Result<Self, String> {
         Ok(Self {
-            writable_paths: env_text("KOA_WRITABLE_PATHS")
-                .unwrap_or_default()
-                .split(':')
-                .filter(|path| !path.is_empty())
-                .map(str::to_string)
-                .collect(),
+            writable_paths: writable_paths()?,
             allow_network: env_flag("KOA_ALLOW_NETWORK")?.unwrap_or(true),
             dry_run: env_flag("KOA_DRY_RUN")?.unwrap_or(false),
             timeout_ms: env_number("KOA_TIMEOUT_MS")?,
             max_output_bytes: env_number("KOA_MAX_OUTPUT_BYTES")?,
-            constrained: POLICY_VARIABLES.iter().any(|key| env_text(key).is_some()),
+            constrained: policy_variable_set().is_some(),
         })
     }
 
@@ -127,6 +162,8 @@ fn attach(script: &str, settings: &Settings, sock: Option<OsString>) -> Result<E
     let mut stream = UnixStream::connect(&sock).map_err(|e| {
         Failure::Unavailable(format!("cannot connect to {}: {e}", sock.to_string_lossy()))
     })?;
+    shell_rpc::check_server(&stream)
+        .map_err(|why| Failure::Unavailable(format!("{} {why}", sock.to_string_lossy())))?;
     writeln!(stream, "{}", settings.request(script))
         .map_err(|e| Failure::Unavailable(format!("cannot send the command: {e}")))?;
     let mut out = std::io::stdout().lock();
