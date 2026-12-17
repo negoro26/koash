@@ -342,16 +342,17 @@ impl<'a> Parser<'a> {
             negated = !negated;
             bang = Some((bang.map_or(tok.start, |b| b.0), tok.end));
         }
-        if let Some(at) = bang
-            && matches!(self.look()?, Op::Eof | Op::Semi | Op::Newline | Op::RParen)
+        if let Some((start, end)) = bang
+            && matches!(
+                self.look()?,
+                Op::Eof | Op::Semi | Op::Newline | Op::RParen | Op::Amp
+            )
         {
-            return Err(self.err(
-                false,
-                "E_EXPECTED_COMMAND",
-                "expected a command after `!`",
-                at,
-                "provide a command to negate",
-            ));
+            return Ok(Pipeline {
+                commands: Vec::new(),
+                negated,
+                span: self.sp(start, end),
+            });
         }
         let first = self.parse_command()?;
         let mut span = first.span();

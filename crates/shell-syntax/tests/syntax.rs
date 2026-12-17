@@ -701,6 +701,21 @@ fn where_glue_and_unsupported_constructs() {
 }
 
 #[test]
+fn bare_bang_negates_an_empty_pipeline() {
+    let negations = |src: &str| {
+        prog(src)
+            .items
+            .iter()
+            .map(|item| (item.pipeline.commands.len(), item.pipeline.negated))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(negations("!"), [(0, true)]);
+    assert_eq!(negations("! !; !\n! a"), [(0, false), (0, true), (1, true)]);
+    assert_eq!(negations("(!)"), [(1, false)]);
+    assert_eq!(negations("!&"), [(0, true)]);
+}
+
+#[test]
 fn syntax_error_codes_and_spans() {
     codes(&[
         "echo 'abc => E_UNCLOSED_SINGLE_QUOTE",
@@ -715,7 +730,8 @@ fn syntax_error_codes_and_spans() {
         "case x a) b;; esac => E_UNEXPECTED_TOKEN",
         "a |\n => E_EXPECTED_PIPE_CMD",
         "a &&  => E_EXPECTED_COMMAND",
-        "! => E_EXPECTED_COMMAND",
+        "! | a => E_UNEXPECTED_TOKEN",
+        "! && a => E_UNEXPECTED_TOKEN",
         "[[ a == b => E_UNEXPECTED_EOF",
         "[[ a == ]] => E_TEST_SYNTAX",
     ]);

@@ -275,28 +275,22 @@ sh -c 'exit 7'
 echo after
 
 #### options bare negation 1
-## koa-divergence: a bare `!` with no command is a parse error in koa
 (!; echo next); echo rc=$?
 
 #### options bare negation 2
-## koa-divergence: a bare `!` with no command is a parse error in koa
 (!; echo $?); echo rc=$?
 
 #### options bare negation 3
-## koa-divergence: a bare `!` with no command is a parse error in koa
 (! !; echo $?); echo rc=$?
 
 #### options bare negation 4
-## koa-divergence: a bare `!` with no command is a parse error in koa
 (!
 echo after $?); echo rc=$?
 
 #### options bare negation 5
-## koa-divergence: a bare `!` with no command is a parse error in koa
 (false; !; echo $?); echo rc=$?
 
 #### options bare negation 6
-## koa-divergence: a bare `!` with no command is a parse error in koa
 (set -e; !; echo after); echo rc=$?
 
 #### options negation and errexit with builtins that fail
