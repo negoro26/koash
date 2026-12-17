@@ -84,7 +84,6 @@ class KoaRpc:
 def main():
     root = tempfile.mkdtemp(prefix="koa-bench-")
     try:
-        # Build fixture directory: 200 files + 200k-line file + 64 MiB binary file.
         for i in range(200):
             with open(os.path.join(root, f"item_{i:03d}.txt"), "w") as fh:
                 fh.write("x" * ((i + 1) * 50))
@@ -104,7 +103,6 @@ def main():
         print(f"Landlock   : kernel ABI {rpc.abi}")
         print()
 
-        # 1. Cold & Warm Speed Shootout
         benchmarks = [
             ("Cold startup (`''`)", "", "", None),
             ("Cold `true`", "true", "true", "true"),
@@ -173,7 +171,6 @@ def main():
             results.append((label, b_med, k_med, r_med, cold_x, rpc_x))
 
         print()
-        # Token & Safety Scorecard (Koa RPC vs Bash)
         print()
         print("Agent Capability & Safety Scorecard (empirical live check):")
         _, ev_prov = rpc.exec("cat item_001.txt | first 1")
