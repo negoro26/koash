@@ -344,6 +344,7 @@ pub enum ParamOp {
         pattern: Option<Word>,
     },
     Quote,
+    Invalid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

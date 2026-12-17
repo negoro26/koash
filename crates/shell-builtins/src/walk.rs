@@ -189,7 +189,8 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
         | ParamOp::Length
         | ParamOp::Keys
         | ParamOp::Prefixed { .. }
-        | ParamOp::Quote => ControlFlow::Continue(()),
+        | ParamOp::Quote
+        | ParamOp::Invalid => ControlFlow::Continue(()),
     }
 }
 

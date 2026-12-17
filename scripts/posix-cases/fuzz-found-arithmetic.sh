@@ -46,3 +46,29 @@ echo $(( `echo 5` + 1 ))
 #### arith-legacy-bracket-form
 n=41
 echo $[n+1]
+
+#### arith-text-with-adjacent-expansions-joins-after-expansion
+n= x=
+echo $(($n $x))
+a=1f
+echo $((0x$a))
+a=3 b=4 op=+
+echo $(($a $op $b))
+echo $((${a}${b}))
+echo $(( $a $op $b * 2 ))
+
+#### arith-expansion-yielding-empty-operand-aborts-rest-of-line
+n=
+echo $(($n +)); echo same-line
+echo next-line
+
+#### arith-command-joins-expansions-before-parsing
+n=1 op=-
+(( $n $op 1 )); echo "rc=$?"
+(( $n $op 0 )); echo "rc=$?"
+
+#### arith-hex-prefix-without-digits-is-zero
+echo $((0x)) $((0X + 1)) $((0x,1))
+x=0x
+echo $((x + 1))
+echo $((0x$undefined_name))

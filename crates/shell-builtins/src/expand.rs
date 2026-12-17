@@ -196,7 +196,7 @@ fn scalar_param(p: &ParamExpansion) -> bool {
     };
     scalar
         && match &p.op {
-            ParamOp::Get | ParamOp::Length | ParamOp::Quote => true,
+            ParamOp::Get | ParamOp::Length | ParamOp::Quote | ParamOp::Invalid => true,
             ParamOp::Case { pattern, .. } => pattern.as_ref().is_none_or(pure_word),
             ParamOp::Default { word, .. } => pure_word(word),
             ParamOp::TrimPrefix { pattern, .. } | ParamOp::TrimSuffix { pattern, .. } => {
@@ -209,6 +209,14 @@ fn scalar_param(p: &ParamExpansion) -> bool {
             } => pure_word(pattern) && pure_word(replacement),
             ParamOp::Keys | ParamOp::Prefixed { .. } | ParamOp::Slice { .. } => false,
         }
+}
+
+fn keeps_quotes(p: &ParamExpansion) -> bool {
+    matches!(
+        &p.op,
+        ParamOp::Default { word, .. }
+            if !word.parts.iter().all(|part| matches!(part, WordPart::Literal { .. }))
+    )
 }
 
 #[derive(Default)]
@@ -332,7 +340,7 @@ impl<'a> Expander<'a> {
     fn sole_value(&mut self, parts: &[WordPart]) -> Expanded<Option<String>> {
         match parts {
             [WordPart::CommandSubst { body, .. }] => self.command_subst(body).map(Some),
-            [WordPart::Param(p)] if scalar_param(p) => {
+            [WordPart::Param(p)] if scalar_param(p) && !keeps_quotes(p) => {
                 let mut text = String::new();
                 self.param(p, false, &mut text)?;
                 Ok(Some(text))
@@ -737,6 +745,17 @@ impl<'a> Expander<'a> {
                     .collect();
                 return self.emit(Val::Many(names, *joined), quoted, out);
             }
+            (ParamOp::Invalid, _) => {
+                return Err(ExpandError {
+                    diag: StructuredDiagnostic::new(
+                        "E_BAD_SUBST",
+                        "bad substitution",
+                        Some(p.span),
+                        None,
+                    ),
+                    failure: Failure::Line,
+                });
+            }
             (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
                 return Err(error("E_PARAM", "bad substitution"));
             }
@@ -760,7 +779,7 @@ impl<'a> Expander<'a> {
             return Err(unbound(param_name(&p.param)));
         }
         let val = match &p.op {
-            ParamOp::Get | ParamOp::Keys | ParamOp::Prefixed { .. } => val,
+            ParamOp::Get | ParamOp::Keys | ParamOp::Prefixed { .. } | ParamOp::Invalid => val,
             ParamOp::Length => Val::One(
                 match &val {
                     Val::Unset => 0,
@@ -887,12 +906,11 @@ impl<'a> Expander<'a> {
                 let count = items.len() as i64;
                 let skip = if matches!(param, Param::Special(_)) {
                     match offset {
-                        0 => {
+                        o if o > 0 => o - 1,
+                        o => {
                             items.insert(0, self.session.vars.script_name().to_string());
-                            0
+                            if o < 0 { count + o + 1 } else { 0 }
                         }
-                        o if o < 0 => count + o,
-                        o => o - 1,
                     }
                 } else if offset < 0 {
                     (count + offset).max(0)

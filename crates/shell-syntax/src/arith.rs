@@ -59,7 +59,7 @@ fn number_value(token: &str) -> Option<i64> {
         },
     };
     if digits.is_empty() {
-        return None;
+        return (!token.contains('#')).then_some(0);
     }
     digits.bytes().try_fold(0i64, |acc, c| {
         let digit = match c {
@@ -114,6 +114,32 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn arith_closes(&self, from: usize) -> bool {
         scan::skip(self.bytes, from, b')', 1, 0).is_some_and(|end| self.byte_at(end) == Some(b')'))
+    }
+
+    pub(crate) fn arith_group(&mut self, what: &str) -> PResult<Arith> {
+        let start = self.pos;
+        let incomplete = self.incomplete;
+        let bytes = self.bytes;
+        let parsed = self.arith_or_zero().and_then(|expr| {
+            self.arith_close(what)?;
+            Ok(expr)
+        });
+        let close = scan::skip(bytes, start, b')', 1, 0)
+            .map(|end| end - 1)
+            .filter(|&at| {
+                bytes
+                    .get(start..at)
+                    .is_some_and(|text| text.iter().any(|b| matches!(b, b'$' | b'`')))
+            });
+        let (Err(_), Some(close)) = (&parsed, close) else {
+            return parsed;
+        };
+        self.incomplete = incomplete;
+        let mut child = self.child(self.slice(start, close), self.coords.sub(start, close));
+        let word = child.word(Mode::Heredoc)?;
+        self.incomplete |= child.incomplete;
+        self.pos = close + 2;
+        Ok(Arith::Expand(word))
     }
 
     pub(crate) fn arith_or_zero(&mut self) -> PResult<Arith> {

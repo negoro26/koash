@@ -535,11 +535,7 @@ impl<'a> Parser<'a> {
         Ok(match b {
             b'(' if self.byte_at(self.pos + 1) == Some(b'(') && self.arith_closes(self.pos + 2) => {
                 self.pos += 2;
-                let expr = self.nested(|p| {
-                    let expr = p.arith_or_zero()?;
-                    p.arith_close("`$((`")?;
-                    Ok(expr)
-                })?;
+                let expr = self.nested(|p| p.arith_group("`$((`"))?;
                 WordPart::Arith {
                     expr,
                     span: self.sp(start, self.pos),
@@ -705,12 +701,17 @@ impl<'a> Parser<'a> {
                 if next.is_some_and(|n| {
                     n.is_ascii_alphanumeric()
                         || b"_@*".contains(&n)
-                        || (b"-?$!".contains(&n) && self.byte_at(self.pos + 2) == Some(b'}'))
+                        || (b"-?$!#".contains(&n) && self.byte_at(self.pos + 2) == Some(b'}'))
                 }) =>
             {
                 Some(b'#')
             }
-            Some(b'!') if next.is_some_and(is_name_byte) => Some(b'!'),
+            Some(b'!')
+                if next.is_some_and(is_name_byte)
+                    || (next == Some(b'#') && self.byte_at(self.pos + 2) == Some(b'}')) =>
+            {
+                Some(b'!')
+            }
             _ => None,
         };
         self.pos += usize::from(prefix.is_some());
@@ -839,6 +840,10 @@ impl<'a> Parser<'a> {
                     null_too: true,
                     word,
                 }
+            }
+            (b':', Some(b'}')) => {
+                self.pos += 1;
+                ParamOp::Invalid
             }
             (b':', _) => {
                 let offset = self.arith_or_zero()?;

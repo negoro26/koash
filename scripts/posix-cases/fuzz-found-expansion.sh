@@ -91,3 +91,46 @@ declare -A m
 m[x]=1
 [[ -v m[x] ]] && echo has-x
 [[ -v m[z] ]] || echo no-z
+
+#### default-word-keeps-quoted-text-unsplit
+echo ${u:-"a b  c"}
+l=set
+printf '<%s>' ${l+'s q'}
+echo
+printf '<%s>' ${u:-'x  y' z  w} "${u:-"p  q"}"
+echo
+printf '<%s>' ${u:-\ e  f}
+echo
+
+#### indirect-through-argument-count-is-last-positional
+set -- a b c
+echo "${!#}"
+set --
+echo "${!#}" | sed "s,.*/,,"
+
+#### length-of-argument-count
+echo ${##}
+set -- 1 2 3 4 5 6 7 8 9 10 11
+echo ${##} ${#}
+
+#### positional-slices-count-zero-as-first
+set -- a b c
+for x in "${@:0}"; do echo "${x##*/}"; done
+echo ---
+for x in "${@:0:2}"; do echo "${x##*/}"; done
+echo ---
+for x in "${@: -1}" "${*: -3:1}"; do echo "${x##*/}"; done
+echo ---
+for x in "${@: -4}"; do echo "${x##*/}"; done
+set --
+for x in "${@: -1}"; do echo "${x##*/}"; done
+
+#### slice-with-empty-offset-is-bad-substitution
+s=abcd
+echo "${s: }" "${s::}" "${s:1:}" "${s::1}"
+echo "${s:}"; echo same-line
+echo next-line
+
+#### bad-substitution-in-command-word-sets-status
+"${s:}"echo
+echo "rc=$?"

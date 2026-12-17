@@ -748,8 +748,7 @@ impl<'a> Parser<'a> {
         let (start, end) = self.front();
         if self.byte_at(start + 1) == Some(b'(') && self.arith_closes(start + 2) {
             self.jump(start + 2);
-            let expr = self.arith_or_zero()?;
-            self.arith_close("the arithmetic command")?;
+            let expr = self.arith_group("the arithmetic command")?;
             self.last_end = self.pos;
             return self.finish_compound(start, CompoundKind::Arith(expr));
         }

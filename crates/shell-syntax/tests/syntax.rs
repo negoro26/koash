@@ -73,6 +73,7 @@ fn param_shape(p: &ParamExpansion) -> String {
             pattern.as_ref().map_or(String::new(), sh)
         ),
         ParamOp::Quote => "quote".to_string(),
+        ParamOp::Invalid => "invalid".to_string(),
     };
     format!("{name}|{op}")
 }
@@ -388,7 +389,7 @@ fn arithmetic_table() {
             "a<<=1; a>>=1; a&=1; a^=1; a|=1; a=b=3 => (a <<= 1) (a >>= 1) (a &= 1) (a ^= 1) (a |= 1) (a = (b = 3))",
             "a++; a--; ++a; --a; a+++b; x[1+1]=2; x[i]++ => (a++) (a--) (++a) (--a) ((a++) + b) (x[(1 + 1)] = 2) (x[i]++)",
             "a?b:c; a?b:c?d:e; a=b?1:2 => (a ? b : c) (a ? b : (c ? d : e)) (a = (b ? 1 : 2))",
-            "0x1F; 0Xff; 017; 2#101; 64#zZ; 16#ff; 36#Z; 0 => 31 255 15 5 2301 255 35 0",
+            "0x1F; 0Xff; 017; 2#101; 64#zZ; 16#ff; 36#Z; 0; 0x; 0X => 31 255 15 5 2301 255 35 0 0 0",
             "9223372036854775807+1; $x+${y}; $(echo 3)+1; $((1+2))*3 => (9223372036854775807 + 1) ($x|get + $y|get) ($(1) + 1) ((1 + 2) * 3)",
             "`date`+1; 1+`date`; `wc -w` => ($(1) + 1) (1 + $(1)) $(1)",
             "$1+$#; \"${#a[@]}\" == 0 => ($1|get + $Count|get) ($a[@]|len == 0)",
@@ -403,12 +404,13 @@ fn arithmetic_table() {
         },
     );
     for src in [
-        "1 +", "1 2", "a b", "09", "2#", "65#1", "1#0", "0x", "a[", "a[]", "1=2", "++1", "a ? b",
-        "@", "1e3", "$'a'",
+        "1 +", "1 2", "a b", "09", "2#", "65#1", "1#0", "a[", "a[]", "1=2", "++1", "a ? b", "@",
+        "1e3",
     ] {
         assert_eq!(err_code(&format!("(( {src} ))")), "E_ARITH", "{src:?}");
         assert!(parse_arith(src).is_err());
     }
+    assert!(parse_arith("$'a'").is_err());
     codes(&[
         "echo ${x:1+ => E_UNCLOSED_ARITH",
         "echo $(( 1 + => E_UNEXPECTED_EOF",
