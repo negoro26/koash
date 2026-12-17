@@ -195,6 +195,7 @@ pub struct Session {
     pub sandbox: SandboxPolicy,
     ceiling: SandboxPolicy,
     pinned: Option<Pinned>,
+    fds_opened_under: SandboxPolicy,
     pub ledger: Ledger,
     pub taint: TaintLevel,
     pub seen_secrets: Arc<SeenSecrets>,
@@ -242,6 +243,7 @@ impl Session {
             sandbox: SandboxPolicy::default(),
             ceiling: SandboxPolicy::default(),
             pinned: None,
+            fds_opened_under: SandboxPolicy::default(),
             ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
             seen_secrets: Arc::default(),
@@ -699,6 +701,10 @@ impl Session {
     }
 
     pub fn install_policy(&mut self, sandbox: SandboxPolicy) -> Result<(), StructuredDiagnostic> {
+        if !self.fds_opened_under.same_write_scope(&sandbox) {
+            self.fds.drop_files();
+            self.fds_opened_under = sandbox.clone();
+        }
         self.pinned = None;
         self.sandbox = sandbox;
         self.write_roots()

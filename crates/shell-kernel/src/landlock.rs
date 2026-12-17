@@ -150,6 +150,10 @@ impl SandboxPolicy {
         self.confines_writes() || !self.allow_network
     }
 
+    pub fn same_write_scope(&self, other: &Self) -> bool {
+        self.dry_run == other.dry_run && self.writable_paths == other.writable_paths
+    }
+
     fn confines_writes(&self) -> bool {
         self.dry_run || !self.writable_paths.is_empty()
     }
@@ -336,7 +340,7 @@ fn add_rule(
     let allowed = if is_dir {
         desired
     } else {
-        desired & (FS_EXECUTE | FS_READ_FILE | WRITE_ONLY) & handled_fs
+        desired & (FS_EXECUTE | FS_READ_FILE | WRITE_ONLY | FS_IOCTL_DEV) & handled_fs
     };
     if allowed == 0 {
         return Ok(());

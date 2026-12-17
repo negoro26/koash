@@ -663,11 +663,7 @@ fn a_confined_external_gets_enotty_on_dev_null_not_eacces() -> Test {
     let command = "python3 -c 'import os, termios\ntry:\n  termios.tcgetattr(os.open(\"/dev/null\", os.O_RDONLY))\nexcept termios.error as e:\n  print(e.args[0])'";
     let policy = json!({"writable_paths": [dir.display().to_string()]});
     let confined = exec_with_policy(&mut rpc, &sid, command, policy)?;
-    assert_eq!(
-        stream(&confined, "stdout"),
-        "25\n",
-        "{confined:?}"
-    );
+    assert_eq!(stream(&confined, "stdout"), "25\n", "{confined:?}");
     Ok(())
 }
 
@@ -712,13 +708,27 @@ fn builtins_that_would_need_a_program_under_dry_run_are_refused_before_anything_
     let dry = json!({"dry_run": true});
     for command in ["echo a | uniq", "echo a | tee", "ls $x"] {
         let events = exec_with_policy(&mut rpc, &sid, command, dry.clone())?;
-        assert!(mentions(&events, "policy_blocked"), "`{command}`: {events:?}");
-        assert_ne!(completed(&events)?["exit_code"], 126, "`{command}`: {events:?}");
+        assert!(
+            mentions(&events, "policy_blocked"),
+            "`{command}`: {events:?}"
+        );
+        assert_ne!(
+            completed(&events)?["exit_code"],
+            126,
+            "`{command}`: {events:?}"
+        );
     }
     for (command, out) in [("cat /dev/null", ""), ("cat <(echo hi)", "hi\n")] {
         let events = exec_with_policy(&mut rpc, &sid, command, dry.clone())?;
-        assert!(!mentions(&events, "policy_blocked"), "`{command}`: {events:?}");
-        assert_eq!(completed(&events)?["exit_code"], 0, "`{command}`: {events:?}");
+        assert!(
+            !mentions(&events, "policy_blocked"),
+            "`{command}`: {events:?}"
+        );
+        assert_eq!(
+            completed(&events)?["exit_code"],
+            0,
+            "`{command}`: {events:?}"
+        );
         assert_eq!(stream(&events, "stdout"), out, "`{command}`: {events:?}");
     }
     Ok(())
@@ -737,20 +747,22 @@ fn koa_children_of_a_confined_exec_run_and_stay_confined() -> Test {
         ("cat --raw <(echo hi)", "hi\n"),
     ] {
         let events = exec_with_policy(&mut rpc, &sid, command, dry.clone())?;
-        assert!(!mentions(&events, "policy_blocked"), "`{command}`: {events:?}");
-        assert_eq!(completed(&events)?["exit_code"], 0, "`{command}`: {events:?}");
+        assert!(
+            !mentions(&events, "policy_blocked"),
+            "`{command}`: {events:?}"
+        );
+        assert_eq!(
+            completed(&events)?["exit_code"],
+            0,
+            "`{command}`: {events:?}"
+        );
         assert_eq!(stream(&events, "stdout"), out, "`{command}`: {events:?}");
     }
     let roots = json!({"writable_paths": [dir.join("A").display().to_string()]});
     let inside = exec_with_policy(&mut rpc, &sid, "{ echo in > A/in; } | cat", roots.clone())?;
     assert_eq!(completed(&inside)?["exit_code"], 0, "{inside:?}");
     assert_eq!(std::fs::read_to_string(dir.join("A/in"))?, "in\n");
-    let outside = exec_with_policy(
-        &mut rpc,
-        &sid,
-        "{ sh -c 'echo out > B/out'; } | cat",
-        roots,
-    )?;
+    let outside = exec_with_policy(&mut rpc, &sid, "{ sh -c 'echo out > B/out'; } | cat", roots)?;
     assert!(!dir.join("B/out").exists(), "{outside:?}");
     Ok(())
 }
