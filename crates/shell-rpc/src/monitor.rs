@@ -193,12 +193,7 @@ impl Monitor {
                 monitor.retire(&watcher);
             }
         })?;
-        let child = Command::new("/proc/self/exe")
-            .arg0("koa")
-            .arg("--worker")
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
-            .stdout(Stdio::null())
-            .spawn()?;
+        let child = start_process(theirs)?;
         let _ = handoff.send(child);
         Ok(worker)
     }
@@ -325,6 +320,19 @@ impl Monitor {
         conn.finish();
         read
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the monitor starts its own binary as a session worker; there is no session, policy or user command to funnel"
+)]
+fn start_process(control: UnixStream) -> std::io::Result<Child> {
+    Command::new("/proc/self/exe")
+        .arg0("koa")
+        .arg("--worker")
+        .stdin(Stdio::from(OwnedFd::from(control)))
+        .stdout(Stdio::null())
+        .spawn()
 }
 
 fn spawn_failure(e: std::io::Error) -> StructuredDiagnostic {
