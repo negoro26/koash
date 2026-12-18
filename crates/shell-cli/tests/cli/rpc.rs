@@ -1878,6 +1878,116 @@ fn a_secret_is_redacted_in_the_forms_the_shells_own_serializers_write() -> Test 
 }
 
 #[test]
+fn a_secret_cut_into_short_rows_is_redacted_in_the_text_the_rows_are_joined_into() -> Test {
+    let dir = Scratch::new("rpc-secret-rows")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export ROW_KEY=$'zqx\\nwvu\\ncte\\nvrk'")?;
+    for format in ["text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%s\\n' \"$ROW_KEY\" | from lines",
+            json!({"format": format}),
+        )?;
+        assert!(
+            !mentions(&table, "wvu") && !mentions(&table, "cte"),
+            "{format}: {table:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_short_row_secret_ending_in_a_newline_keeps_the_row_framing() -> Test {
+    let dir = Scratch::new("rpc-secret-framing")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export ROW_KEY=$'zqx\\nwvu\\ncte\\nvrk\\n'")?;
+    for format in ["text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%safter\\n' \"$ROW_KEY\" | from lines",
+            json!({"format": format}),
+        )?;
+        let out = stream(
+            &table,
+            if format == "text" {
+                "stdout"
+            } else {
+                "compact"
+            },
+        );
+        assert!(!out.contains("wvu"), "{format}: {out:?}");
+        assert!(out.contains("[REDACTED]\nafter\n"), "{format}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_ending_in_a_newline_leaves_the_next_output_on_its_own_row() -> Test {
+    let dir = Scratch::new("rpc-secret-bytes-framing")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export K_KEY=$'zqx\\nwvu\\ncte\\nvrk\\n'")?;
+    for format in ["text", "compact"] {
+        let bytes = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%s' \"$K_KEY\"; echo after",
+            json!({"format": format}),
+        )?;
+        assert_eq!(stream(&bytes, "stdout"), "[REDACTED]\nafter\n", "{format}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_starting_with_a_newline_keeps_the_row_before_it() -> Test {
+    let dir = Scratch::new("rpc-secret-lead")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export L_KEY=$'\\nzqx\\nwvu\\ncte\\nvrk'")?;
+    for format in ["text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%s\\n' \"$L_KEY\" | from lines | where line != \"\"",
+            json!({"format": format}),
+        )?;
+        let out = stream(
+            &table,
+            if format == "text" {
+                "stdout"
+            } else {
+                "compact"
+            },
+        );
+        assert!(!out.contains("wvu"), "{format}: {out:?}");
+        assert!(out.contains("\n[REDACTED]\n"), "{format}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_short_lines_of_a_mixed_secret_are_masked_in_text_and_compact() -> Test {
+    let dir = Scratch::new("rpc-secret-mixed")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export M_KEY=$'usr\\nLongPassword123\\nok'")?;
+    for format in ["text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%s\\n' \"$M_KEY\" | from lines",
+            json!({"format": format}),
+        )?;
+        let out = stream(
+            &table,
+            if format == "text" {
+                "stdout"
+            } else {
+                "compact"
+            },
+        );
+        assert!(!out.contains("usr"), "{format}: {out:?}");
+        assert!(out.contains("[REDACTED]"), "{format}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_secret_that_parses_as_a_number_is_redacted() -> Test {
     let dir = Scratch::new("rpc-secret-number")?;
     let (mut rpc, sid) = tainted_session_with(&dir, "export DB_PASSWORD=48151623")?;

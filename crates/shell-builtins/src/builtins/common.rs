@@ -167,8 +167,22 @@ impl Pattern {
             .fixed_strings(self.fixed)
             .word(self.word)
             .build(text)
-            .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))
+            .map_err(|e| {
+                StructuredDiagnostic::new(
+                    Code::Regex,
+                    regex_error(&self.text, &e.to_string()),
+                    None,
+                    None,
+                )
+            })
     }
+}
+
+pub(crate) fn regex_error(written: &str, message: &str) -> String {
+    let reason = message
+        .rsplit_once("\nerror: ")
+        .map_or(message, |(_, reason)| reason);
+    format!("invalid regular expression `{written}`: {reason}")
 }
 
 #[derive(Clone, Debug)]
@@ -328,4 +342,23 @@ pub enum Window {
     First(u64),
     Last(u64),
     From(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_regex_error_names_the_pattern_as_written() {
+        let pattern = Pattern {
+            text: r"a\|\(b".to_string(),
+            ignore_case: false,
+            fixed: false,
+            extended: false,
+            word: false,
+        };
+        let message = pattern.matcher().unwrap_err().to_string();
+        assert!(message.contains(r"`a\|\(b`"), "{message}");
+        assert!(!message.contains("a|(b"), "{message}");
+    }
 }

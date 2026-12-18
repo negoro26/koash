@@ -11,6 +11,7 @@ use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
 use shell_value::{Code, Status, StructuredDiagnostic};
 
 use crate::arith::plain;
+use crate::builtins::common::regex_error;
 use crate::pipeline::{Ctx, Outcome, Run, expand, report};
 
 pub(crate) fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
@@ -91,7 +92,10 @@ fn compiled(source: &str, fold: bool) -> Result<Regex, String> {
         if let Some(regex) = cache.get(&key) {
             return Ok(regex.clone());
         }
-        let regex = Regex::new(&key).map_err(|e| e.to_string())?;
+        let regex = Regex::new(&key).map_err(|e| {
+            e.syntax_error()
+                .map_or_else(|| e.to_string(), ToString::to_string)
+        })?;
         if cache.len() >= REGEX_CACHE {
             cache.clear();
         }
@@ -100,11 +104,14 @@ fn compiled(source: &str, fold: bool) -> Result<Regex, String> {
     })
 }
 
-fn regex_match(session: &mut Session, ctx: &Ctx<'_>, subject: &str, source: &str) -> Run<bool> {
-    let regex = compiled(source, session.options.nocasematch).map_err(|e| {
-        let message = format!("invalid regular expression `{source}`: {e}");
-        failed(session, ctx, Code::Regex, message)
-    })?;
+fn regex_match(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    subject: &str,
+    (source, written): &(String, String),
+) -> Run<bool> {
+    let regex = compiled(source, session.options.nocasematch)
+        .map_err(|e| failed(session, ctx, Code::Regex, regex_error(written, &e)))?;
     let mut captures = regex.create_captures();
     regex.search_captures(&Input::new(subject), &mut captures);
     let groups = if captures.is_match() {
