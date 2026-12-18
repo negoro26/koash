@@ -34,6 +34,7 @@ mod jobs;
 mod kill;
 mod last;
 mod let_;
+mod line_matcher;
 pub(crate) mod ls;
 mod mapfile;
 mod mkdir;

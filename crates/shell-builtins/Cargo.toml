@@ -17,9 +17,9 @@ serde_json.workspace = true
 ignore.workspace = true
 grep-searcher.workspace = true
 grep-matcher.workspace = true
-grep-regex.workspace = true
 globset.workspace = true
 nix = { workspace = true, features = ["user"] }
 rustc-hash.workspace = true
 memchr.workspace = true
 regex-automata.workspace = true
+regex-syntax.workspace = true

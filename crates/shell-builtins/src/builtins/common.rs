@@ -3,12 +3,12 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use shell_kernel::Session;
 use shell_value::{
     Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes, record,
 };
 
+use super::line_matcher::{LineMatcher, LineMatcherBuilder};
 use crate::args::Args;
 use crate::builtin::Signature;
 
@@ -154,7 +154,7 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    pub fn matcher(&self) -> Result<RegexMatcher, StructuredDiagnostic> {
+    pub(crate) fn matcher(&self) -> Result<LineMatcher, StructuredDiagnostic> {
         let translated;
         let text = if self.fixed || self.extended {
             &self.text
@@ -162,19 +162,15 @@ impl Pattern {
             translated = basic_to_extended_regex(&self.text);
             &translated
         };
-        RegexMatcherBuilder::new()
-            .case_insensitive(self.ignore_case)
-            .fixed_strings(self.fixed)
-            .word(self.word)
-            .build(text)
-            .map_err(|e| {
-                StructuredDiagnostic::new(
-                    Code::Regex,
-                    regex_error(&self.text, &e.to_string()),
-                    None,
-                    None,
-                )
-            })
+        LineMatcherBuilder {
+            ignore_case: self.ignore_case,
+            fixed: self.fixed,
+            word: self.word,
+        }
+        .build(text)
+        .map_err(|message| {
+            StructuredDiagnostic::new(Code::Regex, regex_error(&self.text, &message), None, None)
+        })
     }
 }
 
