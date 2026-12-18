@@ -239,10 +239,17 @@ impl Store {
     }
 }
 
+pub fn epoch_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 #[derive(Debug, Clone)]
 struct Dynamic {
     random: Cell<Option<u64>>,
     started: Instant,
+    started_epoch: i64,
     seconds_offset: i64,
     lineno: u32,
 }
@@ -252,6 +259,7 @@ impl Default for Dynamic {
         Self {
             random: Cell::new(None),
             started: Instant::now(),
+            started_epoch: epoch_now(),
             seconds_offset: 0,
             lineno: 0,
         }
@@ -447,6 +455,10 @@ impl Vars {
         assigned
             .and_then(|v| v.value.first())
             .unwrap_or(DEFAULT_IFS)
+    }
+
+    pub fn started_epoch(&self) -> i64 {
+        self.dynamic.started_epoch
     }
 
     pub fn script_name(&self) -> &str {

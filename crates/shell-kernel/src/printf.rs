@@ -1,5 +1,14 @@
 use std::fmt::Write as _;
 
+use crate::fs_util::format_time;
+use crate::vars::epoch_now;
+
+#[derive(Default, Clone, Copy)]
+pub struct Clock<'a> {
+    pub shell_start: i64,
+    pub zone: Option<&'a str>,
+}
+
 pub struct Printed {
     pub bytes: Vec<u8>,
     pub errors: Vec<String>,
@@ -40,6 +49,7 @@ struct Spec {
 
 #[derive(Default)]
 struct Scanner<'a> {
+    clock: Clock<'a>,
     out: Vec<u8>,
     errors: Vec<String>,
     warnings: Vec<String>,
@@ -48,8 +58,9 @@ struct Scanner<'a> {
     stop: bool,
 }
 
-pub fn format(fmt: &str, args: &[String]) -> Printed {
+pub fn format(fmt: &str, args: &[String], clock: Clock<'_>) -> Printed {
     let mut sc = Scanner {
+        clock,
         args,
         ..Default::default()
     };
@@ -468,7 +479,7 @@ impl<'a> Scanner<'a> {
             b's' | b'b' | b'c' | b'q' => self.conv_text(&spec, c),
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => self.conv_int(&spec, c),
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
-            b'(' => return self.time_conversion(fmt, start, i),
+            b'(' => return self.time_conversion(&spec, fmt, start, i),
             _ => {
                 self.fail(format!("printf: `{}': invalid format character", c as char));
             }
@@ -514,7 +525,7 @@ impl<'a> Scanner<'a> {
         ));
     }
 
-    fn time_conversion(&mut self, fmt: &str, start: usize, open: usize) -> usize {
+    fn time_conversion(&mut self, spec: &Spec, fmt: &str, start: usize, open: usize) -> usize {
         let mut depth = 0usize;
         let close = fmt.as_bytes()[open..].iter().position(|&c| {
             depth = match c {
@@ -525,9 +536,10 @@ impl<'a> Scanner<'a> {
             depth == 0
         });
         let after = close.map(|at| open + at + 1);
-        if after.is_some_and(|at| fmt.as_bytes().get(at) == Some(&b'T')) {
-            self.fail("printf: %(...)T needs libc strftime; use date +FORMAT".to_string());
-            return open + 1;
+        if let Some(at) = after.filter(|&at| fmt.as_bytes().get(at) == Some(&b'T')) {
+            let inner = &fmt[open + 1..at - 1];
+            self.conv_time(spec, if inner.is_empty() { "%X" } else { inner });
+            return at + 1;
         }
         let shown = after
             .and_then(|at| fmt.get(at..)?.chars().next())
@@ -537,6 +549,24 @@ impl<'a> Scanner<'a> {
         ));
         self.out.push(b'%');
         start + 1
+    }
+
+    fn conv_time(&mut self, spec: &Spec, format: &str) {
+        let at = match self.args.get(self.cursor) {
+            None => -1,
+            Some(_) => {
+                let (value, raw) = self.num_arg(parse_int);
+                self.int_of(raw, value)
+            }
+        };
+        let epoch = match at {
+            -1 => epoch_now(),
+            -2 => self.clock.shell_start,
+            at => at,
+        };
+        let mut bytes = format_time(format, epoch, self.clock.zone);
+        bytes.truncate(spec.prec.unwrap_or(usize::MAX));
+        self.emit(spec, "", &bytes, false);
     }
 
     fn conv_text(&mut self, spec: &Spec, conv: u8) {
@@ -627,7 +657,7 @@ mod tests {
 
     fn run(fmt: &str, args: &[&str]) -> Printed {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        format(fmt, &owned)
+        format(fmt, &owned, Clock::default())
     }
 
     fn t(fmt: &str, args: &[&str], want: &str) {

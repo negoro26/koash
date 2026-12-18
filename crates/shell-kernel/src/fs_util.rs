@@ -11,6 +11,7 @@ use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
+const STRFTIME_BUFFER: usize = 128;
 const FICLONE: nix::libc::c_ulong = 0x4004_9409;
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
@@ -432,4 +433,51 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+unsafe extern "C" {
+    fn tzset();
+}
+
+static ZONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn select_zone(zone: Option<&str>) {
+    let name = std::ffi::CString::new("TZ").unwrap_or_default();
+    match zone.and_then(|zone| std::ffi::CString::new(zone).ok()) {
+        Some(zone) => unsafe { nix::libc::setenv(name.as_ptr(), zone.as_ptr(), 1) },
+        None => unsafe { nix::libc::unsetenv(name.as_ptr()) },
+    };
+    unsafe { tzset() };
+}
+
+pub(crate) fn format_time(format: &str, epoch: i64, zone: Option<&str>) -> Vec<u8> {
+    let Ok(format) = std::ffi::CString::new(format) else {
+        return Vec::new();
+    };
+    let _serialized = ZONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let process_zone = std::env::var("TZ").ok();
+    let switched = process_zone.as_deref() != zone;
+    if switched {
+        select_zone(zone);
+    }
+    let broken_down = |at: nix::libc::time_t| {
+        let mut tm = std::mem::MaybeUninit::<nix::libc::tm>::uninit();
+        let done = unsafe { nix::libc::localtime_r(&at, tm.as_mut_ptr()) };
+        (!done.is_null()).then(|| unsafe { tm.assume_init() })
+    };
+    let mut buffer = [0u8; STRFTIME_BUFFER];
+    let len = broken_down(epoch)
+        .or_else(|| broken_down(0))
+        .map_or(0, |tm| unsafe {
+            nix::libc::strftime(
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                format.as_ptr(),
+                &tm,
+            )
+        });
+    if switched {
+        select_zone(process_zone.as_deref());
+    }
+    buffer[..len].to_vec()
 }

@@ -1,10 +1,4 @@
 {
-  "1234a76f1195": {
-    "reason": "printf %()T is unsupported in koa and exits 1"
-  },
-  "0001e9fa1f3c": {
-    "reason": "printf %()T prints nothing and reports an error in koa"
-  },
   "c3ec8314b070": {
     "reason": "((  !v i++ )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   },
