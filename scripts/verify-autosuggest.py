@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-import os
-import pty
-import select
-import shutil
-import sys
-import tempfile
-import time
-
-koa = os.path.abspath(sys.argv[1])
-bad = []
+from verify_harness import *
 
 RIGHT = b"\x1b[C"
 END = b"\x1b[F"
@@ -22,35 +13,14 @@ RED = "\x1b[31m"
 
 def run_pty(steps):
     home = tempfile.mkdtemp()
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(home)
-        os.environ.update({"HOME": home, "TERM": "xterm", "HISTFILE": "/dev/null"})
-        os.execv(koa, [koa, "--norc"])
-
-    buf = bytearray()
-
-    def pump(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if ready:
-                try:
-                    buf.extend(os.read(fd, 4096))
-                except OSError:
-                    return
-
-    pump(0.8)
+    pid, fd = spawn([koa, "--norc"], home, {"TERM": "xterm", "HISTFILE": "/dev/null"})
+    buf = pump(fd, quiet=0.8, limit=0.8)
     for data, wait in steps:
         os.write(fd, data)
-        pump(wait)
+        buf = pump(fd, buf, quiet=wait, limit=wait)
     os.write(fd, b"exit\r")
-    pump(0.8)
-    try:
-        os.kill(pid, 9)
-    except ProcessLookupError:
-        pass
-    os.waitpid(pid, 0)
+    buf = pump(fd, buf, quiet=0.8, limit=0.8)
+    reap(pid)
     os.close(fd)
     files = {}
     for name in os.listdir(home):
@@ -137,7 +107,4 @@ case("Tab completes a column after where",
      [SEED, (b"ls | where na" + TAB + b" == seed_col | select name > m10\r", 0.6)],
      lambda files, raw: None if b"seed_col" in files.get("m10", b"") else f"m10={files.get('m10')!r}")
 
-print("checked 14 interactive suggestion, alias and column completion cases in a pty")
-for line in bad:
-    print(line)
-sys.exit(1 if bad else 0)
+finish("checked 14 interactive suggestion, alias and column completion cases in a pty")
