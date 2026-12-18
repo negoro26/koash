@@ -31,6 +31,11 @@ run_lint() {
 run_build_and_test() {
   step "clippy"
   cargo clippy --workspace --all-targets --locked -- -D warnings
+  step "regex features"
+  if cargo tree --locked -e features -i regex-automata --depth 1 | grep -qF 'feature "dfa-build"'; then
+    echo "regex-automata dfa-build is enabled again; a dependency turned on regex-automata default features (130 KiB of code and a slower Unicode regex start) - find it with cargo tree -e features -i regex-automata and drop or replace that dependency" >&2
+    exit 1
+  fi
   step "tests"
   cargo nextest run --workspace --locked
   step "real-binary checks"
