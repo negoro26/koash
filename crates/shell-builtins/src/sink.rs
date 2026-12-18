@@ -133,6 +133,16 @@ impl Sink {
         self.mode
     }
 
+    pub fn wants_text(&self) -> bool {
+        match &self.fds[1] {
+            Endpoint::Rpc(_) => false,
+            Endpoint::Tty(Stream::Out) => {
+                self.mode != SurfaceMode::TernSurfaceProtocol && !io::stdout().is_terminal()
+            }
+            _ => true,
+        }
+    }
+
     pub fn emit(&self, value: Value, columns: Option<&str>) {
         match (&self.fds[1], value) {
             (Endpoint::Rpc(rpc), Value::Batch(batch)) => {

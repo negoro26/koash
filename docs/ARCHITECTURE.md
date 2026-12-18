@@ -22,6 +22,7 @@ One worker process per session, started by the monitor as `/proc/self/exe --work
 
 - `( )` and `$( )` run in `Session::scoped`. Jobs, the kill switch and the tx ledger stay shared across it because their effects are real.
 - A builtin takes the previous stage's `Value` whole, so pipelines of builtins do not stream. External stages run together in one process group. Text between a builtin and an external stage is converted in full.
+- A line cell keeps the ending it had and, when it is not UTF-8, its bytes, so the text form of a batch is the input byte for byte. When a program, a file or `$( )` reads a builtin's stdout (`Fds::wants_text`), `cat`, `head`, `tail` and `grep` write bytes and build no table. Never rebuild output text from the display column.
 - A builtin hands the stage to the real program where buffering would hang (`yes | head -3`), where it does not know an option, or where it writes text it cannot capture first (`text_writes`: record the output files in the ledger before the program runs).
 - A compound command or function that must stream or run in the background becomes a child `koa --state-fd 63 -c`, fed a `SessionSnapshot`. That gives bash's rule that every pipeline stage is a subshell. Its changes never come back, and it marks the ledger opaque like any external program.
 - File descriptors belong to the `Session`, because a library user runs many sessions in one process. Never touch process-wide descriptors, cwd, environment or umask from a session. Clippy's `disallowed-methods` enforces most of this.

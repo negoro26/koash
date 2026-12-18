@@ -669,7 +669,7 @@ impl<'a> Expander<'a> {
         if !self.run {
             return Ok(String::new());
         }
-        let (status, bytes) = match self.file_shorthand(body)? {
+        let (status, mut bytes) = match self.file_shorthand(body)? {
             Some(read) => read,
             None => {
                 let (endpoint, buffer) = Endpoint::buffer();
@@ -690,6 +690,9 @@ impl<'a> Expander<'a> {
         };
         self.session.last_status = status;
         self.subst_status = Some(status);
+        if memchr::memchr(0, &bytes).is_some() {
+            bytes.retain(|&b| b != 0);
+        }
         let mut text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(bad) => String::from_utf8_lossy(bad.as_bytes()).into_owned(),

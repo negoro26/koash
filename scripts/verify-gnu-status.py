@@ -294,24 +294,12 @@ KOA_ONLY = [
     ("cat f | grep -c zzz | select count", "0 0 1 0"),
 ]
 
-NO_NEWLINE = "rows carry no line ending, so a last line without one gains it; cat --raw keeps the bytes"
-FILE_COLUMN = "rows carry a file column instead of ==> name <== headers"
 HIDDEN = "find skips hidden entries and honours ignore files unless --hidden is given"
 ALLOW = {
-    "cat nonl": NO_NEWLINE,
-    "cat nonl g": NO_NEWLINE,
-    "head -n 3 nonl": NO_NEWLINE,
-    "tail -n 1 nonl": NO_NEWLINE,
     "cat -n g": "the line number lives in the line column; the text column is the line itself",
     "cat -r g": "-r, --raw and -L are koa options that GNU cat rejects",
     "cat --raw nonl": "-r, --raw and -L are koa options that GNU cat rejects",
     "cat -L 2:3 g": "-r, --raw and -L are koa options that GNU cat rejects",
-    "head -n 3 f missing": FILE_COLUMN,
-    "head -n 3 missing f": FILE_COLUMN,
-    "head -n 2 f g": FILE_COLUMN,
-    "tail -n 3 f missing": FILE_COLUMN,
-    "tail -n 3 missing f": FILE_COLUMN,
-    "tail -n 2 f g": FILE_COLUMN,
     "ls -a": "the table has no . and .. entries",
     "ls -a empty": "the table has no . and .. entries",
     "ls d/*": "the operands of one ls fill one table, with no per-directory headers",

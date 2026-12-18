@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::cell::{Cell, span};
+use crate::line::{End, Verbatim};
 use crate::{Column, Datum, Redactor, Rows, Schema, StructuredRecord, json};
 
 #[derive(Debug, Clone)]
@@ -8,12 +10,14 @@ pub struct RecordBatch {
     schema: Schema,
     cells: Vec<Cell>,
     text: String,
+    verbatim: Verbatim,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Row<'a> {
     cells: &'a [Cell],
     text: &'a str,
+    verbatim: &'a Verbatim,
     columns: &'a [Column],
 }
 
@@ -42,6 +46,51 @@ impl<'a> Row<'a> {
             write_tsv_field(out, self.get(col).text(scratch));
         }
     }
+
+    pub fn write_text_line(&self, col: usize, out: &mut Vec<u8>, scratch: &mut String) {
+        let Cell::Line {
+            len,
+            off,
+            end,
+            lossy,
+        } = self.cells[col]
+        else {
+            out.extend_from_slice(self.get(col).text(scratch).as_bytes());
+            out.push(b'\n');
+            return;
+        };
+        let shown = span(self.text, len, off).as_bytes();
+        let body = if lossy {
+            self.verbatim.get(off).unwrap_or(shown)
+        } else {
+            shown
+        };
+        out.extend_from_slice(body);
+        out.extend_from_slice(end.bytes());
+    }
+
+    pub fn line_bytes(&self, col: usize) -> Option<Cow<'a, [u8]>> {
+        let Cell::Line {
+            len,
+            off,
+            end,
+            lossy,
+        } = self.cells[col]
+        else {
+            return None;
+        };
+        let shown = span(self.text, len, off).as_bytes();
+        let body = if lossy {
+            self.verbatim.get(off).unwrap_or(shown)
+        } else {
+            shown
+        };
+        Some(if end.has_cr() {
+            Cow::Owned([body, b"\r"].concat())
+        } else {
+            Cow::Borrowed(body)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -56,14 +105,25 @@ impl RowOrder {
 
 impl RecordBatch {
     pub fn empty() -> Self {
-        Self::from_parts(Schema::empty(), Vec::new(), String::new())
+        Self::from_parts(
+            Schema::empty(),
+            Vec::new(),
+            String::new(),
+            Verbatim::default(),
+        )
     }
 
-    pub(crate) fn from_parts(schema: Schema, cells: Vec<Cell>, text: String) -> Self {
+    pub(crate) fn from_parts(
+        schema: Schema,
+        cells: Vec<Cell>,
+        text: String,
+        verbatim: Verbatim,
+    ) -> Self {
         Self {
             schema,
             cells,
             text,
+            verbatim,
         }
     }
 
@@ -88,6 +148,7 @@ impl RecordBatch {
         Row {
             cells: &self.cells[idx * ncols..(idx + 1) * ncols],
             text: &self.text,
+            verbatim: &self.verbatim,
             columns: self.schema.columns(),
         }
     }
@@ -104,11 +165,33 @@ impl RecordBatch {
         let columns = self.schema.columns();
         let ncols = columns.len().max(1);
         let mut text = String::with_capacity(self.text.len());
+        let mut verbatim = Verbatim::default();
         let mut scratch = String::new();
         for (at, cell) in self.cells.iter_mut().enumerate() {
             let (clean, is_json) = match *cell {
                 Cell::Str { len, off } => (redactor.text(span(&self.text, len, off)), false),
                 Cell::Json { len, off } => (redactor.json_text(span(&self.text, len, off)), true),
+                Cell::Line {
+                    len,
+                    off,
+                    end,
+                    lossy,
+                } => {
+                    let clean = redactor.text(span(&self.text, len, off));
+                    let (len, new_off) = (clean.len() as u32, text.len() as u64);
+                    let kept = lossy && matches!(clean, Cow::Borrowed(_));
+                    if let (true, Some(body)) = (kept, self.verbatim.get(off)) {
+                        verbatim.push(new_off, body);
+                    }
+                    text.push_str(&clean);
+                    *cell = Cell::Line {
+                        len,
+                        off: new_off,
+                        end,
+                        lossy: kept,
+                    };
+                    continue;
+                }
                 Cell::Int(_) | Cell::UInt(_) | Cell::Float(_) => {
                     let printed = (*cell)
                         .datum(&self.text, columns, at % ncols)
@@ -129,6 +212,7 @@ impl RecordBatch {
             };
         }
         self.text = text;
+        self.verbatim = verbatim;
     }
 
     pub fn truncate_rows(&mut self, n: usize) {
@@ -157,15 +241,33 @@ impl RecordBatch {
             let (head, tail) = self.cells.split_at_mut(j * ncols);
             head[i * ncols..(i + 1) * ncols].swap_with_slice(&mut tail[..ncols]);
         }
+        self.end_lines();
+    }
+
+    pub fn end_lines(&mut self) {
+        let Some(col) = self.schema.text_column() else {
+            return;
+        };
+        let ncols = self.schema.len();
+        for cell in self.cells.iter_mut().skip(col).step_by(ncols) {
+            if let Cell::Line { end, .. } = cell {
+                *end = match *end {
+                    End::None => End::Lf,
+                    End::Cr => End::CrLf,
+                    ended => ended,
+                };
+            }
+        }
     }
 
     pub fn rows(&self) -> impl ExactSizeIterator<Item = Row<'_>> {
-        let (text, columns) = (self.text.as_str(), self.schema.columns());
+        let (text, verbatim, columns) = (self.text.as_str(), &self.verbatim, self.schema.columns());
         self.cells
             .chunks_exact(self.schema.len().max(1))
             .map(move |cells| Row {
                 cells,
                 text,
+                verbatim,
                 columns,
             })
     }
@@ -178,6 +280,7 @@ impl RecordBatch {
             let row = Row {
                 cells: &self.cells[from..from + ncols],
                 text: &self.text,
+                verbatim: &self.verbatim,
                 columns: self.schema.columns(),
             };
             if !keep(row) {
@@ -188,7 +291,11 @@ impl RecordBatch {
             }
             write += 1;
         }
+        let dropped = write * ncols != self.cells.len();
         self.cells.truncate(write * ncols);
+        if dropped {
+            self.end_lines();
+        }
     }
 
     pub fn order_by<'s, K: Ord>(&'s self, mut key: impl FnMut(Row<'s>) -> K) -> RowOrder {
@@ -218,6 +325,7 @@ impl RecordBatch {
             cells.extend_from_slice(&self.cells[idx * ncols..(idx + 1) * ncols]);
         }
         self.cells = cells;
+        self.end_lines();
     }
 
     pub fn select_columns(&mut self, cols: &[usize]) {
@@ -234,11 +342,14 @@ impl RecordBatch {
         if let Some(form) = self.schema.text_form() {
             return form(self, out);
         }
-        let cols = match self.schema.text_column() {
-            Some(col) => col..col + 1,
-            None => 0..self.ncols(),
-        };
         let mut scratch = String::new();
+        if let Some(col) = self.schema.text_column() {
+            for row in self.rows() {
+                row.write_text_line(col, out, &mut scratch);
+            }
+            return;
+        }
+        let cols = 0..self.ncols();
         for row in self.rows() {
             row.write_line(cols.clone(), out, &mut scratch);
             out.push(b'\n');
@@ -326,5 +437,103 @@ fn write_tsv_field(out: &mut Vec<u8>, text: &str) {
             b'\\' => out.extend_from_slice(b"\\\\"),
             _ => out.push(byte),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::Line;
+
+    static COLUMNS: &[Column] = &[Column::new("n"), Column::new("text").text()];
+
+    fn lines(raw: &[&[u8]], terminate: bool) -> RecordBatch {
+        let mut rows = Rows::new(Schema::of(COLUMNS));
+        for (n, raw) in raw.iter().enumerate() {
+            rows.push_with(|sink| {
+                sink.put(Datum::UInt(n as u64));
+                let line = Line::new(raw);
+                sink.put_line(&if terminate { line.terminated() } else { line });
+            });
+        }
+        rows.finish()
+    }
+
+    fn text(batch: &RecordBatch) -> Vec<u8> {
+        let mut out = Vec::new();
+        batch.write_lines(&mut out);
+        out
+    }
+
+    const MIXED: &[&[u8]] = &[
+        b"a\r\n",
+        b"b\n",
+        b"\n",
+        b"c\xff\xfe\r\n",
+        b"d\x00e\n",
+        b"tail\r",
+    ];
+
+    #[test]
+    fn the_text_form_is_the_bytes_the_rows_were_built_from() {
+        assert_eq!(text(&lines(MIXED, false)), MIXED.concat());
+    }
+
+    #[test]
+    fn the_display_column_has_no_ending_and_no_invalid_bytes() {
+        let batch = lines(MIXED, false);
+        let shown: Vec<_> = batch
+            .rows()
+            .map(|row| row.get(1).as_str().map(str::to_string))
+            .collect();
+        let want = ["a", "b", "", "c\u{fffd}\u{fffd}", "d\0e", "tail"].map(|s| Some(s.to_string()));
+        assert_eq!(shown, want);
+    }
+
+    #[test]
+    fn rows_that_leave_their_place_end_their_open_line() {
+        let open: &[&[u8]] = &[b"a\n", b"b"];
+        let mut reversed = lines(open, false);
+        reversed.reverse_rows();
+        assert_eq!(text(&reversed), b"b\na\n");
+        let mut kept = lines(&[b"x\n", b"y\n", b"z"], false);
+        kept.retain_rows(|row| row.get(0) != Datum::UInt(1));
+        assert_eq!(text(&kept), b"x\nz\n");
+        let mut whole = lines(open, false);
+        whole.retain_rows(|_| true);
+        assert_eq!(text(&whole), b"a\nb");
+    }
+
+    #[test]
+    fn windows_of_rows_keep_the_endings_they_had() {
+        let mut batch = lines(MIXED, false);
+        batch.skip_rows(3);
+        assert_eq!(text(&batch), MIXED[3..].concat());
+        batch.truncate_rows(2);
+        assert_eq!(text(&batch), MIXED[3..5].concat());
+    }
+
+    #[test]
+    fn redaction_masks_the_text_form_and_keeps_the_endings() {
+        let redactor = Redactor::from_env(&BTreeMap::from([(
+            "API_TOKEN".into(),
+            "s3cr3t-value".into(),
+        )]));
+        let raw: &[&[u8]] = &[
+            b"key s3cr3t-value\r\n",
+            b"\xff s3cr3t-value\n",
+            b"\xff plain\n",
+        ];
+        let mut batch = lines(raw, false);
+        batch.redact(&redactor);
+        let out = text(&batch);
+        assert!(!String::from_utf8_lossy(&out).contains("s3cr3t"), "{out:?}");
+        assert!(
+            out.starts_with(b"key ") && out.windows(2).any(|w| w == b"\r\n"),
+            "{out:?}"
+        );
+        assert!(out.ends_with(b"\xff plain\n"), "{out:?}");
     }
 }

@@ -4,16 +4,16 @@ use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
-use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::Lossy};
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::Bytes};
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
 use shell_value::{
-    Code, Column, Datum, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value,
-    record,
+    Code, Column, Datum, Line, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic,
+    Value, record,
 };
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, push_hashline_row,
+    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, push_hashline_line,
     resolve_path,
 };
 use super::fs_ops::{describe, fail, fail_io};
@@ -63,6 +63,11 @@ enum Output {
 enum Collect {
     Quiet,
     Lines(Rows),
+    Text {
+        out: Vec<u8>,
+        labeled: bool,
+        numbered: bool,
+    },
     Files(Rows),
     Counts(Rows),
 }
@@ -70,19 +75,26 @@ enum Collect {
 struct Found {
     collect: Collect,
     selected: bool,
+    binary: Vec<String>,
 }
 
 impl Found {
-    fn new(output: Output, labeled: bool) -> Self {
+    fn new(output: Output, labeled: bool, text: bool) -> Self {
         let collect = match output {
             Output::Quiet => Collect::Quiet,
             Output::Count => Collect::Counts(count_rows(labeled)),
             Output::Files => Collect::Files(Rows::of::<FileRow>(0)),
+            Output::Lines { numbered } if text => Collect::Text {
+                out: Vec::new(),
+                labeled,
+                numbered,
+            },
             Output::Lines { .. } => Collect::Lines(hashline_rows(64)),
         };
         Self {
             collect,
             selected: false,
+            binary: Vec::new(),
         }
     }
 
@@ -99,11 +111,15 @@ impl Found {
         matches!(self.collect, Collect::Quiet) && self.selected
     }
 
-    fn finish(self, session: &mut Session) -> Run {
+    fn finish(self, session: &mut Session, notices: bool) -> Run {
         let quiet = matches!(self.collect, Collect::Quiet);
         settle(session, self.selected, quiet);
+        if notices {
+            report_binary(session, &self.binary);
+        }
         Ok(match self.collect {
             Collect::Quiet => Value::Empty,
+            Collect::Text { out, .. } => Value::from_bytes(out),
             Collect::Lines(rows) | Collect::Files(rows) | Collect::Counts(rows) => {
                 Value::from_batch(rows.finish())
             }
@@ -119,6 +135,63 @@ fn settle(session: &mut Session, selected: bool, quiet: bool) {
     }
 }
 
+fn report_binary(session: &mut Session, labels: &[String]) {
+    for label in labels {
+        session.report(StructuredDiagnostic::new(
+            Code::GrepWarning,
+            format!("grep: {label}: binary file matches"),
+            None,
+            None,
+        ));
+    }
+}
+
+fn has_nul(bytes: &[u8]) -> bool {
+    memchr::memchr(0, &bytes[..bytes.len().min(CHUNK)]).is_some()
+}
+
+fn separate_lines(value: Value) -> Vec<u8> {
+    match value {
+        Value::Batch(mut batch) => {
+            batch.end_lines();
+            Value::from_batch(batch).into_text_bytes()
+        }
+        other => other.into_text_bytes(),
+    }
+}
+
+fn holds_nul(batch: &RecordBatch) -> bool {
+    let Some(col) = batch.schema().text_column() else {
+        return false;
+    };
+    let mut seen = 0;
+    for row in batch.rows() {
+        let nul = match row.line_bytes(col) {
+            Some(line) => has_nul(&line),
+            None => row
+                .get(col)
+                .as_str()
+                .is_some_and(|text| has_nul(text.as_bytes())),
+        };
+        seen += 1 + row.get(col).as_str().map_or(0, str::len);
+        if nul {
+            return true;
+        }
+        if seen >= CHUNK {
+            return false;
+        }
+    }
+    false
+}
+
+fn zap_nuls(bytes: &mut [u8]) {
+    let mut from = 0;
+    while let Some(at) = memchr::memchr(0, &bytes[from..]) {
+        bytes[from + at] = b'\n';
+        from += at + 1;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Path(&'a Path),
@@ -130,13 +203,33 @@ impl Source<'_> {
         self,
         searcher: &mut Searcher,
         matcher: &LineMatcher,
-        sink: impl FnMut(u64, &str) -> io::Result<bool>,
+        sink: impl FnMut(u64, &[u8]) -> io::Result<bool>,
     ) -> io::Result<()> {
         match self {
-            Source::Path(path) => searcher.search_path(matcher, path, Lossy(sink)),
-            Source::Bytes(bytes) => searcher.search_slice(matcher, bytes, Lossy(sink)),
+            Source::Path(path) => searcher.search_path(matcher, path, Bytes(sink)),
+            Source::Bytes(bytes) => searcher.search_slice(matcher, bytes, Bytes(sink)),
         }
     }
+}
+
+fn sniff<'a>(source: Source<'a>, held: &'a mut Vec<u8>) -> io::Result<(Source<'a>, bool)> {
+    match source {
+        Source::Bytes(bytes) if has_nul(bytes) => {
+            held.extend_from_slice(bytes);
+        }
+        Source::Bytes(_) => return Ok((source, false)),
+        Source::Path(path) => {
+            let mut file = std::fs::File::open(path)?;
+            io::Read::read_to_end(&mut io::Read::take(&mut file, CHUNK as u64), held)?;
+            if !has_nul(held) {
+                held.clear();
+                return Ok((source, false));
+            }
+            io::Read::read_to_end(&mut file, held)?;
+        }
+    }
+    zap_nuls(held);
+    Ok((Source::Bytes(held.as_slice()), true))
 }
 
 fn search_target_file(
@@ -146,6 +239,8 @@ fn search_target_file(
     label: &str,
     found: &mut Found,
 ) -> io::Result<()> {
+    let mut held = Vec::new();
+    let (source, binary) = sniff(source, &mut held)?;
     match &mut found.collect {
         Collect::Quiet => {
             let mut hit = false;
@@ -182,13 +277,48 @@ fn search_target_file(
         }
         Collect::Lines(rows) => {
             let mut hit = false;
-            let result = source.search(searcher, matcher, |line_number, line| {
+            let result = source.search(searcher, matcher, |line_number, raw| {
                 hit = true;
-                let trimmed = line.strip_suffix('\n').unwrap_or(line);
-                let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-                push_hashline_row(rows, label, line_number, trimmed);
+                if binary {
+                    return Ok(false);
+                }
+                push_hashline_line(rows, label, line_number, Line::new(raw).terminated());
                 Ok(true)
             });
+            if hit && binary {
+                found.binary.push(label.to_string());
+            }
+            found.selected |= hit;
+            result
+        }
+        Collect::Text {
+            out,
+            labeled,
+            numbered,
+        } => {
+            let mut hit = false;
+            let result = source.search(searcher, matcher, |line_number, raw| {
+                hit = true;
+                if binary {
+                    return Ok(false);
+                }
+                if *labeled {
+                    out.extend_from_slice(label.as_bytes());
+                    out.push(b':');
+                }
+                if *numbered {
+                    out.extend_from_slice(line_number.to_string().as_bytes());
+                    out.push(b':');
+                }
+                out.extend_from_slice(raw);
+                if !raw.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+                Ok(true)
+            });
+            if hit && binary {
+                found.binary.push(label.to_string());
+            }
             found.selected |= hit;
             result
         }
@@ -267,15 +397,18 @@ fn grep_error(mut diag: StructuredDiagnostic) -> StructuredDiagnostic {
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let opts = parse_grep_opts(args)?;
     let matcher = opts.pattern.matcher().map_err(grep_error)?;
-    let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
+    let mut searcher = SearcherBuilder::new()
+        .invert_match(opts.invert)
+        .bom_sniffing(false)
+        .build();
     if opts.paths.is_empty() && !opts.recursive {
         let bytes = match input {
-            Value::Batch(batch) if batch.schema().text_form().is_none() => {
+            Value::Batch(batch) if batch.schema().text_form().is_none() && !holds_nul(&batch) => {
                 return grep_table(session, &opts, &matcher, batch);
             }
-            text => text.into_text_bytes(),
+            other => separate_lines(other),
         };
-        let mut found = Found::new(opts.output, opts.with_filename);
+        let mut found = Found::new(opts.output, opts.with_filename, session.fds.wants_text());
         let searched = search_target_file(
             &mut searcher,
             &matcher,
@@ -286,7 +419,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         if let Err(e) = searched {
             unreadable(session, &opts, STDIN, &e);
         }
-        return found.finish(session);
+        return found.finish(session, !opts.no_messages);
     }
     let operands: Vec<&str> = if opts.paths.is_empty() {
         vec![""]
@@ -299,7 +432,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             && operands
                 .first()
                 .is_some_and(|op| op.is_empty() || resolve_path(session, op).is_dir()));
-    let mut found = Found::new(opts.output, labeled);
+    let mut found = Found::new(opts.output, labeled, session.fds.wants_text());
     let mut stdin = Some(input);
     let mut visit = |session: &mut Session, target: Target<'_>, label: &str| {
         let searched = match target {
@@ -314,7 +447,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 )
             }
             Target::Stdin => {
-                let bytes = stdin.take().map(Value::into_text_bytes).unwrap_or_default();
+                let bytes = stdin.take().map(separate_lines).unwrap_or_default();
                 search_target_file(
                     &mut searcher,
                     &matcher,
@@ -367,7 +500,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             }
         }
     }
-    found.finish(session)
+    found.finish(session, !opts.no_messages)
 }
 
 enum Target<'a> {
@@ -572,8 +705,12 @@ fn grep_table(
     let mut numbers = Vec::new();
     batch.retain_rows(|row| {
         seen += 1;
-        let bytes = match (cols.len(), row.get(cols.start)) {
-            (1, Datum::Str(text)) => text.as_bytes(),
+        let exact = (cols.len() == 1)
+            .then(|| row.line_bytes(cols.start))
+            .flatten();
+        let bytes = match (&exact, cols.len(), row.get(cols.start)) {
+            (Some(exact), ..) => exact.as_ref(),
+            (None, 1, Datum::Str(text)) => text.as_bytes(),
             _ => {
                 line.clear();
                 row.write_line(cols.clone(), &mut line, &mut scratch);
@@ -626,7 +763,10 @@ fn grep_table(
             }
             Ok(Value::from_batch(rows.finish()))
         }
-        Output::Lines { .. } => Ok(Value::from_batch(batch)),
+        Output::Lines { .. } => {
+            batch.end_lines();
+            Ok(Value::from_batch(batch))
+        }
     }
 }
 
@@ -635,10 +775,11 @@ const CHUNK: usize = 256 * 1024;
 struct Keep {
     window: Window,
     offered: bool,
+    binary: bool,
     seen: u64,
     kept: u64,
     rows: Rows,
-    ring: VecDeque<(usize, u64, String)>,
+    ring: VecDeque<(usize, u64, Vec<u8>)>,
 }
 
 impl Keep {
@@ -650,24 +791,39 @@ impl Keep {
         }
     }
 
-    fn offer(&mut self, files: &[&str], file: usize, line: u64, text: &[u8]) -> bool {
+    fn found_binary(&mut self) -> bool {
         self.offered = true;
-        let text = String::from_utf8_lossy(text);
+        self.binary = true;
+        false
+    }
+
+    fn offer(&mut self, files: &[&str], file: usize, line: u64, raw: &[u8]) -> bool {
+        self.offered = true;
         match self.window {
             Window::First(_) => {
-                push_hashline_row(&mut self.rows, files[file], line, &text);
+                push_hashline_line(
+                    &mut self.rows,
+                    files[file],
+                    line,
+                    Line::new(raw).terminated(),
+                );
                 self.kept += 1;
             }
             Window::Last(n) => {
                 if self.ring.len() as u64 == n {
                     self.ring.pop_front();
                 }
-                self.ring.push_back((file, line, text.into_owned()));
+                self.ring.push_back((file, line, raw.to_vec()));
             }
             Window::From(from) => {
                 self.seen += 1;
                 if self.seen >= from {
-                    push_hashline_row(&mut self.rows, files[file], line, &text);
+                    push_hashline_line(
+                        &mut self.rows,
+                        files[file],
+                        line,
+                        Line::new(raw).terminated(),
+                    );
                 }
             }
         }
@@ -675,17 +831,23 @@ impl Keep {
     }
 
     fn finish(mut self, files: &[&str]) -> RecordBatch {
-        for (file, line, text) in self.ring {
-            push_hashline_row(&mut self.rows, files[file], line, &text);
+        for (file, line, raw) in self.ring {
+            push_hashline_line(
+                &mut self.rows,
+                files[file],
+                line,
+                Line::new(&raw).terminated(),
+            );
         }
         self.rows.finish()
     }
 }
 
-type Each<'a> = &'a mut dyn FnMut(u64, &[u8]) -> bool;
+type Each<'a> = &'a mut dyn FnMut(u64, &[u8], bool) -> bool;
 
 struct Lines<'a> {
     base: u64,
+    binary: bool,
     each: Each<'a>,
 }
 
@@ -693,10 +855,8 @@ impl Sink for Lines<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        let bytes = found.bytes();
-        let text = bytes.strip_suffix(b"\n").unwrap_or(bytes);
         let line = self.base + found.line_number().unwrap_or(0);
-        Ok((self.each)(line, text))
+        Ok((self.each)(line, found.bytes(), self.binary))
     }
 }
 
@@ -720,8 +880,8 @@ fn read_fill(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
 struct Scan<'a> {
     matcher: &'a LineMatcher,
     searcher: Searcher,
-    invert: bool,
     numbered: bool,
+    binary: bool,
     buf: Vec<u8>,
 }
 
@@ -756,47 +916,50 @@ impl Scan<'_> {
     }
 
     fn chunk(&mut self, end: usize, base: u64, each: Each<'_>) -> bool {
-        let bytes = &self.buf[..end];
-        if memchr::memchr(b'\r', bytes).is_none() && std::str::from_utf8(bytes).is_ok() {
-            let mut stopped = false;
-            let mut watch = |line: u64, text: &[u8]| {
-                let go = each(line, text);
-                stopped = !go;
-                go
-            };
-            let sink = Lines {
-                base,
-                each: &mut watch,
-            };
-            let _ = self.searcher.search_slice(self.matcher, bytes, sink);
-            !stopped
-        } else {
-            self.by_row(bytes, base, each)
+        if !self.binary && has_nul(&self.buf[..end]) {
+            self.binary = true;
         }
-    }
-
-    fn by_row(&self, bytes: &[u8], base: u64, each: Each<'_>) -> bool {
-        let mut start = 0;
-        let mut line = base;
-        while start < bytes.len() {
-            let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |at| start + at);
-            let stop = if end > start && bytes[end - 1] == b'\r' {
-                end - 1
-            } else {
-                end
-            };
-            line += 1;
-            let text = String::from_utf8_lossy(&bytes[start..stop]);
-            let hit = self.matcher.is_match(text.as_bytes()).is_ok_and(|hit| hit);
-            if hit != self.invert && !each(line, &bytes[start..stop]) {
-                return false;
-            }
-            start = end + 1;
+        if self.binary {
+            zap_nuls(&mut self.buf[..end]);
         }
-        true
+        let binary = self.binary;
+        let mut stopped = false;
+        let mut watch = |line: u64, raw: &[u8], binary: bool| {
+            let go = each(line, raw, binary);
+            stopped = !go;
+            go
+        };
+        let sink = Lines {
+            base,
+            binary,
+            each: &mut watch,
+        };
+        let _ = self
+            .searcher
+            .search_slice(self.matcher, &self.buf[..end], sink);
+        !stopped
     }
 }
 
+fn opens_with_nul(session: &Session, files: &[&str]) -> bool {
+    let mut room = CHUNK as u64;
+    let mut head = Vec::new();
+    for operand in files {
+        let Ok(file) = std::fs::File::open(resolve_path(session, operand)) else {
+            continue;
+        };
+        head.clear();
+        let read = io::Read::read_to_end(&mut io::Read::take(file, room), &mut head);
+        if read.is_ok_and(|read| read > 0 && has_nul(&head)) {
+            return true;
+        }
+        room = room.saturating_sub(head.len() as u64);
+        if room == 0 {
+            break;
+        }
+    }
+    false
+}
 pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan) -> Run {
     let matcher = plan.pattern.matcher()?;
     let mut scan = Scan {
@@ -806,13 +969,14 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
             .line_number(!plan.count)
             .bom_sniffing(false)
             .build(),
-        invert: plan.invert,
         numbered: !plan.count,
+        binary: opens_with_nul(session, files),
         buf: vec![0; CHUNK],
     };
     let mut keep = Keep {
         window: plan.window,
         offered: false,
+        binary: false,
         seen: 0,
         kept: 0,
         rows: hashline_rows(0),
@@ -828,13 +992,17 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
         let result = if plan.count || !keep.full() {
             opened.and_then(|mut file| {
                 if plan.count {
-                    scan.file(&mut file, &mut |_, _| {
+                    scan.file(&mut file, &mut |_, _, _| {
                         total += 1;
                         true
                     })
                 } else {
-                    scan.file(&mut file, &mut |line, text| {
-                        keep.offer(files, index, line, text)
+                    scan.file(&mut file, &mut |line, text, binary| {
+                        if binary {
+                            keep.found_binary()
+                        } else {
+                            keep.offer(files, index, line, text)
+                        }
                     })
                 }
             })
@@ -844,6 +1012,9 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
         if let Err(e) = result {
             fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
         }
+    }
+    if keep.binary {
+        report_binary(session, &[STDIN.to_string()]);
     }
     let selected = if plan.count { total > 0 } else { keep.offered };
     if !selected {

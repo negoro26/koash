@@ -5,7 +5,7 @@ use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Opened, ReadSeek, Window, count_newlines, hashline_rows,
-    operands_read_stdin, push_hashline_rows, resolve_path, text_lines, usage_error,
+    operands_read_stdin, push_hashline_rows, raw_lines, resolve_path, usage_error,
 };
 use super::dry_read::read_guarded;
 use super::fs_ops::fail_io;
@@ -83,8 +83,8 @@ pub(crate) fn read(
     input: Value,
 ) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let raw = args.has("raw");
-    let number = args.has("number") && raw;
+    let number = args.has("number") && args.has("raw");
+    let raw = args.has("raw") || (session.fds.wants_text() && !args.has("number"));
     let range = args.value("lines").map(parse_line_range).transpose()?;
     if args.operands.is_empty() && !number && range.is_none() {
         return Ok(input);
@@ -103,7 +103,7 @@ pub(crate) fn read(
     let mut total = 0usize;
     for operand in operands {
         let (label, bytes) = if *operand == "-" {
-            let bytes = stdin.take().map(Value::into_raw_bytes).unwrap_or_default();
+            let bytes = stdin.take().map(Value::into_text_bytes).unwrap_or_default();
             ("<stdin>", bytes)
         } else {
             let path = resolve_path(session, operand);
@@ -131,7 +131,7 @@ pub(crate) fn read(
     for (label, bytes) in sources {
         let (start, end) = range.unwrap_or((1, u64::MAX));
         if !raw {
-            let lines = text_lines(&bytes)
+            let lines = raw_lines(&bytes)
                 .skip(start as usize - 1)
                 .take((end - start).saturating_add(1) as usize);
             push_hashline_rows(&mut rows, label, start, lines);
@@ -148,6 +148,8 @@ pub(crate) fn read(
                 }
                 out.extend_from_slice(line);
             }
+        } else if out.is_empty() {
+            out = bytes;
         } else {
             out.extend_from_slice(&bytes);
         }
@@ -175,7 +177,7 @@ struct Part<'a> {
 }
 
 fn row_count(bytes: &[u8]) -> u64 {
-    text_lines(bytes).count() as u64
+    raw_lines(bytes).count() as u64
 }
 
 fn file_rows(s: &mut dyn ReadSeek, len: u64) -> io::Result<u64> {
@@ -292,7 +294,7 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
     }
     let mut rows = hashline_rows(parts.iter().map(|p| p.bytes.len()).sum::<usize>() / 16 + 16);
     for part in &parts {
-        push_hashline_rows(&mut rows, part.label, part.first, text_lines(&part.bytes));
+        push_hashline_rows(&mut rows, part.label, part.first, raw_lines(&part.bytes));
     }
     Value::from_batch(rows.finish())
 }
