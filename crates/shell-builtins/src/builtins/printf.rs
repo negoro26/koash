@@ -1,4 +1,5 @@
 use shell_kernel::Session;
+use shell_kernel::printf::Clock;
 use shell_syntax::ast::Name;
 use shell_value::{Code, StructuredDiagnostic, Value};
 
@@ -40,10 +41,23 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
         return Err(usage_error("printf: missing operand", USAGE));
     };
     let args: Vec<String> = operands[1..].iter().copied().map(String::from).collect();
-    let printed = shell_kernel::printf::format(fmt, &args);
+    let clock = Clock {
+        shell_start: session.vars.started_epoch(),
+        zone: session.vars.get_scalar("TZ"),
+    };
+    let printed = shell_kernel::printf::format(fmt, &args, clock);
     for error in &printed.errors {
         let message = error.strip_prefix("printf: ").unwrap_or(error);
         session.report(StructuredDiagnostic::new(Code::Printf, message, None, None));
+    }
+    for message in &printed.unsupported {
+        let message = message.strip_prefix("printf: ").unwrap_or(message);
+        session.report(StructuredDiagnostic::new(
+            Code::Unsupported,
+            message,
+            None,
+            Some("run it with TZ unchanged, or use date".to_string()),
+        ));
     }
     for warning in &printed.warnings {
         let message = warning.strip_prefix("printf: ").unwrap_or(warning);

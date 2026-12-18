@@ -318,6 +318,10 @@ pub(crate) fn failure(
             sink.diag(&err.diag);
             (Status::FAILURE, single)
         }
+        Failure::Errexit => {
+            sink.diag(&err.diag);
+            (Status::FAILURE, single && session.options.errexit)
+        }
         Failure::Plain | Failure::Line => {
             sink.diag(&err.diag);
             (Status::FAILURE, false)
@@ -327,7 +331,7 @@ pub(crate) fn failure(
         status,
         flow: if fatal {
             stop(session, status)
-        } else if single && matches!(err.failure, Failure::Line) {
+        } else if single && matches!(err.failure, Failure::Line | Failure::Errexit) {
             Flow::Abort
         } else {
             Flow::Next

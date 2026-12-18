@@ -72,11 +72,29 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         }
     };
 
-    let resolved = resolve(session, &dir, matches!(target, Target::Named(_)), physical)
-        .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?;
-    let text = resolved.path.to_string_lossy().to_string();
+    let named = matches!(target, Target::Named(_));
+    let mut variable_value = None;
+    let resolved = match resolve(session, &dir, named, physical) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            variable_value = session
+                .options
+                .cdable_vars
+                .then(|| session.vars.get_scalar(&dir).map(str::to_string))
+                .flatten()
+                .filter(|_| named);
+            match &variable_value {
+                Some(value) => resolve(session, value, true, physical),
+                None => Err(e),
+            }
+            .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?
+        }
+    };
+    let text = variable_value
+        .clone()
+        .unwrap_or_else(|| resolved.path.to_string_lossy().to_string());
     enter(session, resolved.path);
-    if matches!(target, Target::Previous) || resolved.from_cdpath {
+    if matches!(target, Target::Previous) || resolved.from_cdpath || variable_value.is_some() {
         return Ok(Value::from_bytes(format!("{text}\n").into_bytes()));
     }
     Ok(Value::Empty)

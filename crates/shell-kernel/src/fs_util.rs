@@ -11,6 +11,7 @@ use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
+const STRFTIME_BUFFER: usize = 128;
 const FICLONE: nix::libc::c_ulong = 0x4004_9409;
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
@@ -282,6 +283,29 @@ pub(crate) fn state_dir(root: &Path, create: bool) -> io::Result<DirFd> {
         }
     }
     Ok(state)
+}
+
+pub(crate) fn format_time(format: &str, epoch: i64) -> Vec<u8> {
+    let Ok(format) = std::ffi::CString::new(format) else {
+        return Vec::new();
+    };
+    let broken_down = |at: nix::libc::time_t| {
+        let mut tm = std::mem::MaybeUninit::<nix::libc::tm>::uninit();
+        let done = unsafe { nix::libc::localtime_r(&at, tm.as_mut_ptr()) };
+        (!done.is_null()).then(|| unsafe { tm.assume_init() })
+    };
+    let mut buffer = [0u8; STRFTIME_BUFFER];
+    let len = broken_down(epoch)
+        .or_else(|| broken_down(0))
+        .map_or(0, |tm| unsafe {
+            nix::libc::strftime(
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                format.as_ptr(),
+                &tm,
+            )
+        });
+    buffer[..len].to_vec()
 }
 
 #[cfg(test)]

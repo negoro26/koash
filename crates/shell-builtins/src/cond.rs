@@ -10,6 +10,7 @@ use shell_kernel::{Key, Session, VarValue};
 use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
 use shell_value::{Code, Status, StructuredDiagnostic};
 
+use crate::arith::plain;
 use crate::pipeline::{Ctx, Outcome, Run, expand, report};
 
 pub(crate) fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
@@ -34,7 +35,7 @@ fn string(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<String> {
 
 fn number(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<i64> {
     let text = string(session, ctx, word)?;
-    expand(session, ctx, false, |e| e.arith_text(&text))
+    expand(session, ctx, true, |e| e.arith_text(&text).map_err(plain))
 }
 
 fn failed(session: &Session, ctx: &Ctx<'_>, code: Code, message: String) -> Outcome {
@@ -80,22 +81,27 @@ thread_local! {
     static REGEXES: RefCell<FxHashMap<String, Regex>> = RefCell::default();
 }
 
-fn compiled(source: &str) -> Result<Regex, String> {
+fn compiled(source: &str, fold: bool) -> Result<Regex, String> {
+    let key = if fold {
+        format!("(?i){source}")
+    } else {
+        source.to_string()
+    };
     REGEXES.with_borrow_mut(|cache| {
-        if let Some(regex) = cache.get(source) {
+        if let Some(regex) = cache.get(&key) {
             return Ok(regex.clone());
         }
-        let regex = Regex::new(source).map_err(|e| e.to_string())?;
+        let regex = Regex::new(&key).map_err(|e| e.to_string())?;
         if cache.len() >= REGEX_CACHE {
             cache.clear();
         }
-        cache.insert(source.to_string(), regex.clone());
+        cache.insert(key, regex.clone());
         Ok(regex)
     })
 }
 
 fn regex_match(session: &mut Session, ctx: &Ctx<'_>, subject: &str, source: &str) -> Run<bool> {
-    let regex = compiled(source).map_err(|e| {
+    let regex = compiled(source, session.options.nocasematch).map_err(|e| {
         let message = format!("invalid regular expression `{source}`: {e}");
         failed(session, ctx, Code::Regex, message)
     })?;
@@ -157,7 +163,11 @@ pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run
         } => {
             let subject = string(session, ctx, subject)?;
             let text = expand(session, ctx, true, |e| e.pattern(pattern))?;
-            Ok(Pattern::compile(&[(&text, false)]).matches(&subject) != *negated)
+            let fold = session.options.nocasematch;
+            Ok(Pattern::compile(&[(&text, false)])
+                .folded(fold)
+                .matches(&subject)
+                != *negated)
         }
         TestExpr::Regex { subject, pattern } => {
             let subject = string(session, ctx, subject)?;

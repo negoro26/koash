@@ -26,6 +26,13 @@ fn fail(message: impl Into<String>) -> ExpandError {
     }
 }
 
+pub(crate) fn plain(mut err: ExpandError) -> ExpandError {
+    if matches!(err.failure, Failure::Line) {
+        err.failure = Failure::Plain;
+    }
+    err
+}
+
 fn plain_int(text: &str) -> Option<i64> {
     let text = text.trim();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
@@ -82,12 +89,7 @@ impl Expander<'_> {
     }
 
     pub fn arith_command(&mut self, expr: &Arith) -> Expanded<i64> {
-        self.arith(expr).map_err(|mut err| {
-            if matches!(err.failure, Failure::Line) {
-                err.failure = Failure::Plain;
-            }
-            err
-        })
+        self.arith(expr).map_err(plain)
     }
 
     fn operand(&mut self, expr: &Arith, root: bool) -> Expanded<i64> {
@@ -182,6 +184,10 @@ impl Expander<'_> {
         }
     }
 
+    pub(crate) fn run_effects(&mut self, effects: Option<&Arith>) -> Expanded<()> {
+        effects.map_or(Ok(()), |effects| self.arith(effects).map(drop))
+    }
+
     fn expanded_text(&mut self, text: &str, root: bool) -> Expanded<i64> {
         if !root && text.trim().is_empty() {
             return Err(fail("operand expected"));
@@ -238,10 +244,16 @@ impl Expander<'_> {
         if self.depth >= MAX_DEPTH {
             return Err(fail(format!("{text}: expression recursion level exceeded")));
         }
-        let expr = parse_arith(text).map_err(|e| ExpandError {
-            diag: StructuredDiagnostic::new(e.code, e.message, None, e.hint),
-            failure: Failure::Line,
-        })?;
+        let expr = match parse_arith(text) {
+            Ok(expr) => expr,
+            Err(err) => {
+                self.run_effects(err.effects.as_deref())?;
+                return Err(ExpandError {
+                    diag: StructuredDiagnostic::new(err.code, err.message, None, err.hint),
+                    failure: Failure::Line,
+                });
+            }
+        };
         self.depth += 1;
         let result = self.arith(&expr);
         self.depth -= 1;

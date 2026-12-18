@@ -42,6 +42,10 @@ done < <(find crates -name '*.rs' -print0 | xargs -0 perl -0777 -ne '
   close ARGV if eof;
 ' || true)
 
+while IFS= read -r hit; do
+  fail "process-global environment or time-zone mutation at $hit; the environment and TZ belong to the session and are passed per spawn - clippy cannot see raw extern declarations, so this check bans the names outright"
+done < <(grep -rnwE -e setenv -e unsetenv -e putenv -e clearenv -e tzset crates/*/src || true)
+
 unsafe_allow=(
   crates/shell-builtins/src/builtins/wait.rs
   crates/shell-kernel/src/exec.rs

@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::ast::{CaseEnd, Name, RedirectKind, Word};
+use crate::ast::{Arith, CaseEnd, Name, RedirectKind, Word};
 use crate::code::Code;
 use crate::parser::Parser;
 use crate::span::Span;
@@ -16,6 +16,8 @@ pub struct SyntaxError {
     pub hint: Option<String>,
     #[serde(skip)]
     pub at_eof: bool,
+    #[serde(skip)]
+    pub effects: Option<Box<Arith>>,
 }
 
 impl fmt::Display for SyntaxError {

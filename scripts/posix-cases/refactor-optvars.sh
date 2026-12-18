@@ -14,16 +14,16 @@ for o in errexit noglob nounset pipefail noclobber hashall nosuchoption; do
 done
 
 #### shopt reads back what it set
-shopt -s extglob; shopt extglob; echo $?
-shopt -q extglob; echo $?
-shopt -u extglob; shopt extglob; echo $?
-shopt -q extglob; echo $?
+shopt -s failglob; shopt failglob; echo $?
+shopt -q failglob; echo $?
+shopt -u failglob; shopt failglob; echo $?
+shopt -q failglob; echo $?
 
-#### shopt listing follows ignored options
-shopt -s extglob lastpipe
-shopt -s | while read n s; do case $n in extglob|lastpipe) echo "$n $s";; esac; done
-shopt -u extglob
-shopt -s | while read n s; do case $n in extglob|lastpipe) echo "$n $s";; esac; done
+#### shopt listing follows implemented options
+shopt -s failglob nocasematch
+shopt -s | while read n s; do case $n in failglob|nocasematch) echo "$n $s";; esac; done
+shopt -u failglob
+shopt -s | while read n s; do case $n in failglob|nocasematch) echo "$n $s";; esac; done
 
 #### set -o lists every option
 set -o

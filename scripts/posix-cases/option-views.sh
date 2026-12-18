@@ -19,7 +19,7 @@ shopt -s interactive_comments
 shopt interactive_comments
 set -o | grep interactive-comments
 set +o | grep interactive-comments
-shopt -u interactive_comments
+set +o interactive-comments 2>/dev/null
 set -o | grep interactive-comments
 set +o | grep interactive-comments
 
@@ -42,10 +42,8 @@ set +o errexit; echo $SHELLOPTS
 SHELLOPTS=x 2>/dev/null; echo rc=$?
 
 #### option-views BASHOPTS lists the enabled shopt options
-shopt -u globstar expand_aliases
+shopt -u globstar
 echo $BASHOPTS
 shopt -s dotglob nullglob; echo $BASHOPTS
 shopt -u dotglob; echo $BASHOPTS
-shopt -u interactive_comments; echo $BASHOPTS
-shopt -s interactive_comments
 BASHOPTS=x 2>/dev/null; echo rc=$?

@@ -64,10 +64,10 @@ These differences are deliberate:
 | `declare -n` | Refused when it runs with `E_ARGS: declare: unknown option '-n'` and status 2. | Supported. |
 | `disown`, `compgen`, `complete`, `caller`, `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
 | `DEBUG` trap | Accepted, never runs. | Runs. |
-| `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob`, `pipefail`, `nullglob`, `dotglob` and `globstar` take effect. `set -x` and `set -a` print a warning. `shopt -s` accepts any other name and ignores it, for example `nocasematch`. | All implemented. |
+| `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit` and `cdable_vars`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `extglob`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` and `set -a` print a warning and are ignored. | All implemented. |
 | `globstar` | On by default, as in zsh. | Off by default. |
 | Brace expansion over 1048576 words | Fails with `E_EXPANSION`. | Leaves the word literal. |
-| `printf %(...)T` | Unsupported. Use `date +FORMAT`. | Supported. |
+| `printf %(...)T` | Implemented with the C library's `strftime`. A session `TZ` that differs from the `TZ` koa started with fails with `E_UNSUPPORTED` instead of printing the wrong time. | Follows `TZ` assignments. |
 
 An alias applies only to text parsed after it is defined, so in a `-c` string or a script file it does not affect later lines. `ps` with any option or operand (`ps aux`, `ps -p PID`) runs the system `ps`. There is no `which` builtin: use `command -v`, `type -P` or the system `which`.
 

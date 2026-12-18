@@ -49,7 +49,15 @@ fn run_shift(session: &mut Session, args: &[String]) -> Run {
         },
     };
     if !session.vars.shift(count) {
-        session.report_status(Status::FAILURE);
+        if session.options.shift_verbose {
+            fail(
+                session,
+                Code::Shift,
+                format!("shift: {count}: shift count out of range"),
+            );
+        } else {
+            session.report_status(Status::FAILURE);
+        }
     }
     Ok(Value::Empty)
 }

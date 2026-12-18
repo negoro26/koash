@@ -85,7 +85,7 @@ pub fn expand(
             }
             continue;
         }
-        let Some(pattern) = compile(segment, dotglob) else {
+        let Some(pattern) = compile(segment, dotglob, options.nocaseglob) else {
             let literal: String = segment.iter().map(|s| s.ch).collect();
             for candidate in &mut candidates {
                 *candidate = join(candidate, &literal);
@@ -271,7 +271,7 @@ impl Compiled {
     }
 }
 
-fn compile(segment: &[Sym], dotglob: bool) -> Option<Compiled> {
+fn compile(segment: &[Sym], dotglob: bool, fold: bool) -> Option<Compiled> {
     if !has_meta(segment) {
         return None;
     }
@@ -285,7 +285,7 @@ fn compile(segment: &[Sym], dotglob: bool) -> Option<Compiled> {
     }
     let runs: Vec<(&str, bool)> = runs.iter().map(|(t, q)| (t.as_str(), *q)).collect();
     Some(Compiled {
-        pattern: Pattern::compile(&runs),
+        pattern: Pattern::compile(&runs).folded(fold),
         dot_first: dotglob || segment.first().is_some_and(|s| s.ch == '.'),
     })
 }

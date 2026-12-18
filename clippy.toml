@@ -41,4 +41,8 @@ disallowed-methods = [
   { path = "libc::fchdir", reason = "the working directory is process-wide; keep the cwd in the session and pass it to children at spawn" },
   { path = "std::env::set_var", reason = "the environment is process-wide; build a per-spawn environment instead" },
   { path = "std::env::remove_var", reason = "the environment is process-wide; build a per-spawn environment instead" },
+  { path = "libc::setenv", reason = "the environment is process-wide; build a per-spawn environment instead" },
+  { path = "libc::unsetenv", reason = "the environment is process-wide; build a per-spawn environment instead" },
+  { path = "libc::putenv", reason = "the environment is process-wide; build a per-spawn environment instead" },
+  { path = "libc::clearenv", reason = "the environment is process-wide; build a per-spawn environment instead" },
 ]

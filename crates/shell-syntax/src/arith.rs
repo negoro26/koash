@@ -5,7 +5,7 @@ use crate::parser::Parser;
 use crate::scan;
 use crate::word::Mode;
 
-pub const TRAILING_INPUT: &str = "trailing input after the expression";
+const TRAILING_INPUT: &str = "trailing input after the expression";
 
 const ASSIGN_OPS: [(&[u8], BinaryOp); 10] = [
     (b"<<=", BinaryOp::Shl),
@@ -47,6 +47,68 @@ fn is_lvalue(expr: &Arith) -> bool {
         expr,
         Arith::Var(_) | Arith::Element { .. } | Arith::Expand(_)
     )
+}
+
+fn chain(done: Arith, rest: Option<Arith>) -> Arith {
+    match rest {
+        Some(rest) => Arith::Binary(BinaryOp::Comma, Box::new(done), Box::new(rest)),
+        None => done,
+    }
+}
+
+pub fn completed_operands(expr: Arith) -> Option<Arith> {
+    match expr {
+        Arith::Binary(op @ (BinaryOp::And | BinaryOp::Or), done, last) => {
+            Some(completed_operands(*last).map_or(*done.clone(), |last| {
+                Arith::Binary(op, done, Box::new(last))
+            }))
+        }
+        Arith::Binary(_, done, last) => Some(chain(*done, completed_operands(*last))),
+        Arith::Assign { op, target, value } => match (op, completed_operands(*value)) {
+            (Some(_), value) => Some(chain(*target, value)),
+            (None, value) => value,
+        },
+        Arith::Ternary(cond, yes, no) => Some(Arith::Ternary(
+            cond,
+            yes,
+            Box::new(completed_operands(*no).unwrap_or(Arith::Number(0))),
+        )),
+        Arith::Unary(_, operand) => completed_operands(*operand),
+        leaf => Some(leaf),
+    }
+}
+
+fn reads_as_token(rest: &[u8]) -> bool {
+    let token_end = rest
+        .iter()
+        .position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'#')))
+        .unwrap_or(rest.len());
+    match rest.first() {
+        Some(c) if c.is_ascii_digit() => std::str::from_utf8(&rest[..token_end])
+            .ok()
+            .and_then(number_value)
+            .is_some(),
+        Some(c) => c.is_ascii_alphabetic() || matches!(c, b'_' | b':' | b'(' | b')' | b'!' | b'~'),
+        None => true,
+    }
+}
+
+trait Effects: Sized {
+    fn effects(self, build: impl FnOnce(Option<Arith>) -> Option<Arith>) -> Self;
+}
+
+impl<T> Effects for PResult<T> {
+    fn effects(self, build: impl FnOnce(Option<Arith>) -> Option<Arith>) -> Self {
+        self.map_err(|mut err| {
+            err.effects = build(err.effects.take().map(|b| *b)).map(Box::new);
+            err
+        })
+    }
+}
+
+fn with_effects(mut err: Box<SyntaxError>, done: Arith) -> Box<SyntaxError> {
+    err.effects = Some(Box::new(done));
+    err
 }
 
 fn number_value(token: &str) -> Option<i64> {
@@ -185,7 +247,9 @@ impl<'a> Parser<'a> {
                 if !p.eat(b",") {
                     return Ok(lhs);
                 }
-                let rhs = p.arith_assign()?;
+                let rhs = p
+                    .arith_assign()
+                    .effects(|rest| Some(chain(lhs.clone(), rest)))?;
                 lhs = Arith::Binary(BinaryOp::Comma, Box::new(lhs), Box::new(rhs));
             }
         })
@@ -199,10 +263,19 @@ impl<'a> Parser<'a> {
                 return Ok(lhs);
             };
             if !is_lvalue(&lhs) {
-                return Err(p.arith_error("an assignment needs a variable on the left"));
+                return Err(with_effects(
+                    p.arith_error("an assignment needs a variable on the left"),
+                    lhs,
+                ));
             }
             p.pos += len;
-            let value = p.arith_assign()?;
+            let value = p.arith_assign().effects(|rest| {
+                Some(match (op, rest) {
+                    (Some(_), Some(rest)) => chain(lhs.clone(), Some(rest)),
+                    (Some(_), None) => lhs.clone(),
+                    (None, rest) => rest?,
+                })
+            })?;
             Ok(Arith::Assign {
                 op,
                 target: Box::new(lhs),
@@ -225,12 +298,26 @@ impl<'a> Parser<'a> {
         if !self.eat(b"?") {
             return Ok(cond);
         }
-        let yes = self.arith_expr()?;
+        let branch = |cond: &Arith, yes: Option<Arith>, no: Option<Arith>| {
+            Arith::Ternary(
+                Box::new(cond.clone()),
+                Box::new(yes.unwrap_or(Arith::Number(0))),
+                Box::new(no.unwrap_or(Arith::Number(0))),
+            )
+        };
+        let yes = self
+            .arith_expr()
+            .effects(|rest| Some(branch(&cond, rest, None)))?;
         self.blanks(true, false);
         if !self.eat(b":") {
-            return Err(self.arith_error("expected `:` in the conditional expression"));
+            return Err(with_effects(
+                self.arith_error("expected `:` in the conditional expression"),
+                branch(&cond, Some(yes), None),
+            ));
         }
-        let no = self.arith_ternary()?;
+        let no = self
+            .arith_ternary()
+            .effects(|rest| Some(branch(&cond, Some(yes.clone()), rest)))?;
         Ok(Arith::Ternary(Box::new(cond), Box::new(yes), Box::new(no)))
     }
 
@@ -255,7 +342,15 @@ impl<'a> Parser<'a> {
             };
             self.pos += len;
             let next = if op == BinaryOp::Pow { prec } else { prec + 1 };
-            let rhs = self.guarded(|p| p.arith_bin(next))?;
+            let rhs = self.guarded(|p| p.arith_bin(next)).effects(|rest| {
+                Some(match rest {
+                    None => lhs.clone(),
+                    Some(rest) if matches!(op, BinaryOp::And | BinaryOp::Or) => {
+                        Arith::Binary(op, Box::new(lhs.clone()), Box::new(rest))
+                    }
+                    Some(rest) => chain(lhs.clone(), Some(rest)),
+                })
+            })?;
             lhs = Arith::Binary(op, Box::new(lhs), Box::new(rhs));
         }
     }
@@ -275,7 +370,10 @@ impl<'a> Parser<'a> {
                     p.pos += 2;
                     let target = p.arith_unary()?;
                     if !is_lvalue(&target) {
-                        return Err(p.arith_error("`++` and `--` need a variable"));
+                        return Err(with_effects(
+                            p.arith_error("`++` and `--` need a variable"),
+                            target,
+                        ));
                     }
                     return Ok(Arith::Step {
                         increment,
@@ -300,12 +398,15 @@ impl<'a> Parser<'a> {
             .byte()
             .is_some_and(|b| b == b'$' || b == b'_' || b.is_ascii_alphanumeric())
         {
-            return Err(self.err(
-                false,
-                Code::Unsupported,
-                "a name or expansion glued after an indexed element inside arithmetic is not supported",
-                (self.pos, self.pos + 1),
-                "separate the element from what follows with an operator, or run it explicitly with `bash -c '...'`",
+            return Err(with_effects(
+                self.err(
+                    false,
+                    Code::Unsupported,
+                    "a name or expansion glued after an indexed element inside arithmetic is not supported",
+                    (self.pos, self.pos + 1),
+                    "separate the element from what follows with an operator, or run it explicitly with `bash -c '...'`",
+                ),
+                primary,
             ));
         }
         self.blanks(true, false);
@@ -347,7 +448,7 @@ impl<'a> Parser<'a> {
                     _ => (b'"', "expected a closing `\"`"),
                 };
                 if !self.eat(&[close]) {
-                    return Err(self.arith_error(message));
+                    return Err(with_effects(self.arith_error(message), inner));
                 }
                 Ok(inner)
             }
@@ -393,7 +494,7 @@ impl<'a> Parser<'a> {
         let index = self.arith_expr()?;
         self.blanks(true, false);
         if !self.eat(b"]") {
-            return Err(self.arith_error("expected `]`"));
+            return Err(with_effects(self.arith_error("expected `]`"), index));
         }
         Ok(Arith::Element {
             name,
@@ -428,7 +529,14 @@ pub fn parse_arith(text: &str) -> Result<Arith, SyntaxError> {
     let expr = parser.arith_or_zero().map_err(|e| *e)?;
     parser.blanks(true, false);
     if parser.byte().is_some() {
-        return Err(*parser.arith_error(TRAILING_INPUT));
+        let mut err = parser.arith_error(TRAILING_INPUT);
+        let done = if reads_as_token(&parser.bytes[parser.pos..]) {
+            Some(expr)
+        } else {
+            completed_operands(expr)
+        };
+        err.effects = done.map(Box::new);
+        return Err(*err);
     }
     Ok(expr)
 }

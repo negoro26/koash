@@ -16,6 +16,7 @@ use crate::quote::{Quote, quote};
 pub(crate) enum Failure {
     Unbound(String),
     Abort,
+    Errexit,
     Line,
     Plain,
 }
@@ -38,16 +39,23 @@ impl From<StructuredDiagnostic> for ExpandError {
 
 impl From<VarError> for ExpandError {
     fn from(err: VarError) -> Self {
-        let mut out = error(Code::Assign, err.to_string());
-        if matches!(err, VarError::Readonly(_)) {
-            out.failure = Failure::Line;
+        let failure = if matches!(err, VarError::Readonly(_)) {
+            Failure::Errexit
+        } else {
+            Failure::Plain
+        };
+        Self {
+            diag: StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None),
+            failure,
         }
-        out
     }
 }
 
 pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
-    StructuredDiagnostic::new(code, message, None, None).into()
+    ExpandError {
+        diag: StructuredDiagnostic::new(code, message, None, None),
+        failure: Failure::Errexit,
+    }
 }
 
 fn over(overrun: Overrun, what: &str) -> ExpandError {
@@ -70,22 +78,50 @@ fn unsupported(what: &str) -> ExpandError {
     .into()
 }
 
-fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str) -> String {
+fn substitute(out: &mut String, with: &str, matched: &str, patsub: bool) {
+    if !patsub {
+        out.push_str(with);
+        return;
+    }
+    let mut chars = with.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.clone().next() {
+                Some(next @ ('&' | '\\')) => {
+                    out.push(next);
+                    chars.next();
+                }
+                _ => out.push('\\'),
+            },
+            '&' => out.push_str(matched),
+            c => out.push(c),
+        }
+    }
+}
+
+fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str, patsub: bool) -> String {
     let mode = match mode {
         ReplaceMode::All if value.is_empty() => ReplaceMode::First,
         mode => mode,
     };
+    let splice = |start: usize, end: usize| {
+        let mut out = String::with_capacity(value.len() + with.len());
+        out.push_str(&value[..start]);
+        substitute(&mut out, with, &value[start..end], patsub);
+        out.push_str(&value[end..]);
+        out
+    };
     match mode {
         ReplaceMode::Prefix => match pat.match_prefix(value, true) {
-            Some(end) => format!("{with}{}", &value[end..]),
+            Some(end) => splice(0, end),
             None => value.to_string(),
         },
         ReplaceMode::Suffix => match pat.match_suffix(value, true) {
-            Some(start) => format!("{}{with}", &value[..start]),
+            Some(start) => splice(start, value.len()),
             None => value.to_string(),
         },
         ReplaceMode::First => match pat.find(value, 0) {
-            Some((start, end)) => format!("{}{with}{}", &value[..start], &value[end..]),
+            Some((start, end)) => splice(start, end),
             None => value.to_string(),
         },
         ReplaceMode::All => {
@@ -95,7 +131,7 @@ fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str) -> String 
                 match pat.find(value, at) {
                     Some((start, end)) if end > start => {
                         out.push_str(&value[at..start]);
-                        out.push_str(with);
+                        substitute(&mut out, with, &value[start..end], patsub);
                         at = end;
                     }
                     Some((start, _)) => {
@@ -121,6 +157,24 @@ enum Val {
 }
 
 impl Val {
+    fn is_absent(&self) -> bool {
+        match self {
+            Val::Unset => true,
+            Val::One(_) => false,
+            Val::Many(items, _) => items.is_empty(),
+        }
+    }
+
+    fn is_null(&self, quoted: bool) -> bool {
+        match self {
+            Val::One(s) => s.is_empty(),
+            Val::Many(items, _) => {
+                items.is_empty() || (!quoted && items.len() == 1 && items[0].is_empty())
+            }
+            Val::Unset => true,
+        }
+    }
+
     fn map(self, f: impl Fn(String) -> String) -> Self {
         match self {
             Val::Unset => Val::Unset,
@@ -261,6 +315,7 @@ fn param_name(param: &Param) -> String {
     match param {
         Param::Named(n) | Param::Element { name: n, .. } => n.to_string(),
         Param::Positional(n) => n.to_string(),
+        Param::Special(Special::LastBackground) => "!".to_string(),
         Param::Special(_) => String::new(),
         Param::Indirect(inner) => param_name(inner),
     }
@@ -453,6 +508,18 @@ impl<'a> Expander<'a> {
                     out.extend(matches);
                     continue;
                 }
+                if self.session.options.failglob {
+                    let text: String = field.syms.iter().map(|s| s.ch).collect();
+                    return Err(ExpandError {
+                        diag: StructuredDiagnostic::new(
+                            Code::Glob,
+                            format!("no match: {text}"),
+                            None,
+                            None,
+                        ),
+                        failure: Failure::Errexit,
+                    });
+                }
                 if self.session.options.nullglob {
                     continue;
                 }
@@ -595,7 +662,7 @@ impl<'a> Expander<'a> {
                 let (endpoint, buffer) = Endpoint::buffer();
                 let ctx = self.ctx;
                 let status = self.session.scoped(|s| {
-                    s.options.errexit = false;
+                    s.options.errexit &= s.options.inherit_errexit;
                     s.fds.set(1, endpoint);
                     run_list(s, body, ctx);
                     s.last_status
@@ -732,7 +799,7 @@ impl<'a> Expander<'a> {
 
     pub(crate) fn readable(&mut self, key: Expanded<Key>) -> Expanded<Option<Key>> {
         match key {
-            Err(err) if err.diag.code == Code::Subscript => {
+            Err(err) if err.diag.code == Code::Subscript && !self.session.options.errexit => {
                 crate::pipeline::report(self.session, self.ctx, &err.diag);
                 Ok(None)
             }
@@ -754,9 +821,9 @@ impl<'a> Expander<'a> {
         Ok(out)
     }
 
-    fn compile(&mut self, word: &Word) -> Expanded<(String, Pattern)> {
+    fn compile(&mut self, word: &Word, fold: bool) -> Expanded<(String, Pattern)> {
         let text = self.pattern(word)?;
-        let pat = Pattern::compile(&[(&text, false)]);
+        let pat = Pattern::compile(&[(&text, false)]).folded(fold);
         Ok((text, pat))
     }
 
@@ -778,9 +845,13 @@ impl<'a> Expander<'a> {
         if let Param::Named(name) = &p.param
             && let ParamOp::TrimPrefix { longest, pattern }
             | ParamOp::TrimSuffix { longest, pattern } = &p.op
-            && self.session.vars.get_scalar(name.as_str()).is_some()
+            && self
+                .session
+                .vars
+                .get_scalar(name.as_str())
+                .is_some_and(|v| !v.is_empty())
         {
-            let (_, pat) = self.compile(pattern)?;
+            let (_, pat) = self.compile(pattern, false)?;
             if let Some(value) = self.session.vars.get_scalar(name.as_str()) {
                 let kept = if matches!(p.op, ParamOp::TrimPrefix { .. }) {
                     pat.match_prefix(value, *longest)
@@ -817,7 +888,7 @@ impl<'a> Expander<'a> {
                         Some(p.span),
                         None,
                     ),
-                    failure: Failure::Line,
+                    failure: Failure::Errexit,
                 });
             }
             (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
@@ -831,14 +902,13 @@ impl<'a> Expander<'a> {
             && self.session.vars.get(name.as_str()).is_none()
         {
             return Err(ExpandError {
-                failure: Failure::Line,
+                failure: Failure::Errexit,
                 ..unbound(name.to_string())
             });
         }
         if matches!(val, Val::Unset)
             && self.session.options.nounset
             && !matches!(p.op, ParamOp::Default { .. })
-            && !matches!(p.param, Param::Special(_))
         {
             return Err(unbound(param_name(&p.param)));
         }
@@ -895,15 +965,20 @@ impl<'a> Expander<'a> {
                     _ => val,
                 }
             }
+            ParamOp::TrimPrefix { .. } | ParamOp::TrimSuffix { .. } if val.is_null(quoted) => val,
+            ParamOp::Replace { .. } | ParamOp::Case { .. } if val.is_absent() => val,
+            ParamOp::Slice { .. } if val.is_absent() && !matches!(p.param, Param::Special(_)) => {
+                val
+            }
             ParamOp::TrimPrefix { longest, pattern } => {
-                let (_, pat) = self.compile(pattern)?;
+                let (_, pat) = self.compile(pattern, false)?;
                 val.map(|v| match pat.match_prefix(&v, *longest) {
                     Some(end) => v[end..].to_string(),
                     None => v,
                 })
             }
             ParamOp::TrimSuffix { longest, pattern } => {
-                let (_, pat) = self.compile(pattern)?;
+                let (_, pat) = self.compile(pattern, false)?;
                 val.map(|v| match pat.match_suffix(&v, *longest) {
                     Some(start) => v[..start].to_string(),
                     None => v,
@@ -914,13 +989,18 @@ impl<'a> Expander<'a> {
                 pattern,
                 replacement,
             } => {
-                let replacement = self.string(replacement)?;
-                let (text, pat) = self.compile(pattern)?;
+                let (text, pat) = self.compile(pattern, self.session.options.nocasematch)?;
+                let patsub = self.session.options.patsub_replacement;
+                let replacement = if patsub {
+                    self.escaped(replacement, "&\\")?
+                } else {
+                    self.string(replacement)?
+                };
                 val.map(|v| {
                     if text.is_empty() && matches!(mode, ReplaceMode::First | ReplaceMode::All) {
                         v
                     } else {
-                        replace(&pat, &v, *mode, &replacement)
+                        replace(&pat, &v, *mode, &replacement, patsub)
                     }
                 })
             }
@@ -934,7 +1014,10 @@ impl<'a> Expander<'a> {
                 all,
                 pattern,
             } => {
-                let pat = pattern.as_ref().map(|w| self.compile(w)).transpose()?;
+                let pat = pattern
+                    .as_ref()
+                    .map(|w| self.compile(w, false))
+                    .transpose()?;
                 let pat = pat.as_ref().map(|(_, pat)| pat);
                 val.map(|s| change_case(s, *upper, *all, pat))
             }
@@ -944,7 +1027,10 @@ impl<'a> Expander<'a> {
     }
 
     fn slice(&self, param: &Param, val: Val, offset: i64, length: Option<i64>) -> Expanded<Val> {
-        let negative = || error(Code::Param, "substring expression < 0");
+        let negative = || ExpandError {
+            failure: Failure::Line,
+            ..error(Code::Param, "substring expression < 0")
+        };
         Ok(match val {
             Val::Unset => Val::Unset,
             Val::One(s) => {

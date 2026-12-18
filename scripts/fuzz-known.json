@@ -1,24 +1,6 @@
 {
-  "5eca91a2a7c1": {
-    "reason": "set -u: koa reports an unbound variable inside the pattern of ${arr[*]#pat} on an unset array; bash never expands the pattern"
-  },
-  "37d9d3d3a6ef": {
-    "reason": "set -u: koa reports an unbound variable inside the pattern of ${arr[*]/pat/rep} on an unset array; bash never expands it"
-  },
-  "2c01a2038ef3": {
-    "reason": "set -u: koa reports an unbound variable inside the pattern of ${arr[@]//pat/rep}; bash never expands it"
-  },
-  "1234a76f1195": {
-    "reason": "printf %()T is unsupported in koa and exits 1"
-  },
-  "0001e9fa1f3c": {
-    "reason": "printf %()T prints nothing and reports an error in koa"
-  },
   "c3ec8314b070": {
     "reason": "((  !v i++ )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
-  },
-  "46a354de37da": {
-    "reason": "$((q%)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   },
   "4567a1048d17": {
     "reason": "(( () )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
@@ -44,44 +26,8 @@
   "3b87006efd31": {
     "reason": "(( x 63 )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   },
-  "fe8f76ebdf76": {
-    "reason": "$(( $y ? y-- = )) koa errors before the y-- side effect that bash applies"
-  },
-  "6844345e6b35": {
-    "reason": "let with an operand-expected error: koa skips the x-- side effect that bash applies"
-  },
-  "0f1b208679ef": {
-    "reason": "let 'v = ++x = 9': koa skips the ++x side effect that bash applies before the assignment error"
-  },
-  "dfa03a9dcd16": {
-    "reason": "let 'v - = x++' is a syntax error: koa exits 0, bash exits 1"
-  },
-  "1b28e22ab471": {
-    "reason": "let with an unterminated parenthesis: koa exits 0, bash exits 1"
-  },
-  "eebbc56fa59a": {
-    "reason": "(( s * ... )) where s holds a non-expression string: koa reports E_ARITH but exits 0, bash exits 1"
-  },
-  "86ab6655744e": {
-    "reason": "(( ... != (x) )) where x holds a non-expression string: koa reports E_ARITH but exits 0, bash exits 1"
-  },
-  "b3be186e595b": {
-    "reason": "(( x++&&(s) )) where s holds a non-expression string: koa reports E_ARITH but exits 0, bash exits 1"
-  },
-  "60e963d0bdcf": {
-    "reason": "shopt with no operands lists options differently from bash"
-  },
-  "5aaa75b8a26d": {
-    "reason": "shopt with no operands lists options differently from bash"
-  },
-  "10e97f25fcd8": {
-    "reason": "shopt -s failglob is accepted but a non-matching glob is not an error in koa"
-  },
   "68bfcea09fdd": {
     "reason": "type reports ls as a shell builtin; bash reports /usr/bin/ls"
-  },
-  "3221f7776526": {
-    "reason": "brace range {z..Z..5} leaves a backslash before the last element in koa"
   },
   "3b0e12778cf2": {
     "reason": "echo $(<missing) under set -e: koa warns and continues, bash 5.2 aborts with exit 1",
@@ -106,5 +52,8 @@
     "bash": [
       "5.2"
     ]
+  },
+  "a4572780ae7d": {
+    "reason": "((++y-y 255<<1)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   }
 }

@@ -17,9 +17,9 @@ static SIGNATURE: Signature = Signature {
 
 simple!(Echo, &SIGNATURE, run_echo);
 
-fn run_echo(_session: &mut Session, args: &[String]) -> Run {
+fn run_echo(session: &mut Session, args: &[String]) -> Run {
     let args = Args::parse_leading(&SIGNATURE, args)?;
-    let expand = args.has("e");
+    let expand = !args.has("E") && (args.has("e") || session.options.xpg_echo);
     let mut out = Vec::new();
     let mut stop = false;
     for (i, arg) in args.operands.iter().enumerate() {
