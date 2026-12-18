@@ -206,3 +206,33 @@ fn stdin_eof_kills_every_shape_before_the_monitor_leaves() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn closing_an_idle_session_returns_quickly() -> Test {
+    let dir = Scratch::new("session-close-latency")?;
+    let mut rpc = RpcClient::start_with_env(&dir, &[no_cgroups()])?;
+    let mut latencies = Vec::new();
+    for _ in 0..10 {
+        let created = rpc.request("session.create", json!({}))?;
+        let sid = created
+            .last()
+            .and_then(|reply| reply["result"]["session_id"].as_str())
+            .ok_or("session.create reply")?
+            .to_string();
+        let started = std::time::Instant::now();
+        let closed = rpc.request("session.close", json!({"session_id": sid}))?;
+        latencies.push(started.elapsed());
+        assert_eq!(
+            closed.last().map(|reply| &reply["result"]["closed"]),
+            Some(&json!([sid])),
+            "{closed:?}"
+        );
+    }
+    latencies.sort();
+    let median = latencies[latencies.len() / 2];
+    assert!(
+        median < Duration::from_millis(20),
+        "the median session.close took {median:?}; the monitor waits on a supervisor poll instead of the supervisor's exit"
+    );
+    Ok(())
+}
