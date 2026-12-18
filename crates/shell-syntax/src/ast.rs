@@ -266,6 +266,23 @@ pub enum WordPart {
     },
 }
 
+impl WordPart {
+    pub fn span(&self) -> Span {
+        match self {
+            WordPart::Literal { span, .. }
+            | WordPart::Escaped { span, .. }
+            | WordPart::SingleQuoted { span, .. }
+            | WordPart::DoubleQuoted { span, .. }
+            | WordPart::Tilde { span, .. }
+            | WordPart::CommandSubst { span, .. }
+            | WordPart::Arith { span, .. }
+            | WordPart::ProcessSubst { span, .. }
+            | WordPart::Array { span, .. } => *span,
+            WordPart::Param(p) => p.span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamExpansion {
     pub param: Param,

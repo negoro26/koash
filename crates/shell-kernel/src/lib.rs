@@ -1,4 +1,5 @@
 pub mod brace;
+pub mod budget;
 pub mod exec;
 mod fs_util;
 pub mod history;

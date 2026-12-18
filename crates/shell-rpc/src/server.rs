@@ -29,6 +29,8 @@ use crate::protocol::{
 };
 use crate::socket;
 
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+const RETAINED_FRAME: usize = 1024 * 1024;
 const STACK: usize = 256 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
@@ -878,24 +880,97 @@ fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
     }
 }
 
-fn read_requests<R: BufRead>(reader: R, tx: &Sender<Parsed>) -> Result<(), StructuredDiagnostic> {
-    for line in reader.lines() {
-        let line = line.map_err(io_err(Code::RpcRead))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+enum Frame {
+    Request,
+    Oversize,
+    End,
+}
+
+fn read_frame<R: BufRead>(reader: &mut R, frame: &mut Vec<u8>) -> std::io::Result<Frame> {
+    frame.clear();
+    let mut oversize = false;
+    let mut seen = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(match (seen, oversize) {
+                (false, _) => Frame::End,
+                (true, true) => Frame::Oversize,
+                (true, false) => Frame::Request,
+            });
         }
-        let parsed = serde_json::from_str::<RpcRequest>(trimmed)
+        seen = true;
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let take = end.unwrap_or(chunk.len());
+        if !oversize {
+            if frame.len() + take > MAX_FRAME {
+                oversize = true;
+                *frame = Vec::new();
+            } else {
+                frame.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(end.map_or(take, |at| at + 1));
+        if end.is_some() {
+            return Ok(if oversize {
+                Frame::Oversize
+            } else {
+                Frame::Request
+            });
+        }
+    }
+}
+
+fn parse_frame(frame: &[u8]) -> Option<Parsed> {
+    let parsed = match std::str::from_utf8(frame) {
+        Ok(text) => text.trim(),
+        Err(e) => {
+            return Some(Err(diag(
+                Code::RpcParse,
+                format!("request is not valid UTF-8: {e}"),
+            )));
+        }
+    };
+    if parsed.is_empty() {
+        return None;
+    }
+    Some(
+        serde_json::from_str::<RpcRequest>(parsed)
             .map(|req| match req.method.as_str() {
                 "exec" => Incoming::Exec(exec_request(req)),
                 _ => Incoming::Other(req),
             })
-            .map_err(|e| diag(Code::RpcParse, e.to_string()));
-        if tx.send(parsed).is_err() {
-            break;
+            .map_err(|e| diag(Code::RpcParse, e.to_string())),
+    )
+}
+
+fn read_requests<R: BufRead>(
+    mut reader: R,
+    tx: &Sender<Parsed>,
+) -> Result<(), StructuredDiagnostic> {
+    let mut frame = Vec::new();
+    loop {
+        let parsed = match read_frame(&mut reader, &mut frame).map_err(io_err(Code::RpcRead))? {
+            Frame::End => return Ok(()),
+            Frame::Oversize => Some(Err(diag(
+                Code::RpcFrame,
+                format!("request frame exceeds {MAX_FRAME} bytes"),
+            ))),
+            Frame::Request => parse_frame(&frame),
+        };
+        if frame.capacity() > RETAINED_FRAME {
+            frame = Vec::new();
+        }
+        if let Some(parsed) = parsed
+            && tx.send(parsed).is_err()
+        {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn new_session(
@@ -1240,7 +1315,10 @@ fn check_redirections(
         }
         if !policy.writable_paths.is_empty() {
             let target =
-                expand_words_without_effects(session, std::slice::from_ref(&redir.target)).concat();
+                match expand_words_without_effects(session, std::slice::from_ref(&redir.target)) {
+                    Ok(words) => words.concat(),
+                    Err(reason) => return unexpandable(reason),
+                };
             check_path(session, &target, "write to", policy)?;
         }
     }
@@ -1252,7 +1330,10 @@ fn check_command(
     simple: &SimpleCommand,
     policy: &SandboxPolicy,
 ) -> ControlFlow<String> {
-    let args = expand_words_without_effects(session, &simple.words);
+    let args = match expand_words_without_effects(session, &simple.words) {
+        Ok(args) => args,
+        Err(reason) => return unexpandable(reason),
+    };
     let mut rest = args.as_slice();
     while let Some((first, tail)) = rest.split_first()
         && (first == "command" || first == "builtin" || first == "exec")
@@ -1282,6 +1363,10 @@ fn check_command(
         }
     }
     ControlFlow::Continue(())
+}
+
+fn unexpandable(reason: String) -> ControlFlow<String> {
+    ControlFlow::Break(format!("{reason}; policy cannot check the command"))
 }
 
 fn check_path(

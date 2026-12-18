@@ -227,10 +227,13 @@ fn for_in(
     body: &[ListItem],
     ctx: &Ctx<'_>,
 ) -> Outcome {
-    let items = match words {
-        None => session.vars.positional().to_vec(),
-        Some(words) => match expand(session, ctx, true, |e| e.words(words)) {
-            Ok(items) => items,
+    let (items, _lease) = match words {
+        None => (session.vars.positional().to_vec(), None),
+        Some(words) => match expand(session, ctx, true, |e| {
+            let items = e.words(words)?;
+            Ok((items, Some(e.take_lease())))
+        }) {
+            Ok(held) => held,
             Err(out) => return out,
         },
     };

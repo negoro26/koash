@@ -1,3 +1,4 @@
+use shell_kernel::budget::{Budget, Lease, Overrun};
 use shell_kernel::io::decimal;
 use shell_kernel::pathname::{expand as pathname_expand, has_meta};
 use shell_kernel::pattern::Pattern;
@@ -47,6 +48,16 @@ impl From<VarError> for ExpandError {
 
 pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
     StructuredDiagnostic::new(code, message, None, None).into()
+}
+
+fn over(overrun: Overrun, what: &str) -> ExpandError {
+    StructuredDiagnostic::new(
+        Code::Expansion,
+        format!("{what} {overrun}"),
+        None,
+        Some("narrow the pattern or range".to_string()),
+    )
+    .into()
 }
 
 fn unsupported(what: &str) -> ExpandError {
@@ -152,6 +163,8 @@ pub(crate) struct Expander<'a> {
     run: bool,
     pub(crate) depth: u32,
     subst_status: Option<Status>,
+    budget: Budget,
+    lease: Lease,
 }
 
 fn sole_list(parts: &[WordPart]) -> bool {
@@ -267,13 +280,21 @@ pub(crate) fn unbound(name: String) -> ExpandError {
 
 impl<'a> Expander<'a> {
     pub fn new(session: &'a mut Session, ctx: &'a Ctx<'a>) -> Self {
+        let lease = session.retained().lease();
         Self {
             session,
             ctx,
             run: true,
             depth: 0,
             subst_status: None,
+            budget: Budget::default(),
+            lease,
         }
+    }
+
+    pub(crate) fn take_lease(&mut self) -> Lease {
+        let fresh = self.session.retained().lease();
+        std::mem::replace(&mut self.lease, fresh)
     }
 
     pub fn without_effects(session: &'a mut Session, ctx: &'a Ctx<'a>) -> Self {
@@ -349,13 +370,35 @@ impl<'a> Expander<'a> {
     }
 
     fn field_word(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
-        if let Some(words) = brace::expand(word) {
-            for word in &words {
-                self.fields(word, out)?;
-            }
-            return Ok(());
+        let braced =
+            brace::expand(&mut self.budget, word).map_err(|e| over(e, "brace expansion"))?;
+        let Some(braced) = braced else {
+            let start = out.len();
+            self.fields(word, out)?;
+            return self.retain(&out[start..]);
+        };
+        let footprint = braced.footprint();
+        self.lease
+            .charge(footprint)
+            .map_err(|e| over(e, "brace expansion"))?;
+        for word in braced.words() {
+            let start = out.len();
+            self.fields(&word, out)?;
+            let added = &out[start..];
+            self.budget
+                .expanded(added.iter().map(String::len).sum())
+                .map_err(|e| over(e, "brace expansion"))?;
+            self.retain(added)?;
         }
-        self.fields(word, out)
+        self.lease.release(footprint);
+        Ok(())
+    }
+
+    fn retain(&mut self, added: &[String]) -> Expanded<()> {
+        let bytes = added.iter().map(|s| size_of::<String>() + s.len()).sum();
+        self.lease
+            .charge(bytes)
+            .map_err(|e| over(e, "command arguments"))
     }
 
     fn fields(&mut self, word: &Word, out: &mut Vec<String>) -> Expanded<()> {
@@ -399,8 +442,13 @@ impl<'a> Expander<'a> {
         }
         for field in split_fields(&syms, self.session.vars.ifs()) {
             if !self.session.options.noglob && has_meta(&field.syms) {
-                let matches =
-                    pathname_expand(&field.syms, &self.session.cwd, &self.session.options);
+                let matches = pathname_expand(
+                    &field.syms,
+                    &self.session.cwd,
+                    &self.session.options,
+                    &mut self.budget,
+                )
+                .map_err(|e| over(e, "pathname expansion"))?;
                 if !matches.is_empty() {
                     out.extend(matches);
                     continue;
@@ -1232,13 +1280,17 @@ fn split_value(value: &str, ifs: &str, out: &mut Vec<String>) {
     }
 }
 
-pub fn expand_words_without_effects(session: &mut Session, words: &[Word]) -> Vec<String> {
+pub fn expand_words_without_effects(
+    session: &mut Session,
+    words: &[Word],
+) -> Result<Vec<String>, String> {
     let ctx = Ctx::new(shell_surface::SurfaceMode::Plain, "");
-    let expanded = Expander::without_effects(session, &ctx)
-        .words(words)
-        .unwrap_or_default();
+    let expanded = Expander::without_effects(session, &ctx).words(words);
     session.take_reports();
-    expanded
+    match expanded {
+        Err(err) if matches!(err.diag.code, Code::Expansion) => Err(err.diag.to_string()),
+        other => Ok(other.unwrap_or_default()),
+    }
 }
 
 #[cfg(test)]
