@@ -269,16 +269,24 @@
    "self.sandbox.ruleset(roots.as_deref())"
   ],
   [
-   "crates/shell-rpc/src/monitor.rs",
-   ".start_worker(sid, None, &order, None, id.as_ref())"
+   "crates/shell-rpc/src/limits.rs",
+   "ceiling: u64,"
+  ],
+  [
+   "crates/shell-rpc/src/limits.rs",
+   "idle_ceiling: u64,"
+  ],
+  [
+   "crates/shell-rpc/src/limits.rs",
+   "memory_ceiling: u64,"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   ".start_worker(sid, isolated, &adopt, Some(child_end.as_fd()), id.as_ref());"
+   ".start_worker(sid, None, granted, &order, None, id.as_ref())"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   ".start_worker(sid.clone(), None, &order, None, id.as_ref())"
+   ".start_worker(sid.clone(), None, granted, &order, None, id.as_ref())"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
@@ -290,15 +298,15 @@
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   "if self.monitor.claim(&sid) {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
    "let adopt = Order::Adopt {"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   "let order = Order::Birth {"
+   "let adopted = self.monitor.start_worker("
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let claimed = match self.monitor.claim(&sid) {"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
@@ -306,11 +314,15 @@
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   "let sid = self.monitor.allocate();"
+   "let order = Order::Birth {"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   "let sid = self.monitor.allocate();"
+   "let sid = match self.monitor.allocate() {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let sid = match self.monitor.allocate() {"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
@@ -323,10 +335,6 @@
   [
    "crates/shell-rpc/src/server.rs",
    ".narrow_sandbox(params.policy.as_ref())"
-  ],
-  [
-   "crates/shell-rpc/src/server.rs",
-   "Ok(self.register_as(sid, Session::from_fork_image(image)))"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -358,6 +366,10 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
+   "let mut session = Session::from_fork_image(image);"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
    "let mut session = Session::new(false)?;"
   ],
   [
@@ -382,11 +394,11 @@
   ],
   [
    "crates/shell-rpc/src/worker.rs",
-   "Order::Adopt { sid, line } => {"
+   "Order::Adopt {"
   ],
   [
    "crates/shell-rpc/src/worker.rs",
-   "Order::Birth { sid, line } => {"
+   "Order::Birth {"
   ]
  ],
  "items": {
@@ -466,39 +478,39 @@
    "fn send": "bf574eefbcb37bd0"
   },
   "crates/shell-rpc/src/link.rs": {
-   "enum Order": "ca71be1b9a13e405"
+   "enum Order": "df4d6dc5cf9d8d52"
   },
   "crates/shell-rpc/src/monitor.rs": {
    "Conn::close": "34b131893c5329cb",
-   "Conn::create": "d57fc7f5360b3cb6",
+   "Conn::create": "9734e8a3355d66ce",
    "Conn::deliver": "6d2d4665a413bca0",
-   "Conn::exec": "23c30a655f59703f",
-   "Conn::fork": "075baa7032822e00",
-   "Conn::route": "2c2f9a70e5276d3d",
+   "Conn::exec": "12a0762e795cd8c1",
+   "Conn::fork": "b09d5b523b45f68a",
+   "Conn::route": "13ec36d3a6818fd3",
    "Conn::snapshot": "45d9bc9fb61ae06d",
-   "Monitor::allocate": "2d06c6d36c9c02a9",
-   "Monitor::claim": "afb7b2679285937e",
+   "Monitor::allocate": "7159c6667b0e2201",
+   "Monitor::claim": "7d01c62011bfe849",
    "Monitor::lookup": "8f960e8e12cc42ed",
    "Monitor::release": "d1f9647be30ec7b8",
    "Monitor::retire": "08838555af26288d",
    "Monitor::settle": "392c186912e4c589",
-   "Monitor::start_worker": "60301e221198a783",
+   "Monitor::start_worker": "9ec90ae90264cfd6",
    "fn isolated_under": "96a204fab964c4d8",
-   "fn serve_socket": "3222730a95c63069",
-   "fn serve_stdio": "de21bc0a46a13b04",
-   "fn start_process": "25feb4e45f4ae967"
+   "fn serve_socket": "d43029c69aec7f32",
+   "fn serve_stdio": "61a2578a97185f91",
+   "fn start_process": "3ce61376ae911fea"
   },
   "crates/shell-rpc/src/protocol.rs": {
    "Envelope::route": "7f1ab467c65b4ac3",
-   "struct CreateParams": "096463309ee48363",
+   "struct CreateParams": "ca3375ffd9d23f80",
    "struct ExecParams": "463fdb4677abedce",
-   "struct ForkParams": "d993567aacfbf0e9",
-   "struct RestoreParams": "cdf2ef67f8476e1e"
+   "struct ForkParams": "c8a2558a9ee41986",
+   "struct RestoreParams": "87dba58f14538328"
   },
   "crates/shell-rpc/src/server.rs": {
    "Lease::finish": "952764edb81cc0f9",
-   "RpcServer::adopt": "90e266a623c76191",
-   "RpcServer::birth": "50e68a9e6a52744c",
+   "RpcServer::adopt": "016e8bc2f2a1b058",
+   "RpcServer::birth": "90c392df25053fd4",
    "RpcServer::deliver_copy": "5ac8c00c4281dd41",
    "RpcServer::handle_exec": "53f0b9ffdf4a00c4",
    "RpcServer::handle_request": "329ed109dbcc9d07",
@@ -531,10 +543,10 @@
   },
   "crates/shell-rpc/src/worker.rs": {
    "fn kill_own_children": "8397e8729ca72021",
-   "fn reap_when_done": "7d12aeed260f2fd2",
-   "fn report_birth": "8c24178f5ea2a24c",
-   "fn run": "d604771e261569c4",
-   "fn serve_orders": "cbca65864ff966cb"
+   "fn reap_when_done": "b973b4b24ee2e1b9",
+   "fn report_birth": "e03295b961407fa7",
+   "fn run": "ac1192acf157bb33",
+   "fn serve_orders": "020f6f897c75b688"
   }
  }
 }
