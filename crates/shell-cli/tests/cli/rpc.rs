@@ -797,8 +797,10 @@ fn start_exec(rpc: &mut RpcClient, sid: &str, command: &str) -> Test {
 }
 
 fn unique_sleep() -> (u32, String) {
-    let seconds = 1000 + std::process::id() % 5000;
-    (seconds, format!("sleep {seconds}"))
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seconds = 100_000 + (std::process::id() % 100_000) * 16 + n;
+    (seconds, format!("sleep {seconds} "))
 }
 
 #[test]
@@ -819,6 +821,40 @@ fn closing_a_busy_session_ends_the_processes_it_started() -> Test {
     eventually("the sleeps outlived their session", || {
         processes_with_cmdline(&needle).is_ok_and(|n| n == 0)
     })
+}
+
+#[test]
+fn commands_queued_behind_a_running_one_never_start_once_the_session_closes() -> Test {
+    let dir = Scratch::new("rpc-close-queued")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let (seconds, needle) = unique_sleep();
+    let line = |id: u64, method: &str, params: Value| {
+        format!(
+            "{}\n",
+            json!({"id": id, "method": method, "params": params})
+        )
+    };
+    let exec = |id| {
+        line(
+            id,
+            "exec",
+            json!({"session_id": sid, "command": format!("sleep {seconds}")}),
+        )
+    };
+    let queued: String = (1..=8).map(exec).collect();
+    let wire = queued + &line(9, "session.close", json!({"session_id": sid}));
+    rpc.send_raw(&wire)?;
+    let replies = rpc.collect(Duration::from_millis(1500));
+    assert!(
+        replies.iter().any(|l| l.contains("\"closed\"")),
+        "{replies:?}"
+    );
+    eventually("a queued command started after its session closed", || {
+        processes_with_cmdline(&needle).is_ok_and(|n| n == 0)
+    })?;
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(processes_with_cmdline(&needle)?, 0);
+    Ok(())
 }
 
 #[test]

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
@@ -1111,13 +1111,18 @@ impl Conn {
             .filter_map(|worker| self.sessions.remove(&worker.sid))
             .collect();
         links.iter_mut().for_each(Link::flush);
+        self.flush_links();
         for worker in &released {
             worker.dismiss();
         }
         let closed: Vec<&str> = released.iter().map(|worker| worker.sid.as_str()).collect();
+        let end = Instant::now() + CLOSE_GRACE;
         let still_running: Vec<&str> = released
             .iter()
-            .filter(|worker| worker.exit.describe(CLOSE_GRACE).is_none())
+            .filter(|worker| {
+                let left = end.saturating_duration_since(Instant::now());
+                worker.exit.describe(left).is_none()
+            })
             .map(|worker| worker.sid.as_str())
             .collect();
         drop(links);

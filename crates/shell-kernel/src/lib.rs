@@ -30,7 +30,7 @@ pub use fs_util::{open_private_append, open_private_read, receive_with_fd, sweep
 pub use history::History;
 pub use io::{ByteSource, Chunk, Endpoint, Fds, Stream, WriteFaults};
 pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
-pub use kill::{KillSwitch, kill_children};
+pub use kill::KillSwitch;
 pub use landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
 pub use ledger::{Ledger, TxRecord};
 pub use pathname::{Kind, Sym};
