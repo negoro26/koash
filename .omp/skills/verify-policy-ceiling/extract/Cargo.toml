@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 shell-kernel = { path = "../../../../crates/shell-kernel" }
+serde_json = "1"

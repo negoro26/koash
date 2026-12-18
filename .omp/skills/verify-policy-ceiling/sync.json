@@ -1,0 +1,549 @@
+{
+ "call_sites": [
+  [
+   "crates/shell-builtins/src/builtins/fs_ops.rs",
+   "let gate = match session.gate() {"
+  ],
+  [
+   "crates/shell-builtins/src/builtins/fs_ops.rs",
+   "match session.gate().and_then(|gate| gate.at(path)) {"
+  ],
+  [
+   "crates/shell-builtins/src/builtins/patch.rs",
+   "let place = session.gate()?.at(&path)?;"
+  ],
+  [
+   "crates/shell-builtins/src/detach.rs",
+   "session.handoff().write_to(&mut file)?;"
+  ],
+  [
+   "crates/shell-builtins/src/redirect.rs",
+   "let place = session.gate()?.at(&path)?;"
+  ],
+  [
+   "crates/shell-cli/src/attach.rs",
+   "constrained: policy_variable_set().is_some(),"
+  ],
+  [
+   "crates/shell-cli/src/attach.rs",
+   "fn policy_variable_set() -> Option<&'static str> {"
+  ],
+  [
+   "crates/shell-cli/src/attach.rs",
+   "let key = policy_variable_set()?;"
+  ],
+  [
+   "crates/shell-cli/src/attach.rs",
+   "pub(crate) fn refuse_unattachable() -> Option<ExitCode> {"
+  ],
+  [
+   "crates/shell-cli/src/attach.rs",
+   "pub(crate) fn try_attach_socket(script: &str) -> Option<ExitCode> {"
+  ],
+  [
+   "crates/shell-cli/src/attach.rs",
+   "shell_rpc::check_server(&stream)"
+  ],
+  [
+   "crates/shell-cli/src/repl.rs",
+   "let mut session = match Session::new(true) {"
+  ],
+  [
+   "crates/shell-cli/src/run.rs",
+   "&& let Some(code) = attach::refuse_unattachable()"
+  ],
+  [
+   "crates/shell-cli/src/run.rs",
+   "&& let Some(code) = attach::try_attach_socket(script)"
+  ],
+  [
+   "crates/shell-cli/src/run.rs",
+   ".and_then(|snapshot| session.adopt_handoff(snapshot).map_err(|d| d.to_string()));"
+  ],
+  [
+   "crates/shell-cli/src/run.rs",
+   "let mut session = Session::new(false).unwrap_or_else(|diag| {"
+  ],
+  [
+   "crates/shell-kernel/src/exec.rs",
+   "if session.sandbox.restricted() {"
+  ],
+  [
+   "crates/shell-kernel/src/exec.rs",
+   "let sandbox = session.landlock_ruleset().map_err(|diag| SpawnError {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "if !self.restricted() {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "if !self.restricted() {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "impl Default for SandboxPolicy {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "impl SandboxPolicy {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "pub fn enforceable(&self) -> Result<(), String> {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "pub fn enforceable_at(&self, abi: Option<i32>) -> Result<(), String> {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "pub fn permits_write(&self, target: &Path) -> bool {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "pub struct SandboxPolicy {"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "pub(crate) fn ruleset("
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "pub(crate) fn ruleset_at("
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "self.enforceable_at(abi).map_err(refuse)?;"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "self.enforceable_at(probe_landlock_abi())"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "self.ruleset_at(probe_landlock_abi(), roots)"
+  ],
+  [
+   "crates/shell-kernel/src/landlock.rs",
+   "} else if self.enforceable().is_ok() {"
+  ],
+  [
+   "crates/shell-kernel/src/scope.rs",
+   "pub fn adopt_handoff("
+  ],
+  [
+   "crates/shell-kernel/src/scope.rs",
+   "pub(crate) ceiling: SandboxPolicy,"
+  ],
+  [
+   "crates/shell-kernel/src/scope.rs",
+   "sandbox: None,"
+  ],
+  [
+   "crates/shell-kernel/src/scope.rs",
+   "sandbox: Option<SandboxPolicy>,"
+  ],
+  [
+   "crates/shell-kernel/src/scope.rs",
+   "sandbox: Some(self.sandbox.clone()),"
+  ],
+  [
+   "crates/shell-kernel/src/scope.rs",
+   "self.install_policy(sandbox)?;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   ".find(|r| !ceiling.permits_write(r))"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   ".inspect_err(|_| self.release_sandbox())"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "Ok(SandboxPolicy {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "ceiling: SandboxPolicy,"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "ceiling: SandboxPolicy::default(),"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "ceiling: self.ceiling.clone(),"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "child.ceiling = image.ceiling;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "child.sandbox = image.ceiling.clone();"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "let gate = self.gate()?;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "let gate = self.gate()?;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "let gate = self.gate()?;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn fork_image(&self, isolated: bool) -> ForkImage {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn from_fork_image(image: ForkImage) -> Self {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn install_policy(&mut self, sandbox: SandboxPolicy) -> Result<(), StructuredDiagnostic> {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn narrow_sandbox("
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn pin_ceiling(&mut self, policy: &SandboxPolicy) -> Result<(), StructuredDiagnostic> {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn reconcile_descriptors(&mut self, sandbox: &SandboxPolicy) {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub fn release_sandbox(&mut self) {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub sandbox: SandboxPolicy,"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "pub(crate) fn landlock_ruleset(&mut self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "sandbox: SandboxPolicy::default(),"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.ceiling = self.rooted(policy)?;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.reconcile_descriptors(&sandbox);"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.release_sandbox();"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.sandbox = SandboxPolicy {"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.sandbox = sandbox;"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.sandbox = self.ceiling.clone();"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.sandbox = self.ceiling.clone();"
+  ],
+  [
+   "crates/shell-kernel/src/session.rs",
+   "self.sandbox.ruleset(roots.as_deref())"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   ".start_worker(sid, None, &order, None, id.as_ref())"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   ".start_worker(sid, isolated, &adopt, Some(child_end.as_fd()), id.as_ref());"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   ".start_worker(sid.clone(), None, &order, None, id.as_ref())"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "fn start_worker("
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "if !socket::same_user(&stream) {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "if self.monitor.claim(&sid) {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let adopt = Order::Adopt {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let order = Order::Birth {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let order = Order::Birth {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let sid = self.monitor.allocate();"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let sid = self.monitor.allocate();"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "monitor.retire(&watcher);"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/tests.rs",
+   "assert!(monitor.claim(\"late\"));"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/tests.rs",
+   "assert!(monitor.claim(\"late\"));"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/tests.rs",
+   "monitor.retire(&parent.worker);"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/tests.rs",
+   "monitor.retire(&stranger);"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   ".install_policy(sandbox)"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   ".narrow_sandbox(params.policy.as_ref())"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "Ok(self.register_as(sid, Session::from_fork_image(image)))"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "Ok(session.fork_image(order.isolated))"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "ceiling: Option<&SandboxPolicy>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "ceiling: Option<&SandboxPolicy>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "confine(Session::restore(snapshot), params.policy.as_ref())?"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "if !policy.restricted() {"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "if let Err(reason) = policy.enforceable() {"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "if policy.permits_write(&target) {"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "let mut session = Session::new(false)?;"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "session.pin_ceiling(ceiling)?;"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "session.reconcile_descriptors(&sandbox);"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "session.release_sandbox();"
+  ],
+  [
+   "crates/shell-rpc/src/socket.rs",
+   "pub fn check_server(stream: &UnixStream) -> Result<(), String> {"
+  ],
+  [
+   "crates/shell-rpc/src/socket.rs",
+   "pub(crate) fn same_user(stream: &UnixStream) -> bool {"
+  ],
+  [
+   "crates/shell-rpc/src/worker.rs",
+   "Order::Adopt { sid, line } => {"
+  ],
+  [
+   "crates/shell-rpc/src/worker.rs",
+   "Order::Birth { sid, line } => {"
+  ]
+ ],
+ "items": {
+  "crates/shell-builtins/src/builtins/dry_read.rs": {
+   "fn dry_run_read_refusal": "800d22152c7a8058"
+  },
+  "crates/shell-builtins/src/builtins/mod.rs": {
+   "fn runs_system_program_on_text": "f57794e0b0cfc378",
+   "fn would_defer": "1cec5c5585aab686"
+  },
+  "crates/shell-builtins/src/pipeline.rs": {
+   "const NETWORK_COMMANDS": "393327d4d6eb14a2"
+  },
+  "crates/shell-cli/src/attach.rs": {
+   "Settings::from_env": "75da4f7d0561d033",
+   "Settings::request": "252e5d497d15eaea",
+   "const POLICY_VARIABLES": "e4f8698db2701cf2",
+   "fn attach": "ece4b248c46a764d",
+   "fn policy_variable_set": "a822e0b97f7df354",
+   "fn refuse_unattachable": "c19f583ae4a447a2",
+   "fn try_attach_socket": "402eab0742ed5d0d"
+  },
+  "crates/shell-kernel/src/confine.rs": {
+   "Gate::at": "aa8a03d01647de0d",
+   "WriteRoots::open": "af42305f0a681eaf",
+   "enum Gate": "482044ba0754365f",
+   "struct WriteRoots": "e935e67d280cad6d"
+  },
+  "crates/shell-kernel/src/exec.rs": {
+   "fn prepare": "4616b0ef3a66e48d",
+   "fn prepare_child": "c8c68af299264ed8"
+  },
+  "crates/shell-kernel/src/landlock.rs": {
+   "SandboxPolicy::confines_writes": "c934cf30f0035cc6",
+   "SandboxPolicy::default": "2960a6a001d9b1fb",
+   "SandboxPolicy::enforceable": "b64618d7357911eb",
+   "SandboxPolicy::enforceable_at": "96ad65e71b9ee5ff",
+   "SandboxPolicy::permits_write": "b3817be0fe98c04c",
+   "SandboxPolicy::requirements": "0f08b975c2999225",
+   "SandboxPolicy::restricted": "d495e67d3bfbacc4",
+   "SandboxPolicy::ruleset": "13543abedd7e506a",
+   "SandboxPolicy::ruleset_at": "c7cef31ba2d50cbd",
+   "SandboxPolicy::same_write_scope": "fa1aba6c18fb335c",
+   "fn add_rule": "0aebb350be0cc4f9",
+   "fn resolved": "409b70b87475bb22",
+   "struct SandboxPolicy": "56b0594393151d70"
+  },
+  "crates/shell-kernel/src/scope.rs": {
+   "Session::adopt": "bb1876357785eeb8",
+   "Session::adopt_handoff": "26987dc80b5b28a0",
+   "Session::handoff": "df4e859feeeca893",
+   "Session::restore": "fb1aee8fca192bf5",
+   "Session::snapshot": "293838ce1438d7df",
+   "struct ForkImage": "cf3000096d38b06f",
+   "struct SessionSnapshot": "8de5e1c2af64cf18",
+   "struct SessionState": "f869b3cc8a729c0f"
+  },
+  "crates/shell-kernel/src/session.rs": {
+   "Session::blank": "34ccfbf72b38bef1",
+   "Session::end_exec": "e0bb7c80d7050a5f",
+   "Session::fork_image": "33243b6b8d2d6ea0",
+   "Session::from_fork_image": "95330607819f5474",
+   "Session::gate": "f29b62f72589a4ac",
+   "Session::install_policy": "80e3a717925300be",
+   "Session::landlock_ruleset": "82c9d4ec2046f3f4",
+   "Session::narrow_sandbox": "9fbc3221c97ce776",
+   "Session::pin_ceiling": "dd74bf0631031580",
+   "Session::pinned_roots": "d94b034d0e348045",
+   "Session::reconcile_descriptors": "f7fe8a8d152c0eac",
+   "Session::release_sandbox": "860bc73cac1d8ee8",
+   "Session::rooted": "ce4b61a035b52902",
+   "Session::write_roots": "2bae3c94aee66f3f",
+   "struct Session": "569c278d139c8ecd"
+  },
+  "crates/shell-rpc/src/handoff.rs": {
+   "fn receive": "ed13b50122ad0378",
+   "fn send": "bf574eefbcb37bd0"
+  },
+  "crates/shell-rpc/src/link.rs": {
+   "enum Order": "ca71be1b9a13e405"
+  },
+  "crates/shell-rpc/src/monitor.rs": {
+   "Conn::create": "d57fc7f5360b3cb6",
+   "Conn::deliver": "6d2d4665a413bca0",
+   "Conn::exec": "23c30a655f59703f",
+   "Conn::fork": "075baa7032822e00",
+   "Conn::route": "63cb57113ceb1447",
+   "Conn::snapshot": "45d9bc9fb61ae06d",
+   "Monitor::allocate": "2d06c6d36c9c02a9",
+   "Monitor::claim": "afb7b2679285937e",
+   "Monitor::lookup": "8f960e8e12cc42ed",
+   "Monitor::retire": "460544df81e4d481",
+   "Monitor::settle": "51717defaded5810",
+   "Monitor::start_worker": "29eb45e1516723c4",
+   "fn serve_socket": "3222730a95c63069",
+   "fn serve_stdio": "de21bc0a46a13b04",
+   "fn start_process": "25feb4e45f4ae967"
+  },
+  "crates/shell-rpc/src/protocol.rs": {
+   "Envelope::route": "7f1ab467c65b4ac3",
+   "struct CreateParams": "096463309ee48363",
+   "struct ExecParams": "463fdb4677abedce",
+   "struct ForkParams": "d993567aacfbf0e9",
+   "struct RestoreParams": "cdf2ef67f8476e1e"
+  },
+  "crates/shell-rpc/src/server.rs": {
+   "Lease::finish": "952764edb81cc0f9",
+   "RpcServer::adopt": "90e266a623c76191",
+   "RpcServer::birth": "50e68a9e6a52744c",
+   "RpcServer::deliver_copy": "5ac8c00c4281dd41",
+   "RpcServer::handle_exec": "53f0b9ffdf4a00c4",
+   "RpcServer::handle_request": "329ed109dbcc9d07",
+   "RpcServer::reap": "7b7100df2145bdbc",
+   "RpcServer::register_as": "5370893340416c1f",
+   "RpcServer::reserve": "73110fc86ea406fe",
+   "RpcServer::snapshot": "80c642b80b312fd7",
+   "RpcServer::with_session": "589ea5409f1a4d9e",
+   "const DYNAMIC_COMMANDS": "cf4bf758824c62d4",
+   "const MUTATING_COMMANDS": "f2f742f95a2af396",
+   "const RUNS_PROGRAMS": "a93cee59c70f8588",
+   "fn admit": "a9bba80fbdb720c2",
+   "fn check_command": "52679cf54513c237",
+   "fn check_path": "cb652bf3d62788ea",
+   "fn check_policy": "b71e392af46caee0",
+   "fn check_redirections": "ac2a9cb6514291be",
+   "fn confine": "660a05c7127312fa",
+   "fn new_session": "0bdb6fa05eb151aa",
+   "fn take": "17e543df623a0f1a",
+   "fn unvouched_command": "69550ea67aa52672",
+   "fn vet": "d91b84b89f3f590e"
+  },
+  "crates/shell-rpc/src/socket.rs": {
+   "fn bind_private": "c9fd20abb39a9498",
+   "fn check_server": "6db143d76ba3adaf",
+   "fn peer_uid": "3fdbaa6e8ed854df",
+   "fn same_user": "b43df01ac702fd6a"
+  },
+  "crates/shell-rpc/src/worker.rs": {
+   "fn reap_when_done": "7d12aeed260f2fd2",
+   "fn report_birth": "8c24178f5ea2a24c",
+   "fn run": "dae2fc42605b0703"
+  }
+ }
+}

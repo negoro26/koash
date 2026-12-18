@@ -44,7 +44,7 @@ NarrowTab == <<
   <<14, 15, 14, 15, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 15, -1>>
 >>
 
-\* ForkDetached[c+1] = <<child ceiling, child sandbox>> for Session::fork_detached.
+\* ForkDetached[c+1] = <<child ceiling, child sandbox>> for Session::fork_image(false) sent through serde and Session::from_fork_image.
 ForkDetachedTab == <<
   <<0, 0>>,
   <<1, 1>>,
@@ -64,7 +64,7 @@ ForkDetachedTab == <<
   <<15, 15>>
 >>
 
-\* ForkIsolated[c+1] likewise for Session::fork_isolated.
+\* ForkIsolated[c+1] likewise for Session::fork_image(true).
 ForkIsolatedTab == <<
   <<0, 0>>,
   <<1, 1>>,
@@ -105,6 +105,42 @@ PermitsTab == <<
   <<TRUE, TRUE, FALSE>>,
   <<FALSE, FALSE, FALSE>>,
   <<FALSE, FALSE, FALSE>>
+>>
+
+\* Gate[p+1][t+1]: Gate::at, the openat2 write path of the builtins, from Session::gate for targets a, a/b, o.
+GateTab == <<
+  <<TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<TRUE, TRUE, FALSE>>,
+  <<TRUE, TRUE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE>>,
+  <<FALSE, TRUE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<TRUE, TRUE, FALSE>>,
+  <<TRUE, TRUE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>
+>>
+
+\* Enforce[abi+1][p+1]: SandboxPolicy::enforceable_at(Some(abi)) is Ok.
+EnforceTab == <<
+  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>
 >>
 
 ================================================================================

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use shell_kernel::exec::{ChildGroup, ExternalSpec, spawn_external};
-use shell_kernel::{SandboxPolicy, Session, probe_landlock_abi};
+use shell_kernel::{ForkImage, SandboxPolicy, Session, probe_landlock_abi};
 
 const DIRS: [&str; 2] = ["a", "a/b"];
 const TARGETS: [&str; 3] = ["a", "a/b", "o"];
@@ -11,6 +11,7 @@ const POLICIES: usize = 16;
 const NO_REQUEST: usize = 16;
 const BAD_REQUEST: usize = 17;
 const REQUESTS: usize = 18;
+const MAX_ABI: i32 = 11;
 const ERR: i32 = -1;
 const NONE: i32 = -2;
 
@@ -115,12 +116,11 @@ fn tables() {
 
     let fork = |isolated: bool| {
         table((0..POLICIES).map(|c| {
-            let parent = pinned(&root, c);
-            let mut child = if isolated {
-                parent.fork_isolated("parent".to_string())
-            } else {
-                parent.fork_detached()
-            };
+            let image = pinned(&root, c).fork_image(isolated);
+            let bytes = serde_json::to_vec(&image).expect("a fork image serializes");
+            let received: ForkImage =
+                serde_json::from_slice(&bytes).expect("a fork image deserializes");
+            let mut child = Session::from_fork_image(received);
             let sandbox = encode(&root, &child.sandbox);
             let ceiling = ceiling_of(&root, &mut child);
             row([ceiling.to_string(), sandbox.to_string()])
@@ -141,6 +141,27 @@ fn tables() {
             session
                 .sandbox
                 .permits_write(&root.join(t).join("file"))
+                .to_string()
+                .to_uppercase()
+        }))
+    }));
+
+    let gates = table((0..POLICIES).map(|p| {
+        let mut session = pinned(&root, p);
+        let gate = session.gate().expect("a gate over existing roots opens");
+        row(TARGETS.iter().map(|t| {
+            gate.at(&root.join(t).join("file"))
+                .is_ok()
+                .to_string()
+                .to_uppercase()
+        }))
+    }));
+
+    let enforce = table((0..=MAX_ABI).map(|abi| {
+        row((0..POLICIES).map(|p| {
+            policy(&root, p)
+                .enforceable_at(Some(abi))
+                .is_ok()
                 .to_string()
                 .to_uppercase()
         }))
@@ -168,12 +189,12 @@ fn tables() {
     let _ = writeln!(out, "NarrowTab == {narrow}\n");
     let _ = writeln!(
         out,
-        "\\* ForkDetached[c+1] = <<child ceiling, child sandbox>> for Session::fork_detached."
+        "\\* ForkDetached[c+1] = <<child ceiling, child sandbox>> for Session::fork_image(false) sent through serde and Session::from_fork_image."
     );
     let _ = writeln!(out, "ForkDetachedTab == {}\n", fork(false));
     let _ = writeln!(
         out,
-        "\\* ForkIsolated[c+1] likewise for Session::fork_isolated."
+        "\\* ForkIsolated[c+1] likewise for Session::fork_image(true)."
     );
     let _ = writeln!(out, "ForkIsolatedTab == {}\n", fork(true));
     let _ = writeln!(out, "\\* Restricted[p+1]: SandboxPolicy::restricted().");
@@ -183,6 +204,16 @@ fn tables() {
         "\\* Permits[p+1][t+1]: SandboxPolicy::permits_write for targets a, a/b, o."
     );
     let _ = writeln!(out, "PermitsTab == {permits}\n");
+    let _ = writeln!(
+        out,
+        "\\* Gate[p+1][t+1]: Gate::at, the openat2 write path of the builtins, from Session::gate for targets a, a/b, o."
+    );
+    let _ = writeln!(out, "GateTab == {gates}\n");
+    let _ = writeln!(
+        out,
+        "\\* Enforce[abi+1][p+1]: SandboxPolicy::enforceable_at(Some(abi)) is Ok."
+    );
+    let _ = writeln!(out, "EnforceTab == {enforce}\n");
     let _ = writeln!(
         out,
         "================================================================================"
@@ -204,7 +235,12 @@ fn child(args: &[String]) -> ! {
     });
 }
 
-fn confined_run(root: &Path, policy: &SandboxPolicy, mode: &str, target: &str) -> i32 {
+enum Ran {
+    Exit(i32),
+    Refused,
+}
+
+fn confined_run(policy: &SandboxPolicy, mode: &str, target: &str) -> Ran {
     let mut session = Session::new(false).expect("session");
     session.pin_ceiling(policy).expect("probe policy pins");
     let exe = std::env::current_exe()
@@ -227,10 +263,27 @@ fn confined_run(root: &Path, policy: &SandboxPolicy, mode: &str, target: &str) -
         extra_fds: Vec::new(),
         group: ChildGroup::Shared,
         claim_terminal: false,
+        koa_child: false,
     };
-    let mut child = spawn_external(&mut session, spec)
-        .unwrap_or_else(|e| panic!("probe child under {root:?} did not start: {e:?}"));
-    child.wait().expect("probe child").code().unwrap_or(-1)
+    match spawn_external(&mut session, spec) {
+        Ok(mut child) => Ran::Exit(child.wait().expect("probe child").code().unwrap_or(-1)),
+        Err(_) => Ran::Refused,
+    }
+}
+
+fn exits(ran: &Ran) -> i32 {
+    match ran {
+        Ran::Exit(code) => *code,
+        Ran::Refused => panic!("a baseline child was refused"),
+    }
+}
+
+fn verdict(blocked: Option<bool>) -> &'static str {
+    match blocked {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "refused",
+    }
 }
 
 fn probe() {
@@ -262,29 +315,42 @@ fn probe() {
     let sock = sock.to_string_lossy().into_owned();
 
     assert_eq!(
-        confined_run(&root, &open, "write", &outside),
+        exits(&confined_run(&open, "write", &outside)),
         0,
         "baseline: an unrestricted child writes"
     );
     assert_eq!(
-        confined_run(&root, &open, "tcp", &addr),
+        exits(&confined_run(&open, "tcp", &addr)),
         0,
         "baseline: an unrestricted child connects to TCP"
     );
     assert_eq!(
-        confined_run(&root, &open, "unix", &sock),
+        exits(&confined_run(&open, "unix", &sock)),
         0,
         "baseline: an unrestricted child connects to a unix socket"
     );
     let abi = probe_landlock_abi().unwrap_or(0);
-    let fs = confined_run(&root, &writes, "write", &inside) == 0
-        && confined_run(&root, &writes, "write", &outside) != 0;
-    let net = confined_run(&root, &no_net, "tcp", &addr) != 0;
-    let unix = confined_run(&root, &dry, "unix", &sock) != 0;
+    let fs = match (
+        confined_run(&writes, "write", &inside),
+        confined_run(&writes, "write", &outside),
+    ) {
+        (Ran::Exit(inside), Ran::Exit(outside)) => Some(inside == 0 && outside != 0),
+        _ => None,
+    };
+    let net = match confined_run(&no_net, "tcp", &addr) {
+        Ran::Exit(code) => Some(code != 0),
+        Ran::Refused => None,
+    };
+    let unix = match confined_run(&writes, "unix", &sock) {
+        Ran::Exit(code) => Some(code != 0),
+        Ran::Refused => None,
+    };
+    let dry_spawn = matches!(confined_run(&dry, "write", &outside), Ran::Refused);
     println!("abi={abi}");
-    println!("fs_confined={fs}");
-    println!("net_confined={net}");
-    println!("sock_scoped={unix}");
+    println!("fs_confined={}", verdict(fs));
+    println!("net_confined={}", verdict(net));
+    println!("sock_scoped={}", verdict(unix));
+    println!("dry_refuses_external={dry_spawn}");
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

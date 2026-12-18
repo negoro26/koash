@@ -35,48 +35,58 @@ JAR = Path(os.environ.get("TLA2TOOLS_JAR", Path.home() / ".local/lib" / f"tla2to
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target" / "verify-policy-ceiling"))
 BREAK_TARGET = TARGET / "breaks"
 
-INVARIANTS = [
-    "TypeOK", "NoEscalationByReach", "PinnedOrRefused", "ForkNeverWidens", "ExecWithinCeiling",
-    "ExecWithinRequest", "AdmissionChecksTheEffectivePolicy", "SandboxWithinCeiling",
-    "EffectsWithinCeiling", "EffectsWithinEffective", "FailClosed", "OnlyOwner", "CeilingNeverChanges",
-]
-
 # name -> (constant overrides, properties any of which may be the first TLC reports, what it models)
 KNOWN = {
-    "landlock-abi-below-9": ({"SockScoped": "FALSE"}, {"NoEscalationByReach"},
-                             "I1: a confined command reaches the server socket"),
-    "landlock-abi-below-4": ({"KernelNet": "FALSE"}, {"EffectsWithinCeiling", "EffectsWithinEffective"},
-                             "an external program opens TCP although allow_network is false"),
-    "no-landlock": ({"SockScoped": "FALSE", "KernelNet": "FALSE", "KernelFs": "FALSE"},
-                    {"NoEscalationByReach", "EffectsWithinCeiling", "EffectsWithinEffective"},
-                    "no Landlock: only the static check and the builtins' guard confine anything"),
+    "landlock-abi-3": ({"Abi": "3"}, {"NoEscalationByReach"},
+                       "I1: from ABI 3 a restricted exec runs, and below ABI 9 it can reach the server socket"),
+    "landlock-abi-8": ({"Abi": "8"}, {"NoEscalationByReach"},
+                       "I1 at the last ABI before the unix socket scope"),
+    "id-rebirth": ({"StableIds": "TRUE"}, {"RebirthKeepsCeiling"},
+                   "a session id re-created after its worker ended gets the ceiling of the new request"),
 }
 
-# variant -> (properties any of which may be reported, the real-code edit it stands for)
+# name -> (constant overrides, what must hold)
+HOLDS = {
+    "landlock-abi-0": ({"Abi": "0"}, "no Landlock: every confining exec is refused, so no confined command exists"),
+    "landlock-abi-2": ({"Abi": "2"}, "ABI 2 cannot confine writes: the exec is refused"),
+    "admission-skips-the-kernel-check": ({"Abi": "3", "SocketsClosed": "TRUE", "Variant": '"admission_skips_enforceable"'},
+                                         "the spawn refuses the external program when the admission check is gone"),
+    "spawn-skips-the-kernel-check": ({"Abi": "3", "SocketsClosed": "TRUE", "Variant": '"spawn_skips_enforceable"'},
+                                     "the admission check refuses the exec when the spawn check is gone"),
+}
+
+# variant -> (constant overrides, properties any of which may be reported, the real-code edit it stands for)
 MUTANTS = {
-    "narrow_drops_net_and": ({"ExecWithinCeiling"}, "narrow_sandbox: allow_network ignores the ceiling"),
-    "narrow_drops_dry_or": ({"ExecWithinCeiling"}, "narrow_sandbox: dry_run ignores the ceiling"),
-    "narrow_drops_path_check": ({"ExecWithinCeiling"}, "narrow_sandbox: no check that requested paths sit inside the ceiling"),
-    "narrow_empty_paths_widens": ({"ExecWithinCeiling"}, "narrow_sandbox: an empty request path list replaces the ceiling's"),
-    "narrow_ignores_request": ({"ExecWithinRequest"}, "narrow_sandbox: a request is ignored and the ceiling is used"),
-    "finish_rewrites_ceiling": ({"CeilingNeverChanges"}, "release_sandbox: assigns the ceiling from the sandbox instead of the sandbox from the ceiling"),
-    "restore_skips_ceiling": ({"PinnedOrRefused"}, "restore: the request's policy is not pinned"),
-    "pin_failure_ignored": ({"PinnedOrRefused"}, "confine: a refused pin_ceiling leaves the session without a ceiling"),
-    "fork_child_unpinned": ({"ForkNeverWidens"}, "fork_detached: the child does not keep the parent's ceiling"),
-    "check_before_narrow": ({"AdmissionChecksTheEffectivePolicy"}, "vet: check_policy runs before narrow_sandbox"),
-    "install_first_no_release": ({"SandboxWithinCeiling"}, "narrow_sandbox installs before it checks and finish does not release"),
-    "no_peer_check": ({"OnlyOwner"}, "serve_socket: no same_user check on the peer"),
-    "attach_falls_back_when_constrained": ({"FailClosed"}, "try_attach_socket: runs locally although a policy variable is set"),
-    "restricted_ignores_dry_run": ({"RestrictedMeansNarrowerThanDefault"}, "SandboxPolicy::restricted: dry_run does not count"),
+    "narrow_drops_net_and": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: allow_network ignores the ceiling"),
+    "narrow_drops_dry_or": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: dry_run ignores the ceiling"),
+    "narrow_drops_path_check": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: no check that requested paths sit inside the ceiling"),
+    "narrow_empty_paths_widens": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: an empty request path list replaces the ceiling's"),
+    "narrow_ignores_request": ({}, {"ExecWithinRequest"}, "narrow_sandbox: a request is ignored and the ceiling is used"),
+    "finish_rewrites_ceiling": ({}, {"CeilingNeverChanges"}, "release_sandbox: assigns the ceiling from the sandbox instead of the sandbox from the ceiling"),
+    "restore_skips_ceiling": ({}, {"PinnedOrRefused"}, "birth: the restore's policy is not pinned"),
+    "create_skips_ceiling": ({}, {"PinnedOrRefused"}, "birth: session.create's policy is not pinned"),
+    "auto_create_skips_ceiling": ({}, {"PinnedOrRefused"}, "birth: the policy of an exec with auto_create is not pinned"),
+    "pin_failure_ignored": ({}, {"PinnedOrRefused"}, "confine: a refused pin_ceiling leaves the session without a ceiling"),
+    "fork_child_unpinned": ({}, {"ForkNeverWidens"}, "from_fork_image: the child does not keep the parent's ceiling"),
+    "check_before_narrow": ({}, {"AdmissionChecksTheEffectivePolicy"}, "vet: check_policy runs before narrow_sandbox"),
+    "install_first_no_release": ({}, {"SandboxWithinCeiling"}, "narrow_sandbox installs before it checks and finish does not release"),
+    "no_peer_check": ({}, {"OnlyOwner"}, "serve_socket: no same_user check on the peer"),
+    "attach_falls_back_when_constrained": ({}, {"FailClosed"}, "try_attach_socket: runs locally although a policy variable is set"),
+    "restricted_ignores_dry_run": ({}, {"RestrictedMeansNarrowerThanDefault"}, "SandboxPolicy::restricted: dry_run does not count"),
+    "fds_carried_across_policies": ({}, {"HeldDescriptorsStayInScope"}, "reconcile_descriptors: descriptors survive a change of write scope"),
+    "kernel_refusal_removed": ({"Abi": "3", "SocketsClosed": "TRUE"}, {"EffectsWithinCeiling", "EffectsWithinEffective"},
+                               "check_policy and ruleset_at both stop refusing what the kernel cannot confine"),
 }
 
 SENSITIVE = re.compile(
-    r"pin_ceiling\(|narrow_sandbox\(|release_sandbox\(|fork_detached\(|fork_isolated\(|"
+    r"pin_ceiling\(|narrow_sandbox\(|release_sandbox\(|install_policy\(|reconcile_descriptors\(|"
+    r"fork_image\(|from_fork_image\(|adopt_handoff\(|\.handoff\(\)|"
     r"Session::(?:new|restore|blank)\(|\.sandbox\s*=[^=]|\.ceiling\s*=[^=]|ceiling:|sandbox:|"
-    r"build_ruleset\(|SandboxPolicy\s*\{|check_write_allowed\(|\.restricted\(\)|permits_write\(|"
-    r"same_user\(|check_server\(|policy_variable_set\(|refuse_unattachable\(|try_attach_socket\("
+    r"ruleset(?:_at)?\(|landlock_ruleset\(|\.gate\(\)|enforceable(?:_at)?\(|SandboxPolicy\s*\{|"
+    r"\.restricted\(\)|permits_write\(|same_user\(|check_server\(|policy_variable_set\(|"
+    r"refuse_unattachable\(|try_attach_socket\(|Order::(?:Birth|Adopt)|\.claim\(|\.retire\(|"
+    r"\.allocate\(|start_worker\("
 )
-
 
 def say(text=""):
     print(text, flush=True)
@@ -93,6 +103,8 @@ def read_skill():
             path = cells[0].strip("`")
             items = re.findall(r"`([^`]+)`", cells[1])
             rows.append((path, items, cells[2]))
+    if not rows:
+        raise SystemExit("SKILL.md has no coverage rows: each starts with | `crates/...`")
     return rows
 
 
@@ -315,17 +327,21 @@ def report_probe(root):
     say("== Landlock on this machine (real spawn path, child processes)")
     facts = probe(root)
     abi = int(facts["abi"])
-    say(f"  landlock ABI {abi}; writes confined: {facts['fs_confined']}; TCP confined: {facts['net_confined']}; unix sockets scoped: {facts['sock_scoped']}")
+    say(f"  landlock ABI {abi}; writes confined: {facts['fs_confined']}; TCP confined: {facts['net_confined']}; "
+        f"unix sockets scoped: {facts['sock_scoped']}; external refused under dry_run: {facts['dry_refuses_external']}")
     bad = []
-    for needs, key, claim in ((1, "fs_confined", "a restricted exec cannot write outside writable_paths"),
-                              (4, "net_confined", "allow_network false stops TCP"),
-                              (9, "sock_scoped", "a restricted exec cannot connect to a unix socket")):
-        if abi >= needs and facts[key] != "true":
-            bad.append(f"ABI {abi} >= {needs} but the model's assumption fails: {claim}")
-    if abi < 9:
+    for needs, key, claim in ((3, "fs_confined", "a restricted exec cannot write outside writable_paths"),
+                              (4, "net_confined", "allow_network false stops TCP")):
+        wanted = "true" if abi >= needs else "refused"
+        if facts[key] != wanted:
+            bad.append(f"ABI {abi}: {claim} should read {wanted}, the probe says {facts[key]}")
+    sock = facts["sock_scoped"]
+    if abi >= 9 and sock != "true":
+        bad.append(f"ABI {abi} >= 9 but a restricted exec connected to a unix socket")
+    if facts["dry_refuses_external"] != "true":
+        bad.append("an external program started under dry_run")
+    if 3 <= abi < 9:
         say(f"  I1 is OPEN on this machine (ABI {abi} < 9): a confined command can reach the server socket. Run --known to see the trace.")
-    elif abi < 4:
-        say("  network confinement is off on this machine")
     return bad
 
 
@@ -428,6 +444,15 @@ def expect(label, res, allowed, meaning):
     return False
 
 
+def holds(label, res, meaning):
+    if res["ok"]:
+        say(f"  holds {label}  [{meaning}]")
+        return True
+    say(f"  FAIL {label}: expected every property to hold, got {res['violated']!r}  [{meaning}]")
+    say(res["output"][-1500:])
+    return False
+
+
 # ------------------------------------------------------------ real-code breaks
 
 def scratch_copy():
@@ -488,10 +513,10 @@ def run_breaks(rows, replay_too):
                 elif b["catch"] == "tables":
                     model = root / ".omp/skills/verify-policy-ceiling/model"
                     extract_tables(root, model, BREAK_TARGET)
-                    res = tlc(model)
+                    res = tlc(model, b.get("consts", {}))
                     ok &= expect(b["name"], res, set(b["expect"]), b["says"])
                 else:
-                    res = tlc(MODEL, {"Variant": f'"{b["variant"]}"'})
+                    res = tlc(MODEL, {**b.get("consts", {}), "Variant": f'"{b["variant"]}"'})
                     ok &= expect(f"{b['name']} (model variant {b['variant']})", res, set(b["expect"]), b["says"])
                 if replay_too and b.get("replay"):
                     failed = failed_scenarios(root)
@@ -550,14 +575,18 @@ def main():
         if not res["ok"]:
             status = 1 if res["violated"] else 2
     if args.known:
-        say("== Known kernel gaps: each must reproduce")
+        say("== Known gaps: each must reproduce")
         for name, (consts, allowed, meaning) in KNOWN.items():
             if not expect(name, tlc(MODEL, consts), allowed, meaning):
                 status = 2
+        say("== Kernels that refuse instead of leaking: every property must hold")
+        for name, (consts, meaning) in HOLDS.items():
+            if not holds(name, tlc(MODEL, consts), meaning):
+                status = 2
     if args.mutants:
         say("== Model variants: each must be caught")
-        for name, (allowed, meaning) in MUTANTS.items():
-            if not expect(name, tlc(MODEL, {"Variant": f'"{name}"'}), allowed, meaning):
+        for name, (consts, allowed, meaning) in MUTANTS.items():
+            if not expect(name, tlc(MODEL, {**consts, "Variant": f'"{name}"'}), allowed, meaning):
                 status = 2
     if args.breaks and not run_breaks(rows, not args.no_replay):
         status = 2
