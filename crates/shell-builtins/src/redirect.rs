@@ -14,6 +14,10 @@ fn error(redir: &Redirection, message: impl Into<String>) -> ExpandError {
     StructuredDiagnostic::new(Code::Redir, message, Some(redir.span), None).into()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the unconfined branch only opens for reading; read access is not governed by write confinement"
+)]
 fn endpoint(
     session: &mut Session,
     fds: &Fds,

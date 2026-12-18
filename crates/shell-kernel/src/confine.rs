@@ -302,6 +302,10 @@ impl Place {
         self.open(OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Base::Process is the unconfined session, which has no root fd to resolve beneath"
+    )]
     pub fn chmod(&self, mode: u32) -> io::Result<()> {
         if matches!(self.base, Base::Process) {
             return std::fs::set_permissions(&self.rel, Permissions::from_mode(mode));

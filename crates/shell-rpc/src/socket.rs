@@ -30,6 +30,10 @@ fn require_private_dir(dir: &Path, meta: &fs::Metadata) -> Result<(), Structured
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the socket directory is server-owned and reached through a held directory fd"
+)]
 fn reclaim(at: &Path, shown: &Path) -> Result<(), StructuredDiagnostic> {
     let meta = match fs::symlink_metadata(at) {
         Ok(meta) => meta,
@@ -54,6 +58,10 @@ fn reclaim(at: &Path, shown: &Path) -> Result<(), StructuredDiagnostic> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the socket directory is server-owned and reached through a held directory fd"
+)]
 fn claim(anchor: &Path, name: &OsStr, shown: &Path) -> Result<Flock<File>, StructuredDiagnostic> {
     let mut lock_name = name.to_os_string();
     lock_name.push(".lock");
@@ -81,6 +89,10 @@ pub(crate) struct Bound {
     _claim: Flock<File>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the socket directory is server-owned and reached through a held directory fd"
+)]
 pub(crate) fn bind_private(path: &Path) -> Result<Bound, StructuredDiagnostic> {
     let dir = path
         .parent()

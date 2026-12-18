@@ -1,3 +1,7 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 

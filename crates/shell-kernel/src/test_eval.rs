@@ -252,6 +252,10 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
+    )]
     use std::fs;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};

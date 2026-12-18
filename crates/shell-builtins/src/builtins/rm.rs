@@ -134,6 +134,10 @@ fn names_dot_or_dotdot(operand: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
+    )]
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
