@@ -1,12 +1,14 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
@@ -17,8 +19,8 @@ use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_lan
 use shell_syntax::ast::{Name, Redirection, SimpleCommand};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
-    Code, RecordBatch, Records, Status, StructuredDiagnostic, TaintLevel, Value,
-    batch_to_compact_sigil, redact_secrets,
+    Code, RecordBatch, Records, Redactor, SeenSecrets, Status, StructuredDiagnostic, TaintLevel,
+    Value, batch_to_compact_sigil,
 };
 
 use crate::protocol::{
@@ -31,9 +33,15 @@ const STACK: usize = 256 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
-const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+const REAPER_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(30)
+};
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONNECTIONS: usize = 64;
+const SPILL_MAX_AGE: Duration = Duration::from_secs(3600);
+const CAPTURE_MAX: usize = shell_kernel::spill::MAX_BYTES - shell_kernel::spill::TRUNCATED.len();
 
 enum Slot {
     Ready(Box<Session>),
@@ -413,6 +421,14 @@ impl Touched {
             landlock: session.sandbox.build_ruleset().1,
         }
     }
+
+    fn redact(&mut self, redactor: &Redactor) {
+        for path in self.mutated.iter_mut().chain(&mut self.read) {
+            if let Cow::Owned(clean) = redactor.text(path) {
+                *path = clean;
+            }
+        }
+    }
 }
 
 fn completed_event(
@@ -447,20 +463,68 @@ fn fire_rule(call: Call, rules: &[StreamRule], text: &str) -> Result<bool, Struc
     Ok(rule.abort_on_match)
 }
 
-fn redact(text: String, env: Option<&BTreeMap<String, String>>) -> String {
-    match env {
-        Some(env) => redact_secrets(&text, env),
-        None => text,
+static PROCESS_SECRETS: LazyLock<Vec<Box<[u8]>>> = LazyLock::new(|| {
+    std::env::vars_os()
+        .filter(|(name, value)| Redactor::is_secret(name.as_bytes(), value.as_bytes()))
+        .map(|(_, value)| value.into_vec().into_boxed_slice())
+        .collect()
+});
+
+struct HeldSecrets {
+    seen: Arc<SeenSecrets>,
+    env: BTreeMap<String, String>,
+}
+
+impl HeldSecrets {
+    fn redactor(&self) -> Redactor {
+        redactor_over(&self.seen, &self.env, std::iter::empty())
+    }
+}
+
+fn held_secrets(session: &Session) -> Option<HeldSecrets> {
+    match session.taint {
+        TaintLevel::UntrustedExternal => Some(HeldSecrets {
+            seen: Arc::clone(&session.seen_secrets),
+            env: session.vars.environment(),
+        }),
+        TaintLevel::TrustedLocal => None,
+    }
+}
+
+fn redactor_over<'a>(
+    seen: &'a SeenSecrets,
+    env: &'a BTreeMap<String, String>,
+    extra: impl Iterator<Item = &'a [u8]>,
+) -> Redactor {
+    Redactor::from_values(
+        PROCESS_SECRETS
+            .iter()
+            .map(|secret| &**secret)
+            .chain(seen.iter())
+            .chain(Redactor::secrets_in(env))
+            .chain(extra),
+    )
+}
+
+fn remember_secrets(session: &mut Session, env_before: &BTreeMap<String, String>) -> Redactor {
+    match session.taint {
+        TaintLevel::UntrustedExternal => {
+            let env = session.vars.environment();
+            let kept: HashSet<&[u8]> = Redactor::secrets_in(&env).collect();
+            let departed = Redactor::secrets_in(env_before).filter(|secret| !kept.contains(secret));
+            Arc::make_mut(&mut session.seen_secrets).remember(departed);
+            redactor_over(
+                &session.seen_secrets,
+                &env,
+                Redactor::secrets_in(env_before),
+            )
+        }
+        TaintLevel::TrustedLocal => Redactor::default(),
     }
 }
 
 fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("koa-spill-{}-{ts}.{ext}", std::process::id()));
-    std::fs::write(&path, bytes).ok()?;
+    let path = shell_kernel::spill::write(bytes, ext).ok()?;
     Some(format!("spill://{}", path.display()))
 }
 
@@ -512,6 +576,7 @@ impl Default for RpcServer {
 
 impl RpcServer {
     pub fn new() -> Self {
+        LazyLock::force(&PROCESS_SECRETS);
         Self {
             sessions: Arc::new(Registry {
                 slots: Mutex::new(Table::default()),
@@ -692,10 +757,15 @@ impl RpcServer {
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let snapshot = self.with_session(&params.session_id, |session| Ok(session.snapshot()))?;
-        let json =
-            serde_json::to_string(&snapshot).map_err(|e| diag(Code::Snapshot, e.to_string()))?;
-        Ok(serde_json::json!({ "snapshot": json }))
+        let (snapshot, held) = self.with_session(&params.session_id, |session| {
+            Ok((session.snapshot(), held_secrets(session)))
+        })?;
+        let mut value =
+            serde_json::to_value(&snapshot).map_err(|e| diag(Code::Snapshot, e.to_string()))?;
+        if let Some(held) = held {
+            held.redactor().json(&mut value);
+        }
+        Ok(serde_json::json!({ "snapshot": value.to_string() }))
     }
 
     fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -755,11 +825,12 @@ impl RpcServer {
         if let Ok(cwd) = std::env::current_dir() {
             let _ = shell_kernel::sweep_orphans(&cwd);
         }
-        let _ = shell_kernel::sweep_stale_spills(Duration::from_secs(3600));
+        let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
         let sessions = Arc::clone(&self.sessions);
         let _ = thread::Builder::new().spawn(move || {
             loop {
                 thread::sleep(REAPER_INTERVAL);
+                let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
                 let mut table = lock(&sessions);
                 table.entries.retain(|_, entry| {
                     entry.pending > 0
@@ -790,7 +861,7 @@ enum Admission {
         lease: Lease,
     },
     Reject(StructuredDiagnostic),
-    Blocked(String),
+    Blocked(String, Option<HeldSecrets>),
 }
 
 fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
@@ -881,7 +952,6 @@ fn vet(
     session.touch();
     session.mutated_files.clear();
     session.read_files.clear();
-    session.taint = TaintLevel::TrustedLocal;
     session.clear_exit();
     session.kill.reset();
     let parsed = if session.aliases.is_empty() {
@@ -892,10 +962,10 @@ fn vet(
     let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
     session
         .narrow_sandbox(params.policy.as_ref())
-        .map_err(|diag| Admission::Blocked(diag.message))?;
+        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
     let sandbox = session.sandbox.clone();
     match check_policy(session, &program, &sandbox) {
-        Some(reason) => Err(Admission::Blocked(reason)),
+        Some(reason) => Err(Admission::Blocked(reason, held_secrets(session))),
         None => Ok(program),
     }
 }
@@ -1025,7 +1095,13 @@ fn run_job(
             lease,
         } => (session, program, kill, lease),
         Admission::Reject(diag) => return respond(writer, id.as_ref(), Err(diag)),
-        Admission::Blocked(reason) => return blocked(call, &params, started, reason),
+        Admission::Blocked(reason, held) => {
+            let reason = match held {
+                Some(held) => held.redactor().text(&reason).into_owned(),
+                None => reason,
+            };
+            return blocked(call, &params, started, reason);
+        }
     };
     let done = match params
         .timeout_ms
@@ -1047,10 +1123,21 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let ran = run_captured(&mut session, &program, &params, call, pid, backlog);
+    let env_before = session.vars.environment();
+    let secrets_before = redactor_over(&session.seen_secrets, &env_before, std::iter::empty());
+    let ran = run_captured(
+        &mut session,
+        &program,
+        &params,
+        call,
+        pid,
+        backlog,
+        &secrets_before,
+    );
     if let Some(done) = done {
         let _ = done.send(());
     }
+    let redactor = remember_secrets(&mut session, &env_before);
     let (code, out) = match ran {
         Ok(ran) => ran,
         Err(err) => {
@@ -1058,15 +1145,14 @@ fn run_job(
             return Err(err);
         }
     };
-    let touched = Touched::take(&mut session);
-    let redact_env =
-        (session.taint == TaintLevel::UntrustedExternal).then(|| session.vars.environment());
+    let mut touched = Touched::take(&mut session);
+    touched.redact(&redactor);
     let exit_code = match lease.finish(session) {
         Phase::Abandoned => return Ok(()),
         Phase::Killing => Status::KILLED,
         Phase::Running => code,
     };
-    let summary = send_output(call, &params, out, redact_env.as_ref(), exit_code)?;
+    let summary = send_output(call, &params, out, &redactor, exit_code)?;
     call.send(&completed_event(
         call.id,
         summary.exit_code,
@@ -1084,12 +1170,18 @@ fn run_captured(
     call: Call,
     pid: u32,
     backlog: bool,
+    secrets_before: &Redactor,
 ) -> Result<(Status, RunOutput), StructuredDiagnostic> {
+    let cwd = session.cwd.to_string_lossy();
+    let cwd = match session.taint {
+        TaintLevel::UntrustedExternal => secrets_before.text(&cwd).into_owned(),
+        TaintLevel::TrustedLocal => cwd.into_owned(),
+    };
     call.send(&RpcEvent::ProcessSpawned {
         id: call.id,
         pid,
         argv: vec![params.command.clone()],
-        cwd: session.cwd.to_string_lossy().to_string(),
+        cwd,
     })?;
     if backlog {
         arm(call.writer);
@@ -1108,13 +1200,10 @@ fn collect_chunks(rx: Receiver<Chunk>) -> RunOutput {
     let mut out = RunOutput::default();
     for chunk in rx {
         match chunk {
-            Chunk::Stdout(bytes) => out.stdout.extend_from_slice(&bytes),
-            Chunk::Stderr(bytes) => out.stderr.push_str(&String::from_utf8_lossy(&bytes)),
+            Chunk::Stdout(bytes) => out.stdout.push(&bytes),
+            Chunk::Stderr(bytes) => out.stderr.push(&bytes),
             Chunk::Batch(batch) => out.batches.push(batch),
-            Chunk::Diag(diag) => {
-                out.stderr.push_str(&diag.to_string());
-                out.stderr.push('\n');
-            }
+            Chunk::Diag(diag) => out.stderr.push(format!("{diag}\n").as_bytes()),
         }
     }
     out
@@ -1213,10 +1302,47 @@ fn check_path(
 }
 
 #[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    clipped: bool,
+}
+
+impl Captured {
+    fn push(&mut self, bytes: &[u8]) {
+        let room = CAPTURE_MAX.saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+        self.clipped |= bytes.len() > room;
+    }
+
+    fn redact(&mut self, redactor: &Redactor) {
+        if !redactor.is_empty() {
+            self.bytes = redactor.bytes(std::mem::take(&mut self.bytes));
+        }
+        if self.clipped {
+            let kept = self.bytes.len().saturating_sub(redactor.overhang());
+            self.bytes.truncate(kept);
+            self.bytes
+                .extend_from_slice(shell_kernel::spill::TRUNCATED.as_bytes());
+        }
+    }
+}
+
+#[derive(Default)]
 struct RunOutput {
     batches: Vec<RecordBatch>,
-    stdout: Vec<u8>,
-    stderr: String,
+    stdout: Captured,
+    stderr: Captured,
+}
+
+impl RunOutput {
+    fn redact(&mut self, redactor: &Redactor) {
+        if !redactor.is_empty() {
+            self.batches.iter_mut().for_each(|b| b.redact(redactor));
+        }
+        self.stdout.redact(redactor);
+        self.stderr.redact(redactor);
+    }
 }
 
 struct OutputSummary {
@@ -1235,8 +1361,15 @@ impl OutputSummary {
 }
 
 enum Budget {
-    Within { used: usize, kept: usize },
-    Spilling { kept: usize, buf: String },
+    Within {
+        used: usize,
+        kept: usize,
+    },
+    Spilling {
+        kept: usize,
+        buf: String,
+        full: bool,
+    },
 }
 
 impl Budget {
@@ -1250,46 +1383,63 @@ impl Budget {
         if let Self::Within { used, kept } = *self
             && used + line.len() + 1 > max
         {
-            let mut buf = String::new();
+            let mut spilling = Self::Spilling {
+                kept,
+                buf: String::new(),
+                full: false,
+            };
             for earlier in records.json_lines().take(kept) {
-                buf.push_str(&earlier);
-                buf.push('\n');
+                spilling.spill_line(&earlier);
             }
-            *self = Self::Spilling { kept, buf };
+            *self = spilling;
         }
         match self {
             Self::Within { used, kept } => {
                 *used += line.len() + 1;
                 *kept += 1;
             }
-            Self::Spilling { buf, .. } => {
-                buf.push_str(line);
-                buf.push('\n');
-            }
+            Self::Spilling { .. } => self.spill_line(line),
         }
+    }
+
+    fn spill_line(&mut self, line: &str) {
+        let Self::Spilling { buf, full, .. } = self else {
+            return;
+        };
+        if *full {
+            return;
+        }
+        if buf.len() + line.len() + 1 > CAPTURE_MAX {
+            *full = true;
+            buf.push_str(shell_kernel::spill::TRUNCATED);
+            return;
+        }
+        buf.push_str(line);
+        buf.push('\n');
     }
 }
 
 fn send_output(
     call: Call,
     params: &ExecParams,
-    out: RunOutput,
-    redact_env: Option<&BTreeMap<String, String>>,
+    mut out: RunOutput,
+    redactor: &Redactor,
     exit_code: Status,
 ) -> Result<OutputSummary, StructuredDiagnostic> {
+    out.redact(redactor);
     let mut summary = OutputSummary {
         exit_code,
-        truncated: false,
+        truncated: out.stdout.clipped || out.stderr.clipped,
         spill_uri: None,
     };
     let max = params.max_output_bytes.unwrap_or(usize::MAX);
-    send_records(call, params, &out.batches, max, redact_env, &mut summary)?;
+    send_records(call, params, &out.batches, max, &mut summary)?;
     // Chunks are merged per kind, so notices like "running the real ls" must be sent before the output they announce.
-    if !out.stderr.is_empty() {
-        let text = redact(out.stderr, redact_env);
+    if !out.stderr.bytes.is_empty() {
+        let text = String::from_utf8_lossy(&out.stderr.bytes).into_owned();
         call.send(&call.chunk(Payload::Stderr(text)))?;
     }
-    send_stdout(call, params, &out.stdout, max, redact_env, &mut summary)?;
+    send_stdout(call, params, &out.stdout.bytes, max, &mut summary)?;
     Ok(summary)
 }
 
@@ -1298,7 +1448,6 @@ fn send_records(
     params: &ExecParams,
     batches: &[RecordBatch],
     max: usize,
-    redact_env: Option<&BTreeMap<String, String>>,
     summary: &mut OutputSummary,
 ) -> Result<(), StructuredDiagnostic> {
     let records = Records::of(batches);
@@ -1323,7 +1472,7 @@ fn send_records(
     let payload = match params.format {
         OutputFormat::Compact => {
             let sigil = batch_to_compact_sigil(&RecordBatch::merged(batches, kept));
-            Payload::Compact(redact(sigil, redact_env))
+            Payload::Compact(sigil)
         }
         OutputFormat::Text => {
             let mut text = Vec::new();
@@ -1337,8 +1486,7 @@ fn send_records(
                 left -= batch.nrows();
                 Value::from_batch(batch).render_tty(&mut text, false, None);
             }
-            let text = String::from_utf8_lossy(&text).into_owned();
-            Payload::Stdout(redact(text, redact_env))
+            Payload::Stdout(String::from_utf8_lossy(&text).into_owned())
         }
         OutputFormat::Json => Payload::Records(records.take(kept)),
     };
@@ -1350,7 +1498,6 @@ fn send_stdout(
     params: &ExecParams,
     bytes: &[u8],
     max: usize,
-    redact_env: Option<&BTreeMap<String, String>>,
     summary: &mut OutputSummary,
 ) -> Result<(), StructuredDiagnostic> {
     if bytes.is_empty() {
@@ -1371,9 +1518,11 @@ fn send_stdout(
     if kept.is_empty() {
         return Ok(());
     }
-    let text = redact(String::from_utf8_lossy(kept).into_owned(), redact_env);
-    call.send(&call.chunk(Payload::Stdout(text)))
+    call.send(&call.chunk(Payload::Stdout(String::from_utf8_lossy(kept).into_owned())))
 }
+
+#[cfg(test)]
+mod output_tests;
 
 #[cfg(test)]
 mod tests {

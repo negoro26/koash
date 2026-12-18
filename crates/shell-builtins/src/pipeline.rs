@@ -35,6 +35,10 @@ use crate::wiring::{
 
 pub use shell_kernel::Flow;
 
+fn base_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
 pub const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
 
 pub struct Ctx<'a> {
@@ -699,7 +703,7 @@ fn build_simple<'a>(
                 Some(notice) => Kind::External(notice),
             },
             (None, None) => {
-                if NETWORK_COMMANDS.contains(&name) {
+                if NETWORK_COMMANDS.contains(&base_name(name)) {
                     session.taint = TaintLevel::UntrustedExternal;
                 }
                 Kind::External(None)

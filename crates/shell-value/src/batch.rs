@@ -1,7 +1,7 @@
 use std::ops::Range;
 
-use crate::cell::Cell;
-use crate::{Column, Datum, Rows, Schema, StructuredRecord, json};
+use crate::cell::{Cell, span};
+use crate::{Column, Datum, Redactor, Rows, Schema, StructuredRecord, json};
 
 #[derive(Debug, Clone)]
 pub struct RecordBatch {
@@ -94,6 +94,41 @@ impl RecordBatch {
 
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.schema.index_of(name)
+    }
+
+    pub fn redact(&mut self, redactor: &Redactor) {
+        if redactor.is_empty() {
+            return;
+        }
+        self.schema.redact_names(redactor);
+        let columns = self.schema.columns();
+        let ncols = columns.len().max(1);
+        let mut text = String::with_capacity(self.text.len());
+        let mut scratch = String::new();
+        for (at, cell) in self.cells.iter_mut().enumerate() {
+            let (clean, is_json) = match *cell {
+                Cell::Str { len, off } => (redactor.text(span(&self.text, len, off)), false),
+                Cell::Json { len, off } => (redactor.json_text(span(&self.text, len, off)), true),
+                Cell::Int(_) | Cell::UInt(_) | Cell::Float(_) => {
+                    let printed = (*cell)
+                        .datum(&self.text, columns, at % ncols)
+                        .text(&mut scratch);
+                    if !redactor.masks(printed) {
+                        continue;
+                    }
+                    (redactor.text(printed), false)
+                }
+                Cell::Null | Cell::Bool(_) => continue,
+            };
+            let (len, off) = (clean.len() as u32, text.len() as u64);
+            text.push_str(&clean);
+            *cell = if is_json {
+                Cell::Json { len, off }
+            } else {
+                Cell::Str { len, off }
+            };
+        }
+        self.text = text;
     }
 
     pub fn truncate_rows(&mut self, n: usize) {

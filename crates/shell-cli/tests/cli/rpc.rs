@@ -63,7 +63,7 @@ fn a_timeout_kills_the_whole_process_group_and_frees_the_session() -> Test {
 #[test]
 fn a_server_with_policy_variables_in_its_environment_still_runs_its_detached_children() -> Test {
     let dir = Scratch::new("rpc-env-policy")?;
-    let mut rpc = RpcClient::start_with(&dir, &[("KOA_DRY_RUN", "1")])?;
+    let mut rpc = RpcClient::start_with_env(&dir, &[("KOA_DRY_RUN", "1".as_ref())])?;
     let sid = new_session(&mut rpc)?;
     let out = rpc.exec(&sid, "cat <(echo detached)", None)?;
     assert_eq!(stream(&out, "stdout"), "detached\n", "{out:?}");
@@ -744,6 +744,31 @@ fn an_exec_without_a_policy_inherits_the_ceiling_and_can_only_narrow_it() -> Tes
     Ok(())
 }
 
+const SECRET: &str = "sk-live-0123456789abcdef";
+
+fn tainted_session(
+    dir: &std::path::Path,
+) -> Result<(RpcClient, String), Box<dyn std::error::Error>> {
+    let (mut rpc, sid) = RpcClient::session(dir)?;
+    let setup = format!("export API_TOKEN={SECRET}; curl --version >/dev/null 2>&1");
+    rpc.exec(&sid, &setup, None)?;
+    Ok((rpc, sid))
+}
+
+#[test]
+fn a_secret_stays_redacted_in_every_later_exec_of_the_session() -> Test {
+    let dir = Scratch::new("rpc-taint")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    for format in ["json", "text", "compact"] {
+        let env = exec_with(&mut rpc, &sid, "env", json!({"format": format}))?;
+        assert!(!mentions(&env, SECRET), "{format}: {env:?}");
+        assert!(mentions(&env, "[REDACTED]"), "{format}: {env:?}");
+    }
+    let echoed = rpc.exec(&sid, "echo $API_TOKEN; echo $API_TOKEN >&2", None)?;
+    assert!(!mentions(&echoed, SECRET), "{echoed:?}");
+    Ok(())
+}
+
 #[test]
 fn a_session_created_with_a_policy_and_its_forks_keep_that_ceiling() -> Test {
     let dir = Scratch::new("rpc-ceiling-create")?;
@@ -773,6 +798,22 @@ fn a_session_created_with_a_policy_and_its_forks_keep_that_ceiling() -> Test {
             assert!(!outside.exists());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_rule_match_and_a_snapshot_do_not_carry_the_secret() -> Test {
+    let dir = Scratch::new("rpc-rule-secret")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let rule =
+        json!({"stream_rules": [{"name": "t", "pattern": "token=", "abort_on_match": false}]});
+    let events = exec_with(&mut rpc, &sid, "echo token=$API_TOKEN", rule)?;
+    assert!(mentions(&events, "rule_triggered"), "{events:?}");
+    assert!(!mentions(&events, SECRET), "{events:?}");
+
+    let snapshot = rpc.request("session.snapshot", json!({"session_id": sid}))?;
+    assert!(mentions(&snapshot, "snapshot"), "{snapshot:?}");
+    assert!(!mentions(&snapshot, SECRET), "{snapshot:?}");
     Ok(())
 }
 
@@ -1413,5 +1454,268 @@ fn attach_refuses_a_socket_served_by_another_user() -> Test {
     )?;
     assert_eq!(run.code, 2, "{}", run.stderr);
     assert!(run.stderr.contains("uid"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_redacted_before_the_output_is_cut_and_before_it_spills() -> Test {
+    let dir = Scratch::new("rpc-cut-secret")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let cut = exec_with(
+        &mut rpc,
+        &sid,
+        "echo $API_TOKEN",
+        json!({"max_output_bytes": 8}),
+    )?;
+    assert!(!mentions(&cut, "sk-live"), "{cut:?}");
+    let spill = completed(&cut)?["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spilled = std::fs::read_to_string(spill.trim_start_matches("spill://"))?;
+    assert_eq!(spilled, "[REDACTED]\n");
+
+    let rows = exec_with(&mut rpc, &sid, "env", json!({"max_output_bytes": 100}))?;
+    let spill = completed(&rows)?["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spilled = std::fs::read_to_string(spill.trim_start_matches("spill://"))?;
+    assert!(!spilled.contains(SECRET), "{spilled}");
+    assert!(spilled.contains("[REDACTED]"), "{spilled}");
+    Ok(())
+}
+
+#[test]
+fn a_spill_is_private_to_its_owner() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let dir = Scratch::new("rpc-spill-mode")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = exec_with(
+        &mut rpc,
+        &sid,
+        "echo 0123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    let uri = completed(&events)?["spill_uri"]
+        .as_str()
+        .ok_or("spill_uri")?;
+    let path = std::path::Path::new(uri.trim_start_matches("spill://"));
+    assert_eq!(std::fs::metadata(path)?.mode() & 0o777, 0o600, "{uri}");
+    let parent = std::fs::metadata(path.parent().ok_or("parent")?)?;
+    assert_eq!(parent.mode() & 0o777, 0o700, "{uri}");
+    assert_eq!(parent.uid(), std::fs::metadata(path)?.uid());
+    let umask_zero = exec_with(
+        &mut rpc,
+        &sid,
+        "umask 0; echo 0123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    let uri = completed(&umask_zero)?["spill_uri"]
+        .as_str()
+        .ok_or("spill_uri")?;
+    let path = std::path::Path::new(uri.trim_start_matches("spill://"));
+    assert_eq!(std::fs::metadata(path)?.mode() & 0o777, 0o600, "{uri}");
+    Ok(())
+}
+
+fn tainted_session_with(
+    dir: &std::path::Path,
+    exports: &str,
+) -> Result<(RpcClient, String), Box<dyn std::error::Error>> {
+    let (mut rpc, sid) = RpcClient::session(dir)?;
+    rpc.exec(
+        &sid,
+        &format!("{exports}; curl --version >/dev/null 2>&1"),
+        None,
+    )?;
+    Ok((rpc, sid))
+}
+
+#[test]
+fn a_secret_unset_or_reassigned_by_the_command_that_prints_it_is_still_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-gone")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let unset = rpc.exec(&sid, "echo $API_TOKEN; unset API_TOKEN", None)?;
+    assert!(!mentions(&unset, SECRET), "{unset:?}");
+    rpc.exec(&sid, &format!("export API_TOKEN={SECRET}"), None)?;
+    let reassigned = rpc.exec(&sid, "echo $API_TOKEN; API_TOKEN=x", None)?;
+    assert!(!mentions(&reassigned, SECRET), "{reassigned:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_in_a_touched_path_is_redacted_from_the_manifests() -> Test {
+    let dir = Scratch::new("rpc-secret-manifest")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let touched = rpc.exec(&sid, "echo hi > \"$API_TOKEN\"; cat \"$API_TOKEN\"", None)?;
+    assert!(!mentions(&touched, SECRET), "{touched:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_in_the_working_directory_is_redacted_from_process_spawned() -> Test {
+    let dir = Scratch::new("rpc-secret-cwd")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    rpc.exec(&sid, "mkdir \"$API_TOKEN\"; cd \"$API_TOKEN\"", None)?;
+    let next = rpc.exec(&sid, "true", None)?;
+    assert!(mentions(&next, "process_spawned"), "{next:?}");
+    assert!(!mentions(&next, SECRET), "{next:?}");
+    Ok(())
+}
+
+#[test]
+fn a_policy_blocked_reason_does_not_echo_a_secret() -> Test {
+    let dir = Scratch::new("rpc-secret-blocked")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let policy = json!({"writable_paths": [dir.join("only-here").to_string_lossy()]});
+    let blocked = exec_with_policy(&mut rpc, &sid, "touch \"$API_TOKEN\"", policy.clone())?;
+    assert!(mentions(&blocked, "policy_blocked"), "{blocked:?}");
+    assert!(!mentions(&blocked, SECRET), "{blocked:?}");
+    let redirected = exec_with_policy(&mut rpc, &sid, ": > \"$API_TOKEN\"", policy)?;
+    assert!(mentions(&redirected, "policy_blocked"), "{redirected:?}");
+    assert!(!mentions(&redirected, SECRET), "{redirected:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_used_as_a_column_name_is_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-column")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    for format in ["json", "text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%s\\nx\\n' \"$API_TOKEN\" | from csv",
+            json!({"format": format}),
+        )?;
+        assert!(!mentions(&table, SECRET), "{format}: {table:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_redacted_in_the_forms_the_shells_own_serializers_write() -> Test {
+    let dir = Scratch::new("rpc-secret-escaped")?;
+    let (mut rpc, sid) = tainted_session_with(
+        &dir,
+        "export PRIV_KEY=$'-----BEGIN-----\\nabcdefgh\"ij\\\\kl|mn\\n-----END-----'",
+    )?;
+    for sink in ["to json", "to csv", "to tsv", "to md"] {
+        let out = rpc.exec(&sid, &format!("env | {sink}"), None)?;
+        assert!(mentions(&out, "PRIV_KEY"), "{sink}: {out:?}");
+        assert!(!mentions(&out, "abcdefgh"), "{sink}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_that_parses_as_a_number_is_redacted() -> Test {
+    let dir = Scratch::new("rpc-secret-number")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export DB_PASSWORD=48151623")?;
+    for format in ["json", "text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf 'a\\n%s\\n' \"$DB_PASSWORD\" | from csv",
+            json!({"format": format}),
+        )?;
+        assert!(!mentions(&table, "48151623"), "{format}: {table:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_carried_out_of_the_environment_stays_redacted_in_later_execs() -> Test {
+    let dir = Scratch::new("rpc-secret-carried")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    rpc.exec(
+        &sid,
+        "LEAK=$API_TOKEN; echo $API_TOKEN > leak.txt; unset API_TOKEN",
+        None,
+    )?;
+    let echoed = rpc.exec(&sid, "echo $LEAK; echo $LEAK >&2; cat leak.txt", None)?;
+    assert!(mentions(&echoed, "[REDACTED]"), "{echoed:?}");
+    assert!(!mentions(&echoed, SECRET), "{echoed:?}");
+
+    let snapshot = rpc.request("session.snapshot", json!({"session_id": sid}))?;
+    assert!(!mentions(&snapshot, SECRET), "{snapshot:?}");
+
+    let policy = json!({"writable_paths": [dir.join("only-here").to_string_lossy()]});
+    let blocked = exec_with_policy(&mut rpc, &sid, "touch \"$LEAK\"", policy)?;
+    assert!(mentions(&blocked, "policy_blocked"), "{blocked:?}");
+    assert!(!mentions(&blocked, SECRET), "{blocked:?}");
+    Ok(())
+}
+
+#[test]
+fn a_secret_is_redacted_in_the_quoting_the_builtins_write_it_in() -> Test {
+    let dir = Scratch::new("rpc-secret-quoted")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, r#"export A_PASSWORD='zq9$xk'\''wv!ut s'"#)?;
+    for command in [
+        "declare -p A_PASSWORD",
+        "declare -x",
+        "export -p",
+        "set",
+        "printf '%q\\n' \"$A_PASSWORD\"",
+        "echo ${A_PASSWORD@Q}",
+    ] {
+        let out = rpc.exec(&sid, command, None)?;
+        assert!(!mentions(&out, "zq9"), "{command}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secret_unset_before_the_taint_is_still_redacted_from_the_server_environment() -> Test {
+    let dir = Scratch::new("rpc-process-env")?;
+    let (mut rpc, sid) =
+        RpcClient::session_with_env(&dir, &[("API_TOKEN", std::ffi::OsStr::new(SECRET))])?;
+    rpc.exec(&sid, "unset API_TOKEN", None)?;
+    rpc.exec(&sid, "curl --version >/dev/null 2>&1", None)?;
+    let environ = rpc.exec(&sid, "cat /proc/$$/environ", None)?;
+    assert!(mentions(&environ, "API_TOKEN="), "{environ:?}");
+    assert!(!mentions(&environ, SECRET), "{environ:?}");
+    Ok(())
+}
+
+#[test]
+fn server_environment_secrets_with_odd_names_or_bytes_are_redacted() -> Test {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Scratch::new("rpc-process-env-odd")?;
+    let (mut rpc, sid) = RpcClient::session_with_env(
+        &dir,
+        &[
+            ("my-svc_TOKEN", std::ffi::OsStr::new("svc-secret-value")),
+            (
+                "RAW_TOKEN",
+                std::ffi::OsStr::from_bytes(b"\xffraw-secret-bytes"),
+            ),
+        ],
+    )?;
+    rpc.exec(&sid, "curl --version >/dev/null 2>&1", None)?;
+    let out = rpc.exec(
+        &sid,
+        "cat /proc/$$/environ; /usr/bin/printenv my-svc_TOKEN",
+        None,
+    )?;
+    assert!(mentions(&out, "RAW_TOKEN="), "{out:?}");
+    assert!(!mentions(&out, "svc-secret-value"), "{out:?}");
+    assert!(!mentions(&out, "raw-secret-bytes"), "{out:?}");
+    Ok(())
+}
+
+#[test]
+fn the_remembered_secrets_are_bounded_and_the_oldest_are_forgotten_first() -> Test {
+    let dir = Scratch::new("rpc-secret-bound")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    let loop_over = |body: &str| format!("i=0; while [ $i -lt 300 ]; do {body}; i=$((i+1)); done");
+    rpc.exec(&sid, &loop_over("export A${i}_TOKEN=aaaa-value-$i"), None)?;
+    rpc.exec(
+        &sid,
+        &loop_over("unset A${i}_TOKEN; export B${i}_TOKEN=bbbb-value-$i"),
+        None,
+    )?;
+    rpc.exec(&sid, &loop_over("unset B${i}_TOKEN"), None)?;
+    let out = rpc.exec(&sid, "echo aaaa-value-0 bbbb-value-299", None)?;
+    assert_eq!(
+        stream(&out, "stdout"),
+        "aaaa-value-0 [REDACTED]\n",
+        "{out:?}"
+    );
     Ok(())
 }

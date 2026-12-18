@@ -24,7 +24,7 @@ A script can start with `#!/usr/bin/env koa`. `-e`, `-u`, `-f` and `-o pipefail`
 
 `koa -c` and `koa FILE` parse the whole text before they run anything, and `koa -n` also reads `-c STRING` or stdin. A syntax error prints `file:line:col: message (CODE)` and a hint, then exits 2 with nothing run. Piped stdin runs each complete command as it arrives. A missing script and an unknown command exit 127.
 
-The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history`. Up, Down and Ctrl-R browse it, ghost autosuggestions appear from history (Right, End or Ctrl-E accepts the line, Alt-F one word), Tab completes commands, aliases, flags, table columns and paths, and the usual readline keys work.
+The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history` (mode 0600, never through a symlink). Up, Down and Ctrl-R browse it, ghost autosuggestions appear from history (Right, End or Ctrl-E accepts the line, Alt-F one word), Tab completes commands, aliases, flags, table columns and paths, and the usual readline keys work.
 
 Before the first prompt it runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file, an empty `KOA_RC` runs none, and `--norc` skips it. `-c`, scripts and RPC never read it. A syntax error prints `file:line:`, and the rest of the file still runs.
 
@@ -91,11 +91,11 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 `exec` takes `session_id` and `command`, and streams events: `process_spawned`, `stream_chunk`, `policy_blocked`, `rule_triggered` and `completed`. Tables arrive as records in `stream_chunk`, or as one compact string with `format: "compact"`. A syntax error is returned as a structured error with a code, a span and a hint, and nothing runs.
 
 - `timeout_ms` stops the command, including its child processes, and completes with exit code 124.
-- `max_output_bytes` cuts the output. `completed` then has `truncated: true` and a `spill_uri` that points at a file in the temp directory with the full output. A server start removes spill files older than an hour.
+- `max_output_bytes` cuts the output. `completed` then has `truncated: true` and a `spill_uri` that points at a 0600 file with the output (redacted, capped at 64 MiB) in `$XDG_RUNTIME_DIR/koa`, or in `koa-<uid>` under the temp directory when that variable is unset; the directory is 0700 and owned by you. The server removes spill files older than an hour, sweeping every 30 seconds. Without `max_output_bytes`, stdout and stderr are still captured only up to 64 MiB each; the rest is dropped and the output ends in a truncation marker.
 - `policy` takes `allow_network`, `writable_paths` and `dry_run`; unknown fields are an error. A session's first policy, from `session.create`, `session.restore` or the `exec` that creates it, is its ceiling, and forks keep it. A writable path that does not exist is an error. Later execs can only narrow it: an exec without a policy gets the ceiling, and a writable path outside it blocks the exec. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. A confined child does not get `KOA_SOCK`.
 - `stream_rules` take a `name`, a `pattern` and `abort_on_match`. A line that contains the pattern sends `rule_triggered` and can end the run with exit code 1.
 - `completed` lists the files builtins changed in `mutated_files_manifest`.
-- After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, values of 8 bytes or more of variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in the output.
+- After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs (by name or path), the session stays tainted: from then on, values of 8 bytes or more of exported variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in every output path (records, text, stderr, spill files, rule matches and `session.snapshot`), before `max_output_bytes` cuts the output. The values in koa's own startup environment count too. The session remembers the values that leave its environment, so a value stays redacted after you unset the variable or copy it into another one.
 
 `koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, koa never runs a command itself: an unreachable or busy server, a server run by another user, an unparsable or empty value, `KOA_WRITABLE_PATHS` without a directory, or any invocation that cannot attach (`-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name or stdin) ends with exit code 2 and nothing runs. Two runs are exempt: the interactive prompt, where a person is typing, and koa's own background children, which carry the policy of the session that started them. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
 
@@ -103,6 +103,7 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 
 - A command holds a whole table in memory before it passes it on. Tables do not stream.
 - The RPC policy matches names. `/usr/bin/touch` and `bash -c` get past it, so it is not a sandbox.
+- Redaction is a literal match of the secret values koa has seen and of the encodings koa itself writes (raw, JSON, CSV, TSV, Markdown, shell quoting, `printf %q`). It is not a boundary against a command that transforms a secret, such as `base64`, `rev` or `cut`, or that turns it into a number that prints differently (`from csv` reads `007654321` as `7654321`). The session forgets the oldest remembered values beyond 256 values or 64 KiB. A tool's own JSON escapes such as uppercase `\u00E9`, PHP's `\/` or a value trimmed of its trailing CR, LF or spaces are not matched.
 - macOS is untested.
 
 ## Development

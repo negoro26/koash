@@ -3,12 +3,12 @@ mod cell;
 mod datum;
 mod fit;
 mod json;
+mod redact;
 mod rows;
 mod schema;
 mod text;
 mod typed;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 
@@ -20,6 +20,7 @@ pub use batch::{RecordBatch, Row, RowOrder};
 pub use datum::Datum;
 pub use fit::{TableStyle, render_fitted};
 pub use json::{Records, StructuredRecord};
+pub use redact::{Redactor, SeenSecrets};
 pub use rows::{CellValue, Record, RowSink, Rows};
 pub use schema::{ColType, Column, Schema, TextForm};
 pub use text::{batch_to_compact_sigil, render_batch_table};
@@ -162,18 +163,4 @@ pub fn hashline_bytes(line: &[u8]) -> [u8; 3] {
 pub fn hashline_tag(line: &str) -> String {
     let bytes = hashline_bytes(line.as_bytes());
     String::from_utf8_lossy(&bytes).into_owned()
-}
-
-pub fn redact_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
-    let mut out = text.to_string();
-    for (k, v) in env {
-        let upper = k.to_ascii_uppercase();
-        let secret = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
-            .iter()
-            .any(|suffix| upper.ends_with(suffix));
-        if secret && v.len() >= 8 && out.contains(v.as_str()) {
-            out = out.replace(v.as_str(), "[REDACTED]");
-        }
-    }
-    out
 }

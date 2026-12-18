@@ -1,18 +1,19 @@
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::fs_util::{Lease, reflink, state_dir};
+use crate::fs_util::{DirFd, Lease, open_unfollowed, reflink, state_dir};
 
 #[derive(Debug)]
 pub struct Snapshot {
-    path: PathBuf,
+    dir: Arc<DirFd>,
+    name: String,
     copied: u64,
 }
 
 impl Snapshot {
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub(crate) fn open(&self) -> io::Result<std::fs::File> {
+        self.dir.open_file(&self.name)
     }
 
     pub(crate) fn copied_bytes(&self) -> u64 {
@@ -22,7 +23,7 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.dir.remove_file(&self.name);
     }
 }
 
@@ -31,11 +32,17 @@ pub(crate) enum SnapshotError {
     Io(io::Error),
 }
 
+struct Open {
+    dir: Arc<DirFd>,
+    undo: DirFd,
+    _lease: Lease,
+}
+
 pub(crate) struct UndoStore {
     root: PathBuf,
     session_id: String,
     next: u64,
-    open: Option<(PathBuf, Lease)>,
+    open: Option<Open>,
 }
 
 impl UndoStore {
@@ -56,43 +63,58 @@ impl UndoStore {
     ) -> Result<Snapshot, SnapshotError> {
         self.next += 1;
         let name = format!("snap-{}", self.next);
+        let dir = self.walked_dir().map_err(SnapshotError::Io)?;
+        let mut to = dir.create_private_file(&name).map_err(SnapshotError::Io)?;
         let mut snap = Snapshot {
-            path: self.dir().map_err(SnapshotError::Io)?.join(name),
+            dir,
+            name,
             copied: 0,
         };
-        if reflink(src, &snap.path).is_ok() {
+        let mut from = open_unfollowed(src).map_err(SnapshotError::Io)?;
+        if reflink(&from, &to).is_ok() {
             return Ok(snap);
         }
         if len > copy_budget {
             return Err(SnapshotError::OverBudget);
         }
-        snap.copied = std::fs::copy(src, &snap.path).map_err(SnapshotError::Io)?;
+        snap.copied = io::copy(&mut from, &mut to).map_err(SnapshotError::Io)?;
         Ok(snap)
     }
 
-    fn dir(&mut self) -> io::Result<&Path> {
-        let open = match &mut self.open {
-            Some(open) => open,
-            slot @ None => slot.insert(create_dir(&self.root, &self.session_id)?),
+    fn walked_dir(&mut self) -> io::Result<Arc<DirFd>> {
+        let Some(open) = &self.open else {
+            let (undo, dir) = walk(&self.root, &self.session_id, true)?;
+            let lease = Lease::acquire(&dir)?;
+            let dir = Arc::new(dir);
+            self.open = Some(Open {
+                dir: Arc::clone(&dir),
+                undo,
+                _lease: lease,
+            });
+            return Ok(dir);
         };
-        Ok(&open.0)
+        let (_, current) = walk(&self.root, &self.session_id, false)?;
+        if current.identity()? != open.dir.identity()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the undo store directory was replaced",
+            ));
+        }
+        Ok(Arc::clone(&open.dir))
     }
 }
 
-fn create_dir(root: &Path, session_id: &str) -> io::Result<(PathBuf, Lease)> {
-    let dir = state_dir(root)?.join("undo").join(session_id);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let lease = Lease::acquire(&dir)?;
-    Ok((dir, lease))
+fn walk(root: &Path, session_id: &str, create: bool) -> io::Result<(DirFd, DirFd)> {
+    let undo = state_dir(root, create)?.child("undo", create)?;
+    let dir = undo.child(session_id, create)?;
+    Ok((undo, dir))
 }
 
 impl Drop for UndoStore {
     fn drop(&mut self) {
-        if let Some((dir, _)) = &self.open {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(open) = &self.open {
+            open.dir.clear();
+            let _ = open.undo.remove_dir(&self.session_id);
         }
     }
 }

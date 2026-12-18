@@ -89,7 +89,7 @@ listing() {
     cd "$SCRATCH" || return
     find . -printf '%p %y %m %s\n' | LC_ALL=C sort
     find . -type f -readable -exec sha256sum {} + | LC_ALL=C sort
-    sha256sum "$ROOT"/spill/* 2>/dev/null | sed -E 's# .*/koa-spill-[0-9]+-[0-9]+# koa-spill#'
+    find "$ROOT/spill" -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort | sed -E 's# .*/(koa-)?spill-[0-9]+-[0-9]+(-[0-9]+)?# koa-spill#'
 }
 
 normalize() {
