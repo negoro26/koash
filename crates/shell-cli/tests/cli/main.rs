@@ -6,5 +6,6 @@ mod drift;
 mod effects;
 mod fusion;
 mod hermetic;
+mod limits;
 mod process;
 mod rpc;

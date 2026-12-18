@@ -976,6 +976,24 @@ fn a_policy_error_that_echoes_a_huge_path_is_still_the_policy_error() -> Test {
 }
 
 #[test]
+fn a_signal_to_the_shell_pid_ends_at_most_its_own_session() -> Test {
+    let dir = Scratch::new("rpc-signal-self")?;
+    let (mut rpc, doomed) = RpcClient::session(&dir)?;
+    let other = new_session(&mut rpc)?;
+    let sent = rpc.exec(&doomed, "trap 'echo caught' USR1; kill -USR1 $$", None)?;
+    assert!(
+        error_code(&sent) == Some("E_SESSION_LOST") || completed(&sent).is_ok(),
+        "{sent:?}"
+    );
+    let alive = rpc.exec(&other, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    let fresh = new_session(&mut rpc)?;
+    let again = rpc.exec(&fresh, "echo alive", None)?;
+    assert_eq!(stream(&again, "stdout"), "alive\n", "{again:?}");
+    Ok(())
+}
+
+#[test]
 fn a_session_that_lowered_a_limit_still_forks() -> Test {
     let dir = Scratch::new("rpc-fork-ulimit")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;
@@ -1011,6 +1029,22 @@ fn a_session_in_a_directory_that_is_not_utf8_refuses_a_fork_and_keeps_running() 
         "{reply}"
     );
     let alive = rpc.exec(&parent, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn writing_through_proc_self_never_reaches_the_protocol_streams() -> Test {
+    let dir = Scratch::new("rpc-proc-self")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let other = new_session(&mut rpc)?;
+    let written = rpc.exec(
+        &sid,
+        "echo injected > /proc/self/fd/1; echo injected > /proc/self/fd/0; echo injected > /proc/self/fd/2",
+        None,
+    )?;
+    assert!(completed(&written).is_ok(), "{written:?}");
+    let alive = rpc.exec(&other, "echo alive", None)?;
     assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
     Ok(())
 }
