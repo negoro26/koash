@@ -671,7 +671,7 @@ impl<'a> Expander<'a> {
             Param::Indirect(inner) => return self.indirect(inner),
             Param::Named(name) => session
                 .vars
-                .scalar(name.as_str())
+                .scalar(name.as_str(), &session.options)
                 .map_or(Val::Unset, |s| Val::One(s.into_owned())),
             Param::Positional(0) | Param::Special(Special::ShellName) => {
                 Val::One(session.vars.script_name().to_string())
@@ -762,7 +762,11 @@ impl<'a> Expander<'a> {
 
     fn param(&mut self, p: &ParamExpansion, quoted: bool, out: &mut dyn Out) -> Expanded<()> {
         if let (ParamOp::Get, Param::Named(name)) = (&p.op, &p.param) {
-            match self.session.vars.scalar(name.as_str()) {
+            match self
+                .session
+                .vars
+                .scalar(name.as_str(), &self.session.options)
+            {
                 Some(text) => {
                     out.text(&text, if quoted { Kind::Quoted } else { Kind::Value });
                     return Ok(());

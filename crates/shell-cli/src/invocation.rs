@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use shell_kernel::options::{Effect, OptionId, Scope};
+use shell_kernel::options::{Effect, OptionId, Options, Scope};
 
 pub enum Input {
     Command(String),
@@ -10,8 +10,8 @@ pub enum Input {
     Stdin,
 }
 
-fn live_option(id: Option<OptionId>) -> Option<OptionId> {
-    id.filter(|id| matches!(id.def().effect, Effect::Live(_)))
+fn honoured_option(id: Option<OptionId>) -> Option<OptionId> {
+    id.filter(|id| matches!(id.def().effect, Effect::Live(_)) || Options::default().get(*id))
 }
 
 pub struct Run {
@@ -101,7 +101,7 @@ impl Invocation {
                 }
                 "-o" => {
                     let name = utf8(args.next().ok_or("-o requires an option name")?, "-o")?;
-                    let id = live_option(OptionId::find(&name, Scope::Set))
+                    let id = honoured_option(OptionId::find(&name, Scope::Set))
                         .ok_or_else(|| format!("-o {name}: unsupported option name"))?;
                     flags.push(id);
                 }
@@ -113,7 +113,7 @@ impl Invocation {
                             'n' => noexec = true,
                             'l' | 'i' => {}
                             other => flags.push(
-                                live_option(OptionId::by_letter(other))
+                                honoured_option(OptionId::by_letter(other))
                                     .ok_or_else(|| format!("-{other}: invalid option"))?,
                             ),
                         }

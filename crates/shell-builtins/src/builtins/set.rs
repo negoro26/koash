@@ -52,11 +52,16 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
         return Ok(Value::from_batch(rows.finish()));
     }
 
+    if args == ["+o"] {
+        return Ok(Value::from_bytes(option_script(session).into_bytes()));
+    }
+
     let (changes, positional, deferred) = parse(args)?;
     let mut ignored = Vec::new();
     for (id, enable) in changes {
+        let changes_state = session.options.get(id) != enable;
         session.options.set(id, enable);
-        if matches!(id.def().effect, Effect::Inert { .. }) {
+        if changes_state && matches!(id.def().effect, Effect::Inert { .. }) {
             ignored.push(id.def().name);
         }
     }
@@ -75,6 +80,15 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
         Some(diag) => Err(diag),
         None => Ok(Value::Empty),
     }
+}
+
+fn option_script(session: &Session) -> String {
+    OptionId::all(Scope::Set)
+        .map(|id| {
+            let sign = if session.options.get(id) { '-' } else { '+' };
+            format!("set {sign}o {}\n", id.def().name)
+        })
+        .collect()
 }
 
 const USAGE: &str = "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]";
@@ -119,7 +133,7 @@ fn parse(args: &[String]) -> Result<Parsed, StructuredDiagnostic> {
                             usage_error(format!("set: {sign}{letter}: invalid option"), USAGE)
                         })?
                     };
-                    if option.def().effect == Effect::Refused {
+                    if enable && option.def().effect == Effect::Refused {
                         return Err(usage_error(
                             format!("set: {} is not supported", option.def().name),
                             USAGE,

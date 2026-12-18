@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use shell_syntax::Status;
 use shell_syntax::ast::Name;
 
+use crate::options::{Options, Scope};
+
 const DEFAULT_IFS: &str = " \t\n";
 const BASH_VERSION: &str = "5.3.0(1)-release";
 
@@ -150,6 +152,8 @@ enum Computed {
     Ppid,
     Uid,
     Euid,
+    ShellOpts,
+    BashOpts,
 }
 
 impl Computed {
@@ -162,12 +166,17 @@ impl Computed {
             "PPID" => Self::Ppid,
             "UID" => Self::Uid,
             "EUID" => Self::Euid,
+            "SHELLOPTS" => Self::ShellOpts,
+            "BASHOPTS" => Self::BashOpts,
             _ => return None,
         })
     }
 
     fn readonly(self) -> bool {
-        matches!(self, Self::Ppid | Self::Uid | Self::Euid)
+        matches!(
+            self,
+            Self::Ppid | Self::Uid | Self::Euid | Self::ShellOpts | Self::BashOpts
+        )
     }
 }
 
@@ -277,7 +286,7 @@ impl Dynamic {
         true
     }
 
-    fn read(&self, var: Computed) -> String {
+    fn read(&self, var: Computed, options: &Options) -> String {
         match var {
             Computed::Random => self.next_random().to_string(),
             Computed::Seconds => {
@@ -288,6 +297,8 @@ impl Dynamic {
             Computed::Ppid => nix::unistd::getppid().to_string(),
             Computed::Uid => nix::unistd::getuid().to_string(),
             Computed::Euid => nix::unistd::geteuid().to_string(),
+            Computed::ShellOpts => options.enabled(Scope::Set),
+            Computed::BashOpts => options.enabled(Scope::Shopt),
         }
     }
 }
@@ -389,9 +400,9 @@ impl Vars {
         self.store.table.get(name)
     }
 
-    pub fn scalar(&self, name: &str) -> Option<Cow<'_, str>> {
+    pub fn scalar(&self, name: &str, options: &Options) -> Option<Cow<'_, str>> {
         Computed::of(name)
-            .map(|computed| self.dynamic.read(computed))
+            .map(|computed| self.dynamic.read(computed, options))
             .map(Cow::Owned)
             .or_else(|| self.get_scalar(name).map(Cow::Borrowed))
     }

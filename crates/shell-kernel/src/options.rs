@@ -23,6 +23,7 @@ pub enum Scope {
 pub enum Effect {
     Live(Opt),
     Inert { default: bool },
+    Twin(&'static str),
     Refused,
 }
 
@@ -121,7 +122,7 @@ static TABLE: [OptionDef; 86] = [
     shopt("hostcomplete", ON),
     shopt("huponexit", OFF),
     shopt("inherit_errexit", OFF),
-    shopt("interactive_comments", ON),
+    shopt("interactive_comments", Effect::Twin("interactive-comments")),
     shopt("lastpipe", OFF),
     shopt("lithist", OFF),
     shopt("localvar_inherit", OFF),
@@ -248,6 +249,7 @@ impl Options {
             Effect::Inert { default } => {
                 default ^ (self.flipped[usize::from(id.0 / 64)] >> (id.0 % 64) & 1 == 1)
             }
+            Effect::Twin(name) => self.is_set_named(name),
             Effect::Refused => false,
         }
     }
@@ -263,8 +265,40 @@ impl Options {
                     *self.flip(id) |= bit;
                 }
             }
+            Effect::Twin(name) => {
+                if let Some(twin) = OptionId::find(name, Scope::Set) {
+                    self.set(twin, on);
+                }
+            }
             Effect::Refused => {}
         }
+    }
+
+    pub fn enabled(&self, scope: Scope) -> String {
+        let mut names = OptionId::all(scope)
+            .filter(|id| self.get(*id))
+            .map(|id| id.def().name);
+        let mut out = names.next().unwrap_or_default().to_string();
+        for name in names {
+            out.push(':');
+            out.push_str(name);
+        }
+        out
+    }
+
+    pub fn flag_string(&self, interactive: bool) -> String {
+        let mut letters: Vec<char> = OptionId::all(Scope::Set)
+            .filter(|id| self.get(*id))
+            .filter_map(|id| id.def().letter)
+            .collect();
+        if interactive {
+            letters.push('i');
+        }
+        letters.sort_by_key(|letter| (letter.is_ascii_uppercase(), *letter));
+        if self.command {
+            letters.push('c');
+        }
+        letters.into_iter().collect()
     }
 
     pub fn is_set_named(&self, name: &str) -> bool {

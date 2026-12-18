@@ -293,19 +293,7 @@ impl Session {
     }
 
     pub fn flag_string(&self) -> String {
-        let o = &self.options;
-        [
-            (o.errexit, 'e'),
-            (o.noglob, 'f'),
-            (true, 'h'),
-            (self.interactive(), 'i'),
-            (o.nounset, 'u'),
-            (true, 'B'),
-            (o.command, 'c'),
-        ]
-        .into_iter()
-        .filter_map(|(on, flag)| on.then_some(flag))
-        .collect()
+        self.options.flag_string(self.interactive())
     }
 
     pub fn new(interactive: bool) -> Result<Self, StructuredDiagnostic> {
