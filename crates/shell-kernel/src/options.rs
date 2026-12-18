@@ -11,6 +11,14 @@ pub enum Opt {
     Globstar,
     Nounset,
     Noclobber,
+    Failglob,
+    Nocaseglob,
+    Nocasematch,
+    PatsubReplacement,
+    XpgEcho,
+    ShiftVerbose,
+    InheritErrexit,
+    CdableVars,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +96,7 @@ static TABLE: [OptionDef; 86] = [
     shopt("assoc_expand_once", OFF),
     shopt("autocd", OFF),
     shopt("bash_source_fullpath", OFF),
-    shopt("cdable_vars", OFF),
+    shopt("cdable_vars", Effect::Live(Opt::CdableVars)),
     shopt("cdspell", OFF),
     shopt("checkhash", OFF),
     shopt("checkjobs", OFF),
@@ -106,11 +114,11 @@ static TABLE: [OptionDef; 86] = [
     shopt("dirspell", OFF),
     shopt("dotglob", Effect::Live(Opt::Dotglob)),
     shopt("execfail", OFF),
-    shopt("expand_aliases", OFF),
+    shopt("expand_aliases", ON),
     shopt("extdebug", OFF),
     shopt("extglob", OFF),
     shopt("extquote", ON),
-    shopt("failglob", OFF),
+    shopt("failglob", Effect::Live(Opt::Failglob)),
     shopt("force_fignore", ON),
     shopt("globasciiranges", ON),
     shopt("globskipdots", ON),
@@ -121,7 +129,7 @@ static TABLE: [OptionDef; 86] = [
     shopt("histverify", OFF),
     shopt("hostcomplete", ON),
     shopt("huponexit", OFF),
-    shopt("inherit_errexit", OFF),
+    shopt("inherit_errexit", Effect::Live(Opt::InheritErrexit)),
     shopt("interactive_comments", Effect::Twin("interactive-comments")),
     shopt("lastpipe", OFF),
     shopt("lithist", OFF),
@@ -130,19 +138,19 @@ static TABLE: [OptionDef; 86] = [
     shopt("login_shell", OFF),
     shopt("mailwarn", OFF),
     shopt("no_empty_cmd_completion", OFF),
-    shopt("nocaseglob", OFF),
-    shopt("nocasematch", OFF),
+    shopt("nocaseglob", Effect::Live(Opt::Nocaseglob)),
+    shopt("nocasematch", Effect::Live(Opt::Nocasematch)),
     shopt("noexpand_translation", OFF),
     shopt("nullglob", Effect::Live(Opt::Nullglob)),
-    shopt("patsub_replacement", ON),
+    shopt("patsub_replacement", Effect::Live(Opt::PatsubReplacement)),
     shopt("progcomp", ON),
     shopt("progcomp_alias", OFF),
     shopt("promptvars", ON),
     shopt("restricted_shell", OFF),
-    shopt("shift_verbose", OFF),
+    shopt("shift_verbose", Effect::Live(Opt::ShiftVerbose)),
     shopt("sourcepath", ON),
     shopt("varredir_close", OFF),
-    shopt("xpg_echo", OFF),
+    shopt("xpg_echo", Effect::Live(Opt::XpgEcho)),
 ];
 
 const _: () = assert!(TABLE.len() <= 128);
@@ -170,7 +178,7 @@ impl OptionId {
     }
 }
 
-fn default_globstar() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -182,7 +190,7 @@ pub struct Options {
     pub nullglob: bool,
     #[serde(default)]
     pub dotglob: bool,
-    #[serde(default = "default_globstar")]
+    #[serde(default = "default_true")]
     pub globstar: bool,
     pub nounset: bool,
     pub unbound_status: Status,
@@ -190,6 +198,22 @@ pub struct Options {
     pub command: bool,
     #[serde(default)]
     pub noclobber: bool,
+    #[serde(default)]
+    pub failglob: bool,
+    #[serde(default)]
+    pub nocaseglob: bool,
+    #[serde(default)]
+    pub nocasematch: bool,
+    #[serde(default = "default_true")]
+    pub patsub_replacement: bool,
+    #[serde(default)]
+    pub xpg_echo: bool,
+    #[serde(default)]
+    pub shift_verbose: bool,
+    #[serde(default)]
+    pub inherit_errexit: bool,
+    #[serde(default)]
+    pub cdable_vars: bool,
     #[serde(default)]
     flipped: [u64; 2],
 }
@@ -207,6 +231,14 @@ impl Default for Options {
             unbound_status: Status::FAILURE,
             command: false,
             noclobber: false,
+            failglob: false,
+            nocaseglob: false,
+            nocasematch: false,
+            patsub_replacement: true,
+            xpg_echo: false,
+            shift_verbose: false,
+            inherit_errexit: false,
+            cdable_vars: false,
             flipped: [0; 2],
         }
     }
@@ -223,6 +255,14 @@ impl Options {
             Opt::Globstar => self.globstar,
             Opt::Nounset => self.nounset,
             Opt::Noclobber => self.noclobber,
+            Opt::Failglob => self.failglob,
+            Opt::Nocaseglob => self.nocaseglob,
+            Opt::Nocasematch => self.nocasematch,
+            Opt::PatsubReplacement => self.patsub_replacement,
+            Opt::XpgEcho => self.xpg_echo,
+            Opt::ShiftVerbose => self.shift_verbose,
+            Opt::InheritErrexit => self.inherit_errexit,
+            Opt::CdableVars => self.cdable_vars,
         }
     }
 
@@ -236,6 +276,14 @@ impl Options {
             Opt::Globstar => &mut self.globstar,
             Opt::Nounset => &mut self.nounset,
             Opt::Noclobber => &mut self.noclobber,
+            Opt::Failglob => &mut self.failglob,
+            Opt::Nocaseglob => &mut self.nocaseglob,
+            Opt::Nocasematch => &mut self.nocasematch,
+            Opt::PatsubReplacement => &mut self.patsub_replacement,
+            Opt::XpgEcho => &mut self.xpg_echo,
+            Opt::ShiftVerbose => &mut self.shift_verbose,
+            Opt::InheritErrexit => &mut self.inherit_errexit,
+            Opt::CdableVars => &mut self.cdable_vars,
         }
     }
 
@@ -250,6 +298,17 @@ impl Options {
                 default ^ (self.flipped[usize::from(id.0 / 64)] >> (id.0 % 64) & 1 == 1)
             }
             Effect::Twin(name) => self.is_set_named(name),
+            Effect::Refused => false,
+        }
+    }
+
+    pub fn can_set(id: OptionId, on: bool) -> bool {
+        match id.def().effect {
+            Effect::Live(_) => true,
+            Effect::Inert { default } => on == default,
+            Effect::Twin(name) => {
+                OptionId::find(name, Scope::Set).is_some_and(|twin| Self::can_set(twin, on))
+            }
             Effect::Refused => false,
         }
     }

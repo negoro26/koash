@@ -227,6 +227,8 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
 const SHOPT_EFFECTS: &[(&str, &str, &str)] = &[
     ("dotglob", "echo *", ".dh nf"),
     ("nullglob", "echo zz*", ""),
+    ("failglob", "echo zz*", ""),
+    ("nocaseglob", "echo NF*", "nf"),
 ];
 
 fn shopt_rows(out: &str) -> Vec<(String, bool)> {
@@ -319,12 +321,16 @@ fn every_interface_that_sets_a_shopt_option_agrees_with_every_interface_that_rep
         for (setter, want) in setters {
             let script = format!("{setter}; rc=$?; echo @rc; echo $rc; {}", shopt_tail(&name));
             let run = koa(&dir, &script)?;
-            if section(&run.stdout, "rc").trim() != "0" {
-                found.push(format!("{name}: `{setter}` refused"));
-                continue;
+            let accepted = section(&run.stdout, "rc").trim() == "0";
+            if !accepted && want == default {
+                found.push(format!("{name}: `{setter}` refused its default state"));
             }
+            if !accepted && run.stderr.is_empty() {
+                found.push(format!("{name}: `{setter}` refused silently"));
+            }
+            let expected = if accepted { want } else { default };
             for (reader, state) in shopt_state(&run.stdout, &name) {
-                if state != Some(want) {
+                if state != Some(expected) {
                     found.push(format!(
                         "{name}: after `{setter}` {reader} reports {state:?}"
                     ));

@@ -265,7 +265,11 @@ fn arm_matches(
 ) -> Run<bool> {
     for word in patterns {
         let text = expand(session, ctx, true, |e| e.pattern(word))?;
-        if Pattern::compile(&[(&text, false)]).matches(subject) {
+        let fold = session.options.nocasematch;
+        if Pattern::compile(&[(&text, false)])
+            .folded(fold)
+            .matches(subject)
+        {
             return Ok(true);
         }
     }

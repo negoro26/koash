@@ -25,9 +25,16 @@ struct Class {
 }
 
 impl Class {
-    fn contains(&self, c: char) -> bool {
-        let hit = self.ranges.iter().any(|&(from, to)| from <= c && c <= to)
-            || self.posix.iter().any(|&class| POSIX[class].1(&c));
+    fn holds(&self, c: char) -> bool {
+        self.ranges.iter().any(|&(from, to)| from <= c && c <= to)
+            || self.posix.iter().any(|&class| POSIX[class].1(&c))
+    }
+
+    fn contains(&self, c: char, fold: bool) -> bool {
+        let hit = self.holds(c)
+            || (fold
+                && (c.to_lowercase().any(|l| self.holds(l))
+                    || c.to_uppercase().any(|u| self.holds(u))));
         hit != self.negated
     }
 }
@@ -182,6 +189,7 @@ impl Walk<'_> {
 pub struct Pattern {
     tokens: Vec<Token>,
     classes: Vec<Class>,
+    fold: bool,
 }
 
 impl Pattern {
@@ -222,15 +230,26 @@ impl Pattern {
                 i += taken;
             }
         }
-        Pattern { tokens, classes }
+        Pattern {
+            tokens,
+            classes,
+            fold: false,
+        }
+    }
+
+    pub fn folded(mut self, fold: bool) -> Pattern {
+        self.fold = fold;
+        self
     }
 
     fn accepts(&self, token: Token, c: char) -> bool {
         match token {
             Token::Star => false,
             Token::Any => true,
-            Token::Lit(letter) => letter == c,
-            Token::Class(class) => self.classes[class].contains(c),
+            Token::Lit(letter) => {
+                letter == c || (self.fold && letter.to_lowercase().eq(c.to_lowercase()))
+            }
+            Token::Class(class) => self.classes[class].contains(c, self.fold),
         }
     }
 

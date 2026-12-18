@@ -70,22 +70,50 @@ fn unsupported(what: &str) -> ExpandError {
     .into()
 }
 
-fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str) -> String {
+fn substitute(out: &mut String, with: &str, matched: &str, patsub: bool) {
+    if !patsub {
+        out.push_str(with);
+        return;
+    }
+    let mut chars = with.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.clone().next() {
+                Some(next @ ('&' | '\\')) => {
+                    out.push(next);
+                    chars.next();
+                }
+                _ => out.push('\\'),
+            },
+            '&' => out.push_str(matched),
+            c => out.push(c),
+        }
+    }
+}
+
+fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str, patsub: bool) -> String {
     let mode = match mode {
         ReplaceMode::All if value.is_empty() => ReplaceMode::First,
         mode => mode,
     };
+    let splice = |start: usize, end: usize| {
+        let mut out = String::with_capacity(value.len() + with.len());
+        out.push_str(&value[..start]);
+        substitute(&mut out, with, &value[start..end], patsub);
+        out.push_str(&value[end..]);
+        out
+    };
     match mode {
         ReplaceMode::Prefix => match pat.match_prefix(value, true) {
-            Some(end) => format!("{with}{}", &value[end..]),
+            Some(end) => splice(0, end),
             None => value.to_string(),
         },
         ReplaceMode::Suffix => match pat.match_suffix(value, true) {
-            Some(start) => format!("{}{with}", &value[..start]),
+            Some(start) => splice(start, value.len()),
             None => value.to_string(),
         },
         ReplaceMode::First => match pat.find(value, 0) {
-            Some((start, end)) => format!("{}{with}{}", &value[..start], &value[end..]),
+            Some((start, end)) => splice(start, end),
             None => value.to_string(),
         },
         ReplaceMode::All => {
@@ -95,7 +123,7 @@ fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str) -> String 
                 match pat.find(value, at) {
                     Some((start, end)) if end > start => {
                         out.push_str(&value[at..start]);
-                        out.push_str(with);
+                        substitute(&mut out, with, &value[start..end], patsub);
                         at = end;
                     }
                     Some((start, _)) => {
@@ -471,6 +499,22 @@ impl<'a> Expander<'a> {
                     out.extend(matches);
                     continue;
                 }
+                if self.session.options.failglob {
+                    let text: String = field.syms.iter().map(|s| s.ch).collect();
+                    return Err(ExpandError {
+                        diag: StructuredDiagnostic::new(
+                            Code::Glob,
+                            format!("no match: {text}"),
+                            None,
+                            None,
+                        ),
+                        failure: if self.session.options.errexit {
+                            Failure::Abort
+                        } else {
+                            Failure::Line
+                        },
+                    });
+                }
                 if self.session.options.nullglob {
                     continue;
                 }
@@ -613,7 +657,7 @@ impl<'a> Expander<'a> {
                 let (endpoint, buffer) = Endpoint::buffer();
                 let ctx = self.ctx;
                 let status = self.session.scoped(|s| {
-                    s.options.errexit = false;
+                    s.options.errexit &= s.options.inherit_errexit;
                     s.fds.set(1, endpoint);
                     run_list(s, body, ctx);
                     s.last_status
@@ -772,9 +816,9 @@ impl<'a> Expander<'a> {
         Ok(out)
     }
 
-    fn compile(&mut self, word: &Word) -> Expanded<(String, Pattern)> {
+    fn compile(&mut self, word: &Word, fold: bool) -> Expanded<(String, Pattern)> {
         let text = self.pattern(word)?;
-        let pat = Pattern::compile(&[(&text, false)]);
+        let pat = Pattern::compile(&[(&text, false)]).folded(fold);
         Ok((text, pat))
     }
 
@@ -802,7 +846,7 @@ impl<'a> Expander<'a> {
                 .get_scalar(name.as_str())
                 .is_some_and(|v| !v.is_empty())
         {
-            let (_, pat) = self.compile(pattern)?;
+            let (_, pat) = self.compile(pattern, false)?;
             if let Some(value) = self.session.vars.get_scalar(name.as_str()) {
                 let kept = if matches!(p.op, ParamOp::TrimPrefix { .. }) {
                     pat.match_prefix(value, *longest)
@@ -923,14 +967,14 @@ impl<'a> Expander<'a> {
                 val
             }
             ParamOp::TrimPrefix { longest, pattern } => {
-                let (_, pat) = self.compile(pattern)?;
+                let (_, pat) = self.compile(pattern, false)?;
                 val.map(|v| match pat.match_prefix(&v, *longest) {
                     Some(end) => v[end..].to_string(),
                     None => v,
                 })
             }
             ParamOp::TrimSuffix { longest, pattern } => {
-                let (_, pat) = self.compile(pattern)?;
+                let (_, pat) = self.compile(pattern, false)?;
                 val.map(|v| match pat.match_suffix(&v, *longest) {
                     Some(start) => v[..start].to_string(),
                     None => v,
@@ -941,13 +985,18 @@ impl<'a> Expander<'a> {
                 pattern,
                 replacement,
             } => {
-                let (text, pat) = self.compile(pattern)?;
-                let replacement = self.string(replacement)?;
+                let (text, pat) = self.compile(pattern, self.session.options.nocasematch)?;
+                let patsub = self.session.options.patsub_replacement;
+                let replacement = if patsub {
+                    self.escaped(replacement, "&\\")?
+                } else {
+                    self.string(replacement)?
+                };
                 val.map(|v| {
                     if text.is_empty() && matches!(mode, ReplaceMode::First | ReplaceMode::All) {
                         v
                     } else {
-                        replace(&pat, &v, *mode, &replacement)
+                        replace(&pat, &v, *mode, &replacement, patsub)
                     }
                 })
             }
@@ -961,7 +1010,10 @@ impl<'a> Expander<'a> {
                 all,
                 pattern,
             } => {
-                let pat = pattern.as_ref().map(|w| self.compile(w)).transpose()?;
+                let pat = pattern
+                    .as_ref()
+                    .map(|w| self.compile(w, false))
+                    .transpose()?;
                 let pat = pat.as_ref().map(|(_, pat)| pat);
                 val.map(|s| change_case(s, *upper, *all, pat))
             }

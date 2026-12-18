@@ -8,9 +8,6 @@
   "c3ec8314b070": {
     "reason": "((  !v i++ )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   },
-  "46a354de37da": {
-    "reason": "$((q%)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
-  },
   "4567a1048d17": {
     "reason": "(( () )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   },
@@ -34,15 +31,6 @@
   },
   "3b87006efd31": {
     "reason": "(( x 63 )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
-  },
-  "60e963d0bdcf": {
-    "reason": "shopt with no operands lists options differently from bash"
-  },
-  "5aaa75b8a26d": {
-    "reason": "shopt with no operands lists options differently from bash"
-  },
-  "10e97f25fcd8": {
-    "reason": "shopt -s failglob is accepted but a non-matching glob is not an error in koa"
   },
   "68bfcea09fdd": {
     "reason": "type reports ls as a shell builtin; bash reports /usr/bin/ls"
@@ -73,5 +61,8 @@
     "bash": [
       "5.2"
     ]
+  },
+  "a4572780ae7d": {
+    "reason": "((++y-y 255<<1)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   }
 }
