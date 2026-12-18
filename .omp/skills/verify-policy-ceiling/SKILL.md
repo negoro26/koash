@@ -16,7 +16,7 @@ The check is a TLA+ model run by TLC v1.8.0. The kernel parts are tables that `e
 python3 .omp/skills/verify-policy-ceiling/run.py
 ```
 
-`run.py --help` lists the flags and the exit codes. It needs `git`, `cargo` (the repo's pinned toolchain), `java` and `python3`, and downloads the pinned TLC jar on first use. Read every violation with `/skill:statechart`: it shows the shortest path, and the `step` field of each state is the request that moved it.
+`run.py --help` lists the flags and the exit codes. It needs `git`, `cargo` (the repo's pinned toolchain), `java` and `python3`, and downloads the pinned TLC jar on first use. A violation prints the shortest counterexample TLC found: one line per state, the action that moved it and its `step` field, the request that moved it. Read the states in order as the request sequence.
 
 If a replay scenario fails, the real server does not do what the model says, and the scenario id names the request. If the model fails and the replay passes, replay the model's steps by hand against `koa --rpc` or `koa --socket`. If the real server does not do it, the model is wrong.
 

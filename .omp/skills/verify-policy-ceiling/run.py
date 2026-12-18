@@ -405,7 +405,8 @@ def show_violation(res):
     say(f"  VIOLATED: {res['violated']}")
     for s in trace_steps(res["output"]):
         say(s)
-    say("  Read it with /skill:statechart; the `step` field of each state is the request that moved it.")
+    say("  The `step` field of each state is the request that moved it; read the states in order")
+    say("  as the request sequence and replay it by hand against `koa --rpc` or `koa --socket`.")
 
 
 def conformance(model_dir):
