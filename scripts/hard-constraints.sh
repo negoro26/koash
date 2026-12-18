@@ -24,6 +24,11 @@ while IFS= read -r hit; do
   fail "implicit shell exec at $hit; spawn the program directly instead of forking a shell, or allowlist the exact file:pattern in exec_allow when it is user-facing hint text"
 done < <(grep -rn -F -e /bin/bash -e /bin/sh -e '"bash"' -e '"sh"' crates/*/src || true)
 
+root_allow=" .config .github .gitignore .omp Cargo.lock Cargo.toml LICENSE PKGBUILD README.md clippy.toml crates deny.toml docs proofs rust-toolchain.toml scripts "
+while IFS= read -r entry; do
+  [[ "$root_allow" == *" $entry "* ]] || fail "unexpected tracked entry at the repository root: $entry; move it under a directory or add it to root_allow with the tool that reads it"
+done < <(git ls-files | cut -d/ -f1 | sort -u)
+
 while IFS= read -r hit; do
   fail "lint suppression at $hit; delete the attribute and restructure the code so the lint cannot fire - the only suppression allowed is #[expect(clippy::disallowed_methods, reason = \"...\")]"
 done < <(find crates -name '*.rs' -print0 | xargs -0 perl -0777 -ne '
