@@ -171,22 +171,43 @@ pub fn hashline_tag(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::hashline_tag;
+    use super::{Line, hashline_tag};
+
+    const TAG_VECTORS: &[(&str, &str)] = &[
+        ("", "7zy"),
+        ("alpha", "nnw"),
+        ("fn main() {", "127"),
+        ("    let x = 1;", "x6k"),
+        ("\u{e9}t\u{e9} \u{20ac} \u{1f980}", "yf7"),
+        ("trailing", "1dz"),
+        ("trailing   ", "vp9"),
+        ("\t", "w1w"),
+    ];
 
     #[test]
     fn tags_match_independently_computed_vectors() {
-        let vectors = [
-            ("", "7zy"),
-            ("alpha", "nnw"),
-            ("fn main() {", "127"),
-            ("    let x = 1;", "x6k"),
-            ("\u{e9}t\u{e9} \u{20ac} \u{1f980}", "yf7"),
-            ("trailing", "1dz"),
-            ("trailing   ", "vp9"),
-            ("\t", "w1w"),
-        ];
-        for (line, tag) in vectors {
-            assert_eq!(hashline_tag(line), tag, "{line:?}");
+        for (line, tag) in TAG_VECTORS {
+            assert_eq!(hashline_tag(line), *tag, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn line_tags_keep_the_vectors_for_valid_text_with_any_ending() {
+        for (line, tag) in TAG_VECTORS {
+            assert_eq!(
+                Line::new(line.as_bytes()).tag().as_slice(),
+                tag.as_bytes(),
+                "{line:?}"
+            );
+            for ending in ["\n", "\r\n", "\r"] {
+                let mut raw = String::from(*line);
+                raw.push_str(ending);
+                assert_eq!(
+                    Line::new(raw.as_bytes()).tag().as_slice(),
+                    tag.as_bytes(),
+                    "{line:?} with {ending:?}"
+                );
+            }
         }
     }
 
