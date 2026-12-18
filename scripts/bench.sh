@@ -34,8 +34,10 @@ for bin in "$@"; do
   done
   got=$(cd "$data" && "$bin" -c 'cat lines.txt | last 1 | to json' | grep -c '"line number 200000"')
   [[ $got == 1 ]] || { echo "WRONG: $bin cat|last did not return the last line" >&2; exit 1; }
+  (cd "$data" && "$bin" -c 'cat lines.txt > copy.txt; cat lines.txt | /usr/bin/cat > copy2.txt') && cmp -s "$data/lines.txt" "$data/copy.txt" && cmp -s "$data/lines.txt" "$data/copy2.txt" ||
+    { echo "WRONG: $bin cat did not copy lines.txt byte for byte" >&2; exit 1; }
 done
-echo "outputs checked: ls row counts and cat|last match the data"
+echo "outputs checked: ls row counts, cat|last and cat copies match the data"
 
 bench() {
   local name=$1 dir=$2
@@ -54,6 +56,10 @@ done
 cmds=()
 for bin in "$@"; do cmds+=("$bin -c 'cat lines.txt | last 1'"); done
 bench lines "$data" "${cmds[@]}" "/usr/bin/tail -n 1 lines.txt"
+
+cmds=()
+for bin in "$@"; do cmds+=("$bin -c 'cat lines.txt > copy.txt'" "$bin -c 'cat lines.txt | wc -l'" "$bin -c 'cat lines.txt | grep -c 9999'"); done
+bench bytes "$data" "${cmds[@]}" "/usr/bin/cat lines.txt"
 
 python3 - "$out" "$@" <<'EOF'
 import json, pathlib, statistics, sys

@@ -481,7 +481,7 @@ const GREP_FILE_SETS: [&str; 12] = [
     "nonl plain",
     "crlf",
     "lone plain",
-    "bad bom nul",
+    "nul bad bom",
     "empty blank empty",
     "big plain",
     "missing plain dir",
@@ -610,7 +610,7 @@ fn fused_grep_flag_dialects_match_unfused_pipelines() -> Check {
     let dir = scratch("grep-dialects")?;
     grep_fixtures(&dir)?;
     let combos = grep_combos(&GREP_DIALECT_PATTERNS, &GREP_DIALECT_FLAGS);
-    for files in ["plain", "crlf", "bad bom nul", "missing plain dir"] {
+    for files in ["plain", "crlf", "nul bad bom", "missing plain dir"] {
         for tail in ["", "| first 2", "| last 2 | to json"] {
             assert_grep_same(&dir, &combos, files, tail)?;
         }

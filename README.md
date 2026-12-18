@@ -88,9 +88,11 @@ koa -c 'find src | where ext == rs | group-by ext'
 
 On a terminal, a table fits the screen. koa reads the width from the terminal or `COLUMNS`, cuts the widest columns first, and ends a cut cell in `…`. A single row that does not fit prints as one `name  value` line per column.
 
-Off a terminal, a table becomes text. That covers a pipe into a program, a file written with `>` or `>>`, and redirected stdout. The text is the column marked as the line text: `name` for `ls`, `path` for `find`, `text` for `cat`. A table without a marked column prints every cell, tab-separated, with no header. `select` clears the mark. So `ls | wc -l` counts files, `cat a > b` copies a file, and `ls | to json > files.json` writes JSON.
+Off a terminal, a table becomes text. That covers a pipe into a program, a file written with `>` or `>>`, `$( )` and redirected stdout. The text is the column marked as the line text: `name` for `ls`, `path` for `find`, `text` for `cat`. A table without a marked column prints every cell, tab-separated, with no header. `select` clears the mark. So `ls | wc -l` counts files and `ls | to json > files.json` writes JSON.
 
-`grep` on a table matches each row's text and keeps the whole row. `tee` and `uniq` on a table pass it through.
+`cat`, `head`, `tail` and `grep` keep the exact bytes of each line: its `\r\n`, a missing final newline, NUL bytes and invalid UTF-8. Their text is what the GNU program prints, so `cat a > b` copies a file and `cat a | cat > b` does too. The `text` column and the `hash` leave the line ending out, and the `text` column shows an invalid byte as `U+FFFD`. When a program, a file or `$( )` reads the output, these builtins print the bytes and build no table. They then add what GNU adds: `==> name <==` headers for `head` and `tail` with several files, and `name:` and `line:` prefixes for `grep` with several files or `-n`. `$( )` drops NUL bytes, as bash does.
+
+`grep` on a table matches each row's text and keeps the whole row. It matches the line with its `\r`, as GNU grep does, so `a$` does not match `a\r\n`. A file whose first 256 KiB hold a NUL byte is binary: `grep` prints `grep: NAME: binary file matches` on stderr instead of the lines, exits 0 and still counts with `-c`. `tee` and `uniq` on a table pass it through.
 
 ### Builtins and the system programs
 
@@ -104,19 +106,26 @@ A builtin that shares its name with a coreutils, grep, findutils or procps progr
 | --- | --- | --- |
 | Usage errors (a missing operand, a bad number) | Exit 2. | Coreutils exits 1. |
 | An option the builtin lacks, `head -n -N`, or any argument to `env` | Runs the system program, so the status is its own. | |
-| `cat`, `head`, `tail` on a file with no final newline | The last row gains a newline. `cat --raw` keeps the bytes. | Output is byte-exact. |
-| `head` and `tail` with several files, `grep` with several files or `-n` | Text output has no `==> name <==` headers and no `name:` or `line:` prefixes. The `file` and `line` columns carry them. | Prints them. |
 | `cat -n`, `cat -r`, `cat -L` | The line number is in the `line` column. `-r` and `-L` are koa options. | `-n` numbers the text. `-r` and `-L` are errors. |
 | `ls -a`, `ls d/*` | No `.` and `..` rows, and one table for all operands. | Lists `.` and `..` and prints a header per directory. |
 | `find` | Skips hidden entries and honours ignore files unless `--hidden` is given. | Lists everything. |
 | `cp -r d d/sub` | Refuses before copying. | Copies part of the tree, then fails with the same status. |
 | `dir` | Alias of `ls`. | Coreutils `dir` is `ls -C -b`. |
 
+`scripts/verify-gnu-bytes.py` compares the bytes of `cat`, `head`, `tail` and `grep` with the system programs. The inputs are CRLF, CR, LF, a missing final newline, an empty file, NUL bytes, invalid UTF-8, a 300 KB line and mixed endings. Each case runs with stdout captured, with a redirect, with a pipe into `/usr/bin/cat` and inside `$( )`, and with one and with several files. Two differences are deliberate:
+
+| Area | koa | System program |
+| --- | --- | --- |
+| `$( )` over invalid UTF-8 | A variable holds text, so each invalid sequence becomes `U+FFFD`. | bash keeps the bytes. |
+| `cat a b \| grep x`, where `a` has no final newline | The rows of each file stay apart. | The last line of `a` and the first line of `b` are one line of the stream. |
+
 ### Safe edits with hashline
 
 `cat`, `grep`, `head` and `tail` return `file`, `line`, `hash` and `text` columns. The `hash` is a 3-character tag of the line text, without its line ending. It uses the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` compares tags without regard to case.
 
 `patch` edits a line only if the line still has the tag you give. After a change by anyone else, it fails with `E_HASH_MISMATCH` and writes nothing. A tag holds 15 bits, so about 1 in 32768 changed lines keeps its tag.
+
+`patch` keeps the ending of every line it does not touch, also in a file with CRLF, mixed endings or invalid UTF-8. A new line takes the ending of the line it replaces, and a last line without a newline stays without one.
 
 ```bash
 koa -c 'cat main.rs | to json'                          # main.rs line 2 has hash x6k

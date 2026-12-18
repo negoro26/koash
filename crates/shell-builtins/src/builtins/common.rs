@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use shell_kernel::Session;
 use shell_value::{
-    Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes, record,
+    Code, Column, Line, Record, RecordBatch, Rows, StructuredDiagnostic, Value, record,
 };
 
 use super::line_matcher::{LineMatcher, LineMatcherBuilder};
@@ -38,7 +38,7 @@ record! {
         file: &'a str,
         line: u64,
         hash: &'a str,
-        #[text] text: &'a str,
+        #[text] text: Line<'a>,
     }
 }
 
@@ -75,8 +75,8 @@ pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
         .eq(HASHLINE_COLUMNS.iter().map(Column::name))
 }
 
-pub(crate) fn push_hashline_row(rows: &mut Rows, file: &str, line: u64, text: &str) {
-    let tag = hashline_bytes(text.as_bytes());
+pub(crate) fn push_hashline_line(rows: &mut Rows, file: &str, line: u64, text: Line<'_>) {
+    let tag = text.tag();
     rows.push(&HashlineRow {
         file,
         line,
@@ -85,13 +85,15 @@ pub(crate) fn push_hashline_row(rows: &mut Rows, file: &str, line: u64, text: &s
     });
 }
 
+pub(crate) fn raw_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split_inclusive(|b| *b == b'\n')
+}
+
 pub(crate) fn text_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    (!bytes.is_empty())
-        .then(|| body.split(|b| *b == b'\n'))
-        .into_iter()
-        .flatten()
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+    raw_lines(bytes).map(|line| {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        line.strip_suffix(b"\r").unwrap_or(line)
+    })
 }
 
 pub(crate) fn push_hashline_rows<'a>(
@@ -100,9 +102,8 @@ pub(crate) fn push_hashline_rows<'a>(
     first: u64,
     lines: impl Iterator<Item = &'a [u8]>,
 ) {
-    for (offset, line) in lines.enumerate() {
-        let text = String::from_utf8_lossy(line);
-        push_hashline_row(rows, label, first + offset as u64, &text);
+    for (offset, raw) in lines.enumerate() {
+        push_hashline_line(rows, label, first + offset as u64, Line::new(raw));
     }
 }
 

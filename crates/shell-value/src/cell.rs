@@ -1,3 +1,4 @@
+use crate::line::End;
 use crate::typed::{FileMode, UnixTime};
 use crate::{ColType, Column, Datum};
 
@@ -8,8 +9,20 @@ pub(crate) enum Cell {
     Int(i64),
     UInt(u64),
     Float(f64),
-    Str { len: u32, off: u64 },
-    Json { len: u32, off: u64 },
+    Str {
+        len: u32,
+        off: u64,
+    },
+    Json {
+        len: u32,
+        off: u64,
+    },
+    Line {
+        len: u32,
+        off: u64,
+        end: End,
+        lossy: bool,
+    },
 }
 
 const _: () = assert!(size_of::<Cell>() == 16);
@@ -28,6 +41,7 @@ impl Cell {
             Cell::Float(n) => Datum::Float(n),
             Cell::Str { len, off } => Datum::Str(span(text, len, off)),
             Cell::Json { len, off } => Datum::Json(span(text, len, off)),
+            Cell::Line { len, off, .. } => Datum::Str(span(text, len, off)),
         }
     }
 }

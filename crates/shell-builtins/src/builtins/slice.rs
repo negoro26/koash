@@ -6,7 +6,7 @@ use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     Opened, ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
-    resolve_path, skip_lines, text_lines, usage_error,
+    raw_lines, resolve_path, skip_lines, usage_error,
 };
 use super::fs_ops::{describe, fail};
 use crate::args::Args;
@@ -125,7 +125,7 @@ pub(super) fn run(
 ) -> Result<Value, StructuredDiagnostic> {
     let args = Args::parse(sig, raw_args)?;
     let (unit, window) = selection(sig, end, &args)?;
-    let raw = args.has("raw") || matches!(unit, Unit::Bytes);
+    let raw = args.has("raw") || matches!(unit, Unit::Bytes) || session.fds.wants_text();
 
     if args.operands.is_empty() {
         return from_input(input, unit, window);
@@ -139,7 +139,7 @@ pub(super) fn run(
     let mut printed = 0usize;
     for operand in &args.operands {
         let (label, mut source) = if *operand == "-" {
-            let bytes = input.take().map(Value::into_raw_bytes).unwrap_or_default();
+            let bytes = input.take().map(Value::into_text_bytes).unwrap_or_default();
             ("standard input", Source::Opened(Opened::from_bytes(bytes)))
         } else {
             match open(session, sig, operand, bound(unit, window)) {
@@ -174,7 +174,7 @@ pub(super) fn run(
                     }
                 },
             };
-            push_hashline_rows(&mut rows, label, first, text_lines(&bytes));
+            push_hashline_rows(&mut rows, label, first, raw_lines(&bytes));
         }
         printed += 1;
     }
@@ -200,7 +200,7 @@ fn from_input(input: Value, unit: Unit, window: Window) -> Result<Value, Structu
             Ok(Value::from_batch(batch))
         }
         other => {
-            let mut source = Opened::from_bytes(other.into_raw_bytes());
+            let mut source = Opened::from_bytes(other.into_text_bytes());
             let (_, bytes) = source
                 .select(unit, window)
                 .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None))?;

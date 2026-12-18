@@ -1,0 +1,256 @@
+#### cat copies a file byte for byte through a redirect, a pipe and tee
+## setup: printf 'a\r\nb\r\n' > crlf; printf 'a\nb' > nonl; printf 'a\0b\nc\n' > nul; printf 'a\377\376\nb\n' > bad; printf 'a\r\nb\nc\r\nd' > mixed; printf 'a\rb\r' > cr; : > empty; head -c 300000 /dev/zero | tr '\0' x > long
+for n in crlf nonl nul bad mixed cr empty long; do
+  cat $n > o1; cmp -s $n o1 || echo redirect:$n
+  cat $n | cat > o2; cmp -s $n o2 || echo rows:$n
+  cat $n | /usr/bin/cat > o3; cmp -s $n o3 || echo pipe:$n
+  cat $n | tee o4 > /dev/null; cmp -s $n o4 || echo tee:$n
+  cat -L 1:1 $n > o5; /usr/bin/head -n 1 $n | cmp -s - o5 || echo range:$n
+done
+echo done
+---
+done
+
+#### cat of several files joins them the way GNU cat does
+## setup: printf 'a\r\nb' > f1; printf 'c\n' > f2; printf 'd\xff' > f3
+cat f1 f2 f3 > o1; /usr/bin/cat f1 f2 f3 | cmp -s - o1 && echo redirect
+cat f1 f2 f3 | cat > o2; cmp -s o1 o2 && echo rows
+cat f1 f2 f3 | /usr/bin/cat > o3; cmp -s o1 o3 && echo pipe
+---
+redirect
+rows
+pipe
+
+#### head and tail keep line endings, a missing final newline and invalid bytes
+## setup: printf 'a\r\nb\r\nc' > f; printf 'x\0y\n\377\n' > g
+for n in f g; do
+  head -n 2 $n > o1; /usr/bin/head -n 2 $n | cmp -s - o1 || echo head:$n
+  tail -n 2 $n > o2; /usr/bin/tail -n 2 $n | cmp -s - o2 || echo tail:$n
+  tail -n +2 $n > o3; /usr/bin/tail -n +2 $n | cmp -s - o3 || echo from:$n
+  cat $n | head -n 2 > o4; /usr/bin/head -n 2 $n | cmp -s - o4 || echo piped-head:$n
+  cat $n | tail -n 1 > o5; /usr/bin/tail -n 1 $n | cmp -s - o5 || echo piped-tail:$n
+done
+echo done
+---
+done
+
+#### head and tail with several files print the GNU headers off the terminal
+## setup: printf 'a\r\nb\r\n' > f; printf 'c\nd' > g
+head -n 1 f g > o1; /usr/bin/head -n 1 f g | cmp -s - o1 && echo head
+tail -n 1 f g > o2; /usr/bin/tail -n 1 f g | cmp -s - o2 && echo tail
+---
+head
+tail
+
+#### grep prints matching lines with their carriage returns and ends the last one
+## setup: printf 'a\r\nb\r\nab' > f; printf '\377a\n\377b\n' > g
+for n in f g; do
+  grep a $n > o1; /usr/bin/grep a $n | cmp -s - o1 || echo file:$n
+  grep -v a $n > o2; /usr/bin/grep -v a $n | cmp -s - o2 || echo invert:$n
+  cat $n | grep a > o3; /usr/bin/grep a $n | cmp -s - o3 || echo cat:$n
+  cat $n | cat | grep a > o4; /usr/bin/grep a $n | cmp -s - o4 || echo rows:$n
+  grep a < $n > o5; /usr/bin/grep a $n | cmp -s - o5 || echo stdin:$n
+done
+echo done
+---
+done
+
+#### grep with several files or -n prints the GNU prefixes off the terminal
+## setup: printf 'a1\r\nb\n' > f; printf 'a2' > g
+grep a f g > o1; /usr/bin/grep a f g | cmp -s - o1 && echo files
+grep -n a f > o2; /usr/bin/grep -n a f | cmp -s - o2 && echo numbered
+grep -c a f g > o3; /usr/bin/grep -c a f g | cmp -s - o3 && echo counts
+---
+files
+numbered
+counts
+
+#### grep reports a file with NUL bytes as binary instead of printing it
+## setup: printf 'a\0b\nc\n' > bin; printf 'zzz\n' > text
+## stderr: bin: binary file matches
+grep a bin text; echo $?; grep -c a bin; cat bin | grep c; echo $?; grep -q a bin; echo $?; grep zzz bin; echo $?
+---
+0
+1
+0
+0
+1
+
+#### grep keeps a match printed before the NUL and messages only a match after it
+## setup: printf 'secret\n' > deep; awk 'BEGIN { for (i = 0; i < 100000; i++) printf "x\n" }' >> deep; printf '\000y\n' >> deep
+## setup: printf 'secret\n' > pre; awk 'BEGIN { for (i = 0; i < 50000; i++) printf "x\n" }' > post; printf '\000zzz\n' >> post
+## stderr: !binary file matches
+grep secret deep; echo d:$?
+grep secret < deep; echo s:$?
+cat pre post | grep secret; echo f:$?
+---
+secret
+d:0
+secret
+s:0
+secret
+f:0
+
+#### a line ending is not part of the text column or the hash
+## setup: printf 'a\r\nb\r\n' > crlf; printf 'a\nb\n' > lf
+cat crlf | to compact; cat lf | to compact
+---
+@schema:file|line|hash|text
+crlf¦1¦r9q¦a
+crlf¦2¦rzy¦b
+@schema:file|line|hash|text
+lf¦1¦r9q¦a
+lf¦2¦rzy¦b
+
+#### patch keeps the line endings of the file it edits
+## setup: printf 'a\r\nb\r\nc\r\n' > f; printf 'a\r\nX\r\nc\r\n' > want
+h=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch f 2:$h X | select status | to compact | tail -n 1
+cmp -s f want && echo same
+---
+patched
+same
+
+#### patch replaces a last line without a newline and adds none
+## setup: printf 'a\r\nb' > f; printf 'a\r\nX' > want
+h=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch f 2:$h X > /dev/null
+cmp -s f want && echo same
+---
+same
+
+#### patch gives each new line the ending of the line it replaces
+## setup: printf 'a\r\nb\nc\r\n' > f; printf 'X\r\nY\nZ\nc\r\n' > want
+h1=$(cat -L 1:1 f | select hash | to compact | tail -n 1); h2=$(cat -L 2:2 f | select hash | to compact | tail -n 1)
+printf 'X\nY\nZ\n' | patch --stdin f 1:$h1..2:$h2 > /dev/null
+cmp -s f want && echo same
+---
+same
+
+#### patch deletes a CRLF line without touching the others
+## setup: printf 'a\r\nb\r\nc\r\n' > f; printf 'a\r\nc\r\n' > want
+h=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch f 2:$h --delete > /dev/null
+cmp -s f want && echo same
+---
+same
+
+#### patch edits a file with invalid UTF-8 and leaves those bytes alone
+## setup: printf 'a\377\r\nb\r\n' > f; printf 'a\377\r\nX\r\n' > want
+h=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch f 2:$h X > /dev/null
+cmp -s f want && echo same
+---
+same
+
+#### grep and cat read a process substitution once
+## setup: printf 'hello\nworld\n' > f
+grep hello <(cat f); echo $?
+cat <(cat f) | grep hello; echo $?
+cat <(cat f) | grep -c o
+---
+hello
+0
+hello
+0
+2
+
+#### grep reads a named pipe with a one-shot writer without opening it twice
+## setup: mkfifo p q
+echo hello > p & grep hello p; echo $?
+echo hello > q & cat q | grep hello; echo $?
+---
+hello
+0
+hello
+0
+
+#### grep treats a NUL in the 65th operand as binary on the fused cat path
+## setup: i=1; while [ $i -le 64 ]; do printf "secret in %02d\n" $i > $(printf "f%02d" $i); i=$((i+1)); done; printf "\000secret in 65\n" > f65
+## stderr: binary file matches
+cat f* | grep secret
+---
+secret in 01
+secret in 02
+secret in 03
+secret in 04
+secret in 05
+secret in 06
+secret in 07
+secret in 08
+secret in 09
+secret in 10
+secret in 11
+secret in 12
+secret in 13
+secret in 14
+secret in 15
+secret in 16
+secret in 17
+secret in 18
+secret in 19
+secret in 20
+secret in 21
+secret in 22
+secret in 23
+secret in 24
+secret in 25
+secret in 26
+secret in 27
+secret in 28
+secret in 29
+secret in 30
+secret in 31
+secret in 32
+secret in 33
+secret in 34
+secret in 35
+secret in 36
+secret in 37
+secret in 38
+secret in 39
+secret in 40
+secret in 41
+secret in 42
+secret in 43
+secret in 44
+secret in 45
+secret in 46
+secret in 47
+secret in 48
+secret in 49
+secret in 50
+secret in 51
+secret in 52
+secret in 53
+secret in 54
+secret in 55
+secret in 56
+secret in 57
+secret in 58
+secret in 59
+secret in 60
+secret in 61
+secret in 62
+secret in 63
+secret in 64
+
+#### fused grep streams operands one at a time under a low fd limit
+## setup: awk 'BEGIN { for (i = 0; i < 2000; i++) printf "hello world\n" > sprintf("h%04d", i) }' </dev/null
+sh -c 'ulimit -n 256; exec "$KOA" -c "cat h* | grep hello"' > many 2> manyerr
+echo rc:$?
+wc -l < many
+grep -c E_CAT manyerr
+---
+rc:0
+2000
+0
+
+#### lines that differ only in invalid bytes get different tags and anchors
+## setup: printf 'a\377\nb\n' > f; printf 'a\376\nb\n' > g; printf 'a\376\nb\n' > keep; printf 'X\nb\n' > want
+h=$(cat -L 1:1 f | select hash | to compact | tail -n 1); h2=$(cat -L 1:1 g | select hash | to compact | tail -n 1)
+[ "$h" != "$h2" ] && echo differ
+patch g 1:$h X > /dev/null 2>&1; echo $?
+cmp -s g keep && echo unchanged
+patch g 1:$h2 X > /dev/null; cmp -s g want && echo patched
+---
+differ
+1
+unchanged
+patched

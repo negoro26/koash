@@ -171,11 +171,19 @@ impl WriteFaults {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Fds(Vec<(u32, Endpoint)>, WriteFaults);
+pub struct Fds(Vec<(u32, Endpoint)>, WriteFaults, bool);
 
 impl Fds {
     pub fn faults(&self) -> &WriteFaults {
         &self.1
+    }
+
+    pub fn wants_text(&self) -> bool {
+        self.2
+    }
+
+    pub fn want_text(&mut self, text: bool) {
+        self.2 = text;
     }
 
     pub fn get(&self, fd: u32) -> Option<&Endpoint> {

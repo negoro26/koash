@@ -1,8 +1,9 @@
 use std::io::Write;
+use std::ops::Range;
 
 use nix::fcntl::OFlag;
 use shell_kernel::Session;
-use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record};
+use shell_value::{Code, Line, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
 use super::common::{resolve_path, what_if};
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
@@ -123,6 +124,41 @@ fn parse_options<'a>(
     Ok(options)
 }
 
+fn line_tag(raw: &[u8]) -> String {
+    String::from_utf8_lossy(&Line::new(raw).tag()).into_owned()
+}
+
+fn spliced(raws: &[&[u8]], replaced: Range<usize>, new_lines: &[String]) -> Vec<u8> {
+    let ending = |at: usize| Line::new(raws[at]).terminator();
+    let fallback = raws
+        .iter()
+        .map(|raw| Line::new(raw).terminator())
+        .find(|ending| !ending.is_empty())
+        .unwrap_or(b"\n");
+    let size = raws.iter().map(|raw| raw.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(size);
+    for raw in &raws[..replaced.start] {
+        out.extend_from_slice(raw);
+    }
+    let last = replaced.end - 1;
+    for (at, text) in new_lines.iter().enumerate() {
+        out.extend_from_slice(text.as_bytes());
+        let paired = ending((replaced.start + at).min(last));
+        let kept = if at + 1 == new_lines.len() {
+            ending(last)
+        } else if paired.is_empty() {
+            fallback
+        } else {
+            paired
+        };
+        out.extend_from_slice(kept);
+    }
+    for raw in &raws[replaced.end..] {
+        out.extend_from_slice(raw);
+    }
+    out
+}
+
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let leading = args
         .iter()
@@ -142,7 +178,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let new_lines = if options.delete {
         Vec::new()
     } else if options.stdin {
-        let text = String::from_utf8(input.into_raw_bytes()).map_err(|e| {
+        let text = String::from_utf8(input.into_text_bytes()).map_err(|e| {
             StructuredDiagnostic::new(
                 Code::PatchRead,
                 format!("invalid UTF-8 stdin: {e}"),
@@ -163,20 +199,20 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     };
 
     let path = resolve_path(session, file_arg);
-    let content = std::fs::read_to_string(&path)
+    let content = std::fs::read(&path)
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchRead, &e, None))?;
     session.record_read(&path);
-    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let raws: Vec<&[u8]> = content.split_inclusive(|b| *b == b'\n').collect();
     for (line, expected) in [(start, start_hash), (end, end_hash)] {
-        let Some(text) = lines.get(line - 1) else {
+        let Some(raw) = raws.get(line - 1) else {
             return Err(StructuredDiagnostic::new(
                 Code::HashMismatch,
-                format!("line {line} out of bounds (file has {} lines)", lines.len()),
+                format!("line {line} out of bounds (file has {} lines)", raws.len()),
                 None,
                 Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
             ));
         };
-        let actual = hashline_tag(text);
+        let actual = line_tag(raw);
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(StructuredDiagnostic::new(
                 Code::HashMismatch,
@@ -188,7 +224,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             ));
         }
     }
-    let old_hash = hashline_tag(&lines[start - 1]);
+    let old_hash = line_tag(raws[start - 1]);
     let new_hash = new_lines
         .first()
         .map(|line| hashline_tag(line))
@@ -205,16 +241,12 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     }
 
     let place = session.gate()?.at(&path)?;
-    lines.splice(start - 1..end, new_lines);
-    let mut updated = lines.join("\n");
-    if content.ends_with('\n') && !updated.is_empty() {
-        updated.push('\n');
-    }
+    let updated = spliced(&raws, start - 1..end, &new_lines);
     session.record_preimage(&path);
     let mode = session.creation_mode(0o666);
     place
         .open(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC, mode)
-        .and_then(|mut file| file.write_all(updated.as_bytes()))
+        .and_then(|mut file| file.write_all(&updated))
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchWrite, &e, None))?;
     session.record_mutation(path.to_string_lossy().to_string());
     let mut rows = Rows::of::<PatchRow>(1);

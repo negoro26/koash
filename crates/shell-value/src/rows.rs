@@ -1,4 +1,5 @@
 use crate::cell::{Cell, span};
+use crate::line::{Line, Verbatim};
 use crate::typed::{FileMode, OrBlank, UnixTime};
 use crate::{ColType, Column, Datum, RecordBatch, Schema};
 
@@ -11,6 +12,12 @@ pub trait CellValue {
 impl CellValue for &str {
     fn put(&self, row: &mut RowSink<'_>) {
         row.put_str(self);
+    }
+}
+
+impl CellValue for Line<'_> {
+    fn put(&self, row: &mut RowSink<'_>) {
+        row.put_line(self);
     }
 }
 impl CellValue for u64 {
@@ -85,6 +92,7 @@ pub struct Rows {
     schema: Schema,
     cells: Vec<Cell>,
     text: String,
+    verbatim: Verbatim,
     ncols: usize,
     typed: bool,
 }
@@ -101,6 +109,7 @@ impl Rows {
             cells: Vec::with_capacity(rows * ncols),
             schema,
             text: String::new(),
+            verbatim: Verbatim::default(),
             ncols,
             typed,
         }
@@ -137,7 +146,7 @@ impl Rows {
     }
 
     pub fn finish(self) -> RecordBatch {
-        RecordBatch::from_parts(self.schema, self.cells, self.text)
+        RecordBatch::from_parts(self.schema, self.cells, self.text, self.verbatim)
     }
 
     pub fn finish_or_empty(self) -> RecordBatch {
@@ -193,6 +202,23 @@ impl RowSink<'_> {
             }
         };
         self.push(cell);
+    }
+
+    pub fn put_line(&mut self, line: &Line<'_>) {
+        let (len, off) = self.rows.append(line.text());
+        let lossy = match line.body_if_lossy() {
+            Some(body) => {
+                self.rows.verbatim.push(off, body);
+                true
+            }
+            None => false,
+        };
+        self.push(Cell::Line {
+            len,
+            off,
+            end: line.end(),
+            lossy,
+        });
     }
 
     fn ty(&self) -> ColType {

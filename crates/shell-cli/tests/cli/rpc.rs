@@ -42,6 +42,24 @@ fn external_output_arrives_inside_protocol_messages() -> Test {
 }
 
 #[test]
+fn files_written_inside_a_session_keep_the_bytes_that_json_cannot_carry() -> Test {
+    let dir = Scratch::new("rpc-bytes")?;
+    let source = b"a\r\nb\xff\xfe\n\x00z\r\nlast";
+    std::fs::write(dir.join("f"), source)?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = rpc.exec(
+        &sid,
+        "cat f > g; cat f | cat > h; cat f | /usr/bin/cat > i; head -n 9 f > j; tail -n 9 f > k",
+        None,
+    )?;
+    assert_eq!(completed(&events)?["exit_code"], 0, "{events:?}");
+    for name in ["g", "h", "i", "j", "k"] {
+        assert_eq!(std::fs::read(dir.join(name))?, source, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_timeout_kills_the_whole_process_group_and_frees_the_session() -> Test {
     let dir = Scratch::new("rpc-timeout")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;

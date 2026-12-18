@@ -1036,6 +1036,16 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             Kind::Inline(_) => settle(&mut exits, &mut link, Status::OK),
             Kind::Builtin(builtin) if native => {
                 let sink = Sink::from_fds(&fds, plan.ctx.mode);
+                let piped = marker
+                    .as_ref()
+                    .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
+                fds.want_text(if piped {
+                    stages
+                        .get(idx + 1)
+                        .is_some_and(|next| takes_text(session, next))
+                } else {
+                    sink.wants_text()
+                });
                 let watch = launched.pgid.filter(|_| session.interactive());
                 let result = builtin_input(*builtin, stage, input, &fds, &ambient, watch, plan)
                     .and_then(|value| {
@@ -1049,12 +1059,9 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 }
                 let soft_failure = reports.status.max(carried);
                 inherited = reports.downstream;
-                let to_link = marker
-                    .as_ref()
-                    .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
                 let mut produced = None;
                 let status = match result {
-                    Ok(value) if to_link => {
+                    Ok(value) if piped => {
                         produced = Some(value);
                         soft_failure
                     }
@@ -1266,4 +1273,12 @@ fn text_twin(
             .map(|raw| resolve_path(session, raw))
             .collect(),
     )
+}
+
+fn takes_text(session: &Session, stage: &Stage) -> bool {
+    match &stage.kind {
+        Kind::External(_) | Kind::Detached(_) => true,
+        Kind::Builtin(builtin) => text_twin(session, *builtin, stage, false).is_some(),
+        _ => false,
+    }
 }
