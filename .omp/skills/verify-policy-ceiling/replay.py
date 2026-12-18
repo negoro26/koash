@@ -52,6 +52,9 @@ class Rpc:
         last = self.call("session.create", params)[-1]
         return last["result"]["session_id"] if "result" in last else "ERROR: " + last["error"]["message"]
 
+    def close_session(self, sid):
+        return self.call("session.close", {"session_id": sid})[-1]
+
     def close(self):
         self.proc.stdin.close()
         self.proc.wait()
@@ -94,9 +97,34 @@ def run(koa):
         check("R12a a narrowed exec is blocked", rpc.exec(free, f"touch {a}/k", {"dry_run": True}), "BLOCKED")
         check("R12b and the next exec has the ceiling back, not the narrowing", rpc.exec(free, f"touch {a}/k"), "ran exit=0")
         check("R9 a no-network request on a session with no ceiling is checked against the request", rpc.exec(free, "curl http://127.0.0.1:1/", {"allow_network": False}), "BLOCKED")
-        if abi >= 1:
-            wrote = rpc.exec(dry, f"sh -c 'echo x > {a}/h'")
-            check("R8 an opaque program under dry_run cannot write (the kernel confines it)", wrote + (" and wrote" if (a / "h").exists() else ""), "ran exit=1")
+        check("R8a an external program under dry_run is refused", rpc.exec(dry, f"sh -c 'echo x > {a}/h'"), "BLOCKED")
+        if abi >= 3:
+            confined = rpc.create(policy={"writable_paths": [str(a)]})
+            wrote = rpc.exec(confined, f"sh -c 'echo x > {b}/h'")
+            check("R8b an external program cannot write outside writable_paths (the kernel confines it)", wrote + (" and wrote" if (b / "h").exists() else ""), "ran exit=1")
+        kept = rpc.create()
+        rpc.exec(kept, f"exec 3>{a}/fd", {"writable_paths": [str(a)]})
+        rpc.exec(kept, "echo leaked >&3", {"writable_paths": [str(b)]})
+        check("R13 a descriptor an exec left open does not carry a write into an exec with another write scope", (a / "fd").read_text() or "empty", "empty")
+        isolated = rpc.call("session.fork", {"session_id": s, "isolated": True})[-1]["result"]["session_id"]
+        check("R3b an isolated fork keeps the ceiling", rpc.exec(isolated, f"touch {b}/i"), "BLOCKED")
+        rpc.exec("worker-dies", "true", {"writable_paths": [str(a)]}, auto_create=True)
+        check("R14a before its worker ends, the id has the ceiling", rpc.exec("worker-dies", f"touch {b}/w"), "BLOCKED")
+        rpc.exec("worker-dies", "kill -9 $$")
+        check("R14b after its worker ended, auto_create gives the id the ceiling of the new request (by design: StableIds)", rpc.exec("worker-dies", f"touch {b}/w", auto_create=True), "ran exit=0")
+        gap = rpc.create(policy={"writable_paths": [str(a)]})
+        closed = (rpc.close_session(gap).get("result") or {}).get("closed")
+        check("R15a session.close releases the session and names it closed", f"closed={closed}", f"closed=['{gap}']")
+        check("R15b after a close, auto_create rebirths the id with the ceiling of the new request, not the closed one (known gap: an id has no ceiling)", rpc.exec(gap, f"touch {b}/r15", auto_create=True), "ran exit=0")
+        parent = rpc.create(policy={"writable_paths": [str(a)]})
+        iso = rpc.call("session.fork", {"session_id": parent, "isolated": True})[-1]["result"]["session_id"]
+        plain = rpc.call("session.fork", {"session_id": parent})[-1]["result"]["session_id"]
+        reply = rpc.close_session(parent)
+        check("R16a closing a parent releases its isolated fork and spares a plain fork",
+              f"closed={sorted((reply.get('result') or {}).get('closed', []))}", f"closed={sorted([parent, iso])}")
+        check("R16b the isolated fork is gone: no request reaches it", rpc.exec(iso, f"touch {b}/r16"), "ERROR")
+        check("R16c and no later request obtains its ceiling: auto_create rebirths the id with the new request's ceiling", rpc.exec(iso, f"touch {b}/r16c", auto_create=True), "ran exit=0")
+        check("R16d a plain fork of a closed parent keeps running", rpc.exec(plain, f"touch {a}/r16d"), "ran exit=0")
     finally:
         rpc.close()
 
@@ -115,6 +143,8 @@ def socket_reach(koa, base, abi):
     name = "R11 a restricted exec cannot connect to the server socket (I1, needs Landlock ABI 9)"
     if shutil.which("python3") is None:
         return (name, True, "skipped: no python3")
+    if abi < 3:
+        return (name, True, f"ABI {abi} < 3: no restricted exec runs, so none can connect")
     sockdir = base / "sock"
     sockdir.mkdir(mode=0o700)
     sock = sockdir / "koa.sock"
@@ -129,7 +159,7 @@ def socket_reach(koa, base, abi):
         client = socket.socket(socket.AF_UNIX)
         client.connect(str(sock))
         reader = client.makefile("rw")
-        reader.write(json.dumps({"id": 1, "method": "session.create", "params": {"policy": {"dry_run": True}}}) + "\n")
+        reader.write(json.dumps({"id": 1, "method": "session.create", "params": {"policy": {"writable_paths": [str(base / "a")]}}}) + "\n")
         reader.flush()
         sid = json.loads(reader.readline())["result"]["session_id"]
         probe = f"python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.connect('{sock}')\""

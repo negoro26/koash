@@ -341,7 +341,7 @@ Three skills under `.omp/skills/` check what `check.sh` does not:
 | Skill | Run | Checks |
 | --- | --- | --- |
 | `verify-proofs` | `bash .omp/skills/verify-proofs/run.sh all` | The Lean proofs still describe the code they guard, and the differentials pass. `run.sh drift` lists covered files that changed. |
-| `verify-policy-ceiling` | `python3 .omp/skills/verify-policy-ceiling/run.py` | A TLA+ model of the session policy ceiling, with a replay of 18 scenarios against a built `koa`. |
+| `verify-policy-ceiling` | `python3 .omp/skills/verify-policy-ceiling/run.py` | A TLA+ model of the session policy ceiling, with a replay of scenarios against a built `koa`. |
 | `verify-koa` | `python3 .omp/skills/verify-koa/koactl.py doctor` | Drives the real binary through the prompt, `-c` and RPC in a scratch directory and records evidence. |
 
 Run `verify-proofs` after a change to the pattern matcher or the fusion code, and `verify-policy-ceiling` after a change to sessions, the policy or the socket. `docs/ARCHITECTURE.md` maps the crates, explains the decisions behind them and says how to add a command.

@@ -1,2 +1,3 @@
 extract/Cargo.lock
 extract/target/
+.state/

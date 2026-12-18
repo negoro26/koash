@@ -91,7 +91,7 @@
  },
  {
   "name": "fork_child_unpinned",
-  "says": "a fork forgets the parent's ceiling and starts with no limits",
+  "says": "the child worker builds a fork with no ceiling",
   "catch": "tables",
   "expect": [
    "ForkNeverWidens"
@@ -99,12 +99,32 @@
   "edits": [
    {
     "file": "crates/shell-kernel/src/session.rs",
-    "old": "            sandbox: self.ceiling.clone(),\n            ceiling: self.ceiling.clone(),\n",
+    "old": "        child.sandbox = image.ceiling.clone();\n        child.ceiling = image.ceiling;\n",
     "new": ""
    }
   ],
   "replay": [
-   "R3"
+   "R3",
+   "R3b"
+  ]
+ },
+ {
+  "name": "fork_image_drops_ceiling",
+  "says": "the parent worker sends a fork image without its ceiling",
+  "catch": "tables",
+  "expect": [
+   "ForkNeverWidens"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "            ceiling: self.ceiling.clone(),\n",
+    "new": "            ceiling: SandboxPolicy::default(),\n"
+   }
+  ],
+  "replay": [
+   "R3",
+   "R3b"
   ]
  },
  {
@@ -112,13 +132,14 @@
   "says": "a dry-run-only policy counts as unrestricted: no ruleset, no static check",
   "catch": "tables",
   "expect": [
+   "EnforceMatchesSpec",
    "RestrictedMeansNarrowerThanDefault"
   ],
   "edits": [
    {
     "file": "crates/shell-kernel/src/landlock.rs",
-    "old": "self.dry_run || !self.allow_network || !self.writable_paths.is_empty()",
-    "new": "!self.allow_network || !self.writable_paths.is_empty()"
+    "old": "        self.dry_run || !self.writable_paths.is_empty()\n",
+    "new": "        !self.writable_paths.is_empty()\n"
    }
   ],
   "replay": [
@@ -141,8 +162,23 @@
   ]
  },
  {
+  "name": "gate_open_under_dry",
+  "says": "a builtin's write gate is open under dry_run",
+  "catch": "tables",
+  "expect": [
+   "GateMatchesSpec"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "        if self.sandbox.dry_run {\n            return Ok(Gate::Dry);\n        }\n",
+    "new": ""
+   }
+  ]
+ },
+ {
   "name": "restore_skips_ceiling",
-  "says": "session.restore ignores the policy it was given",
+  "says": "a worker born by session.restore ignores the policy it was given",
   "catch": "variant",
   "expect": [
    "PinnedOrRefused"
@@ -150,13 +186,51 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "let session = confine(Session::restore(snapshot), params.policy.as_ref())?;",
-    "new": "let session = confine(Session::restore(snapshot), None)?;"
+    "old": "confine(Session::restore(snapshot), params.policy.as_ref())?",
+    "new": "confine(Session::restore(snapshot), None)?"
    }
   ],
   "variant": "restore_skips_ceiling",
   "replay": [
    "R4b"
+  ]
+ },
+ {
+  "name": "create_skips_ceiling",
+  "says": "a worker born by session.create ignores the policy it was given",
+  "catch": "variant",
+  "expect": [
+   "PinnedOrRefused"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "                new_session(None, params.policy.as_ref())?",
+    "new": "                new_session(None, None)?"
+   }
+  ],
+  "variant": "create_skips_ceiling",
+  "replay": [
+   "R2a"
+  ]
+ },
+ {
+  "name": "auto_create_skips_ceiling",
+  "says": "a worker born by an exec with auto_create ignores the policy of that exec",
+  "catch": "variant",
+  "expect": [
+   "PinnedOrRefused"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "                new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?\n",
+    "new": "                new_session(params.initial_cwd.as_deref(), None)?\n"
+   }
+  ],
+  "variant": "auto_create_skips_ceiling",
+  "replay": [
+   "R14a"
   ]
  },
  {
@@ -188,8 +262,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n",
-    "new": "    let sandbox = session.sandbox.clone();\n    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n"
+    "old": "    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n    if let Some(reason) = check_policy(session, &program, &sandbox) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n",
+    "new": "    let stale = session.sandbox.clone();\n    if let Some(reason) = check_policy(session, &program, &stale) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n"
    }
   ],
   "variant": "check_before_narrow",
@@ -220,15 +294,15 @@
  },
  {
   "name": "no_peer_check",
-  "says": "the server serves a process of another user",
+  "says": "the monitor serves a process of another user",
   "catch": "variant",
   "expect": [
    "OnlyOwner"
   ],
   "edits": [
    {
-    "file": "crates/shell-rpc/src/server.rs",
-    "old": "            if !socket::same_user(&stream) {\n                continue;\n            }\n",
+    "file": "crates/shell-rpc/src/monitor.rs",
+    "old": "        if !socket::same_user(&stream) {\n            continue;\n        }\n",
     "new": ""
    }
   ],
@@ -254,40 +328,127 @@
   ]
  },
  {
-  "name": "ruleset_drops_unix_scope",
-  "says": "a restricted exec can connect to the server socket although the kernel could stop it",
-  "catch": "probe",
-  "expect": [
-   "sock_scoped"
-  ],
-  "edits": [
-   {
-    "file": "crates/shell-kernel/src/landlock.rs",
-    "old": "        if abi >= 9 {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
-    "new": ""
-   }
-  ],
-  "replay": [
-   "R11"
-  ]
- },
- {
   "name": "finish_rewrites_ceiling",
   "says": "a finished exec rewrites the ceiling from the sandbox",
   "catch": "variant",
-  "variant": "finish_rewrites_ceiling",
   "expect": [
    "CeilingNeverChanges"
   ],
   "edits": [
    {
     "file": "crates/shell-kernel/src/session.rs",
-    "old": "    pub fn release_sandbox(&mut self) {\n        self.sandbox = self.ceiling.clone();\n    }",
-    "new": "    pub fn release_sandbox(&mut self) {\n        self.ceiling = self.sandbox.clone();\n    }"
+    "old": "    pub fn release_sandbox(&mut self) {\n        self.sandbox = self.ceiling.clone();\n",
+    "new": "    pub fn release_sandbox(&mut self) {\n        self.ceiling = self.sandbox.clone();\n"
    }
   ],
+  "variant": "finish_rewrites_ceiling",
   "replay": [
    "R12b"
   ]
- }
-]
+ },
+ {
+  "name": "fds_carried_across_policies",
+  "says": "a descriptor an exec left open survives into an exec with another write scope",
+  "catch": "variant",
+  "expect": [
+   "HeldDescriptorsStayInScope"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "            self.fds.drop_files();\n",
+    "new": ""
+   }
+  ],
+  "variant": "fds_carried_across_policies",
+  "replay": [
+   "R13"
+  ]
+ },
+ {
+  "name": "kernel_refusal_removed",
+  "says": "a policy the kernel cannot confine is admitted and its external program is started unconfined",
+  "catch": "variant",
+  "expect": [
+   "EffectsWithinCeiling",
+   "EffectsWithinEffective"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/landlock.rs",
+    "old": "        self.enforceable_at(abi).map_err(refuse)?;\n",
+    "new": ""
+   },
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "    if let Err(reason) = policy.enforceable() {\n        return Some(reason);\n    }\n",
+    "new": ""
+   }
+  ],
+  "variant": "kernel_refusal_removed",
+  "consts": {
+   "Abi": "3",
+   "SocketsClosed": "TRUE"
+  }
+ },
+  {
+   "name": "ruleset_drops_unix_scope",
+   "says": "a restricted exec can connect to the server socket although the kernel could stop it",
+   "catch": "probe",
+   "expect": [
+    "sock_scoped"
+   ],
+   "edits": [
+    {
+     "file": "crates/shell-kernel/src/landlock.rs",
+     "old": "        if abi >= ABI_RESOLVE_UNIX {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
+     "new": ""
+    }
+   ],
+   "replay": [
+    "R11"
+   ]
+  },
+  {
+   "name": "close_keeps_isolated",
+   "says": "release leaves an isolated child in the table, so a closed session keeps a live worker",
+   "catch": "variant",
+   "expect": [
+    "CloseReleasesIsolated"
+   ],
+   "variant": "close_keeps_isolated",
+   "edits": [
+    {
+     "file": "crates/shell-rpc/src/monitor.rs",
+     "old": "        table.remove(&worker.sid);\n        let mut released = vec![Arc::clone(worker)];\n        released.extend(isolated_under(&table, &worker.sid));\n        for gone in &released[1..] {\n            table.remove(&gone.sid);\n        }\n",
+     "new": "        table.remove(&worker.sid);\n        let released = vec![Arc::clone(worker)];\n"
+    }
+   ],
+   "replay": [
+    "R16a",
+    "R16b",
+    "R16c"
+   ]
+  },
+  {
+   "name": "ending_admits_work",
+   "says": "a worker whose control stream closed admits work although its session is ending",
+   "catch": "variant",
+   "expect": [
+    "EndingRefusesWork"
+   ],
+   "variant": "ending_admits_work",
+   "edits": [
+    {
+     "file": "crates/shell-rpc/src/server.rs",
+     "old": "        let mut table = lock(&self.sessions);\n        if table.closing {\n            return Err(ending(key));\n        }\n        let entry = match table.entries.entry(key.clone()) {",
+     "new": "        let mut table = lock(&self.sessions);\n        let entry = match table.entries.entry(key.clone()) {"
+    },
+    {
+     "file": "crates/shell-rpc/src/server.rs",
+     "old": "    let mut table = lock(sessions);\n    if table.closing {\n        return Err(ending(key));\n    }\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;",
+     "new": "    let mut table = lock(sessions);\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;"
+    }
+   ]
+  }
+ ]
