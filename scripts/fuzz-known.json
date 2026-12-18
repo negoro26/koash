@@ -35,30 +35,6 @@
   "3b87006efd31": {
     "reason": "(( x 63 )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
   },
-  "fe8f76ebdf76": {
-    "reason": "$(( $y ? y-- = )) koa errors before the y-- side effect that bash applies"
-  },
-  "6844345e6b35": {
-    "reason": "let with an operand-expected error: koa skips the x-- side effect that bash applies"
-  },
-  "0f1b208679ef": {
-    "reason": "let 'v = ++x = 9': koa skips the ++x side effect that bash applies before the assignment error"
-  },
-  "dfa03a9dcd16": {
-    "reason": "let 'v - = x++' is a syntax error: koa exits 0, bash exits 1"
-  },
-  "1b28e22ab471": {
-    "reason": "let with an unterminated parenthesis: koa exits 0, bash exits 1"
-  },
-  "eebbc56fa59a": {
-    "reason": "(( s * ... )) where s holds a non-expression string: koa reports E_ARITH but exits 0, bash exits 1"
-  },
-  "86ab6655744e": {
-    "reason": "(( ... != (x) )) where x holds a non-expression string: koa reports E_ARITH but exits 0, bash exits 1"
-  },
-  "b3be186e595b": {
-    "reason": "(( x++&&(s) )) where s holds a non-expression string: koa reports E_ARITH but exits 0, bash exits 1"
-  },
   "60e963d0bdcf": {
     "reason": "shopt with no operands lists options differently from bash"
   },

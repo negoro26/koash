@@ -10,6 +10,7 @@ use shell_kernel::{Key, Session, VarValue};
 use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
 use shell_value::{Code, Status, StructuredDiagnostic};
 
+use crate::arith::plain;
 use crate::pipeline::{Ctx, Outcome, Run, expand, report};
 
 pub(crate) fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
@@ -34,7 +35,7 @@ fn string(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<String> {
 
 fn number(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<i64> {
     let text = string(session, ctx, word)?;
-    expand(session, ctx, false, |e| e.arith_text(&text))
+    expand(session, ctx, true, |e| e.arith_text(&text).map_err(plain))
 }
 
 fn failed(session: &Session, ctx: &Ctx<'_>, code: Code, message: String) -> Outcome {

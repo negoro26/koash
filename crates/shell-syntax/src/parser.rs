@@ -137,6 +137,7 @@ impl<'a> Parser<'a> {
             span: self.sp(start, end),
             hint: (!hint.is_empty()).then(|| hint.to_string()),
             at_eof,
+            effects: None,
         })
     }
 
@@ -899,6 +900,7 @@ impl<'a> Parser<'a> {
             span: *span,
             hint: Some("assign the array first, then use the variable".to_string()),
             at_eof: false,
+            effects: None,
         }))
     }
 

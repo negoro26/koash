@@ -1,8 +1,8 @@
 use shell_kernel::Session;
-use shell_syntax::ast::Arith;
-use shell_syntax::{TRAILING_INPUT, parse_arith};
+use shell_syntax::{completed_operands, parse_arith};
 use shell_value::{Code, Status, StructuredDiagnostic};
 
+use crate::arith::plain;
 use crate::builtin::{Placement, Signature, TxPolicy, alone};
 use crate::expand::{ExpandError, Expander, Failure};
 use crate::pipeline::{Ctx, failure};
@@ -38,49 +38,18 @@ fn expansion_start(text: &str) -> Option<usize> {
     })
 }
 
-fn evaluated_prefix(prefix: &str) -> Option<Arith> {
-    let mut prefix = prefix.trim_end();
-    loop {
-        if let Ok(expr) = parse_arith(prefix) {
-            return Some(expr);
-        }
-        prefix = prefix[..prefix.rfind(',')?].trim_end();
-    }
-}
-
-fn settled_before<'a>(body: &'a str, at: usize, message: &str) -> Option<&'a str> {
-    let head = body.get(..at)?;
-    let rest = &body[at..];
-    let token_end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '#')))
-        .unwrap_or(rest.len());
-    let token = &rest[..token_end];
-    let malformed_number =
-        token.starts_with(|c: char| c.is_ascii_digit()) && parse_arith(token).is_err();
-    if message.ends_with(TRAILING_INPUT) && !malformed_number {
-        Some(head)
-    } else {
-        head.rfind(',').map(|comma| &head[..comma])
-    }
-}
-
 fn evaluate(expander: &mut Expander<'_>, text: &str) -> Result<i64, ExpandError> {
     let cut = expansion_start(text);
     let body = &text[..cut.unwrap_or(text.len())];
-    let (completed, message) = match (parse_arith(body), cut) {
+    let (effects, message) = match (parse_arith(body), cut) {
         (Ok(expr), None) => return expander.arith_command(&expr),
-        (Ok(_), Some(_)) => (
-            body.rfind(',').map(|at| &body[..at]),
+        (Ok(expr), Some(_)) => (
+            completed_operands(expr),
             String::from("arithmetic syntax error: operand expected"),
         ),
-        (Err(err), _) => (
-            settled_before(body, err.span.start, &err.message),
-            err.message,
-        ),
+        (Err(err), _) => (err.effects.map(|effects| *effects), err.message),
     };
-    if let Some(expr) = completed.and_then(evaluated_prefix) {
-        expander.arith_command(&expr)?;
-    }
+    expander.run_effects(effects.as_ref()).map_err(plain)?;
     Err(syntax_error(text, &message))
 }
 
