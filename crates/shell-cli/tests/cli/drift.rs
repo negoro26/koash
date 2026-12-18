@@ -545,9 +545,6 @@ const SAMPLES: &[(&str, &str)] = &[
     ("history", "history"),
 ];
 
-const OPEN_HELP: &[&str] =
-    &["dirs: help lists [\"index\", \"path\"] but the command produces [\"line\"]"];
-
 #[test]
 fn help_lists_the_columns_each_table_builtin_actually_produces() -> Test {
     let dir = Scratch::new("drift-help")?;
@@ -592,7 +589,7 @@ fn help_lists_the_columns_each_table_builtin_actually_produces() -> Test {
         }
     }
     assert!(help.len() > 40, "{help:?}");
-    assert_drift(&found, OPEN_HELP, &found);
+    assert_drift(&found, &[], &found);
     Ok(())
 }
 

@@ -36,8 +36,7 @@ static POPD_SIG: Signature = Signature {
 
 static DIRS_SIG: Signature = Signature {
     name: "dirs",
-    description: "List the directory stack as a structured table",
-    columns: DIR_COLUMNS,
+    description: "Print the directory stack on one line",
     tx: TxPolicy::Skip,
     strict_options: true,
     ..Signature::BASE
