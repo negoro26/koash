@@ -23,7 +23,6 @@ fn enable_controllers(dir: &Path) -> io::Result<()> {
 
 pub(crate) struct Cgroups {
     base: PathBuf,
-    adopted: bool,
 }
 
 pub(crate) struct Group {
@@ -88,11 +87,25 @@ fn alone(cgroup: &Path) -> bool {
 fn adopt_own(own: &Path) -> io::Result<PathBuf> {
     let me = std::process::id().to_string();
     let monitor = own.join("monitor");
-    fs::create_dir(&monitor)?;
+    let made = match fs::create_dir(&monitor) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::read_to_string(monitor.join("cgroup.procs"))?
+                .trim()
+                .is_empty()
+            {
+                return Err(e);
+            }
+            false
+        }
+        Err(e) => return Err(e),
+    };
     let moved = fs::write(monitor.join("cgroup.procs"), &me).and_then(|()| enable_controllers(own));
     if let Err(e) = moved {
         let _ = fs::write(own.join("cgroup.procs"), &me);
-        let _ = fs::remove_dir(&monitor);
+        if made {
+            let _ = fs::remove_dir(&monitor);
+        }
         return Err(e);
     }
     Ok(own.to_path_buf())
@@ -134,15 +147,6 @@ fn in_a_session_group(own: &Path) -> bool {
     named && under_koash
 }
 
-fn session_groups_remain(base: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(base) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry.path().is_dir() && is_session_group(&entry.file_name().to_string_lossy())
-    })
-}
-
 fn sweep_dead_siblings(parent: &Path, namespace: u64) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
@@ -173,29 +177,26 @@ fn sweep_dead_siblings(parent: &Path, namespace: u64) {
     }
 }
 
-fn choose_base(own: &Path) -> io::Result<(PathBuf, bool)> {
+fn choose_base(own: &Path) -> io::Result<PathBuf> {
     if in_a_session_group(own) {
         return Err(io::Error::other(
             "this process already runs inside a koash session group",
         ));
     }
     if alone(own) {
-        return match adopt_own(own) {
-            Ok(base) => Ok((base, true)),
-            Err(adopted) => sibling_of(own)
-                .map(|base| (base, false))
-                .map_err(|sibling| {
-                    io::Error::other(format!("own scope: {adopted}; sibling group: {sibling}"))
-                }),
-        };
+        return adopt_own(own).or_else(|adopted| {
+            sibling_of(own).map_err(|sibling| {
+                io::Error::other(format!("own scope: {adopted}; sibling group: {sibling}"))
+            })
+        });
     }
-    sibling_of(own).map(|base| (base, false))
+    sibling_of(own)
 }
 
 impl Cgroups {
     #[cfg(test)]
-    pub(crate) fn at(base: PathBuf, adopted: bool) -> Self {
-        Self { base, adopted }
+    pub(crate) fn at(base: PathBuf) -> Self {
+        Self { base }
     }
 
     pub(crate) fn detect() -> Result<Self, String> {
@@ -204,21 +205,12 @@ impl Cgroups {
             sweep_dead_siblings(parent, pid_namespace());
         }
         choose_base(&own)
-            .map(|(base, adopted)| Self { base, adopted })
+            .map(|base| Self { base })
             .map_err(|e| e.to_string())
     }
 
     pub(crate) fn base(&self) -> &Path {
         &self.base
-    }
-
-    pub(crate) fn release(&self) {
-        if !self.adopted || session_groups_remain(&self.base) {
-            return;
-        }
-        let me = std::process::id().to_string();
-        let _ = fs::write(self.base.join("cgroup.procs"), &me);
-        let _ = fs::remove_dir(self.base.join("monitor"));
     }
 
     pub(crate) fn create(&self, name: &str, memory_mb: u64) -> io::Result<Group> {
@@ -352,7 +344,7 @@ mod tests {
     fn a_stale_group_of_the_same_name_is_removed_before_the_new_one_is_made() {
         let base = scratch();
         fs::create_dir(base.join("s-again")).unwrap();
-        let cgroups = Cgroups::at(base.clone(), false);
+        let cgroups = Cgroups::at(base.clone());
         let group = cgroups.create("s-again", 2048).unwrap();
         let limit = fs::read_to_string(base.join("s-again").join("memory.max")).unwrap();
         assert_eq!(limit, (2048u64 << 20).to_string());
@@ -424,42 +416,28 @@ mod tests {
         .unwrap();
         let own = parent.join("koa.scope");
         fs::create_dir(&own).unwrap();
-        let (chosen, adopted) = choose_base(&own).unwrap();
-        assert!(!adopted);
+        let chosen = choose_base(&own).unwrap();
         assert!(chosen.starts_with(&parent), "{}", chosen.display());
         assert!(chosen.exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
-    fn a_clean_exit_removes_the_monitor_group_only_when_no_session_groups_remain() {
+    fn a_second_adopter_reuses_an_empty_monitor_leaf() {
         let own = scratch();
         fs::create_dir(own.join("monitor")).unwrap();
-        let cgroups = Cgroups {
-            base: own.clone(),
-            adopted: true,
-        };
-        fs::create_dir(own.join("s-one")).unwrap();
-        cgroups.release();
-        assert!(
-            own.join("monitor").exists(),
-            "the monitor group went while a session group remained"
-        );
-        fs::remove_dir(own.join("s-one")).unwrap();
-        cgroups.release();
-        assert!(!own.join("monitor").exists());
-        let sibling = scratch();
-        fs::create_dir(sibling.join("monitor")).unwrap();
-        Cgroups {
-            base: sibling.clone(),
-            adopted: false,
-        }
-        .release();
-        assert!(
-            sibling.join("monitor").exists(),
-            "a sibling base keeps its tree"
-        );
+        fs::write(own.join("monitor").join("cgroup.procs"), "").unwrap();
+        let base = adopt_own(&own).unwrap();
+        assert_eq!(base, own);
         fs::remove_dir_all(&own).unwrap();
-        fs::remove_dir_all(&sibling).unwrap();
+    }
+
+    #[test]
+    fn a_live_monitor_in_the_leaf_refuses_a_second_adopter() {
+        let own = scratch();
+        fs::create_dir(own.join("monitor")).unwrap();
+        fs::write(own.join("monitor").join("cgroup.procs"), "4242\n").unwrap();
+        assert!(adopt_own(&own).is_err());
+        fs::remove_dir_all(&own).unwrap();
     }
 }

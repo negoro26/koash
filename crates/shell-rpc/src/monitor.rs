@@ -374,9 +374,6 @@ impl Monitor {
             helper.dismiss();
             let _ = helper.exit.describe(LEAVE_GRACE);
         }
-        if let Some(cgroups) = &self.0.cgroups {
-            cgroups.release();
-        }
     }
 
     #[cfg(test)]

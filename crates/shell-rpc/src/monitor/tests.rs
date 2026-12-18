@@ -1008,7 +1008,7 @@ fn a_birth_result_carries_the_limits_the_session_got() {
 #[test]
 fn a_session_whose_cgroup_cannot_be_made_does_not_start_unbounded() {
     let base = std::env::temp_dir().join(format!("koa-no-such-base-{}", std::process::id()));
-    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base, false)));
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base)));
     let error = monitor
         .spawn("s".to_string(), None, monitor.0.limits.defaults())
         .err()
@@ -1066,17 +1066,12 @@ fn group_names_follow_session_ids_when_they_are_safe_paths() {
     clippy::disallowed_methods,
     reason = "the test owns its scratch directories under the temp dir; no agent names them"
 )]
-fn a_clean_exit_reaps_the_helper_before_it_removes_the_monitor_group() {
+fn a_clean_exit_reaps_the_helper_group_before_leaving() {
     let own = std::env::temp_dir().join(format!("koa-leave-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&own);
     fs::create_dir_all(&own).unwrap();
-    fs::create_dir(own.join("monitor")).unwrap();
     fs::create_dir(own.join("helper")).unwrap();
-    let monitor = Monitor::with(
-        1024,
-        MAX_CONTROL_REPLY,
-        Some(Cgroups::at(own.clone(), true)),
-    );
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(own.clone())));
     let (helper, control) = monitor
         .worker(String::new(), None, monitor.0.limits.defaults())
         .unwrap();
@@ -1104,7 +1099,5 @@ fn a_clean_exit_reaps_the_helper_before_it_removes_the_monitor_group() {
         !own.join("helper").exists(),
         "the helper group outlived the helper"
     );
-    assert!(!own.join("monitor").exists(), "own/monitor remained");
-    assert!(own.join("cgroup.procs").exists(), "release never ran");
     fs::remove_dir_all(&own).unwrap();
 }
