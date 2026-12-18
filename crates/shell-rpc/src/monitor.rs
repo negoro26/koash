@@ -169,6 +169,7 @@ impl Exit {
 #[derive(Default)]
 struct Watch {
     exited: bool,
+    dismissed: bool,
 }
 
 struct Worker {
@@ -180,7 +181,6 @@ struct Worker {
     replies: Mutex<BufReader<UnixStream>>,
     overran: AtomicBool,
     stalled: AtomicBool,
-    dismissed: AtomicBool,
     mid_line: Duration,
     gate: Mutex<Option<File>>,
     watch: Mutex<Watch>,
@@ -256,9 +256,10 @@ impl Worker {
     }
 
     fn dismiss(&self) {
-        self.dismissed.store(true, Ordering::SeqCst);
         let _ = lock(&self.orders).shutdown(Shutdown::Both);
         self.pulse();
+        let mut watch = lock(&self.watch);
+        watch.dismissed = true;
         self.watch_wake.notify_all();
     }
 
@@ -434,7 +435,6 @@ impl Monitor {
             orders: Mutex::new(mine),
             overran: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
-            dismissed: AtomicBool::new(false),
             mid_line: Duration::from_millis(self.0.mid_line_ms.load(Ordering::Relaxed)),
             gate: Mutex::new(None),
             watch: Mutex::new(Watch::default()),
@@ -779,17 +779,29 @@ fn spawn_failure(e: std::io::Error) -> StructuredDiagnostic {
 }
 
 fn await_supervisor(pid: Pid, worker: &Worker) -> std::io::Result<ExitStatus> {
-    let ended = waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT)?;
+    let ended = loop {
+        match waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+            Ok(status) => break status,
+            Err(Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
     let mut watch = lock(&worker.watch);
     watch.exited = true;
     worker.watch_wake.notify_all();
-    let _ = waitpid(pid, None)?;
+    loop {
+        match waitpid(pid, None) {
+            Ok(_) => break,
+            Err(Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     exit_status(ended)
 }
 
 fn escalate(worker: Arc<Worker>, pid: Pid) {
     let mut watch = lock(&worker.watch);
-    while !watch.exited && !worker.dismissed.load(Ordering::SeqCst) {
+    while !watch.exited && !watch.dismissed {
         watch = worker
             .watch_wake
             .wait(watch)

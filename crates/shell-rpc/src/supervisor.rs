@@ -70,13 +70,11 @@ fn reap(body: Pid, ended: &mut Option<WaitStatus>) -> bool {
 
 fn clear_session(body: Pid, ended: &mut Option<WaitStatus>) {
     for _ in 0..SWEEP_ROUNDS {
-        let alive = children();
-        for pid in &alive {
-            let _ = kill(*pid, Signal::SIGKILL);
-        }
-        let more = reap(body, ended);
-        if alive.is_empty() && !more {
+        if !reap(body, ended) {
             return;
+        }
+        for pid in children() {
+            let _ = kill(pid, Signal::SIGKILL);
         }
         thread::sleep(SWEEP_PAUSE);
     }
