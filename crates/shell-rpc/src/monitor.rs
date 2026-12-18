@@ -792,22 +792,23 @@ fn escalate(worker: Arc<Worker>, pid: Pid) {
             .wait(watch)
             .unwrap_or_else(PoisonError::into_inner);
     }
-    let exited = watch.exited;
-    drop(watch);
-    if exited {
+    let (watch, _) = worker
+        .watch_wake
+        .wait_timeout_while(watch, SUPERVISOR_WAIT + SUPERVISOR_MARGIN, |watch| {
+            !watch.exited
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    if watch.exited {
         return;
     }
-    thread::sleep(SUPERVISOR_WAIT + SUPERVISOR_MARGIN);
-    {
-        let watch = lock(&worker.watch);
-        if watch.exited {
-            return;
-        }
-        let _ = kill(pid, Signal::SIGCONT);
-    }
+    let _ = kill(pid, Signal::SIGCONT);
+    drop(watch);
     worker.pulse();
-    thread::sleep(SUPERVISOR_STOP_GRACE);
     let watch = lock(&worker.watch);
+    let (watch, _) = worker
+        .watch_wake
+        .wait_timeout_while(watch, SUPERVISOR_STOP_GRACE, |watch| !watch.exited)
+        .unwrap_or_else(PoisonError::into_inner);
     if !watch.exited {
         let _ = killpg(pid, Signal::SIGKILL);
     }

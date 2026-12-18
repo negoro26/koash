@@ -236,3 +236,31 @@ fn closing_an_idle_session_returns_quickly() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn a_close_loop_does_not_stack_escalation_threads() -> Test {
+    let dir = Scratch::new("session-close-threads")?;
+    let mut rpc = RpcClient::start_with_env(&dir, &[no_cgroups()])?;
+    let pid = rpc.pid();
+    let threads = || {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let baseline = threads();
+    for _ in 0..300 {
+        let created = rpc.request("session.create", json!({}))?;
+        let sid = created
+            .last()
+            .and_then(|reply| reply["result"]["session_id"].as_str())
+            .ok_or("session.create reply")?
+            .to_string();
+        rpc.request("session.close", json!({"session_id": sid}))?;
+    }
+    let stacked = threads().saturating_sub(baseline);
+    assert!(
+        stacked < 50,
+        "{stacked} threads stacked up over 300 create/close cycles; the escalation thread sleeps the whole grace after its session ended instead of waking on the supervisor's exit"
+    );
+    Ok(())
+}
