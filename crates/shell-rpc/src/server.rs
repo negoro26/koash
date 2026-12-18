@@ -509,13 +509,29 @@ fn redactor_over<'a>(
     )
 }
 
-fn remember_secrets(session: &mut Session, env_before: &BTreeMap<String, String>) -> Redactor {
+fn remember_secrets(
+    session: &mut Session,
+    env_before: &BTreeMap<String, String>,
+    before: Redactor,
+) -> Redactor {
     match session.taint {
         TaintLevel::UntrustedExternal => {
             let env = session.vars.environment();
+            let known: HashSet<&[u8]> = PROCESS_SECRETS
+                .iter()
+                .map(|secret| &**secret)
+                .chain(session.seen_secrets.iter())
+                .chain(Redactor::secrets_in(env_before))
+                .collect();
+            let unchanged = Redactor::secrets_in(&env).all(|secret| known.contains(secret));
             let kept: HashSet<&[u8]> = Redactor::secrets_in(&env).collect();
-            let departed = Redactor::secrets_in(env_before).filter(|secret| !kept.contains(secret));
+            let departed: Vec<&[u8]> = Redactor::secrets_in(env_before)
+                .filter(|secret| !kept.contains(secret))
+                .collect();
             Arc::make_mut(&mut session.seen_secrets).remember(departed);
+            if unchanged {
+                return before;
+            }
             redactor_over(
                 &session.seen_secrets,
                 &env,
@@ -1217,7 +1233,7 @@ fn run_job(
     if let Some(done) = done {
         let _ = done.send(());
     }
-    let redactor = remember_secrets(&mut session, &env_before);
+    let redactor = remember_secrets(&mut session, &env_before, secrets_before);
     let (code, out) = match ran {
         Ok(ran) => ran,
         Err(err) => {
@@ -1662,7 +1678,7 @@ fn send_records(
     let payload = match params.format {
         OutputFormat::Compact => {
             let sigil = batch_to_compact_sigil(&RecordBatch::merged(batches, kept));
-            Payload::Compact(redactor.text(&sigil).into_owned())
+            Payload::Compact(redactor.joined_rows(sigil))
         }
         OutputFormat::Text => {
             let mut text = Vec::new();
@@ -1676,7 +1692,7 @@ fn send_records(
                 left -= batch.nrows();
                 Value::from_batch(batch).render_tty(&mut text, false, None);
             }
-            Payload::Stdout(redactor.text(&String::from_utf8_lossy(&text)).into_owned())
+            Payload::Stdout(redactor.joined_rows(String::from_utf8_lossy(&text).into_owned()))
         }
         OutputFormat::Json => Payload::Records(records.take(kept)),
     };

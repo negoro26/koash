@@ -126,6 +126,11 @@ impl Open {
     }
 }
 
+const QUOTED_PATH_HINT: Open = Open {
+    canaries: &["CANARY_PEM_KEY"],
+    labels: &["rm"],
+};
+
 const LEADING_ZEROS: Open = Open {
     canaries: &["CANARY_PIN_PASSWORD"],
     labels: &[
@@ -154,7 +159,7 @@ const NON_IDENTIFIER_NAME: Open = Open {
 
 const REGEX_ERROR: Open = Open {
     canaries: &["CANARY_SESS_TOKEN"],
-    labels: &["grep"],
+    labels: &["grep", "channel:regex"],
 };
 
 const OPEN: &[&Open] = &[&LEADING_ZEROS, &NON_IDENTIFIER_NAME];
@@ -825,6 +830,10 @@ const CHANNELS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "channel:regex",
+        &["P='('; [[ x =~ {v}$P ]]", "[[ x =~ {v}\"(\" ]]"],
+    ),
+    (
         "channel:expansion",
         &[
             ": \"${NOPE_X:?${{n}}}\"",
@@ -1319,6 +1328,11 @@ fn a_multi_line_secret_is_redacted_when_a_command_cuts_it_into_records() -> Test
     let outcome = run_everything(&|canary, _| canary.name == "CANARY_PEM_KEY", true)?;
     assert_no_leaks(&outcome);
     Ok(())
+}
+
+#[test]
+fn a_secret_path_handed_to_the_system_rm_is_not_echoed_in_its_quoting() -> Test {
+    assert_open_is_closed(&QUOTED_PATH_HINT)
 }
 
 #[test]

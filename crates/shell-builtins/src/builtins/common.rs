@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
-use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use shell_kernel::Session;
 use shell_value::{
     Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes, record,
@@ -168,21 +168,21 @@ impl Pattern {
             .word(self.word)
             .build(text)
             .map_err(|e| {
-                let reason = match e.kind() {
-                    ErrorKind::Regex(message) => message
-                        .rsplit_once("\nerror: ")
-                        .map_or(message.as_str(), |(_, reason)| reason)
-                        .to_string(),
-                    _ => e.to_string(),
-                };
                 StructuredDiagnostic::new(
                     Code::Regex,
-                    format!("invalid regular expression `{}`: {reason}", self.text),
+                    regex_error(&self.text, &e.to_string()),
                     None,
                     None,
                 )
             })
     }
+}
+
+pub(crate) fn regex_error(written: &str, message: &str) -> String {
+    let reason = message
+        .rsplit_once("\nerror: ")
+        .map_or(message, |(_, reason)| reason);
+    format!("invalid regular expression `{written}`: {reason}")
 }
 
 #[derive(Clone, Debug)]

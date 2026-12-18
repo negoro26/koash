@@ -383,33 +383,46 @@ impl<'a> Expander<'a> {
         Ok(text)
     }
 
-    fn escaped(&mut self, word: &Word, special: &str) -> Expanded<String> {
+    fn escaped(
+        &mut self,
+        word: &Word,
+        special: &str,
+        mut written: Option<&mut String>,
+    ) -> Expanded<String> {
         if let [WordPart::Literal { text, .. }] = word.parts.as_slice() {
+            if let Some(written) = written {
+                written.push_str(text);
+            }
             return Ok(text.clone());
         }
         let mut syms = Vec::new();
         self.parts(&word.parts, false, &mut syms)?;
         let mut text = String::with_capacity(syms.len());
         for sym in &syms {
-            match sym.kind {
-                Kind::Break => text.push(' '),
-                Kind::Anchor => {}
-                Kind::Quoted if special.contains(sym.ch) => {
-                    text.push('\\');
-                    text.push(sym.ch);
-                }
-                _ => text.push(sym.ch),
+            let ch = match sym.kind {
+                Kind::Break => ' ',
+                Kind::Anchor => continue,
+                _ => sym.ch,
+            };
+            if let Some(written) = written.as_deref_mut() {
+                written.push(ch);
             }
+            if matches!(sym.kind, Kind::Quoted) && special.contains(ch) {
+                text.push('\\');
+            }
+            text.push(ch);
         }
         Ok(text)
     }
 
     pub fn pattern(&mut self, word: &Word) -> Expanded<String> {
-        self.escaped(word, "\\*?[]")
+        self.escaped(word, "\\*?[]", None)
     }
 
-    pub fn regex(&mut self, word: &Word) -> Expanded<String> {
-        self.escaped(word, "\\.+*?()|[]{}^$")
+    pub fn regex(&mut self, word: &Word) -> Expanded<(String, String)> {
+        let mut written = String::new();
+        let source = self.escaped(word, "\\.+*?()|[]{}^$", Some(&mut written))?;
+        Ok((source, written))
     }
 
     fn sole_value(&mut self, parts: &[WordPart]) -> Expanded<Option<String>> {
@@ -992,7 +1005,7 @@ impl<'a> Expander<'a> {
                 let (text, pat) = self.compile(pattern, self.session.options.nocasematch)?;
                 let patsub = self.session.options.patsub_replacement;
                 let replacement = if patsub {
-                    self.escaped(replacement, "&\\")?
+                    self.escaped(replacement, "&\\", None)?
                 } else {
                     self.string(replacement)?
                 };

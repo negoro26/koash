@@ -1897,6 +1897,31 @@ fn a_secret_cut_into_short_rows_is_redacted_in_the_text_the_rows_are_joined_into
 }
 
 #[test]
+fn a_short_row_secret_ending_in_a_newline_keeps_the_row_framing() -> Test {
+    let dir = Scratch::new("rpc-secret-framing")?;
+    let (mut rpc, sid) = tainted_session_with(&dir, "export ROW_KEY=$'zqx\\nwvu\\ncte\\nvrk\\n'")?;
+    for format in ["text", "compact"] {
+        let table = exec_with(
+            &mut rpc,
+            &sid,
+            "printf '%safter\\n' \"$ROW_KEY\" | from lines",
+            json!({"format": format}),
+        )?;
+        let out = stream(
+            &table,
+            if format == "text" {
+                "stdout"
+            } else {
+                "compact"
+            },
+        );
+        assert!(!out.contains("wvu"), "{format}: {out:?}");
+        assert!(out.contains("[REDACTED]\nafter\n"), "{format}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_secret_that_parses_as_a_number_is_redacted() -> Test {
     let dir = Scratch::new("rpc-secret-number")?;
     let (mut rpc, sid) = tainted_session_with(&dir, "export DB_PASSWORD=48151623")?;

@@ -5,6 +5,8 @@ use std::fmt::{self, Write};
 const SECRET_SUFFIXES: [&str; 4] = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"];
 const MIN_SECRET_LEN: usize = 8;
 const MASK: &str = "[REDACTED]";
+const MAX_LINE_NEEDLES: usize = 512;
+const MAX_LINE_BYTES: usize = SeenSecrets::MAX_BYTES;
 
 const FORMS: [fn(&str) -> String; 12] = [
     str::to_string,
@@ -25,6 +27,7 @@ const FORMS: [fn(&str) -> String; 12] = [
 pub struct Redactor {
     needles: Vec<String>,
     raw: Vec<Box<[u8]>>,
+    rows: Vec<String>,
 }
 
 impl fmt::Debug for Redactor {
@@ -164,6 +167,8 @@ impl Redactor {
         let mut distinct = HashSet::new();
         let mut needles = Vec::new();
         let mut raw = Vec::new();
+        let mut rows = Vec::new();
+        let mut lines = LineBudget::default();
         for value in values {
             if value.len() < MIN_SECRET_LEN || !distinct.insert(value) {
                 continue;
@@ -176,14 +181,12 @@ impl Redactor {
                 }
             };
             needles.extend(FORMS.iter().map(|form| form(&text)));
-            if text.contains(['\n', '\r']) {
-                for line in text.split(['\n', '\r']) {
-                    needles.extend(FORMS.iter().map(|form| form(line)));
-                }
-            }
+            lines.add_text(&text, &mut needles);
+            lines.add_raw(value, &mut raw);
+            rows.extend(row_needles(&text));
         }
         needles.retain(|needle| needle.len() >= MIN_SECRET_LEN);
-        Self { needles, raw }.ordered()
+        Self { needles, raw, rows }.ordered()
     }
 
     fn ordered(mut self) -> Self {
@@ -192,6 +195,9 @@ impl Redactor {
         self.needles.dedup();
         self.raw
             .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.rows
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.rows.dedup();
         self
     }
 
@@ -219,6 +225,17 @@ impl Redactor {
             }
         }
         out
+    }
+
+    pub fn joined_rows(&self, text: String) -> String {
+        let mut masked = None::<String>;
+        for needle in &self.rows {
+            let current = masked.as_deref().unwrap_or(&text);
+            if current.contains(needle.as_str()) {
+                masked = Some(current.replace(needle.as_str(), MASK));
+            }
+        }
+        masked.unwrap_or(text)
     }
 
     pub fn bytes(&self, bytes: Vec<u8>) -> Vec<u8> {
@@ -305,6 +322,79 @@ impl SeenSecrets {
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         self.values.iter().map(|value| &**value)
     }
+}
+
+#[derive(Default)]
+struct LineBudget {
+    seen: HashSet<Box<[u8]>>,
+    count: usize,
+    bytes: usize,
+}
+
+impl LineBudget {
+    fn admit(&mut self, line: &[u8], needles: usize, bytes: usize) -> bool {
+        let fits = self.count + needles <= MAX_LINE_NEEDLES && self.bytes + bytes <= MAX_LINE_BYTES;
+        if fits && self.seen.insert(Box::from(line)) {
+            self.count += needles;
+            self.bytes += bytes;
+            return true;
+        }
+        false
+    }
+
+    fn full(&self) -> bool {
+        self.count >= MAX_LINE_NEEDLES || self.bytes >= MAX_LINE_BYTES
+    }
+
+    fn add_text(&mut self, text: &str, needles: &mut Vec<String>) {
+        let multi = text.contains(['\n', '\r']);
+        for line in text.split(['\n', '\r']).map(str::trim) {
+            if self.full() {
+                return;
+            }
+            if line.len() < MIN_SECRET_LEN || (!multi && line.len() == text.len()) {
+                continue;
+            }
+            let mut forms: Vec<String> = FORMS.iter().map(|form| form(line)).collect();
+            forms.retain(|form| form.len() >= MIN_SECRET_LEN);
+            forms.sort_unstable();
+            forms.dedup();
+            let bytes = forms.iter().map(String::len).sum();
+            if self.admit(line.as_bytes(), forms.len(), bytes) {
+                needles.extend(forms);
+            }
+        }
+    }
+
+    fn add_raw(&mut self, value: &[u8], raw: &mut Vec<Box<[u8]>>) {
+        if std::str::from_utf8(value).is_ok() {
+            return;
+        }
+        for line in value.split(|b| matches!(b, b'\n' | b'\r')) {
+            if self.full() {
+                return;
+            }
+            let line = line.trim_ascii();
+            if line.len() >= MIN_SECRET_LEN
+                && std::str::from_utf8(line).is_err()
+                && self.admit(line, 1, line.len())
+            {
+                raw.push(Box::from(line));
+            }
+        }
+    }
+}
+
+fn row_needles(text: &str) -> Vec<String> {
+    let whole = text.trim_end_matches(['\n', '\r']);
+    if !whole.contains('\n') || whole.len() < MIN_SECRET_LEN {
+        return Vec::new();
+    }
+    let mut rows = vec![whole.to_string()];
+    if whole.contains("\r\n") {
+        rows.push(whole.replace("\r\n", "\n"));
+    }
+    rows
 }
 
 fn replace_bytes(hay: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
@@ -397,6 +487,45 @@ mod tests {
         assert_eq!(
             r.text("a: abcdefgh1 b: ijklmnop2 c: xy"),
             "a: [REDACTED] b: [REDACTED] c: xy"
+        );
+    }
+
+    #[test]
+    fn a_secret_of_a_hundred_thousand_lines_builds_a_bounded_needle_set() {
+        let secret: String = (0..100_000).map(|n| format!("line-{n:08}\n")).collect();
+        let started = std::time::Instant::now();
+        let r = Redactor::from_env(&BTreeMap::from([("BIG_KEY".into(), secret.clone())]));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(r.needles.len() < 1024, "{} needles", r.needles.len());
+        assert!(r.needles.iter().any(|needle| needle == &secret));
+        assert_eq!(r.text("x line-00000000 y"), "x [REDACTED] y");
+    }
+
+    #[test]
+    fn blank_and_padding_lines_are_not_needles_and_a_trimmed_line_is() {
+        let secret = format!("{}\n  abcdefgh12  \nabcdefgh12\n", " ".repeat(12));
+        let r = Redactor::from_env(&BTreeMap::from([("PAD_KEY".into(), secret)]));
+        let padded = format!("a{}b", " ".repeat(12));
+        assert_eq!(r.text(&padded), padded);
+        assert_eq!(r.text("x abcdefgh12 y"), "x [REDACTED] y");
+    }
+
+    #[test]
+    fn a_line_with_invalid_bytes_is_masked_in_raw_output() {
+        let secret = b"first-\xff-line-aaaa\nsecond-\xfe-line-bbbb\n";
+        let r = Redactor::from_values([secret.as_slice()]);
+        assert_eq!(
+            r.bytes(b"x first-\xff-line-aaaa y".to_vec()),
+            b"x [REDACTED] y"
+        );
+    }
+
+    #[test]
+    fn short_rows_of_a_crlf_secret_are_masked_without_eating_the_row_end() {
+        let r = Redactor::from_values([b"zqx\r\nwvu\r\ncte\r\nvrk\r\n".as_slice()]);
+        assert_eq!(
+            r.joined_rows("line\nzqx\nwvu\ncte\nvrk\nafter\n".to_string()),
+            "line\n[REDACTED]\nafter\n"
         );
     }
 
