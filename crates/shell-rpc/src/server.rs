@@ -697,6 +697,10 @@ impl RpcServer {
         self.handoffs.put(token, pipe);
     }
 
+    pub(crate) fn revoke(&self, token: &str) {
+        self.handoffs.revoke(token);
+    }
+
     fn deliver_copy(&self, order: ForkOrder) -> Result<serde_json::Value, StructuredDiagnostic> {
         let pipe = self.handoffs.take(&order.token)?;
         let copy = self.with_session(&order.session_id, |session| {

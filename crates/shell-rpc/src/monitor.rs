@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::ops::ControlFlow;
@@ -33,8 +33,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 const DESCRIPTOR_TABLE: i32 = 4096;
-const MAX_SESSION_ID: usize = 256;
-pub(crate) const MAX_WORKER_LINE: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -218,7 +217,7 @@ impl Monitor {
         if let Ok(fd) = fcntl(0, FcntlArg::F_DUPFD_CLOEXEC(DESCRIPTOR_TABLE)) {
             let _ = nix::unistd::close(fd);
         }
-        let monitor = Self::with(MAX_WORKER_LINE);
+        let monitor = Self::with(MAX_CONTROL_REPLY);
         monitor.helper()?;
         Ok(monitor)
     }
@@ -501,7 +500,8 @@ impl Slot {
 
 #[derive(Default)]
 struct Queue {
-    slots: VecDeque<Slot>,
+    slots: HashMap<Option<String>, (u64, Slot)>,
+    next: u64,
     closed: bool,
 }
 
@@ -513,29 +513,36 @@ enum Refused {
     Duplicate(Slot),
 }
 
+fn key(id: &Option<Value>) -> Option<String> {
+    id.as_ref().map(Value::to_string)
+}
+
 impl Pending {
     fn push(&self, slot: Slot) -> Result<(), Refused> {
         let mut queue = lock(&self.0);
         if queue.closed {
             return Err(Refused::Closed(slot));
         }
-        if queue.slots.iter().any(|held| held.id == slot.id) {
+        let key = key(&slot.id);
+        if queue.slots.contains_key(&key) {
             return Err(Refused::Duplicate(slot));
         }
-        queue.slots.push_back(slot);
+        let order = queue.next;
+        queue.next += 1;
+        queue.slots.insert(key, (order, slot));
         Ok(())
     }
 
     fn answered(&self, id: &Option<Value>) -> Option<Slot> {
-        let mut queue = lock(&self.0);
-        let at = queue.slots.iter().position(|held| held.id == *id)?;
-        queue.slots.remove(at)
+        lock(&self.0).slots.remove(&key(id)).map(|(_, slot)| slot)
     }
 
-    fn close(&self) -> VecDeque<Slot> {
+    fn close(&self) -> Vec<Slot> {
         let mut queue = lock(&self.0);
         queue.closed = true;
-        std::mem::take(&mut queue.slots)
+        let mut held: Vec<(u64, Slot)> = queue.slots.drain().map(|(_, held)| held).collect();
+        held.sort_by_key(|(order, _)| *order);
+        held.into_iter().map(|(_, slot)| slot).collect()
     }
 
     fn is_closed(&self) -> bool {
@@ -702,6 +709,21 @@ impl Link {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+fn revoke_unless_acked(
+    parent: &Worker,
+    token: &str,
+    ack: &mpsc::Receiver<Result<Vec<u8>, StructuredDiagnostic>>,
+) {
+    if !matches!(ack.recv(), Ok(Ok(_))) {
+        let _ = parent.tell(
+            &Order::Revoke {
+                token: token.to_string(),
+            },
+            None,
+        );
     }
 }
 
@@ -889,30 +911,18 @@ impl Conn {
             Ok(params) => params,
             Err(error) => return self.client.respond(id.as_ref(), Err(error)),
         };
-        if params.session_id.len() > MAX_SESSION_ID {
-            let error = diag(Code::RpcParams, "session_id is too long");
+        if let Err(error) = envelope.route() {
             return self.client.respond(id.as_ref(), Err(error));
         }
         let Some(parent) = self.monitor.lookup(&params.session_id) else {
             let error = not_found(&params.session_id);
             return self.client.respond(id.as_ref(), Err(error));
         };
-        let Ok((parent_end, child_end)) = UnixStream::pair() else {
-            let error = diag(Code::Snapshot, "cannot open a pipe for the copy");
-            return self.client.respond(id.as_ref(), Err(error));
-        };
         let token = self.monitor.token();
-        let handoff = Order::Handoff {
-            token: token.clone(),
-        };
-        if let Err(error) = parent.tell(&handoff, Some(parent_end.as_fd())) {
-            return self.client.respond(id.as_ref(), Err(error));
-        }
-        drop(parent_end);
         let order = ForkOrder {
             session_id: params.session_id.clone(),
             isolated: params.isolated,
-            token,
+            token: token.clone(),
         };
         let request = serde_json::to_vec(&serde_json::json!({
             "id": id,
@@ -933,6 +943,17 @@ impl Conn {
                 return self.client.respond(id.as_ref(), Err(error));
             }
         }
+        let Ok((parent_end, child_end)) = UnixStream::pair() else {
+            let error = diag(Code::Snapshot, "cannot open a pipe for the copy");
+            return self.client.respond(id.as_ref(), Err(error));
+        };
+        let handoff = Order::Handoff {
+            token: token.clone(),
+        };
+        if let Err(error) = parent.tell(&handoff, Some(parent_end.as_fd())) {
+            return self.client.respond(id.as_ref(), Err(error));
+        }
+        drop(parent_end);
         if let Some(link) = self.sessions.get_mut(&params.session_id) {
             link.flush();
         }
@@ -946,12 +967,16 @@ impl Conn {
             self.monitor
                 .start_worker(sid, isolated, &adopt, Some(child_end.as_fd()), id.as_ref());
         drop(child_end);
-        let _ = receiver.recv();
-        let reply = match adopted {
-            Ok((_, reply)) => reply.into_bytes(),
-            Err(refusal) => refusal,
-        };
-        self.client.line(&reply, true);
+        match adopted {
+            Ok((_, reply)) => {
+                revoke_unless_acked(&parent, &token, &receiver);
+                self.client.line(reply.as_bytes(), true);
+            }
+            Err(refusal) => {
+                self.client.line(&refusal, true);
+                thread::spawn(move || revoke_unless_acked(&parent, &token, &receiver));
+            }
+        }
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {

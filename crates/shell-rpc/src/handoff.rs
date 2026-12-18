@@ -12,6 +12,7 @@ use crate::protocol::diag;
 
 pub(crate) const MAX_FORK_IMAGE: usize = 128 * 1024 * 1024;
 const TOKEN_WAIT: Duration = Duration::from_secs(10);
+const MAX_OUTSTANDING: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct Handoffs {
@@ -21,11 +22,18 @@ pub(crate) struct Handoffs {
 
 impl Handoffs {
     pub(crate) fn put(&self, token: String, pipe: UnixStream) {
+        let mut held = self.pipes.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.len() < MAX_OUTSTANDING {
+            held.insert(token, pipe);
+        }
+        self.arrived.notify_all();
+    }
+
+    pub(crate) fn revoke(&self, token: &str) {
         self.pipes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(token, pipe);
-        self.arrived.notify_all();
+            .remove(token);
     }
 
     pub(crate) fn take(&self, token: &str) -> Result<UnixStream, StructuredDiagnostic> {
@@ -125,6 +133,18 @@ mod tests {
         let sender = std::thread::spawn(move || send(near, copy, send_limit));
         let received = receive(far, limit);
         (sender.join().unwrap(), received)
+    }
+
+    #[test]
+    fn a_revoked_or_surplus_token_holds_no_pipe() {
+        let handoffs = Handoffs::default();
+        for n in 0..MAX_OUTSTANDING + 5 {
+            handoffs.put(format!("t{n}"), UnixStream::pair().unwrap().0);
+        }
+        assert!(handoffs.pipes.lock().unwrap().len() == MAX_OUTSTANDING);
+        handoffs.revoke("t0");
+        assert!(!handoffs.pipes.lock().unwrap().contains_key("t0"));
+        assert!(handoffs.pipes.lock().unwrap().len() == MAX_OUTSTANDING - 1);
     }
 
     #[test]

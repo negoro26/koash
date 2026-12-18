@@ -143,6 +143,7 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
                     server.hand_off(token, UnixStream::from(pipe));
                 }
             }
+            Order::Revoke { token } => server.revoke(&token),
             Order::Orphaned => server.orphan(),
         }
     }

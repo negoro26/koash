@@ -26,7 +26,7 @@ pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(
 }
 
 const MAX_ID: usize = 4096;
-const MAX_SESSION_ID: usize = 256;
+pub(crate) const MAX_SESSION_ID: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

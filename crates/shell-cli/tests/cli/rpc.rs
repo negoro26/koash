@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use crate::common::{
     HEAVY_REPLY_TIMEOUT, KOA, KillOnDrop, REPLY_TIMEOUT, RpcClient, Scratch, Test, completed,
-    hermetic, koa_args, koa_with, server_run, spawn_rpc, spawn_server, stream,
+    error_code, hermetic, koa_args, koa_with, newest_worker_of, server_run, spawn_rpc,
+    spawn_server, stream,
 };
 
 fn processes_with_cmdline(needle: &str) -> Result<usize, std::io::Error> {
@@ -523,10 +524,6 @@ fn new_session(rpc: &mut RpcClient) -> Result<String, Box<dyn std::error::Error>
         .to_string())
 }
 
-fn error_code(events: &[Value]) -> Option<&str> {
-    events.last()?["error"]["code"].as_str()
-}
-
 #[test]
 fn a_worker_that_dies_answers_its_pending_request_and_leaves_other_sessions_alone() -> Test {
     let dir = Scratch::new("rpc-worker-lost")?;
@@ -652,6 +649,79 @@ fn an_id_less_fork_alone_answers_with_the_new_session() -> Test {
             .any(|l| l.contains("sess-") && l.contains("result")),
         "{:.600?}",
         lines
+    );
+    Ok(())
+}
+
+fn socket_fds(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut sockets = 0;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let target = std::fs::read_link(entry?.path())?;
+        sockets += usize::from(target.to_string_lossy().starts_with("socket:"));
+    }
+    Ok(sockets)
+}
+
+#[test]
+fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
+    let dir = Scratch::new("rpc-fork-refused-fds")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    rpc.exec(&sid, "true", None)?;
+    let worker = newest_worker_of(rpc.pid())?;
+    let before = socket_fds(worker)?;
+    let busy = format!(
+        r#"{{"id":1,"method":"exec","params":{{"session_id":"{sid}","command":"sleep 1"}}}}"#
+    );
+    let fork = format!(r#"{{"id":1,"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#);
+    let mut wire = format!("{busy}\n");
+    for _ in 0..40 {
+        wire.push_str(&format!("{fork}\n"));
+    }
+    rpc.send_raw(&wire)?;
+    let lines = rpc.collect(Duration::from_millis(1800));
+    let refused = lines
+        .iter()
+        .filter(|l| l.contains("already in flight"))
+        .count();
+    assert_eq!(refused, 40, "{:.600?}", lines);
+    assert_eq!(
+        socket_fds(worker)?,
+        before,
+        "refused forks left pipes behind"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_client_cannot_send_the_workers_private_fork_method() -> Test {
+    let dir = Scratch::new("rpc-private-method")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let reply = rpc.request(
+        "worker.fork",
+        json!({"session_id": sid, "isolated": false, "token": "copy-1"}),
+    )?;
+    assert_eq!(error_code(&reply), Some("E_RPC_METHOD"), "{reply:?}");
+    let alive = rpc.exec(&sid, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn a_pending_copy_pipe_is_not_inherited_by_the_sessions_children() -> Test {
+    let dir = Scratch::new("rpc-handoff-cloexec")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let replies = rpc.pipeline(&[
+        (
+            "exec",
+            json!({"session_id": sid, "command": "sleep 1; /usr/bin/ls -l /proc/self/fd"}),
+        ),
+        ("session.fork", json!({"session_id": sid})),
+    ])?;
+    let listing = stream(&replies[0], "stdout");
+    assert!(listing.contains("0 ->"), "{listing}");
+    assert!(
+        !listing.contains("socket:"),
+        "a child holds a socket: {listing}"
     );
     Ok(())
 }
@@ -2387,32 +2457,6 @@ mod heavy {
             "{events:?}"
         );
         Ok(())
-    }
-
-    fn newest_worker_of(server: u32) -> Result<u32, Box<dyn std::error::Error>> {
-        let mut found = None;
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let parent = stat
-                .rsplit(')')
-                .next()
-                .and_then(|rest| rest.split_whitespace().nth(1))
-                .and_then(|ppid| ppid.parse::<u32>().ok());
-            if parent == Some(server) {
-                found = found.max(Some(pid));
-            }
-        }
-        found.ok_or_else(|| "the server has no worker".into())
     }
 
     fn growth_while(

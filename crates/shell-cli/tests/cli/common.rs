@@ -212,6 +212,10 @@ impl RpcClient {
         Ok((rpc, id))
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.0.id()
+    }
+
     pub fn patient(&mut self) {
         self.reply_timeout = HEAVY_REPLY_TIMEOUT;
     }
@@ -337,4 +341,34 @@ pub fn rerun_with_env(test: &str, env: &[(&str, &str)]) -> Result<Run, Box<dyn E
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Ok(cmd.output()?.into())
+}
+
+pub fn error_code(events: &[Value]) -> Option<&str> {
+    events.last()?["error"]["code"].as_str()
+}
+
+pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    let mut found = None;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let parent = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|ppid| ppid.parse::<u32>().ok());
+        if parent == Some(server) {
+            found = found.max(Some(pid));
+        }
+    }
+    found.ok_or_else(|| "the server has no worker".into())
 }
