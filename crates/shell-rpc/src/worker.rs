@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use shell_value::{Code, StructuredDiagnostic};
 
+use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{RpcResponse, diag, io_err, salvage_id};
-use crate::server::{RpcServer, STACK};
+use crate::server::{FRONT_STACK, RpcServer};
 
 const REAPER_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(50)
@@ -52,9 +53,11 @@ fn serve_channel(server: &RpcServer, stream: UnixStream) {
         return;
     };
     let server = server.clone();
-    let spawned = thread::Builder::new().stack_size(STACK).spawn(move || {
-        let _ = server.serve_stream(source, stream);
-    });
+    let spawned = thread::Builder::new()
+        .stack_size(FRONT_STACK)
+        .spawn(move || {
+            let _ = server.serve_stream(source, stream);
+        });
     if let Err(e) = spawned {
         eprintln!("koa: cannot start a connection thread, dropping the connection: {e}");
     }
@@ -157,6 +160,7 @@ fn kill_own_children() {
 }
 
 pub fn run() -> Result<(), StructuredDiagnostic> {
+    limits::cap_worker(limits::memory_mb()?)?;
     let control = take_control()?;
     let replies: Replies = Arc::new(Mutex::new(
         control.try_clone().map_err(io_err(Code::Stdin))?,

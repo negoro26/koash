@@ -163,7 +163,7 @@ fn requests(stream: UnixStream, mut answer: impl FnMut(Value, &mut UnixStream)) 
 
 #[test]
 fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     let huge = format!("{}\n", "x".repeat(64 * 1024));
     let fake = fake_with_control(&monitor, "big", None, Some(huge), false, drop);
     let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
@@ -178,7 +178,7 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
 
 #[test]
 fn a_second_request_with_an_id_already_in_flight_is_refused_not_misread() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "slow"));
@@ -197,7 +197,7 @@ fn a_second_request_with_an_id_already_in_flight_is_refused_not_misread() {
 
 #[test]
 fn two_id_less_requests_in_flight_are_refused_alike() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
     let (mut conn, wire) = conn(&monitor);
     let line = r#"{"method":"exec","params":{"session_id":"slow","command":"true"}}"#;
@@ -212,7 +212,7 @@ fn two_id_less_requests_in_flight_are_refused_alike() {
 
 #[test]
 fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "gone", None, drop);
     fake.worker.dismiss();
     fake.worker.exit.mark_dead();
@@ -230,7 +230,7 @@ fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started()
 
 #[test]
 fn a_fork_of_a_session_that_does_not_exist_is_not_found() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &fork_line(4, "nowhere"));
     let lines = wire.until("an answer", |l| !l.is_empty());
@@ -243,7 +243,7 @@ fn a_fork_of_a_session_that_does_not_exist_is_not_found() {
 
 #[test]
 fn the_workers_private_fork_method_is_not_a_client_method() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     send(
         &mut conn,
@@ -260,7 +260,7 @@ fn the_workers_private_fork_method_is_not_a_client_method() {
 
 #[test]
 fn a_session_id_over_the_limit_is_refused_before_any_lookup() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     let sid = "s".repeat(300);
     send(&mut conn, &exec_line(1, &sid));
@@ -275,7 +275,7 @@ fn a_session_id_over_the_limit_is_refused_before_any_lookup() {
 
 #[test]
 fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_into_it() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     let body = "a".repeat(200 * 1024);
     let sent = body.clone();
     fake_worker(&monitor, "slowline", None, move |stream| {
@@ -310,7 +310,7 @@ fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_i
 
 #[test]
 fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     fake_worker(&monitor, "dies", None, |stream| {
         requests(stream, |_, out| {
             out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
@@ -332,7 +332,7 @@ fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
 
 #[test]
 fn a_link_whose_worker_dropped_it_leaves_the_connections_table() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "flaky", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "flaky"));
@@ -347,7 +347,7 @@ fn a_link_whose_worker_dropped_it_leaves_the_connections_table() {
 
 #[test]
 fn a_long_stream_chunk_passes_through_whole_whatever_the_line_limit() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     let body = "a".repeat(3 * 1024 * 1024);
     let sent = body.clone();
     fake_worker(&monitor, "stream", None, move |stream| {
@@ -372,7 +372,7 @@ fn a_long_stream_chunk_passes_through_whole_whatever_the_line_limit() {
 
 #[test]
 fn a_request_sent_after_the_worker_dropped_its_channel_is_answered() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "flaky", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "flaky"));
@@ -392,7 +392,7 @@ fn a_request_sent_after_the_worker_dropped_its_channel_is_answered() {
 
 #[test]
 fn a_channel_the_worker_reopens_serves_the_next_request() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let opened = Arc::new(AtomicUsize::new(0));
     fake_worker(&monitor, "reopen", None, move |stream| {
         if opened.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -418,7 +418,7 @@ fn a_channel_the_worker_reopens_serves_the_next_request() {
 
 #[test]
 fn a_worker_that_is_already_gone_is_never_registered_live() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (worker, _control) = monitor.worker("late".to_string(), None).unwrap();
     assert!(monitor.claim("late"));
     worker.exit.mark_dead();
@@ -429,7 +429,7 @@ fn a_worker_that_is_already_gone_is_never_registered_live() {
 
 #[test]
 fn retiring_a_worker_that_does_not_hold_the_entry_orphans_nobody() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let parent = fake_worker(&monitor, "p", None, drop);
     let child = fake_worker(&monitor, "c", Some("p"), drop);
     let (stranger, _control) = monitor.worker("p".to_string(), None).unwrap();
@@ -651,7 +651,7 @@ fn the_envelope_refuses_what_the_request_parser_refuses_with_the_same_words() {
 
 #[test]
 fn a_request_id_longer_than_the_limit_is_refused_before_any_work() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     let id = "x".repeat(5000);
     send(
@@ -670,7 +670,7 @@ fn a_request_id_longer_than_the_limit_is_refused_before_any_work() {
 
 #[test]
 fn a_complete_line_reaches_the_client_even_while_the_next_one_is_half_written() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "half", None, |stream| {
         requests(stream, |id, out| {
             let whole = format!(r#"{{"event":"completed","id":{id},"exit_code":0}}"#);
@@ -690,7 +690,7 @@ fn a_complete_line_reaches_the_client_even_while_the_next_one_is_half_written() 
 
 #[test]
 fn a_fork_ticket_is_taken_per_outstanding_copy_and_given_back() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "p", None, drop);
     let held: Vec<_> = (0..MAX_OUTSTANDING)
         .map(|_| fake.worker.admit_fork().unwrap())
@@ -702,7 +702,7 @@ fn a_fork_ticket_is_taken_per_outstanding_copy_and_given_back() {
 
 #[test]
 fn a_fork_over_the_outstanding_limit_is_refused_as_busy_before_anything_starts() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "busy", None, drop);
     fake.worker.forks.store(MAX_OUTSTANDING, Ordering::SeqCst);
     let (mut conn, wire) = conn(&monitor);
@@ -718,7 +718,7 @@ fn a_fork_over_the_outstanding_limit_is_refused_as_busy_before_anything_starts()
 
 #[test]
 fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "p", None, drop);
     let capture = |worker: &Arc<Worker>| {
         let (sender, _receiver) = mpsc::channel();
@@ -752,7 +752,7 @@ fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
 
 #[test]
 fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (seen, requests_seen) = mpsc::channel::<String>();
     let seen = Mutex::new(seen);
     fake_worker(&monitor, "parent", None, move |stream| {
@@ -779,7 +779,7 @@ fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
 
 #[test]
 fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "batch", None, |stream| {
         let mut reply = stream.try_clone().unwrap();
         let mut asked = Vec::new();
@@ -825,7 +825,7 @@ fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
 
 #[test]
 fn a_fork_whose_token_equals_a_clients_request_id_takes_the_next_token() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (seen, requests_seen) = mpsc::channel::<String>();
     let seen = Mutex::new(seen);
     fake_worker(&monitor, "parent", None, move |stream| {

@@ -20,8 +20,10 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 use shell_value::{Code, StructuredDiagnostic};
 
+use crate::cgroup::{Cgroups, Group};
 use crate::frame::{self, Arrival};
 use crate::handoff::MAX_OUTSTANDING;
+use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{
     Envelope, ExecParams, ForkOrder, ForkParams, RpcResponse, SessionIdParams, answer_id, diag,
@@ -57,9 +59,17 @@ fn response_line(id: Option<&Value>, result: Result<Value, StructuredDiagnostic>
     line
 }
 
-fn describe(status: std::io::Result<ExitStatus>) -> String {
+const SIGABRT: i32 = 6;
+
+fn describe(status: std::io::Result<ExitStatus>, memory_mb: u64, at_limit: bool) -> String {
     match status {
         Ok(status) => match (status.signal(), status.code()) {
+            (Some(signal), _) if at_limit => {
+                format!("was killed by signal {signal} at its {memory_mb} MiB memory limit")
+            }
+            (Some(SIGABRT), _) => {
+                format!("aborted, most likely at its {memory_mb} MiB memory limit")
+            }
             (Some(signal), _) => format!("was killed by signal {signal}"),
             (None, Some(code)) => format!("exited with status {code}"),
             (None, None) => "ended".to_string(),
@@ -217,7 +227,10 @@ enum Entry {
 }
 
 struct Shared {
+    memory_mb: u64,
     line_cap: usize,
+    cgroups: Option<Cgroups>,
+    next_group: AtomicU64,
     next_token: AtomicU64,
     table: Mutex<BTreeMap<String, Entry>>,
     settled: Condvar,
@@ -251,14 +264,17 @@ impl Monitor {
         if let Ok(fd) = fcntl(0, FcntlArg::F_DUPFD_CLOEXEC(DESCRIPTOR_TABLE)) {
             let _ = nix::unistd::close(fd);
         }
-        let monitor = Self::with(MAX_CONTROL_REPLY);
+        let monitor = Self::with(limits::memory_mb()?, MAX_CONTROL_REPLY, Cgroups::detect());
         monitor.helper()?;
         Ok(monitor)
     }
 
-    fn with(line_cap: usize) -> Self {
+    fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
         Self(Arc::new(Shared {
+            memory_mb,
             line_cap,
+            cgroups,
+            next_group: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
             table: Mutex::new(BTreeMap::new()),
             settled: Condvar::new(),
@@ -306,19 +322,33 @@ impl Monitor {
 
     fn spawn(&self, sid: String, parent: Option<String>) -> std::io::Result<Arc<Worker>> {
         let (worker, theirs) = self.worker(sid, parent)?;
-        let (handoff, arrival) = mpsc::channel::<Child>();
+        let (handoff, arrival) = mpsc::channel::<(Child, Option<Group>)>();
         let watcher = Arc::clone(&worker);
         let monitor = self.clone();
         thread::Builder::new().spawn(move || {
-            if let Ok(mut child) = arrival.recv() {
+            if let Ok((mut child, group)) = arrival.recv() {
                 let status = child.wait();
                 watcher.exit.mark_dead();
-                let how = describe(status);
+                let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
+                if let Some(group) = &group {
+                    group.remove();
+                }
+                let how = describe(status, monitor.0.memory_mb, at_limit);
                 monitor.retire(&watcher);
                 watcher.exit.finish(how);
             }
         })?;
-        let _ = handoff.send(start_process(theirs)?);
+        let child = start_process(theirs)?;
+        let group = self.0.cgroups.as_ref().and_then(|cgroups| {
+            let number = self.0.next_group.fetch_add(1, Ordering::Relaxed);
+            let group = cgroups.create(number, self.0.memory_mb)?;
+            if group.admit(child.id()).is_err() {
+                group.remove();
+                return None;
+            }
+            Some(group)
+        });
+        let _ = handoff.send((child, group));
         Ok(worker)
     }
 

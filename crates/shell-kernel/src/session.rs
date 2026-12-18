@@ -3,10 +3,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use nix::sys::resource::Resource;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
@@ -54,6 +54,36 @@ struct Masks {
 }
 
 static MASKS: Mutex<Option<Masks>> = Mutex::new(None);
+
+static UNCAPPED: OnceLock<BTreeMap<i32, u64>> = OnceLock::new();
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the worker caps its own process once at startup, before any session exists; sessions and their children never see the cap"
+)]
+pub fn cap_process(caps: &[(Resource, u64)]) -> Result<(), StructuredDiagnostic> {
+    let mut before = BTreeMap::new();
+    for &(resource, cap) in caps {
+        let refuse = |e: nix::errno::Errno| {
+            StructuredDiagnostic::new(
+                Code::Param,
+                format!("cannot cap {resource:?}: {e}"),
+                None,
+                None,
+            )
+        };
+        let (soft, hard) = getrlimit(resource).map_err(refuse)?;
+        setrlimit(resource, cap.min(hard), hard).map_err(refuse)?;
+        before.insert(resource as i32, soft);
+    }
+    UNCAPPED.set(before).map_err(|_| {
+        StructuredDiagnostic::new(Code::Param, "the process is already capped", None, None)
+    })
+}
+
+fn uncapped(resource: i32) -> Option<u64> {
+    UNCAPPED.get()?.get(&resource).copied()
+}
 
 #[expect(
     clippy::disallowed_methods,
@@ -383,7 +413,11 @@ impl Session {
     }
 
     pub fn soft_limit(&self, resource: Resource) -> Option<u64> {
-        self.soft_limits.get(&(resource as i32)).copied()
+        let resource = resource as i32;
+        self.soft_limits
+            .get(&resource)
+            .copied()
+            .or_else(|| uncapped(resource))
     }
 
     pub fn set_soft_limit(&mut self, resource: Resource, soft: u64) {
@@ -391,7 +425,9 @@ impl Session {
     }
 
     pub(crate) fn child_soft_limits(&self) -> Vec<(i32, u64)> {
-        self.soft_limits.iter().map(|(r, v)| (*r, *v)).collect()
+        let mut limits = UNCAPPED.get().cloned().unwrap_or_default();
+        limits.extend(self.soft_limits.iter().map(|(r, v)| (*r, *v)));
+        limits.into_iter().collect()
     }
 
     pub fn request_exit(&mut self, status: Status) {

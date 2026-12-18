@@ -35,5 +35,5 @@ pub use landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
 pub use ledger::{Ledger, TxRecord};
 pub use pathname::{Kind, Sym};
 pub use scope::{ForkImage, SessionSnapshot};
-pub use session::{Flow, Function, Isolation, Job, JobState, Last, Reports, Session};
+pub use session::{Flow, Function, Isolation, Job, JobState, Last, Reports, Session, cap_process};
 pub use vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};

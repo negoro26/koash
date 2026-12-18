@@ -33,6 +33,7 @@ use crate::protocol::{
 };
 
 pub(crate) const STACK: usize = 256 * 1024 * 1024;
+pub(crate) const FRONT_STACK: usize = 32 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
@@ -557,7 +558,7 @@ impl RpcServer {
         let (tx, rx) = mpsc::channel::<Parsed>();
         let server = self.clone();
         let dispatcher = thread::Builder::new()
-            .stack_size(STACK)
+            .stack_size(FRONT_STACK)
             .spawn(move || server.dispatch(rx, &writer))
             .map_err(io_err(Code::RpcThread))?;
         let read = frame::requests(source, |arrival| {
