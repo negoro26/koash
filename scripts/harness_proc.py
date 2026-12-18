@@ -63,10 +63,14 @@ def reap_strays(roots=(), case_id=None):
                 pass
 
 
+def scrubbed_environ():
+    return {k: v for k, v in os.environ.items() if not k.startswith("KOA_")}
+
+
 def run_with_case_id(argv, cwd=None, env=None, timeout=30, **kw):
     subreaper()
     case_id = uuid.uuid4().hex
-    env = dict(os.environ if env is None else env, KOA_CASE_ID=case_id)
+    env = dict(scrubbed_environ() if env is None else env, KOA_CASE_ID=case_id)
     try:
         return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, **kw)
     finally:

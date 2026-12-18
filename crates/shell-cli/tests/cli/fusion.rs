@@ -1,9 +1,9 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use crate::common::{KOA, RpcClient, Scratch, Test as Check, koa_cmd, piped};
+use crate::common::{KOA, RpcClient, Scratch, Test as Check, hermetic, koa_cmd};
 
 fn scratch(name: &str) -> Result<Scratch, Box<dyn std::error::Error>> {
     Scratch::new(&format!("fusion-{name}"))
@@ -219,7 +219,7 @@ fn ls_fixtures(dir: &Path) -> io::Result<()> {
     for (name, len) in [("n1.txt", 1), ("n2.rs", 2), (".h", 3), ("z", 4)] {
         fs::write(dir.join("sub").join(name), "y".repeat(len))?;
     }
-    let _ = Command::new("mkfifo").arg(dir.join("fifo")).status();
+    let _ = hermetic("mkfifo", dir).arg(dir.join("fifo")).status();
     Ok(())
 }
 
@@ -351,7 +351,7 @@ fn ls_script(ls: &str, chains: &[String], tail: &str, twin: bool) -> String {
 
 fn assert_ls_same(dir: &Path, flags: &[&str], ls: &str, chains: &[String], tail: &str) -> Check {
     let run = |twin: bool| -> io::Result<Output> {
-        piped(KOA, dir)
+        hermetic(KOA, dir)
             .args(flags)
             .args(["-c", &ls_script(ls, chains, tail, twin)])
             .output()

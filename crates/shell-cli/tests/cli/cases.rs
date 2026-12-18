@@ -1,10 +1,9 @@
 use std::error::Error;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::common::{Scratch, Test, koa};
+use crate::common::{Scratch, Test, hermetic, koa};
 
 const SKIP: i32 = 77;
 
@@ -49,9 +48,8 @@ fn run_case(index: usize, case: &Case) -> Result<Option<String>, Box<dyn Error>>
     let dir = Scratch::new(&format!("case-{index}"))?;
     let here = dir.to_string_lossy().into_owned();
     if !case.setup.is_empty() {
-        let setup = Command::new("sh")
+        let setup = hermetic("sh", &dir)
             .args(["-c", &case.setup.join("\n")])
-            .current_dir(&dir)
             .output()?;
         match setup.status.code() {
             Some(0) => {}

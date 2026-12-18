@@ -6,6 +6,8 @@ import subprocess
 import sys
 import time
 
+from harness_proc import scrubbed_environ
+
 koa = sys.argv[1]
 here = pathlib.Path(__file__).resolve().parent
 named = [here / name for name in sys.argv[2:]]
@@ -15,7 +17,13 @@ workers = min(4, max(2, os.cpu_count() or 2))
 
 def run_one(script):
     start = time.monotonic()
-    res = subprocess.run([sys.executable, script, koa], capture_output=True, text=True)
+    res = subprocess.run(
+        [sys.executable, script, koa],
+        stdin=subprocess.DEVNULL,
+        env=scrubbed_environ(),
+        capture_output=True,
+        text=True,
+    )
     return script.name, res.returncode, res.stdout, res.stderr, time.monotonic() - start
 
 
