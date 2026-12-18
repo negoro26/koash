@@ -195,7 +195,7 @@ def call_sites():
     sites = []
     for p in sorted((REPO / "crates").rglob("*.rs")):
         rel = str(p.relative_to(REPO))
-        if "/tests/" in rel or "/target/" in rel or "/benches/" in rel:
+        if "/tests/" in rel or "/target/" in rel or "/benches/" in rel or rel.endswith("/tests.rs"):
             continue
         lines = p.read_text().split("\n")
         cut = next((i for i, l in enumerate(lines) if l.startswith("#[cfg(test)]")), len(lines))
