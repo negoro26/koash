@@ -293,6 +293,21 @@ fn ls_chains(stages_per_slot: bool) -> Vec<String> {
             ("skip 3", "first 4", "skip 1"),
             ("where kind == file", "sort-by name", "where size > 5"),
             ("sort-by --desc name", "where kind == file", "first 2"),
+            (
+                "where kind == file and ext == txt",
+                "sort-by --desc name",
+                "first 3",
+            ),
+            ("where kind == dir or ext == txt", "sort-by ext", "last 2"),
+            ("where kind == dir or ext == txt", "first 3", "last 1"),
+            (
+                "where name > c and name <= 9 or kind == symlink",
+                "first 5",
+                "skip 1",
+            ),
+            ("where kind == file and size > 5", "sort-by name", "first 3"),
+            ("where kind == dir or size > 5", "sort-by size", "last 2"),
+            ("where nope == 1 or kind == file", "first 4", "skip 1"),
         ] {
             chains.push(format!(" | {a} | {b} | {c}"));
         }
@@ -300,7 +315,7 @@ fn ls_chains(stages_per_slot: bool) -> Vec<String> {
     chains
 }
 
-const LS_VARIANTS: [&str; 14] = [
+const LS_VARIANTS: [&str; 23] = [
     "ls",
     "ls -a",
     "ls -A",
@@ -315,6 +330,15 @@ const LS_VARIANTS: [&str; 14] = [
     "ls a.txt",
     "ls . sub",
     "ls link-dir",
+    "ls --force",
+    "ls --file",
+    "ls --dir",
+    "ls --filter '*.txt'",
+    "ls -R sub",
+    "ls --depth 1",
+    "ls --name",
+    "dir -a",
+    "gci sub",
 ];
 
 fn ls_script(ls: &str, chains: &[String], tail: &str, twin: bool) -> String {
@@ -429,7 +453,7 @@ fn grep_fixtures(dir: &Path) -> io::Result<()> {
         ("empty", Vec::new()),
         (
             "plain",
-            b"foo bar\nFoo\n\nbar foo\nfoobar\nxa\na\nb\n".to_vec(),
+            b"foo bar\nFoo\n\nbar foo\nfoobar\nxa\na\nb\nfoo|bar\nfooo\n(foo)\nfo+\n".to_vec(),
         ),
         ("nonl", b"foo\nbar a".to_vec()),
         ("crlf", b"a\r\nfoo\r\n\r\nb a\r\nlast".to_vec()),
@@ -478,13 +502,61 @@ const GREP_PATTERNS: [&str; 12] = [
 
 const GREP_FLAGS: [&str; 5] = ["", "-iv", "-w", "-c", "-vc"];
 
+const GREP_DIALECT_PATTERNS: [&str; 9] = [
+    "foo",
+    "foo|bar",
+    "foo\\|bar",
+    "fo+",
+    "fo\\+",
+    "(foo)",
+    "\\(foo\\)",
+    "o\\{3\\}",
+    "o{3}",
+];
+
+const GREP_DIALECT_FLAGS: [&str; 25] = [
+    "-E",
+    "-G",
+    "-P",
+    "-F",
+    "-EG",
+    "-GE",
+    "-E -G",
+    "-G -E",
+    "-n",
+    "-H",
+    "-nH",
+    "-Ei",
+    "-Fw",
+    "-Ec",
+    "-Gv",
+    "--extended-regexp",
+    "--basic-regexp",
+    "--perl-regexp",
+    "--fixed-strings",
+    "--ignore-case",
+    "--word-regexp",
+    "--invert-match",
+    "--count",
+    "--line-number",
+    "--with-filename",
+];
+
 const GREP_TAILS: [&str; 4] = ["", "| first 2", "| last 2 | to json", "| skip 1"];
 
-fn grep_script(files: &str, tail: &str, twin: bool) -> String {
-    let middle = if twin { "| cat " } else { "" };
-    GREP_PATTERNS
+type Combos = Vec<(&'static str, &'static str)>;
+
+fn grep_combos(patterns: &[&'static str], flags: &[&'static str]) -> Combos {
+    patterns
         .iter()
-        .flat_map(|pattern| GREP_FLAGS.iter().map(move |flags| (pattern, flags)))
+        .flat_map(|&pattern| flags.iter().map(move |&flags| (pattern, flags)))
+        .collect()
+}
+
+fn grep_script(combos: &Combos, files: &str, tail: &str, twin: bool) -> String {
+    let middle = if twin { "| cat " } else { "" };
+    combos
+        .iter()
         .map(|(pattern, flags)| {
             format!(
                 "cat {files} {middle}| grep {flags} '{pattern}' {tail}; echo \"status=$? ${{PIPESTATUS[0]}} ${{PIPESTATUS[-1]}}\"\n"
@@ -493,9 +565,9 @@ fn grep_script(files: &str, tail: &str, twin: bool) -> String {
         .collect()
 }
 
-fn assert_grep_same(dir: &Path, files: &str, tail: &str) -> io::Result<()> {
-    let fused = koa(dir, &grep_script(files, tail, false))?;
-    let plain = koa(dir, &grep_script(files, tail, true))?;
+fn assert_grep_same(dir: &Path, combos: &Combos, files: &str, tail: &str) -> io::Result<()> {
+    let fused = koa(dir, &grep_script(combos, files, tail, false))?;
+    let plain = koa(dir, &grep_script(combos, files, tail, true))?;
     let lines = |out: &[u8]| {
         String::from_utf8_lossy(out)
             .lines()
@@ -520,9 +592,23 @@ fn assert_grep_same(dir: &Path, files: &str, tail: &str) -> io::Result<()> {
 fn fused_grep_matches_unfused_pipelines() -> Check {
     let dir = scratch("grep")?;
     grep_fixtures(&dir)?;
+    let combos = grep_combos(&GREP_PATTERNS, &GREP_FLAGS);
     for files in GREP_FILE_SETS {
         for tail in GREP_TAILS {
-            assert_grep_same(&dir, files, tail)?;
+            assert_grep_same(&dir, &combos, files, tail)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fused_grep_flag_dialects_match_unfused_pipelines() -> Check {
+    let dir = scratch("grep-dialects")?;
+    grep_fixtures(&dir)?;
+    let combos = grep_combos(&GREP_DIALECT_PATTERNS, &GREP_DIALECT_FLAGS);
+    for files in ["plain", "crlf", "bad bom nul", "missing plain dir"] {
+        for tail in ["", "| first 2", "| last 2 | to json"] {
+            assert_grep_same(&dir, &combos, files, tail)?;
         }
     }
     Ok(())
