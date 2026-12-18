@@ -25,16 +25,16 @@ struct Class {
 }
 
 impl Class {
-    fn holds(&self, c: char) -> bool {
+    fn spans(&self, c: char) -> bool {
         self.ranges.iter().any(|&(from, to)| from <= c && c <= to)
-            || self.posix.iter().any(|&class| POSIX[class].1(&c))
     }
 
     fn contains(&self, c: char, fold: bool) -> bool {
-        let hit = self.holds(c)
+        let hit = self.spans(c)
+            || self.posix.iter().any(|&class| POSIX[class].1(&c))
             || (fold
-                && (c.to_lowercase().any(|l| self.holds(l))
-                    || c.to_uppercase().any(|u| self.holds(u))));
+                && (c.to_lowercase().any(|l| self.spans(l))
+                    || c.to_uppercase().any(|u| self.spans(u))));
         hit != self.negated
     }
 }
