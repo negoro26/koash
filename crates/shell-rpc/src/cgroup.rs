@@ -5,11 +5,21 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use crate::limits::PIDS_MAX;
 
 const ROOT: &str = "/sys/fs/cgroup";
-const CONTROLLERS: &str = "+memory +pids";
+const CONTROLLERS: [&str; 2] = ["+memory +pids +cpu", "+memory +pids"];
+const SESSION_CPU_WEIGHT: &str = "10";
+const REMOVE_TRIES: usize = 100;
+const REMOVE_PAUSE: Duration = Duration::from_millis(10);
+
+fn enable_controllers(dir: &Path) -> io::Result<()> {
+    let first = fs::write(dir.join("cgroup.subtree_control"), CONTROLLERS[0]);
+    first.or_else(|_| fs::write(dir.join("cgroup.subtree_control"), CONTROLLERS[1]))
+}
 
 pub(crate) struct Cgroups {
     base: PathBuf,
@@ -35,8 +45,7 @@ fn adopt_own(own: &Path) -> io::Result<PathBuf> {
     let me = std::process::id().to_string();
     let monitor = own.join("monitor");
     fs::create_dir(&monitor)?;
-    let moved = fs::write(monitor.join("cgroup.procs"), &me)
-        .and_then(|()| fs::write(own.join("cgroup.subtree_control"), CONTROLLERS));
+    let moved = fs::write(monitor.join("cgroup.procs"), &me).and_then(|()| enable_controllers(own));
     if let Err(e) = moved {
         let _ = fs::write(own.join("cgroup.procs"), &me);
         let _ = fs::remove_dir(&monitor);
@@ -57,10 +66,11 @@ fn sibling_of(own: &Path) -> io::Result<PathBuf> {
     }
     let base = parent.join(format!("koash-{}", std::process::id()));
     fs::create_dir(&base)?;
-    if let Err(e) = fs::write(base.join("cgroup.subtree_control"), CONTROLLERS) {
+    if let Err(e) = enable_controllers(&base) {
         let _ = fs::remove_dir(&base);
         return Err(e);
     }
+    let _ = fs::write(base.join("cpu.weight"), SESSION_CPU_WEIGHT);
     Ok(base)
 }
 
@@ -81,42 +91,74 @@ fn sweep_dead_siblings(parent: &Path) {
             continue;
         }
         if let Ok(sessions) = fs::read_dir(entry.path()) {
-            for session in sessions.flatten() {
-                let _ = fs::remove_dir(session.path());
+            for session in sessions.flatten().filter(|s| s.path().is_dir()) {
+                Group {
+                    dir: session.path(),
+                }
+                .kill_and_remove();
             }
         }
-        let _ = fs::remove_dir(entry.path());
+        Group { dir: entry.path() }.kill_and_remove();
     }
 }
 
 impl Cgroups {
-    pub(crate) fn detect() -> Option<Self> {
-        let own = own_path()?;
+    #[cfg(test)]
+    pub(crate) fn at(base: PathBuf) -> Self {
+        Self { base }
+    }
+
+    pub(crate) fn detect() -> Result<Self, String> {
+        let own = own_path().ok_or("this process has no cgroup v2 path")?;
         if let Some(parent) = own.parent() {
             sweep_dead_siblings(parent);
         }
         let base = if alone(&own) {
-            adopt_own(&own).or_else(|_| sibling_of(&own))
+            adopt_own(&own).or_else(|adopted| {
+                sibling_of(&own).map_err(|sibling| {
+                    io::Error::other(format!("own scope: {adopted}; sibling group: {sibling}"))
+                })
+            })
         } else {
             sibling_of(&own)
         };
-        base.ok().map(|base| Self { base })
+        base.map(|base| Self { base }).map_err(|e| e.to_string())
     }
 
-    pub(crate) fn create(&self, number: u64, memory_mb: u64) -> Option<Group> {
-        let dir = self.base.join(format!("sess-{number}"));
-        fs::create_dir(&dir).ok()?;
-        let group = Group { dir };
-        let configured = fs::write(group.file("memory.max"), (memory_mb << 20).to_string())
-            .and_then(|()| fs::write(group.file("memory.oom.group"), "1"))
-            .and_then(|()| fs::write(group.file("pids.max"), PIDS_MAX.to_string()));
-        let _ = fs::write(group.file("memory.swap.max"), "0");
-        if configured.is_err() {
-            group.remove();
-            return None;
-        }
-        Some(group)
+    pub(crate) fn base(&self) -> &Path {
+        &self.base
     }
+
+    pub(crate) fn create(&self, name: &str, memory_mb: u64) -> io::Result<Group> {
+        let dir = self.base.join(name);
+        fs::create_dir(&dir)?;
+        let group = Group { dir };
+        let configured = (|| {
+            fs::write(
+                group.file("memory.max"),
+                group_bytes(memory_mb)?.to_string(),
+            )?;
+            match fs::write(group.file("memory.swap.max"), "0") {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            fs::write(group.file("memory.oom.group"), "1")?;
+            fs::write(group.file("pids.max"), PIDS_MAX.to_string())?;
+            let _ = fs::write(group.file("cpu.weight"), SESSION_CPU_WEIGHT);
+            Ok(())
+        })();
+        if let Err(e) = configured {
+            group.kill_and_remove();
+            return Err(e);
+        }
+        Ok(group)
+    }
+}
+
+fn group_bytes(memory_mb: u64) -> io::Result<u64> {
+    memory_mb
+        .checked_mul(1 << 20)
+        .ok_or_else(|| io::Error::other("the memory limit does not fit in bytes"))
 }
 
 impl Group {
@@ -138,7 +180,29 @@ impl Group {
         })
     }
 
-    pub(crate) fn remove(&self) {
-        let _ = fs::remove_dir(&self.dir);
+    fn kill_members(&self) {
+        if fs::write(self.file("cgroup.kill"), "1").is_ok() {
+            return;
+        }
+        let members = fs::read_to_string(self.file("cgroup.procs")).unwrap_or_default();
+        for pid in members
+            .split_whitespace()
+            .filter_map(|pid| pid.parse::<i32>().ok())
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+
+    pub(crate) fn kill_and_remove(&self) {
+        for _ in 0..REMOVE_TRIES {
+            self.kill_members();
+            if fs::remove_dir(&self.dir).is_ok() || !self.dir.exists() {
+                return;
+            }
+            thread::sleep(REMOVE_PAUSE);
+        }
     }
 }

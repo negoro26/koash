@@ -46,7 +46,7 @@ pub enum Invocation {
     Help,
     Rpc,
     Socket(PathBuf),
-    Worker,
+    Worker { self_cap: Option<u64> },
     Interactive { tsp: bool, read_rc: bool },
     Run(Run),
 }
@@ -80,7 +80,20 @@ impl Invocation {
                 "--version" | "-V" => return Ok(Self::Version),
                 "--help" | "-h" => return Ok(Self::Help),
                 "--rpc" => return Ok(Self::Rpc),
-                "--worker" => return Ok(Self::Worker),
+                "--worker" => {
+                    let self_cap = match args.next().as_deref().and_then(|flag| flag.to_str()) {
+                        Some("--self-cap") => {
+                            let mb =
+                                utf8(args.next().ok_or("--self-cap requires MiB")?, "--self-cap")?;
+                            Some(
+                                mb.parse::<u64>()
+                                    .map_err(|_| format!("--self-cap {mb}: not a number"))?,
+                            )
+                        }
+                        _ => None,
+                    };
+                    return Ok(Self::Worker { self_cap });
+                }
                 "--socket" => {
                     let path = args.next().ok_or("--socket requires a path")?;
                     return Ok(Self::Socket(PathBuf::from(path)));

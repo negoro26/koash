@@ -73,11 +73,26 @@ pub fn cap_process(caps: &[(Resource, u64)]) -> Result<(), StructuredDiagnostic>
             )
         };
         let (soft, hard) = getrlimit(resource).map_err(refuse)?;
-        setrlimit(resource, cap.min(hard), hard).map_err(refuse)?;
+        setrlimit(resource, cap.min(soft), hard).map_err(refuse)?;
         before.insert(resource as i32, soft);
     }
     UNCAPPED.set(before).map_err(|_| {
         StructuredDiagnostic::new(Code::Param, "the process is already capped", None, None)
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a worker turns its own core dumps off once at startup so an aborted session cannot write gigabytes"
+)]
+pub fn forbid_core_dumps() -> Result<(), StructuredDiagnostic> {
+    setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|e| {
+        StructuredDiagnostic::new(
+            Code::Param,
+            format!("cannot disable core dumps: {e}"),
+            None,
+            None,
+        )
     })
 }
 

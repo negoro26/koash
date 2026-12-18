@@ -158,8 +158,12 @@ fn kill_own_children() {
     }
 }
 
-pub fn run() -> Result<(), StructuredDiagnostic> {
-    limits::cap_worker(limits::memory_mb()?)?;
+pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
+    let _ = nix::unistd::setsid();
+    shell_kernel::forbid_core_dumps()?;
+    if let Some(memory_mb) = self_cap {
+        limits::cap_worker(memory_mb)?;
+    }
     let control = take_control()?;
     let replies: Replies = Arc::new(Mutex::new(
         control.try_clone().map_err(io_err(Code::Stdin))?,

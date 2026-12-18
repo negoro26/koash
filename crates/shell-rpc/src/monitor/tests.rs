@@ -420,11 +420,11 @@ fn a_channel_the_worker_reopens_serves_the_next_request() {
 fn a_worker_that_is_already_gone_is_never_registered_live() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (worker, _control) = monitor.worker("late".to_string(), None).unwrap();
-    assert!(monitor.claim("late"));
+    assert!(monitor.claim("late").unwrap());
     worker.exit.mark_dead();
     assert!(!monitor.settle("late", Some(&worker)));
     assert!(monitor.lookup("late").is_none());
-    assert!(monitor.claim("late"));
+    assert!(monitor.claim("late").unwrap());
 }
 
 #[test]
@@ -854,5 +854,136 @@ fn the_workers_token_table_holds_twice_what_the_monitor_admits() {
     }
     for n in 0..MAX_OUTSTANDING * 2 {
         assert!(handoffs.take(&format!("t{n}")).is_ok(), "t{n} was dropped");
+    }
+}
+
+fn create_line(id: u64) -> String {
+    format!(r#"{{"id":{id},"method":"session.create","params":{{}}}}"#)
+}
+
+#[test]
+fn a_worker_that_stops_in_the_middle_of_a_line_is_ended_and_the_client_told() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.mid_line_ms.store(200, Ordering::Relaxed);
+    let fake = fake_worker(&monitor, "stuck", None, |stream| {
+        requests(stream, |_, out| {
+            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(4, "stuck"));
+    let lines = wire.until("the loss", |l| l.len() == 2);
+    assert_eq!(id_of(&lines[1]), 4, "{lines:?}");
+    assert_eq!(
+        code_of(&lines[1]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains("middle of a line"), "{lines:?}");
+    assert_eq!(
+        fake.orders.recv_timeout(PATIENCE).unwrap(),
+        "control closed"
+    );
+}
+
+#[test]
+fn a_quiet_worker_between_lines_is_left_alone() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.mid_line_ms.store(100, Ordering::Relaxed);
+    fake_worker(&monitor, "calm", None, |stream| {
+        requests(stream, |id, out| {
+            thread::sleep(Duration::from_millis(400));
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "calm"));
+    let lines = wire.until("the answer", |l| !l.is_empty());
+    assert!(lines[0].contains("completed"), "{lines:?}");
+    conn.finish();
+}
+
+#[test]
+fn the_session_limit_refuses_create_auto_create_and_fork_by_name() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.max_sessions.store(2, Ordering::Relaxed);
+    fake_worker(&monitor, "one", None, drop);
+    fake_worker(&monitor, "two", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &create_line(1));
+    send(
+        &mut conn,
+        r#"{"id":2,"method":"exec","params":{"session_id":"new","command":"true","auto_create":true}}"#,
+    );
+    send(&mut conn, &fork_line(3, "one"));
+    let lines = wire.until("three refusals", |l| l.len() == 3);
+    for (line, id) in lines.iter().zip([1, 2, 3]) {
+        assert_eq!(id_of(line), id, "{lines:?}");
+        assert_eq!(
+            code_of(line).as_deref(),
+            Some("E_SESSION_LIMIT"),
+            "{lines:?}"
+        );
+        assert!(line.contains("KOA_MAX_SESSIONS"), "{line}");
+    }
+    send(&mut conn, &exec_line(4, "one"));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        wire.lines().len(),
+        3,
+        "an existing session must still be served"
+    );
+}
+
+#[test]
+fn a_birth_result_carries_the_limits_the_session_got() {
+    let monitor = Monitor::with(2048, MAX_CONTROL_REPLY, None);
+    let line =
+        monitor.with_limits(r#"{"id":1,"result":{"session_id":"sess-1"}}"#.to_string() + "\n");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        reply["result"]["limits"],
+        serde_json::json!({"memory_mb": 2048, "cgroup": false})
+    );
+    assert_eq!(reply["result"]["session_id"], "sess-1");
+    assert_eq!(monitor.with_limits("not json\n".to_string()), "not json\n");
+}
+
+#[test]
+fn a_session_whose_cgroup_cannot_be_made_does_not_start_unbounded() {
+    let base = std::env::temp_dir().join(format!("koa-no-such-base-{}", std::process::id()));
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base)));
+    let error = monitor
+        .spawn("s".to_string(), None)
+        .err()
+        .expect("the worker started without its group");
+    assert!(error.to_string().contains("cgroup"), "{error}");
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &create_line(5));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 5);
+    assert_eq!(code_of(&lines[0]).as_deref(), Some("E_SPAWN"), "{lines:?}");
+    assert!(lines[0].contains("cgroup"), "{lines:?}");
+}
+
+#[test]
+fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
+    use std::os::unix::process::ExitStatusExt;
+    let aborted = || Ok(ExitStatus::from_raw(6));
+    assert!(describe(aborted(), 1024, false, true).contains("rlimit"));
+    let plain = describe(aborted(), 1024, false, false);
+    assert!(!plain.contains("limit"), "{plain}");
+    let at_limit = describe(Ok(ExitStatus::from_raw(9)), 1024, true, false);
+    assert!(at_limit.contains("1024 MiB memory limit"), "{at_limit}");
+}
+
+#[test]
+fn group_names_follow_session_ids_when_they_are_safe_paths() {
+    for ok in ["sess-12", "a.b_c-d", "x"] {
+        assert!(group_name_is_safe(ok), "{ok}");
+    }
+    for bad in ["", "../up", "a/b", ".hidden", "-lead", &"x".repeat(65)] {
+        assert!(!group_name_is_safe(bad), "{bad}");
     }
 }
