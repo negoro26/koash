@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::signal::{SigSet, Signal, kill, killpg};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -45,14 +46,15 @@ const CLOSE_GRACE: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+const LEAVE_GRACE: Duration = Duration::from_secs(5);
 const DESCRIPTOR_TABLE: i32 = 4096;
 pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
 const MID_LINE: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_SESSIONS: usize = 256;
 const SUPERVISOR_WAIT: Duration = Duration::from_secs(5);
+const SUPERVISOR_MARGIN: Duration = Duration::from_millis(500);
 const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(2);
-const SUPERVISOR_POLL: Duration = Duration::from_millis(50);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -164,6 +166,11 @@ impl Exit {
     }
 }
 
+#[derive(Default)]
+struct Watch {
+    exited: bool,
+}
+
 struct Worker {
     sid: String,
     parent: Option<String>,
@@ -176,6 +183,8 @@ struct Worker {
     dismissed: AtomicBool,
     mid_line: Duration,
     gate: Mutex<Option<File>>,
+    watch: Mutex<Watch>,
+    watch_wake: Condvar,
     forks: AtomicUsize,
     exit: Exit,
 }
@@ -250,6 +259,7 @@ impl Worker {
         self.dismissed.store(true, Ordering::SeqCst);
         let _ = lock(&self.orders).shutdown(Shutdown::Both);
         self.pulse();
+        self.watch_wake.notify_all();
     }
 
     fn pulse(&self) {
@@ -357,6 +367,18 @@ impl Monitor {
         }
     }
 
+    fn leave(&self) {
+        self.kill_sessions();
+        let helper = lock(&self.0.helper).as_ref().map(Arc::clone);
+        if let Some(helper) = helper {
+            helper.dismiss();
+            let _ = helper.exit.describe(LEAVE_GRACE);
+        }
+        if let Some(cgroups) = &self.0.cgroups {
+            cgroups.release();
+        }
+    }
+
     #[cfg(test)]
     fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
         Self::with_server(limits::Server::plain(memory_mb), line_cap, cgroups)
@@ -418,6 +440,8 @@ impl Monitor {
             dismissed: AtomicBool::new(false),
             mid_line: Duration::from_millis(self.0.mid_line_ms.load(Ordering::Relaxed)),
             gate: Mutex::new(None),
+            watch: Mutex::new(Watch::default()),
+            watch_wake: Condvar::new(),
             forks: AtomicUsize::new(0),
             exit: Exit::default(),
         });
@@ -432,12 +456,12 @@ impl Monitor {
     ) -> std::io::Result<Arc<Worker>> {
         let (worker, theirs) = self.worker(sid.clone(), parent, granted)?;
         let self_cap = self.0.cgroups.is_none().then_some(granted.memory_mb);
-        let (handoff, arrival) = mpsc::channel::<(Child, Option<Group>)>();
+        let (handoff, arrival) = mpsc::channel::<(i32, Option<Group>)>();
         let watcher = Arc::clone(&worker);
         let monitor = self.clone();
         thread::Builder::new().spawn(move || {
-            if let Ok((mut child, group)) = arrival.recv() {
-                let status = await_supervisor(&mut child, &watcher);
+            if let Ok((pid, group)) = arrival.recv() {
+                let status = await_supervisor(Pid::from_raw(pid), &watcher);
                 watcher.exit.mark_dead();
                 let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
                 let how = describe(status, granted.memory_mb, at_limit, self_cap.is_some());
@@ -448,27 +472,38 @@ impl Monitor {
                 watcher.exit.finish(how);
             }
         })?;
-        let (mut child, mut gate) = start_process(theirs, self_cap)?;
+        let (pid, mut gate) = start_process(theirs, self_cap)?;
         let group = match self.0.cgroups.as_ref() {
             None => None,
-            Some(cgroups) => match self.group_for(cgroups, &sid, &child, granted.memory_mb) {
+            Some(cgroups) => match self.group_for(cgroups, &sid, pid, granted.memory_mb) {
                 Ok(group) => Some(group),
                 Err(e) => {
                     eprintln!(
                         "koa: session `{sid}`: cgroup under {} refused: {e}",
                         cgroups.base().display()
                     );
-                    let _ = child.kill();
-                    let _ = handoff.send((child, None));
+                    let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+                    let _ = handoff.send((pid, None));
                     return Err(std::io::Error::other(format!(
                         "the session's cgroup could not be set up: {e}"
                     )));
                 }
             },
         };
+        let escalator = Arc::clone(&worker);
+        if thread::Builder::new()
+            .spawn(move || escalate(escalator, Pid::from_raw(pid)))
+            .is_err()
+        {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            let _ = handoff.send((pid, None));
+            return Err(std::io::Error::other(
+                "the supervisor cannot be watched; a stopped supervisor would hold the session",
+            ));
+        }
         let _ = gate.write_all(&[supervisor::GO]);
         *lock(&worker.gate) = Some(gate);
-        let _ = handoff.send((child, group));
+        let _ = handoff.send((pid, group));
         Ok(worker)
     }
 
@@ -476,12 +511,12 @@ impl Monitor {
         &self,
         cgroups: &Cgroups,
         sid: &str,
-        child: &Child,
+        pid: i32,
         memory_mb: u64,
     ) -> std::io::Result<Group> {
         let name = group_name(sid, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
         let group = cgroups.create(&name, memory_mb)?;
-        if let Err(e) = group.admit(child.id()) {
+        if let Err(e) = group.admit(pid as u32) {
             group.kill_and_remove();
             return Err(e);
         }
@@ -723,7 +758,7 @@ fn group_name_is_safe(sid: &str) -> bool {
     clippy::disallowed_methods,
     reason = "the monitor starts its own binary as a session worker; there is no session, policy or user command to funnel"
 )]
-fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<(Child, File)> {
+fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<(i32, File)> {
     let (gate_read, gate_write) = std::io::pipe()?;
     let mut command = Command::new("/proc/self/exe");
     command.arg0("koa").arg("--worker");
@@ -734,36 +769,60 @@ fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<
         .stdin(Stdio::from(OwnedFd::from(control)))
         .stdout(Stdio::from(OwnedFd::from(gate_read)))
         .spawn()?;
-    Ok((child, File::from(OwnedFd::from(gate_write))))
+    let pid = child.id() as i32;
+    drop(child);
+    Ok((pid, File::from(OwnedFd::from(gate_write))))
 }
 
 fn spawn_failure(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::Spawn, &e, None)
 }
 
-fn await_supervisor(child: &mut Child, worker: &Worker) -> std::io::Result<ExitStatus> {
-    let mut dismissed_at: Option<Instant> = None;
-    let mut woken_at: Option<Instant> = None;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+fn await_supervisor(pid: Pid, worker: &Worker) -> std::io::Result<ExitStatus> {
+    let ended = waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT)?;
+    let mut watch = lock(&worker.watch);
+    watch.exited = true;
+    worker.watch_wake.notify_all();
+    let _ = waitpid(pid, None)?;
+    exit_status(ended)
+}
+
+fn escalate(worker: Arc<Worker>, pid: Pid) {
+    let mut watch = lock(&worker.watch);
+    while !watch.exited && !worker.dismissed.load(Ordering::SeqCst) {
+        watch = worker
+            .watch_wake
+            .wait(watch)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    let exited = watch.exited;
+    drop(watch);
+    if exited {
+        return;
+    }
+    thread::sleep(SUPERVISOR_WAIT + SUPERVISOR_MARGIN);
+    {
+        let watch = lock(&worker.watch);
+        if watch.exited {
+            return;
         }
-        let pid = Pid::from_raw(child.id() as i32);
-        match (woken_at, dismissed_at) {
-            (None, None) if worker.dismissed.load(Ordering::SeqCst) => {
-                dismissed_at = Some(Instant::now());
-            }
-            (None, Some(at)) if at.elapsed() >= SUPERVISOR_WAIT => {
-                let _ = kill(pid, Signal::SIGCONT);
-                worker.pulse();
-                woken_at = Some(Instant::now());
-            }
-            (Some(at), _) if at.elapsed() >= SUPERVISOR_STOP_GRACE => {
-                let _ = killpg(pid, Signal::SIGKILL);
-            }
-            _ => {}
+        let _ = kill(pid, Signal::SIGCONT);
+    }
+    worker.pulse();
+    thread::sleep(SUPERVISOR_STOP_GRACE);
+    let watch = lock(&worker.watch);
+    if !watch.exited {
+        let _ = killpg(pid, Signal::SIGKILL);
+    }
+}
+
+fn exit_status(ended: WaitStatus) -> std::io::Result<ExitStatus> {
+    match ended {
+        WaitStatus::Exited(_, code) => Ok(ExitStatus::from_raw(code << 8)),
+        WaitStatus::Signaled(_, signal, core) => {
+            Ok(ExitStatus::from_raw(signal as i32 | (i32::from(core) << 7)))
         }
-        thread::sleep(SUPERVISOR_POLL);
+        _ => Err(std::io::Error::other("the supervisor did not exit")),
     }
 }
 
@@ -1534,10 +1593,7 @@ fn watch_termination(monitor: Monitor) {
     }
     let spawned = thread::Builder::new().spawn(move || {
         while mask.wait().is_err() {}
-        monitor.kill_sessions();
-        if let Some(cgroups) = &monitor.0.cgroups {
-            cgroups.release();
-        }
+        monitor.leave();
         std::process::exit(0);
     });
     if spawned.is_err() {
@@ -1550,10 +1606,7 @@ pub fn serve_stdio() -> Result<(), StructuredDiagnostic> {
     let monitor = Monitor::start()?;
     watch_termination(monitor.clone());
     let outcome = monitor.serve(std::io::stdin(), std::io::stdout());
-    monitor.kill_sessions();
-    if let Some(cgroups) = &monitor.0.cgroups {
-        cgroups.release();
-    }
+    monitor.leave();
     outcome
 }
 
@@ -1572,10 +1625,7 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
                 continue;
             }
             Err(e) => {
-                monitor.kill_sessions();
-                if let Some(cgroups) = &monitor.0.cgroups {
-                    cgroups.release();
-                }
+                monitor.leave();
                 return Err(io_err(Code::SocketAccept)(e));
             }
         };

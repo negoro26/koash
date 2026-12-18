@@ -1062,6 +1062,10 @@ fn group_names_follow_session_ids_when_they_are_safe_paths() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns its scratch directories under the temp dir; no agent names them"
+)]
 fn a_clean_exit_reaps_the_helper_before_it_removes_the_monitor_group() {
     let own = std::env::temp_dir().join(format!("koa-leave-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&own);
@@ -1089,10 +1093,7 @@ fn a_clean_exit_reaps_the_helper_before_it_removes_the_monitor_group() {
     });
     *lock(&monitor.0.helper) = Some(Arc::clone(&helper));
     let started = Instant::now();
-    monitor.kill_sessions();
-    if let Some(cgroups) = &monitor.0.cgroups {
-        cgroups.release();
-    }
+    monitor.leave();
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(300),

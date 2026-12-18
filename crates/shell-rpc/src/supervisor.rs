@@ -127,7 +127,7 @@ pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
     open.add(Signal::SIGINT);
     sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&open), None)
         .map_err(|e| broken("cannot restore signal handling", e))?;
-    let _ = setsid();
+    setsid().map_err(|e| broken("cannot become a session leader", e))?;
     prctl::set_child_subreaper(true).map_err(|e| broken("cannot become a subreaper", e))?;
     prctl::set_dumpable(false).map_err(|e| broken("cannot disable core dumps", e))?;
     let mut gate = take_gate()?;
