@@ -18,20 +18,20 @@ The check uses TLA+ with TLC v1.8.0, pinned. Tests miss the order of requests fr
 python3 .omp/skills/verify-policy-ceiling/run.py
 ```
 
-About 15 seconds with a warm `target/`, 35 seconds cold. Needs `git`, `cargo` (the repo's pinned toolchain), `java` and `python3`. The first run downloads `tla2tools-1.8.0.jar` to `~/.local/lib` and checks its sha256. A default run does four things: reports covered code that changed since the sync commit, rebuilds the kernel tables from the real `shell-kernel` and probes Landlock on this machine, replays 18 scenarios against a freshly built `koa` (`replay.py`), and model-checks the ceiling.
+About 15 seconds with a warm `target/`, 35 seconds cold. Needs `git`, `cargo` (the repo's pinned toolchain), `java` and `python3`. The first run downloads `tla2tools-1.8.0.jar` to `~/.local/lib` and checks its sha256. A default run does four things: reports covered code that changed since `sync.json`, rebuilds the kernel tables from the real `shell-kernel` and probes Landlock on this machine, replays 18 scenarios against a freshly built `koa` (`replay.py`), and model-checks the ceiling.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Passes and no covered code changed since the sync commit. |
+| 0 | Passes and no covered code changed since `sync.json`. |
 | 1 | A property is violated. Report it as a finding. |
 | 2 | The tool, the model, or an expectation is broken. Fix that first. |
-| 3 | Passes, but covered code changed since the sync commit. Do "When the code changes". |
+| 3 | Passes, but covered code changed since `sync.json`, or it does not exist. Do "When the code changes". |
 
-Flags: `--mutants` (every model variant must be caught, about 40 seconds), `--known` (known kernel gaps must reproduce), `--breaks` (the real-code edits in `breaks.json` applied to scratch copies of the working tree; each must be flagged by the drift report and caught by the tables, the model, the probe or the replay; about 3 minutes, more the first time), `--all` (all three), `--deep` (3 sessions, 5.1 million states, about 20 minutes), `--no-extract` (skip cargo for the tables, use the committed ones), `--no-replay` (skip building `koa`).
+Flags: `--sync` (rewrite `sync.json`), `--mutants` (every model variant must be caught, about 40 seconds), `--known` (known kernel gaps must reproduce), `--breaks` (the real-code edits in `breaks.json` applied to scratch copies of the working tree; each must be flagged by the drift report and caught by the tables, the model, the probe or the replay; about 3 minutes, more the first time), `--all` (all three), `--deep` (3 sessions, 5.1 million states, about 20 minutes), `--no-extract` (skip cargo for the tables, use the committed ones), `--no-replay` (skip building `koa`).
 
 ## Does my change touch it?
 
-Run the command. The first section lists every covered function that differs from the sync commit and every policy call site that appeared or went away. If it prints a change, the change is covered. A new call site of `Session::new`, `Session::restore`, `pin_ceiling`, `narrow_sandbox`, `fork_*`, `build_ruleset` or an assignment to `.sandbox` means a new actor or step the model does not have.
+Run the command. The first section lists every covered function that differs from `sync.json` and every policy call site that appeared or went away. If it prints a change, the change is covered. A new call site of `Session::new`, `Session::restore`, `pin_ceiling`, `narrow_sandbox`, `fork_*`, `build_ruleset` or an assignment to `.sandbox` means a new actor or step the model does not have.
 
 ## What is checked
 
@@ -59,7 +59,7 @@ A violation prints the numbered requests that lead to it, as the shortest path. 
 
 Telling a bug from a modelling error: the replay section runs the real server. If a replay scenario fails, the real server does not do what the model says; the scenario name says which request. If the model reports a violation and the replay passes, replay the model's steps by hand against `koa --rpc` (sessions, forks, restores) or `koa --socket` (a command reaching the socket): if the real server does not do it, the model is wrong. The usual causes are a hand-modelled part that no longer mirrors its function and a `RealKernel.tla` change (`git diff`).
 
-## Findings at the sync commit
+## Findings at the last sync
 
 At Landlock ABI 11 (this machine, probed by running real children through `spawn_external`) every property holds and all 18 replay scenarios pass. Two gaps appear when the kernel is weaker. `run.py --known` reproduces each; the replay reports I1 live (R11) on the machine it runs on.
 
@@ -70,7 +70,7 @@ Design facts the model encodes, not findings: the ceiling binds execs, not clien
 
 ## Model and code
 
-Sync commit: `f52d67adb06670db6f29f3065b7c5dfaaff84c1d`
+Sync record: `sync.json` (the hash of each covered item and the policy call sites; `run.py --sync` rewrites it, refused unless `run.py --all` passed on this exact content).
 
 Third column is the part of `model/PolicyCeiling.tla` or `RealKernel.tla` that stands for the code. Tables come from the real code; everything else is typed by hand and must be changed by hand.
 
@@ -87,7 +87,7 @@ Third column is the part of `model/PolicyCeiling.tla` or `RealKernel.tla` that s
 | `crates/shell-builtins/src/pipeline.rs` | `const NETWORK_COMMANDS` | `Cmds`: a visible command with `net` |
 | `crates/shell-builtins/src/builtins/fs_ops.rs` | `fn allow_write` | the builtins' write guard in `Writes` (visible commands) |
 
-`run.py` hashes each item at the sync commit and now, and compares the policy call sites too. It reads the table above from this file: keep every row starting with `| ` and a backticked `crates/` path.
+`run.py` compares the hash of each item with `sync.json`, and compares the policy call sites too. It reads the table above from this file: keep every row starting with `| ` and a backticked `crates/` path.
 
 ### What the model treats as one step
 
@@ -108,7 +108,7 @@ Each RPC is one step, because the server holds the registry lock or owns the tak
 3. If a hand-modelled function changed, edit `model/PolicyCeiling.tla` to match, and add a variant to the `Variant` constant (and to `MUTANTS` in `run.py`) if the change adds a step that can go wrong.
 4. Run `run.py --all`. Every model variant must still be caught, every known gap must still reproduce, every break in `breaks.json` must still be flagged by the drift check and caught.
 5. If a change in `breaks.json` is stale (`the text to break is not in ... exactly once`), update that edit to the new code.
-6. Move the sync commit above to the commit you checked only after steps 1 to 4 pass and the model describes the code at that commit. Commit `RealKernel.tla` with it: its diff is how the kernel's behaviour changed.
+6. Run `run.py --sync` only after steps 1 to 4 pass and the model describes the code. Commit `sync.json` and `RealKernel.tla` together: its diff is how the kernel's behaviour changed.
 
 A scratch break is the test of this skill: apply one edit from `breaks.json` to the real code, run `run.py`, expect exit 1 or 3 with the property named in `breaks.json`, then undo it.
 

@@ -8,10 +8,10 @@ disable-model-invocation: true
 
 Lean proves each law for a model. The Rust is only compared with the model by differential tests. `scripts/check.sh` runs the Rust-only halves, never the Lean builds or `differential.py`, so code can drift from a proof while everything stays green.
 
-1. `bash .omp/skills/verify-proofs/run.sh drift` exits 1 when covered code changed since a check's sync commit (`coverage.tsv`). Read the diffs. A step now split in two, a new branch, a moved check or a new path to the guarded state means the model or harness changes. Formatting and comments do not.
+1. `bash .omp/skills/verify-proofs/run.sh drift` exits 1 and names the covered files whose content differs from `sync.tsv` (paths in `coverage.tsv`). Read `git diff` for them. A step now split in two, a new branch, a moved check or a new path to the guarded state means the model or harness changes. Formatting and comments do not.
 2. `run.sh all` (about 45 s). Never weaken a property or a test to get green. Change a property only for a promise that changed on purpose, citing the doc comment, test or commit.
 3. After editing a model or harness, `break.py list` and `break.py <id>` for that check must print CAUGHT.
-4. Set a check's sync in `coverage.tsv` only after step 2 passed and its breaks were caught at that commit. Commit verification changes apart from product changes. A property the code breaks is a finding: never edit product code to pass a proof.
+4. `run.sh sync` rewrites `sync.tsv`; it refuses unless `run.sh all` and `break.py all` both passed on this exact content. Commit verification changes apart from product changes. A property the code breaks is a finding: never edit product code to pass a proof.
 
 ## Checks
 

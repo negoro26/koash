@@ -173,7 +173,8 @@ def main() -> int:
         for name, (check, path, _, _) in BREAKS.items():
             print(f"{name}\t{check}\t{path}")
         return 0
-    if names == ["all"]:
+    everything = names == ["all"]
+    if everything:
         names = list(BREAKS)
     unknown = [n for n in names if n not in BREAKS]
     if unknown:
@@ -183,6 +184,8 @@ def main() -> int:
     if missed:
         print(f"missed or unusable: {' '.join(missed)}", file=sys.stderr)
         return 1
+    if everything:
+        subprocess.run([RUN, "stamp", "breaks"], check=True)
     return 0
 
 
