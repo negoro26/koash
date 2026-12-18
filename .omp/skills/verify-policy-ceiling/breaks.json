@@ -1,0 +1,293 @@
+[
+ {
+  "name": "narrow_drops_net_and",
+  "says": "an exec asks for network the ceiling forbids and gets it",
+  "catch": "tables",
+  "expect": [
+   "ExecWithinCeiling"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "allow_network: ceiling.allow_network && wanted.allow_network,",
+    "new": "allow_network: wanted.allow_network,"
+   }
+  ],
+  "replay": [
+   "R1"
+  ]
+ },
+ {
+  "name": "narrow_drops_dry_or",
+  "says": "an exec lifts the ceiling's dry_run by asking for dry_run false",
+  "catch": "tables",
+  "expect": [
+   "ExecWithinCeiling"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "dry_run: ceiling.dry_run || wanted.dry_run,",
+    "new": "dry_run: wanted.dry_run,"
+   }
+  ],
+  "replay": [
+   "R7"
+  ]
+ },
+ {
+  "name": "narrow_drops_path_check",
+  "says": "an exec names a writable path outside the ceiling and is admitted",
+  "catch": "tables",
+  "expect": [
+   "ExecWithinCeiling"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();",
+    "new": "let bounded = false;"
+   }
+  ],
+  "replay": [
+   "R2b"
+  ]
+ },
+ {
+  "name": "narrow_empty_paths_widens",
+  "says": "an exec with no paths gets writes everywhere instead of the ceiling's paths",
+  "catch": "tables",
+  "expect": [
+   "ExecWithinCeiling"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "            writable_paths: if wanted.writable_paths.is_empty() {\n                ceiling.writable_paths.clone()\n            } else {\n                wanted.writable_paths\n            },\n",
+    "new": "            writable_paths: wanted.writable_paths,\n"
+   }
+  ],
+  "replay": [
+   "R2d"
+  ]
+ },
+ {
+  "name": "narrow_ignores_request",
+  "says": "an exec asks for a narrower policy and runs with the whole ceiling",
+  "catch": "tables",
+  "expect": [
+   "ExecWithinRequest"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "        let wanted = self.rooted(request)?;\n        let ceiling = &self.ceiling;",
+    "new": "        let wanted = self.rooted(request)?;\n        if wanted.allow_network || !wanted.allow_network {\n            self.release_sandbox();\n            return Ok(());\n        }\n        let ceiling = &self.ceiling;"
+   }
+  ],
+  "replay": [
+   "R9"
+  ]
+ },
+ {
+  "name": "fork_child_unpinned",
+  "says": "a fork forgets the parent's ceiling and starts with no limits",
+  "catch": "tables",
+  "expect": [
+   "ForkNeverWidens"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "            sandbox: self.ceiling.clone(),\n            ceiling: self.ceiling.clone(),\n",
+    "new": ""
+   }
+  ],
+  "replay": [
+   "R3"
+  ]
+ },
+ {
+  "name": "restricted_ignores_dry_run",
+  "says": "a dry-run-only policy counts as unrestricted: no ruleset, no static check",
+  "catch": "tables",
+  "expect": [
+   "RestrictedMeansNarrowerThanDefault"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/landlock.rs",
+    "old": "self.dry_run || !self.allow_network || !self.writable_paths.is_empty()",
+    "new": "!self.allow_network || !self.writable_paths.is_empty()"
+   }
+  ],
+  "replay": [
+   "R7"
+  ]
+ },
+ {
+  "name": "permits_write_ignores_dry_run",
+  "says": "permits_write allows a write under dry_run",
+  "catch": "tables",
+  "expect": [
+   "PermitsMatchesSpec"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/landlock.rs",
+    "old": "        if self.dry_run {\n            return false;\n        }\n        if self.writable_paths.is_empty() {",
+    "new": "        if self.writable_paths.is_empty() {"
+   }
+  ]
+ },
+ {
+  "name": "restore_skips_ceiling",
+  "says": "session.restore ignores the policy it was given",
+  "catch": "variant",
+  "expect": [
+   "PinnedOrRefused"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "let session = confine(Session::restore(snapshot), params.policy.as_ref())?;",
+    "new": "let session = confine(Session::restore(snapshot), None)?;"
+   }
+  ],
+  "variant": "restore_skips_ceiling",
+  "replay": [
+   "R4b"
+  ]
+ },
+ {
+  "name": "pin_failure_ignored",
+  "says": "a policy whose path does not exist leaves a session with no ceiling",
+  "catch": "variant",
+  "expect": [
+   "PinnedOrRefused"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "session.pin_ceiling(ceiling)?;",
+    "new": "let _ = session.pin_ceiling(ceiling);"
+   }
+  ],
+  "variant": "pin_failure_ignored",
+  "replay": [
+   "R5"
+  ]
+ },
+ {
+  "name": "check_before_narrow",
+  "says": "the static check runs against the old policy, not the narrowed one",
+  "catch": "variant",
+  "expect": [
+   "AdmissionChecksTheEffectivePolicy"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n",
+    "new": "    let sandbox = session.sandbox.clone();\n    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n"
+   }
+  ],
+  "variant": "check_before_narrow",
+  "replay": [
+   "R9"
+  ]
+ },
+ {
+  "name": "install_first_no_release",
+  "says": "a refused policy stays installed because narrow_sandbox assigns first and finish does not release",
+  "catch": "variant",
+  "expect": [
+   "SandboxWithinCeiling"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "        let wanted = self.rooted(request)?;\n        let ceiling = &self.ceiling;",
+    "new": "        let wanted = self.rooted(request)?;\n        self.sandbox = wanted.clone();\n        let ceiling = &self.ceiling;"
+   },
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "    fn finish(&self, mut session: Box<Session>) -> Phase {\n        session.release_sandbox();\n",
+    "new": "    fn finish(&self, session: Box<Session>) -> Phase {\n"
+   }
+  ],
+  "variant": "install_first_no_release"
+ },
+ {
+  "name": "no_peer_check",
+  "says": "the server serves a process of another user",
+  "catch": "variant",
+  "expect": [
+   "OnlyOwner"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/server.rs",
+    "old": "            if !socket::same_user(&stream) {\n                continue;\n            }\n",
+    "new": ""
+   }
+  ],
+  "variant": "no_peer_check"
+ },
+ {
+  "name": "attach_falls_back_when_constrained",
+  "says": "koa runs the command itself when the server is gone although KOA_WRITABLE_PATHS is set",
+  "catch": "variant",
+  "expect": [
+   "FailClosed"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-cli/src/attach.rs",
+    "old": "Err(Failure::Unavailable(_)) if !settings.constrained => None,",
+    "new": "Err(Failure::Unavailable(_)) => None,"
+   }
+  ],
+  "variant": "attach_falls_back_when_constrained",
+  "replay": [
+   "R10"
+  ]
+ },
+ {
+  "name": "ruleset_drops_unix_scope",
+  "says": "a restricted exec can connect to the server socket although the kernel could stop it",
+  "catch": "probe",
+  "expect": [
+   "sock_scoped"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/landlock.rs",
+    "old": "        if abi >= 9 {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
+    "new": ""
+   }
+  ],
+  "replay": [
+   "R11"
+  ]
+ },
+ {
+  "name": "finish_rewrites_ceiling",
+  "says": "a finished exec rewrites the ceiling from the sandbox",
+  "catch": "variant",
+  "variant": "finish_rewrites_ceiling",
+  "expect": [
+   "CeilingNeverChanges"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-kernel/src/session.rs",
+    "old": "    pub fn release_sandbox(&mut self) {\n        self.sandbox = self.ceiling.clone();\n    }",
+    "new": "    pub fn release_sandbox(&mut self) {\n        self.ceiling = self.sandbox.clone();\n    }"
+   }
+  ],
+  "replay": [
+   "R12b"
+  ]
+ }
+]

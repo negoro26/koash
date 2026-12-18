@@ -1,0 +1,299 @@
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use shell_kernel::exec::{ChildGroup, ExternalSpec, spawn_external};
+use shell_kernel::{SandboxPolicy, Session, probe_landlock_abi};
+
+const DIRS: [&str; 2] = ["a", "a/b"];
+const TARGETS: [&str; 3] = ["a", "a/b", "o"];
+const POLICIES: usize = 16;
+const NO_REQUEST: usize = 16;
+const BAD_REQUEST: usize = 17;
+const REQUESTS: usize = 18;
+const ERR: i32 = -1;
+const NONE: i32 = -2;
+
+fn policy(root: &Path, code: usize) -> SandboxPolicy {
+    SandboxPolicy {
+        allow_network: code & 1 != 0,
+        dry_run: code & 2 != 0,
+        writable_paths: DIRS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| code & (4 << i) != 0)
+            .map(|(_, d)| root.join(d))
+            .collect(),
+    }
+}
+
+fn request(root: &Path, code: usize) -> Option<SandboxPolicy> {
+    match code {
+        NO_REQUEST => None,
+        BAD_REQUEST => Some(SandboxPolicy {
+            writable_paths: vec![root.join("gone")],
+            ..SandboxPolicy::default()
+        }),
+        _ => Some(policy(root, code)),
+    }
+}
+
+fn encode(root: &Path, p: &SandboxPolicy) -> i32 {
+    let mut code = 0;
+    if p.allow_network {
+        code |= 1;
+    }
+    if p.dry_run {
+        code |= 2;
+    }
+    for path in &p.writable_paths {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or_else(|_| panic!("policy path {} escaped the scratch tree", path.display()));
+        let at = DIRS
+            .iter()
+            .position(|d| Path::new(d) == rel)
+            .unwrap_or_else(|| panic!("policy path {} is not a modelled directory", rel.display()));
+        code |= 4 << at;
+    }
+    code
+}
+
+fn pinned(root: &Path, ceiling: usize) -> Session {
+    let mut session = Session::new(false).expect("session");
+    session
+        .pin_ceiling(&policy(root, ceiling))
+        .expect("a ceiling made of existing directories pins");
+    session
+}
+
+fn ceiling_of(root: &Path, session: &mut Session) -> i32 {
+    session.narrow_sandbox(None).expect("release cannot fail");
+    encode(root, &session.sandbox)
+}
+
+fn row(values: impl IntoIterator<Item = String>) -> String {
+    format!("<<{}>>", values.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+fn table(rows: impl IntoIterator<Item = String>) -> String {
+    let rows: Vec<String> = rows.into_iter().map(|r| format!("  {r}")).collect();
+    format!("<<\n{}\n>>", rows.join(",\n"))
+}
+
+fn tables() {
+    let scratch = std::env::temp_dir().join(format!("ceiling-extract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for dir in ["a/b", "o"] {
+        std::fs::create_dir_all(scratch.join(dir)).expect("scratch tree");
+    }
+    let root: PathBuf = scratch.canonicalize().expect("canonical scratch root");
+    std::env::set_current_dir(&root).expect("scratch cwd");
+
+    let pin = table((0..REQUESTS).map(|r| {
+        if r == NO_REQUEST {
+            return NONE.to_string();
+        }
+        let mut session = Session::new(false).expect("session");
+        let wanted = request(&root, r).expect("a pinned request");
+        match session.pin_ceiling(&wanted) {
+            Ok(()) => encode(&root, &session.sandbox).to_string(),
+            Err(_) => ERR.to_string(),
+        }
+    }));
+
+    let narrow = table((0..POLICIES).map(|c| {
+        row((0..REQUESTS).map(|r| {
+            let mut session = pinned(&root, c);
+            let wanted = request(&root, r);
+            match session.narrow_sandbox(wanted.as_ref()) {
+                Ok(()) => encode(&root, &session.sandbox).to_string(),
+                Err(_) => ERR.to_string(),
+            }
+        }))
+    }));
+
+    let fork = |isolated: bool| {
+        table((0..POLICIES).map(|c| {
+            let parent = pinned(&root, c);
+            let mut child = if isolated {
+                parent.fork_isolated("parent".to_string())
+            } else {
+                parent.fork_detached()
+            };
+            let sandbox = encode(&root, &child.sandbox);
+            let ceiling = ceiling_of(&root, &mut child);
+            row([ceiling.to_string(), sandbox.to_string()])
+        }))
+    };
+
+    let restricted = row((0..POLICIES).map(|p| {
+        pinned(&root, p)
+            .sandbox
+            .restricted()
+            .to_string()
+            .to_uppercase()
+    }));
+
+    let permits = table((0..POLICIES).map(|p| {
+        let session = pinned(&root, p);
+        row(TARGETS.iter().map(|t| {
+            session
+                .sandbox
+                .permits_write(&root.join(t).join("file"))
+                .to_string()
+                .to_uppercase()
+        }))
+    }));
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "------------------------------ MODULE RealKernel ------------------------------"
+    );
+    let _ = writeln!(
+        out,
+        "\\* Generated by extract/ from the real shell-kernel. Do not edit; run.py regenerates it."
+    );
+    let _ = writeln!(out, "EXTENDS Integers, Sequences\n");
+    let _ = writeln!(
+        out,
+        "\\* Pin[r+1]: ceiling after Session::pin_ceiling(request r); -1 = refused, -2 = r is no policy (confine skips the pin)."
+    );
+    let _ = writeln!(out, "PinTab == {pin}\n");
+    let _ = writeln!(
+        out,
+        "\\* Narrow[c+1][r+1]: Session::sandbox after pin_ceiling(c) then narrow_sandbox(r); -1 = refused."
+    );
+    let _ = writeln!(out, "NarrowTab == {narrow}\n");
+    let _ = writeln!(
+        out,
+        "\\* ForkDetached[c+1] = <<child ceiling, child sandbox>> for Session::fork_detached."
+    );
+    let _ = writeln!(out, "ForkDetachedTab == {}\n", fork(false));
+    let _ = writeln!(
+        out,
+        "\\* ForkIsolated[c+1] likewise for Session::fork_isolated."
+    );
+    let _ = writeln!(out, "ForkIsolatedTab == {}\n", fork(true));
+    let _ = writeln!(out, "\\* Restricted[p+1]: SandboxPolicy::restricted().");
+    let _ = writeln!(out, "RestrictedTab == {restricted}\n");
+    let _ = writeln!(
+        out,
+        "\\* Permits[p+1][t+1]: SandboxPolicy::permits_write for targets a, a/b, o."
+    );
+    let _ = writeln!(out, "PermitsTab == {permits}\n");
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    print!("{out}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+fn child(args: &[String]) -> ! {
+    let outcome = match args[0].as_str() {
+        "write" => std::fs::File::create(&args[1]).map(|_| ()),
+        "unix" => std::os::unix::net::UnixStream::connect(&args[1]).map(|_| ()),
+        "tcp" => std::net::TcpStream::connect(&args[1]).map(|_| ()),
+        other => panic!("unknown child mode {other}"),
+    };
+    std::process::exit(match outcome {
+        Ok(()) => 0,
+        Err(e) => e.raw_os_error().unwrap_or(1),
+    });
+}
+
+fn confined_run(root: &Path, policy: &SandboxPolicy, mode: &str, target: &str) -> i32 {
+    let mut session = Session::new(false).expect("session");
+    session.pin_ceiling(policy).expect("probe policy pins");
+    let exe = std::env::current_exe()
+        .expect("own path")
+        .to_string_lossy()
+        .into_owned();
+    let argv = [
+        exe,
+        "child".to_string(),
+        mode.to_string(),
+        target.to_string(),
+    ];
+    let env = [];
+    let spec = ExternalSpec {
+        argv: &argv,
+        env: &env,
+        stdin: Stdio::null(),
+        stdout: Stdio::null(),
+        stderr: Stdio::null(),
+        extra_fds: Vec::new(),
+        group: ChildGroup::Shared,
+        claim_terminal: false,
+    };
+    let mut child = spawn_external(&mut session, spec)
+        .unwrap_or_else(|e| panic!("probe child under {root:?} did not start: {e:?}"));
+    child.wait().expect("probe child").code().unwrap_or(-1)
+}
+
+fn probe() {
+    let scratch = std::env::temp_dir().join(format!("ceiling-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for dir in ["a", "o"] {
+        std::fs::create_dir_all(scratch.join(dir)).expect("scratch tree");
+    }
+    let root = scratch.canonicalize().expect("canonical scratch root");
+    let sock = root.join("o/sock");
+    let _unix = std::os::unix::net::UnixListener::bind(&sock).expect("unix listener");
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp listener");
+    let addr = tcp.local_addr().expect("tcp address").to_string();
+    let open = SandboxPolicy::default();
+    let writes = SandboxPolicy {
+        writable_paths: vec![root.join("a")],
+        ..SandboxPolicy::default()
+    };
+    let no_net = SandboxPolicy {
+        allow_network: false,
+        ..SandboxPolicy::default()
+    };
+    let dry = SandboxPolicy {
+        dry_run: true,
+        ..SandboxPolicy::default()
+    };
+    let inside = root.join("a/f").to_string_lossy().into_owned();
+    let outside = root.join("o/f").to_string_lossy().into_owned();
+    let sock = sock.to_string_lossy().into_owned();
+
+    assert_eq!(
+        confined_run(&root, &open, "write", &outside),
+        0,
+        "baseline: an unrestricted child writes"
+    );
+    assert_eq!(
+        confined_run(&root, &open, "tcp", &addr),
+        0,
+        "baseline: an unrestricted child connects to TCP"
+    );
+    assert_eq!(
+        confined_run(&root, &open, "unix", &sock),
+        0,
+        "baseline: an unrestricted child connects to a unix socket"
+    );
+    let abi = probe_landlock_abi().unwrap_or(0);
+    let fs = confined_run(&root, &writes, "write", &inside) == 0
+        && confined_run(&root, &writes, "write", &outside) != 0;
+    let net = confined_run(&root, &no_net, "tcp", &addr) != 0;
+    let unix = confined_run(&root, &dry, "unix", &sock) != 0;
+    println!("abi={abi}");
+    println!("fs_confined={fs}");
+    println!("net_confined={net}");
+    println!("sock_scoped={unix}");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("child") => child(&args[1..]),
+        Some("probe") => probe(),
+        Some("tables") => tables(),
+        _ => panic!("usage: ceiling-extract tables|probe"),
+    }
+}
