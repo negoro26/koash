@@ -242,6 +242,27 @@ fn a_child_cannot_read_the_protocol_stdin_and_exit_ends_only_its_exec() -> Test 
 }
 
 #[test]
+fn a_builtin_loop_into_a_closed_pipe_ends_the_exec_with_the_producers_status_141() -> Test {
+    let dir = Scratch::new("rpc-broken-pipe")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for command in [
+        "while true; do echo x; done | head -1; echo ${PIPESTATUS[@]}",
+        "for i in $(seq 100000); do echo $i; done | head -1; echo ${PIPESTATUS[@]}",
+        "while true; do echo x >&2; done 2>&1 | head -1; echo ${PIPESTATUS[@]}",
+    ] {
+        let start = Instant::now();
+        let events = rpc.exec(&sid, command, Some(8000))?;
+        assert!(start.elapsed() < Duration::from_secs(4), "{command}");
+        let out = stream(&events, "stdout");
+        assert!(out.ends_with("141 0\n"), "{command}: {events:?}");
+        assert_eq!(completed(&events)?["exit_code"], 0, "{command}: {events:?}");
+    }
+    let next = rpc.exec(&sid, "echo next", None)?;
+    assert_eq!(stream(&next, "stdout"), "next\n", "{next:?}");
+    Ok(())
+}
+
+#[test]
 fn rm_r_refuses_the_workspace_root_of_an_isolated_fork() -> Test {
     let dir = Scratch::new("rpc-workspace-root")?;
     std::fs::write(dir.join("keep.txt"), "precious")?;
