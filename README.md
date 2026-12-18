@@ -250,12 +250,12 @@ After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, by name or path, the s
 
 A secret is the value, at least 8 bytes long, of an exported variable whose name ends in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD`, in any case. The values in koa's own startup environment count. The session remembers the values that leave its environment, so a value stays masked after you unset the variable or copy it into another one. It forgets the oldest values beyond 256 values or 64 KiB.
 
-Redaction is a literal match, not a boundary. It matches the raw value and the encodings koa writes itself: JSON, CSV, TSV, Markdown, shell quoting and `printf %q`. A multi-line secret is also masked line by line, for each line of 8 or more characters. That masks the public lines of a secret too, such as the `BEGIN` and `END` lines of a PEM. These cases are not covered:
+Redaction is a literal match, not a boundary. It matches the raw value and the encodings koa writes itself: JSON, CSV, TSV, Markdown, shell quoting and `printf %q`. A multi-line secret is also masked line by line, for each trimmed line of 8 or more bytes with at least 3 distinct bytes, so a command that cuts it into records or lines does not leak those lines. That masks the public lines of a secret too, such as the `BEGIN` and `END` lines of a PEM. The line needles are capped at 512 and 64 KiB in all, shared between secrets. Past that only the whole value is matched. Shorter lines are masked only in text and compact output, not in JSON records or spill files. These cases are not covered:
 
 - A command that transforms the secret, such as `base64`, `rev` or `cut`.
 - A number parsed from text. `from csv` reads `007654321` as `7654321`, which prints differently.
-- An external program's own quoting of a value, for example the system `rm` echoing a path.
-- A tool's own JSON escapes such as uppercase `\u00E9` or PHP's `\/`, and a value trimmed of its trailing CR, LF or spaces.
+- An external program's own quoting of a value, for example the system `rm` echoing a path. Lines of 8 or more bytes of a multi-line secret are still masked inside that quoting.
+- A tool's own JSON escapes such as uppercase `\u00E9` or PHP's `\/`, and a value trimmed to under 8 bytes.
 
 ## Sandbox guarantees and limits
 
