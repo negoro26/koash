@@ -450,7 +450,7 @@ def judge(kind, name, g, k):
 ORACLE_BUILTINS = oracle_builtins(sorted(CASES))
 PROGRAMS = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(n) for n in sorted(CASES, key=len, reverse=True)) + r")(?=[ |;<>)]|$)")
 
-candidates = sorted({n for d in SYSTEM_DIRS for n in os.listdir(d)} | set(CASES))
+candidates = sorted({n for d in SYSTEM_DIRS for n in os.listdir(d)} | set(CASES) | set(EXEMPT))
 probe = subprocess.run(
     [koa, "-c", 'for n in "$@"; do k=$(type -t "$n"); [ "$k" = builtin ] && echo "$n"; done', "probe", *candidates],
     capture_output=True, text=True, env=ENV,
@@ -461,7 +461,7 @@ for name in sorted(builtins):
         bad.append(f"builtin `{name}` shares its name with {system_path(name)} and has no row in CASES or EXEMPT")
 for name in sorted(EXEMPT):
     if name not in builtins:
-        bad.append(f"EXEMPT lists `{name}`, which is no longer a builtin with a system twin")
+        bad.append(f"EXEMPT lists `{name}`, which is no longer a koa builtin")
 for name in sorted(COVERED):
     if name not in builtins:
         bad.append(f"CASES covers `{name}`, which koa does not implement as a builtin")
@@ -469,9 +469,15 @@ for name in sorted(COVERED):
 standing = {}
 mismatches = {}
 total = 0
+skipped = []
+ran = set()
 for name, cases in CASES.items():
+    if name not in ORACLE_BUILTINS and not shutil.which(name):
+        skipped.append(name)
+        continue
     for script, kind in cases:
         total += 1
+        ran.add(script)
         before = fixture_root(), fixture_root()
         try:
             g = run([ORACLE, "-c", script_for(script, True)], before[0])
@@ -507,8 +513,11 @@ for script, (name, verdict, g_err, k_err) in mismatches.items():
         continue
     bad.append(f"[{name}] {script!r}: {verdict}")
 for script in ALLOW:
-    if script not in mismatches:
+    if script in ran and script not in mismatches:
         bad.append(f"ALLOW lists {script!r}, which no longer differs from GNU: remove it")
+
+for name in skipped:
+    print(f"skipped: no system {name}")
 
 checked = total
 finish(f"checked {total} builtin invocations against the system programs", limit=None, width=300)
