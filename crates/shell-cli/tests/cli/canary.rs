@@ -1030,11 +1030,11 @@ struct Worker {
 }
 
 fn session_of(events: &[Value]) -> Result<String, Box<dyn std::error::Error>> {
-    Ok(events
+    events
         .last()
         .and_then(|e| e["result"]["session_id"].as_str())
-        .ok_or("session id")?
-        .to_string())
+        .map(str::to_string)
+        .ok_or_else(|| format!("no session id in the reply: {events:?}").into())
 }
 
 impl Worker {
@@ -1157,6 +1157,15 @@ impl Worker {
             .rpc
             .request("session.snapshot", json!({"session_id": sid}))?;
         self.record(label, "session.snapshot", 0, &snapshot);
+        let closed = self
+            .rpc
+            .request("session.close", json!({"session_id": sid}))?;
+        if closed
+            .last()
+            .is_none_or(|reply| reply.get("result").is_none())
+        {
+            return Err(format!("session.close of {sid}: {closed:?}").into());
+        }
         Ok(())
     }
 

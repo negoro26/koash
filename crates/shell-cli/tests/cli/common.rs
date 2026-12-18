@@ -347,8 +347,8 @@ pub fn error_code(events: &[Value]) -> Option<&str> {
     events.last()?["error"]["code"].as_str()
 }
 
-pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
-    let mut found = None;
+pub fn workers_of(server: u32) -> Result<Vec<u32>, Box<dyn Error>> {
+    let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry
@@ -367,8 +367,15 @@ pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
             .and_then(|rest| rest.split_whitespace().nth(1))
             .and_then(|ppid| ppid.parse::<u32>().ok());
         if parent == Some(server) {
-            found = found.max(Some(pid));
+            found.push(pid);
         }
     }
-    found.ok_or_else(|| "the server has no worker".into())
+    Ok(found)
+}
+
+pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    workers_of(server)?
+        .into_iter()
+        .max()
+        .ok_or_else(|| "the server has no worker".into())
 }
