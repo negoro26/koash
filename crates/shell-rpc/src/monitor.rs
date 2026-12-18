@@ -493,6 +493,9 @@ impl Monitor {
             .is_err()
         {
             let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            if let Some(group) = &group {
+                group.kill_and_remove();
+            }
             let _ = handoff.send((pid, None));
             return Err(std::io::Error::other(
                 "the supervisor cannot be watched; a stopped supervisor would hold the session",
