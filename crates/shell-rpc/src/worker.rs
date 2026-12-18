@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use shell_value::{Code, StructuredDiagnostic};
 
+use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{RpcResponse, diag, io_err, salvage_id};
-use crate::server::{RpcServer, STACK};
+use crate::server::{FRONT_STACK, RpcServer};
 
-const REAPER_INTERVAL: Duration = if cfg!(test) {
+const SPILL_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
     Duration::from_secs(30)
@@ -52,9 +53,11 @@ fn serve_channel(server: &RpcServer, stream: UnixStream) {
         return;
     };
     let server = server.clone();
-    let spawned = thread::Builder::new().stack_size(STACK).spawn(move || {
-        let _ = server.serve_stream(source, stream);
-    });
+    let spawned = thread::Builder::new()
+        .stack_size(FRONT_STACK)
+        .spawn(move || {
+            let _ = server.serve_stream(source, stream);
+        });
     if let Err(e) = spawned {
         eprintln!("koa: cannot start a connection thread, dropping the connection: {e}");
     }
@@ -68,7 +71,7 @@ fn janitor() -> Result<(), StructuredDiagnostic> {
     thread::Builder::new()
         .spawn(|| {
             loop {
-                thread::sleep(REAPER_INTERVAL);
+                thread::sleep(SPILL_INTERVAL);
                 let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
             }
         })
@@ -76,11 +79,16 @@ fn janitor() -> Result<(), StructuredDiagnostic> {
         .map_err(io_err(Code::RpcThread))
 }
 
-fn reap_when_done(server: RpcServer, control: UnixStream) -> Result<(), StructuredDiagnostic> {
+fn reap_when_done(
+    server: RpcServer,
+    control: UnixStream,
+    idle_secs: u64,
+) -> Result<(), StructuredDiagnostic> {
+    let interval = Duration::from_secs(30).min(Duration::from_secs(idle_secs) / 4);
     thread::Builder::new()
         .spawn(move || {
             loop {
-                thread::sleep(REAPER_INTERVAL);
+                thread::sleep(interval);
                 if server.reap() {
                     let _ = control.shutdown(Shutdown::Both);
                     return;
@@ -100,19 +108,19 @@ fn report_birth(
     control: &UnixStream,
     replies: &Replies,
     reaping: &mut bool,
+    idle_secs: u64,
     id: Option<&serde_json::Value>,
     born: Result<serde_json::Value, StructuredDiagnostic>,
 ) -> Result<(), StructuredDiagnostic> {
     let born = match born {
         Ok(born) if !std::mem::replace(reaping, true) => {
             let control = control.try_clone().map_err(io_err(Code::Stdin))?;
-            reap_when_done(server.clone(), control).map(|()| born)
+            reap_when_done(server.clone(), control, idle_secs)
+                .map(|()| born)
+                .inspect_err(|error| eprintln!("koa: the session reaper did not start: {error}"))
         }
         other => other,
     };
-    if let Err(error) = &born {
-        eprintln!("koa: a session did not start: {error}");
-    }
     answer(replies, id, born);
     Ok(())
 }
@@ -156,7 +164,18 @@ fn kill_own_children() {
     }
 }
 
-pub fn run() -> Result<(), StructuredDiagnostic> {
+pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
+    nix::sys::prctl::set_dumpable(false).map_err(|e| {
+        StructuredDiagnostic::new(
+            Code::Param,
+            format!("cannot disable core dumps: {e}"),
+            None,
+            None,
+        )
+    })?;
+    if let Some(memory_mb) = self_cap {
+        limits::cap_worker(memory_mb)?;
+    }
     let control = take_control()?;
     let replies: Replies = Arc::new(Mutex::new(
         control.try_clone().map_err(io_err(Code::Stdin))?,
@@ -187,18 +206,42 @@ fn serve_orders(
                 }
                 answer(replies, None, started);
             }
-            Order::Birth { sid, line } => {
+            Order::Birth {
+                sid,
+                line,
+                idle_secs,
+            } => {
                 let id = request_id(&line);
-                let born = server.birth(&sid, &line);
-                report_birth(server, control, replies, &mut reaping, id.as_ref(), born)?;
+                let born = server.birth(&sid, &line, idle_secs);
+                report_birth(
+                    server,
+                    control,
+                    replies,
+                    &mut reaping,
+                    idle_secs,
+                    id.as_ref(),
+                    born,
+                )?;
             }
-            Order::Adopt { sid, line } => {
+            Order::Adopt {
+                sid,
+                line,
+                idle_secs,
+            } => {
                 let id = request_id(&line);
                 let born = match descriptor {
-                    Some(pipe) => server.adopt(&sid, UnixStream::from(pipe)),
+                    Some(pipe) => server.adopt(&sid, UnixStream::from(pipe), idle_secs),
                     None => Err(diag(Code::Restore, "the copy's source never arrived")),
                 };
-                report_birth(server, control, replies, &mut reaping, id.as_ref(), born)?;
+                report_birth(
+                    server,
+                    control,
+                    replies,
+                    &mut reaping,
+                    idle_secs,
+                    id.as_ref(),
+                    born,
+                )?;
             }
             Order::Handoff { token } => {
                 if let Some(pipe) = descriptor {

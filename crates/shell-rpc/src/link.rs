@@ -12,10 +12,22 @@ const MAX_ORDER: usize = 512 * 1024 * 1024;
 pub(crate) enum Order {
     Channel,
     Janitor,
-    Birth { sid: String, line: String },
-    Adopt { sid: String, line: String },
-    Handoff { token: String },
-    Revoke { token: String },
+    Birth {
+        sid: String,
+        line: String,
+        idle_secs: u64,
+    },
+    Adopt {
+        sid: String,
+        line: String,
+        idle_secs: u64,
+    },
+    Handoff {
+        token: String,
+    },
+    Revoke {
+        token: String,
+    },
     Orphaned,
 }
 
@@ -99,6 +111,7 @@ mod tests {
         Order::Birth {
             sid: "s".to_string(),
             line,
+            idle_secs: 900,
         }
     }
 

@@ -265,6 +265,18 @@ pub struct ExecParams {
 pub struct CreateParams {
     #[serde(default)]
     pub policy: Option<SandboxPolicy>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(crate) struct LimitRequest {
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -279,6 +291,10 @@ pub struct ForkParams {
     pub session_id: String,
     #[serde(default)]
     pub isolated: bool,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +311,10 @@ pub struct RestoreParams {
     pub snapshot: String,
     #[serde(default)]
     pub policy: Option<SandboxPolicy>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

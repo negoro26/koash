@@ -95,7 +95,8 @@ fn main() -> ExitCode {
         }
         Invocation::Rpc => serve(shell_rpc::serve_stdio()),
         Invocation::Socket(path) => serve(shell_rpc::serve_socket(Path::new(&path))),
-        Invocation::Worker => serve(shell_rpc::run_worker()),
+        Invocation::Worker { self_cap } => serve(shell_rpc::run_worker(self_cap)),
+        Invocation::WorkerBody { self_cap } => serve(shell_rpc::run_worker_body(self_cap)),
         Invocation::Interactive { tsp, read_rc } => {
             on_big_stack(move || repl::run_interactive(tsp, read_rc))
         }

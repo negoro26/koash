@@ -105,7 +105,6 @@ fn deliver(session: &Session, target: Target, sig: Option<Signal>) -> Result<(),
         Target::Process(pid) => {
             if let Some(sig) = sig
                 && pid == nix::unistd::getpid()
-                && (session.owns_process || session.interactive())
                 && session
                     .traps
                     .contains_key(sig.as_str().trim_start_matches("SIG"))

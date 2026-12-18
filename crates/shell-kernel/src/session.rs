@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use nix::sys::resource::Resource;
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
@@ -54,6 +54,27 @@ struct Masks {
 }
 
 static MASKS: Mutex<Option<Masks>> = Mutex::new(None);
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the worker caps its own process once at startup; every later process inherits the cap"
+)]
+pub fn cap_process(caps: &[(Resource, u64)]) -> Result<(), StructuredDiagnostic> {
+    for &(resource, cap) in caps {
+        let refuse = |e: nix::errno::Errno| {
+            StructuredDiagnostic::new(
+                Code::Param,
+                format!("cannot cap {resource:?}: {e}"),
+                None,
+                None,
+            )
+        };
+        let (_, hard) = getrlimit(resource).map_err(refuse)?;
+        let capped = hard.min(cap);
+        setrlimit(resource, capped, capped).map_err(refuse)?;
+    }
+    Ok(())
+}
 
 #[expect(
     clippy::disallowed_methods,
@@ -383,7 +404,8 @@ impl Session {
     }
 
     pub fn soft_limit(&self, resource: Resource) -> Option<u64> {
-        self.soft_limits.get(&(resource as i32)).copied()
+        let resource = resource as i32;
+        self.soft_limits.get(&resource).copied()
     }
 
     pub fn set_soft_limit(&mut self, resource: Resource, soft: u64) {
@@ -663,7 +685,7 @@ impl Session {
     }
 
     pub fn is_expired(&self) -> bool {
-        self.jobs.is_empty() && self.last_active_at.elapsed() > self.idle_ttl
+        self.last_active_at.elapsed() > self.idle_ttl
     }
 
     pub fn record_read(&mut self, path: &Path) {

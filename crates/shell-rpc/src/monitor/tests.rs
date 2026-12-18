@@ -1,4 +1,7 @@
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -110,7 +113,11 @@ fn fake_with_control(
     channel: impl Fn(UnixStream) + Send + Sync + 'static,
 ) -> Fake {
     let (worker, control) = monitor
-        .worker(sid.to_string(), parent.map(str::to_string))
+        .worker(
+            sid.to_string(),
+            parent.map(str::to_string),
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     let (watched, owner) = (Arc::clone(&worker), monitor.clone());
     let (seen, orders): (Sender<String>, Receiver<String>) = mpsc::channel();
@@ -163,9 +170,10 @@ fn requests(stream: UnixStream, mut answer: impl FnMut(Value, &mut UnixStream)) 
 
 #[test]
 fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     let huge = format!("{}\n", "x".repeat(64 * 1024));
     let fake = fake_with_control(&monitor, "big", None, Some(huge), false, drop);
+    let mut gate = gate_pair(&fake.worker);
     let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
     assert_eq!(error.code, Code::SessionLost);
     assert!(error.message.contains("byte limit"), "{error:?}");
@@ -174,11 +182,12 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
         fake.orders.recv_timeout(PATIENCE).unwrap(),
         "control closed"
     );
+    assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
 }
 
 #[test]
 fn a_second_request_with_an_id_already_in_flight_is_refused_not_misread() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "slow"));
@@ -197,7 +206,7 @@ fn a_second_request_with_an_id_already_in_flight_is_refused_not_misread() {
 
 #[test]
 fn two_id_less_requests_in_flight_are_refused_alike() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
     let (mut conn, wire) = conn(&monitor);
     let line = r#"{"method":"exec","params":{"session_id":"slow","command":"true"}}"#;
@@ -212,7 +221,7 @@ fn two_id_less_requests_in_flight_are_refused_alike() {
 
 #[test]
 fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "gone", None, drop);
     fake.worker.dismiss();
     fake.worker.exit.mark_dead();
@@ -230,7 +239,7 @@ fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started()
 
 #[test]
 fn a_fork_of_a_session_that_does_not_exist_is_not_found() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &fork_line(4, "nowhere"));
     let lines = wire.until("an answer", |l| !l.is_empty());
@@ -243,7 +252,7 @@ fn a_fork_of_a_session_that_does_not_exist_is_not_found() {
 
 #[test]
 fn the_workers_private_fork_method_is_not_a_client_method() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     send(
         &mut conn,
@@ -260,7 +269,7 @@ fn the_workers_private_fork_method_is_not_a_client_method() {
 
 #[test]
 fn a_session_id_over_the_limit_is_refused_before_any_lookup() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     let sid = "s".repeat(300);
     send(&mut conn, &exec_line(1, &sid));
@@ -275,7 +284,7 @@ fn a_session_id_over_the_limit_is_refused_before_any_lookup() {
 
 #[test]
 fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_into_it() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     let body = "a".repeat(200 * 1024);
     let sent = body.clone();
     fake_worker(&monitor, "slowline", None, move |stream| {
@@ -310,7 +319,7 @@ fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_i
 
 #[test]
 fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     fake_worker(&monitor, "dies", None, |stream| {
         requests(stream, |_, out| {
             out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
@@ -332,7 +341,7 @@ fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
 
 #[test]
 fn a_link_whose_worker_dropped_it_leaves_the_connections_table() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "flaky", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "flaky"));
@@ -347,7 +356,7 @@ fn a_link_whose_worker_dropped_it_leaves_the_connections_table() {
 
 #[test]
 fn a_long_stream_chunk_passes_through_whole_whatever_the_line_limit() {
-    let monitor = Monitor::with(4096);
+    let monitor = Monitor::with(1024, 4096, None);
     let body = "a".repeat(3 * 1024 * 1024);
     let sent = body.clone();
     fake_worker(&monitor, "stream", None, move |stream| {
@@ -372,7 +381,7 @@ fn a_long_stream_chunk_passes_through_whole_whatever_the_line_limit() {
 
 #[test]
 fn a_request_sent_after_the_worker_dropped_its_channel_is_answered() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "flaky", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "flaky"));
@@ -392,7 +401,7 @@ fn a_request_sent_after_the_worker_dropped_its_channel_is_answered() {
 
 #[test]
 fn a_channel_the_worker_reopens_serves_the_next_request() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let opened = Arc::new(AtomicUsize::new(0));
     fake_worker(&monitor, "reopen", None, move |stream| {
         if opened.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -418,21 +427,25 @@ fn a_channel_the_worker_reopens_serves_the_next_request() {
 
 #[test]
 fn a_worker_that_is_already_gone_is_never_registered_live() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
-    let (worker, _control) = monitor.worker("late".to_string(), None).unwrap();
-    assert!(monitor.claim("late"));
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (worker, _control) = monitor
+        .worker("late".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    assert!(monitor.claim("late").unwrap());
     worker.exit.mark_dead();
     assert!(!monitor.settle("late", Some(&worker)));
     assert!(monitor.lookup("late").is_none());
-    assert!(monitor.claim("late"));
+    assert!(monitor.claim("late").unwrap());
 }
 
 #[test]
 fn retiring_a_worker_that_does_not_hold_the_entry_orphans_nobody() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let parent = fake_worker(&monitor, "p", None, drop);
     let child = fake_worker(&monitor, "c", Some("p"), drop);
-    let (stranger, _control) = monitor.worker("p".to_string(), None).unwrap();
+    let (stranger, _control) = monitor
+        .worker("p".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
     monitor.retire(&stranger);
     assert!(
         child
@@ -461,7 +474,7 @@ fn closed_ids(line: &str) -> Vec<String> {
 
 #[test]
 fn closing_a_session_ends_its_worker_and_forgets_its_id() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = mortal_worker(&monitor, "gone", None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &close_line(1, "gone"));
@@ -494,7 +507,7 @@ fn closing_a_session_ends_its_worker_and_forgets_its_id() {
 
 #[test]
 fn closing_a_session_that_does_not_exist_is_not_found() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &close_line(7, "nowhere"));
     send(
@@ -516,7 +529,7 @@ fn closing_a_session_that_does_not_exist_is_not_found() {
 
 #[test]
 fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let parent = mortal_worker(&monitor, "p", None);
     let isolated = mortal_worker(&monitor, "i", Some("p"));
     let grandchild = mortal_worker(&monitor, "g", Some("i"));
@@ -538,7 +551,7 @@ fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
 
 #[test]
 fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (seen, arrived) = mpsc::channel();
     let seen = Mutex::new(seen);
     let fake = fake_with_control(&monitor, "busy", None, None, true, move |stream| {
@@ -567,7 +580,7 @@ fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
 
 #[test]
 fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let stuck = fake_worker(&monitor, "stuck", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &close_line(1, "stuck"));
@@ -589,7 +602,7 @@ fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
 
 #[test]
 fn closing_a_session_whose_parent_chain_loops_still_returns() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let old = mortal_worker(&monitor, "b", None);
     mortal_worker(&monitor, "a", Some("b"));
     monitor.retire(&old.worker);
@@ -609,18 +622,26 @@ fn closing_a_session_whose_parent_chain_loops_still_returns() {
 
 #[test]
 fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (child, _control) = monitor
-        .worker("c".to_string(), Some("p".to_string()))
+        .worker(
+            "c".to_string(),
+            Some("p".to_string()),
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
-    assert!(monitor.claim("c"));
+    assert!(monitor.claim("c").unwrap());
     assert!(!monitor.settle("c", Some(&child)));
     assert!(monitor.lookup("c").is_none());
     let _parent = mortal_worker(&monitor, "p", None);
     let (child, _control) = monitor
-        .worker("c".to_string(), Some("p".to_string()))
+        .worker(
+            "c".to_string(),
+            Some("p".to_string()),
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
-    assert!(monitor.claim("c"));
+    assert!(monitor.claim("c").unwrap());
     assert!(monitor.settle("c", Some(&child)));
     assert!(monitor.lookup("c").is_some());
 }
@@ -651,7 +672,7 @@ fn the_envelope_refuses_what_the_request_parser_refuses_with_the_same_words() {
 
 #[test]
 fn a_request_id_longer_than_the_limit_is_refused_before_any_work() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     let id = "x".repeat(5000);
     send(
@@ -670,7 +691,7 @@ fn a_request_id_longer_than_the_limit_is_refused_before_any_work() {
 
 #[test]
 fn a_complete_line_reaches_the_client_even_while_the_next_one_is_half_written() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "half", None, |stream| {
         requests(stream, |id, out| {
             let whole = format!(r#"{{"event":"completed","id":{id},"exit_code":0}}"#);
@@ -690,7 +711,7 @@ fn a_complete_line_reaches_the_client_even_while_the_next_one_is_half_written() 
 
 #[test]
 fn a_fork_ticket_is_taken_per_outstanding_copy_and_given_back() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "p", None, drop);
     let held: Vec<_> = (0..MAX_OUTSTANDING)
         .map(|_| fake.worker.admit_fork().unwrap())
@@ -702,7 +723,7 @@ fn a_fork_ticket_is_taken_per_outstanding_copy_and_given_back() {
 
 #[test]
 fn a_fork_over_the_outstanding_limit_is_refused_as_busy_before_anything_starts() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "busy", None, drop);
     fake.worker.forks.store(MAX_OUTSTANDING, Ordering::SeqCst);
     let (mut conn, wire) = conn(&monitor);
@@ -718,7 +739,7 @@ fn a_fork_over_the_outstanding_limit_is_refused_as_busy_before_anything_starts()
 
 #[test]
 fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "p", None, drop);
     let capture = |worker: &Arc<Worker>| {
         let (sender, _receiver) = mpsc::channel();
@@ -752,7 +773,7 @@ fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
 
 #[test]
 fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (seen, requests_seen) = mpsc::channel::<String>();
     let seen = Mutex::new(seen);
     fake_worker(&monitor, "parent", None, move |stream| {
@@ -779,7 +800,7 @@ fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
 
 #[test]
 fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     fake_worker(&monitor, "batch", None, |stream| {
         let mut reply = stream.try_clone().unwrap();
         let mut asked = Vec::new();
@@ -825,7 +846,7 @@ fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
 
 #[test]
 fn a_fork_whose_token_equals_a_clients_request_id_takes_the_next_token() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (seen, requests_seen) = mpsc::channel::<String>();
     let seen = Mutex::new(seen);
     fake_worker(&monitor, "parent", None, move |stream| {
@@ -855,4 +876,228 @@ fn the_workers_token_table_holds_twice_what_the_monitor_admits() {
     for n in 0..MAX_OUTSTANDING * 2 {
         assert!(handoffs.take(&format!("t{n}")).is_ok(), "t{n} was dropped");
     }
+}
+
+fn create_line(id: u64) -> String {
+    format!(r#"{{"id":{id},"method":"session.create","params":{{}}}}"#)
+}
+
+#[test]
+fn a_worker_that_stops_in_the_middle_of_a_line_is_ended_and_the_client_told() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.mid_line_ms.store(200, Ordering::Relaxed);
+    let fake = fake_worker(&monitor, "stuck", None, |stream| {
+        requests(stream, |_, out| {
+            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(4, "stuck"));
+    let lines = wire.until("the loss", |l| l.len() == 2);
+    assert_eq!(id_of(&lines[1]), 4, "{lines:?}");
+    assert_eq!(
+        code_of(&lines[1]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains("middle of a line"), "{lines:?}");
+    assert_eq!(
+        fake.orders.recv_timeout(PATIENCE).unwrap(),
+        "control closed"
+    );
+}
+
+fn gate_pair(worker: &Worker) -> File {
+    let (read, write) = std::io::pipe().unwrap();
+    *lock(&worker.gate) = Some(File::from(OwnedFd::from(write)));
+    File::from(OwnedFd::from(read))
+}
+
+fn kill_order(gate: &mut File) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    (gate.read(&mut byte).unwrap_or(0) == 1).then_some(byte[0])
+}
+
+#[test]
+fn a_worker_ended_for_stalling_is_told_to_die_not_only_disconnected() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.mid_line_ms.store(200, Ordering::Relaxed);
+    let fake = fake_worker(&monitor, "frozen", None, |stream| {
+        requests(stream, |_, out| {
+            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        });
+    });
+    let mut gate = gate_pair(&fake.worker);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(4, "frozen"));
+    wire.until("the loss", |l| l.len() == 2);
+    assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
+}
+
+#[test]
+fn a_quiet_worker_between_lines_is_left_alone() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.mid_line_ms.store(100, Ordering::Relaxed);
+    fake_worker(&monitor, "calm", None, |stream| {
+        requests(stream, |id, out| {
+            thread::sleep(Duration::from_millis(400));
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "calm"));
+    let lines = wire.until("the answer", |l| !l.is_empty());
+    assert!(lines[0].contains("completed"), "{lines:?}");
+    conn.finish();
+}
+
+#[test]
+fn the_session_limit_refuses_create_auto_create_and_fork_by_name() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.max_sessions.store(2, Ordering::Relaxed);
+    fake_worker(&monitor, "one", None, drop);
+    fake_worker(&monitor, "two", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &create_line(1));
+    send(
+        &mut conn,
+        r#"{"id":2,"method":"exec","params":{"session_id":"new","command":"true","auto_create":true}}"#,
+    );
+    send(&mut conn, &fork_line(3, "one"));
+    let lines = wire.until("three refusals", |l| l.len() == 3);
+    for (line, id) in lines.iter().zip([1, 2, 3]) {
+        assert_eq!(id_of(line), id, "{lines:?}");
+        assert_eq!(
+            code_of(line).as_deref(),
+            Some("E_SESSION_LIMIT"),
+            "{lines:?}"
+        );
+        assert!(line.contains("KOA_MAX_SESSIONS"), "{line}");
+    }
+    send(&mut conn, &exec_line(4, "one"));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        wire.lines().len(),
+        3,
+        "an existing session must still be served"
+    );
+}
+
+#[test]
+fn a_birth_result_carries_the_limits_the_session_got() {
+    let monitor = Monitor::with(2048, MAX_CONTROL_REPLY, None);
+    let granted = monitor.0.limits.defaults();
+    let line = monitor.with_limits(
+        r#"{"id":1,"result":{"session_id":"sess-1"}}"#.to_string() + "\n",
+        granted,
+    );
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        reply["result"]["limits"],
+        serde_json::json!({"memory_mb": 2048, "idle_secs": 900, "cgroup": false})
+    );
+    assert_eq!(reply["result"]["session_id"], "sess-1");
+    assert_eq!(
+        monitor.with_limits("not json\n".to_string(), granted),
+        "not json\n"
+    );
+}
+
+#[test]
+fn a_session_whose_cgroup_cannot_be_made_does_not_start_unbounded() {
+    let base = std::env::temp_dir().join(format!("koa-no-such-base-{}", std::process::id()));
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base)));
+    let error = monitor
+        .spawn("s".to_string(), None, monitor.0.limits.defaults())
+        .err()
+        .expect("the worker started without its group");
+    assert!(error.to_string().contains("cgroup"), "{error}");
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &create_line(5));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 5);
+    assert_eq!(code_of(&lines[0]).as_deref(), Some("E_SPAWN"), "{lines:?}");
+    assert!(lines[0].contains("cgroup"), "{lines:?}");
+}
+
+#[test]
+fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
+    use std::os::unix::process::ExitStatusExt;
+    let aborted = || Ok(ExitStatus::from_raw(6));
+    assert!(describe(aborted(), 1024, false, true).contains("rlimit"));
+    let plain = describe(aborted(), 1024, false, false);
+    assert!(!plain.contains("limit"), "{plain}");
+    let at_limit = describe(Ok(ExitStatus::from_raw(9)), 1024, true, false);
+    assert!(at_limit.contains("1024 MiB memory limit"), "{at_limit}");
+}
+
+#[test]
+fn client_session_ids_never_name_the_servers_own_groups() {
+    let mut next = 0;
+    let mut number = || {
+        next += 1;
+        next
+    };
+    assert_eq!(group_name("", &mut number), "helper");
+    assert_eq!(group_name("sess-3", &mut number), "s-sess-3");
+    for reserved in ["helper", "monitor", "koash-1-2", "x-1"] {
+        let name = group_name(reserved, &mut number);
+        assert_eq!(name, format!("s-{reserved}"));
+        assert_ne!(name, reserved);
+    }
+    assert_eq!(group_name("../up", &mut number), "x-1");
+    assert_eq!(group_name("a/b", &mut number), "x-2");
+}
+
+#[test]
+fn group_names_follow_session_ids_when_they_are_safe_paths() {
+    for ok in ["sess-12", "a.b_c-d", "x"] {
+        assert!(group_name_is_safe(ok), "{ok}");
+    }
+    for bad in ["", "../up", "a/b", ".hidden", "-lead", &"x".repeat(65)] {
+        assert!(!group_name_is_safe(bad), "{bad}");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns its scratch directories under the temp dir; no agent names them"
+)]
+fn a_clean_exit_reaps_the_helper_group_before_leaving() {
+    let own = std::env::temp_dir().join(format!("koa-leave-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&own);
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir(own.join("helper")).unwrap();
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(own.clone())));
+    let (helper, control) = monitor
+        .worker(String::new(), None, monitor.0.limits.defaults())
+        .unwrap();
+    let watched = Arc::clone(&helper);
+    let owner = monitor.clone();
+    let helper_dir = own.join("helper");
+    thread::spawn(move || {
+        while matches!(link::receive(&control), Ok(Some(_))) {}
+        thread::sleep(Duration::from_millis(300));
+        let _ = fs::remove_dir(helper_dir);
+        watched.exit.mark_dead();
+        owner.retire(&watched);
+        watched.exit.finish("exited with status 0".to_string());
+    });
+    *lock(&monitor.0.helper) = Some(Arc::clone(&helper));
+    let started = Instant::now();
+    monitor.leave();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the exit path returned after {elapsed:?}, before the helper was reaped"
+    );
+    assert!(helper.exit.gone());
+    assert!(
+        !own.join("helper").exists(),
+        "the helper group outlived the helper"
+    );
+    fs::remove_dir_all(&own).unwrap();
 }

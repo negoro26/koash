@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -92,6 +93,9 @@ pub fn hermetic(program: impl AsRef<OsStr>, cwd: &Path) -> Command {
         .stderr(Stdio::piped());
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    if let Some(cgroups) = std::env::var_os("KOA_SESSION_CGROUPS") {
+        cmd.env("KOA_SESSION_CGROUPS", cgroups);
     }
     cmd
 }
@@ -214,6 +218,24 @@ impl RpcClient {
 
     pub fn pid(&self) -> u32 {
         self.child.0.id()
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.child.0.stdin.take();
+    }
+
+    pub fn exit_status(&mut self, patience: Duration) -> Result<i32, Box<dyn Error>> {
+        let end = Instant::now() + patience;
+        loop {
+            if let Some(status) = self.child.0.try_wait()? {
+                return Ok(match status.code() {
+                    Some(code) => code,
+                    None => 128 + status.signal().unwrap_or(0),
+                });
+            }
+            assert!(Instant::now() < end, "the monitor never exited");
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     pub fn patient(&mut self) {
@@ -347,7 +369,7 @@ pub fn error_code(events: &[Value]) -> Option<&str> {
     events.last()?["error"]["code"].as_str()
 }
 
-pub fn workers_of(server: u32) -> Result<Vec<u32>, Box<dyn Error>> {
+pub fn children_of(parent: u32) -> Result<Vec<u32>, Box<dyn Error>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
@@ -361,21 +383,39 @@ pub fn workers_of(server: u32) -> Result<Vec<u32>, Box<dyn Error>> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        let parent = stat
+        let ppid = stat
             .rsplit(')')
             .next()
             .and_then(|rest| rest.split_whitespace().nth(1))
             .and_then(|ppid| ppid.parse::<u32>().ok());
-        if parent == Some(server) {
+        if ppid == Some(parent) {
             found.push(pid);
         }
     }
     Ok(found)
 }
 
-pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
-    workers_of(server)?
+pub fn newest_supervisor_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    children_of(server)?
         .into_iter()
         .max()
         .ok_or_else(|| "the server has no worker".into())
+}
+
+pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    let supervisor = newest_supervisor_of(server)?;
+    children_of(supervisor)?
+        .into_iter()
+        .max()
+        .ok_or_else(|| "the newest supervisor has no worker yet".into())
+}
+
+pub fn kill(pid: u32) {
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+
+pub fn signal(pid: u32, name: &str) {
+    let _ = Command::new("kill")
+        .args(["-s", name, &pid.to_string()])
+        .status();
 }

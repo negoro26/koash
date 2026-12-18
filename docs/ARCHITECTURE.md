@@ -11,7 +11,7 @@ Judgment only: what the code and `scripts/check.sh` cannot say. Layer order, the
 
 ## Process model
 
-One worker process per session, started by the monitor as `/proc/self/exe --worker`. The monitor routes by session id and relays lines; it parses no shell text and holds no session. A crashed or killed worker takes only its own session with it.
+One worker process per session, started by the monitor as `/proc/self/exe --worker`; each is a supervisor that forks the session's body and becomes its subreaper. The monitor routes by session id and relays lines; it parses no shell text and holds no session. A crashed or killed worker takes only its own session with it. Ending a session kills everything it started, because leaked sessions exhausted the host; the idle timeout is the knob for long-running jobs.
 
 - A client connection gets a socketpair to each worker it addresses, passed by `SCM_RIGHTS`. A worker that dies answers its in-flight requests with `SessionLost`.
 - A helper worker with no session serves `session.schemas`.
