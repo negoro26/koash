@@ -194,11 +194,8 @@ fn choose_base(own: &Path) -> io::Result<(PathBuf, bool)> {
 
 impl Cgroups {
     #[cfg(test)]
-    pub(crate) fn at(base: PathBuf) -> Self {
-        Self {
-            base,
-            adopted: false,
-        }
+    pub(crate) fn at(base: PathBuf, adopted: bool) -> Self {
+        Self { base, adopted }
     }
 
     pub(crate) fn detect() -> Result<Self, String> {
@@ -355,7 +352,7 @@ mod tests {
     fn a_stale_group_of_the_same_name_is_removed_before_the_new_one_is_made() {
         let base = scratch();
         fs::create_dir(base.join("s-again")).unwrap();
-        let cgroups = Cgroups::at(base.clone());
+        let cgroups = Cgroups::at(base.clone(), false);
         let group = cgroups.create("s-again", 2048).unwrap();
         let limit = fs::read_to_string(base.join("s-again").join("memory.max")).unwrap();
         assert_eq!(limit, (2048u64 << 20).to_string());

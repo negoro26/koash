@@ -1,3 +1,4 @@
+use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
@@ -1007,7 +1008,7 @@ fn a_birth_result_carries_the_limits_the_session_got() {
 #[test]
 fn a_session_whose_cgroup_cannot_be_made_does_not_start_unbounded() {
     let base = std::env::temp_dir().join(format!("koa-no-such-base-{}", std::process::id()));
-    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base)));
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base, false)));
     let error = monitor
         .spawn("s".to_string(), None, monitor.0.limits.defaults())
         .err()
@@ -1058,4 +1059,51 @@ fn group_names_follow_session_ids_when_they_are_safe_paths() {
     for bad in ["", "../up", "a/b", ".hidden", "-lead", &"x".repeat(65)] {
         assert!(!group_name_is_safe(bad), "{bad}");
     }
+}
+
+#[test]
+fn a_clean_exit_reaps_the_helper_before_it_removes_the_monitor_group() {
+    let own = std::env::temp_dir().join(format!("koa-leave-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&own);
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir(own.join("monitor")).unwrap();
+    fs::create_dir(own.join("helper")).unwrap();
+    let monitor = Monitor::with(
+        1024,
+        MAX_CONTROL_REPLY,
+        Some(Cgroups::at(own.clone(), true)),
+    );
+    let (helper, control) = monitor
+        .worker(String::new(), None, monitor.0.limits.defaults())
+        .unwrap();
+    let watched = Arc::clone(&helper);
+    let owner = monitor.clone();
+    let helper_dir = own.join("helper");
+    thread::spawn(move || {
+        while matches!(link::receive(&control), Ok(Some(_))) {}
+        thread::sleep(Duration::from_millis(300));
+        let _ = fs::remove_dir(helper_dir);
+        watched.exit.mark_dead();
+        owner.retire(&watched);
+        watched.exit.finish("exited with status 0".to_string());
+    });
+    *lock(&monitor.0.helper) = Some(Arc::clone(&helper));
+    let started = Instant::now();
+    monitor.kill_sessions();
+    if let Some(cgroups) = &monitor.0.cgroups {
+        cgroups.release();
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the exit path returned after {elapsed:?}, before the helper was reaped"
+    );
+    assert!(helper.exit.gone());
+    assert!(
+        !own.join("helper").exists(),
+        "the helper group outlived the helper"
+    );
+    assert!(!own.join("monitor").exists(), "own/monitor remained");
+    assert!(own.join("cgroup.procs").exists(), "release never ran");
+    fs::remove_dir_all(&own).unwrap();
 }
