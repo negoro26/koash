@@ -89,6 +89,13 @@ more
 e
 1
 
+#### ls redirected to a file writes plain names, not JSON
+## setup: printf 1 > a.txt
+ls > l.txt; /bin/cat l.txt
+---
+a.txt
+l.txt
+
 #### underscore spellings are accepted for hyphenated commands
 ## setup: : > a; : > b
 rm a; tx_log | where command == rm | select tx_id | to compact; tx-log | where command == rm | select tx_id | to compact

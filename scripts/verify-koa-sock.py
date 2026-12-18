@@ -1,25 +1,10 @@
 #!/usr/bin/env python3
-import json
-import os
-import shutil
+import hashlib
 import stat
-import subprocess
-import sys
-import tempfile
-import time
 
-koa = os.path.abspath(sys.argv[1])
-BASE_ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}
+from verify_harness import *
 
-bad = []
-checked = 0
-
-
-def expect(ok, msg):
-    global checked
-    checked += 1
-    if not ok:
-        bad.append(msg)
+BASE_ENV = hermetic_env()
 
 
 def run_koa(cmd, cwd, extra_env=None):
@@ -27,6 +12,21 @@ def run_koa(cmd, cwd, extra_env=None):
     if extra_env:
         env.update(extra_env)
     return subprocess.run([koa, "-c", cmd], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)
+
+
+def dir_fingerprint(root):
+    items = []
+    for base, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != ".koa")
+        files.sort()
+        rel_base = os.path.relpath(base, root)
+        for d in dirs:
+            items.append(("D", os.path.join(rel_base, d), ""))
+        for f in files:
+            p = os.path.join(base, f)
+            h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+            items.append(("F", os.path.join(rel_base, f), h))
+    return items
 
 
 root = tempfile.mkdtemp(prefix="koa-sock-test-")
@@ -142,6 +142,68 @@ try:
     expect(second.returncode != 0, f"a second server took over a live socket: rc={second.returncode}")
     r = run_koa("echo still-up", root, env_sock)
     expect(r.returncode == 0 and r.stdout.strip() == "still-up", f"first server stopped serving: rc={r.returncode} err={r.stderr!r}")
+
+    cow = os.path.join(root, "cow")
+    os.makedirs(cow)
+    with open(os.path.join(cow, "a.txt"), "w") as fh:
+        fh.write("alpha\nbeta\ngamma\n")
+    cow_sock = os.path.join(root, "cow.sock")
+    cow_daemon = subprocess.Popen(
+        [koa, "--socket", cow_sock],
+        cwd=cow,
+        env=BASE_ENV,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(50):
+            if os.path.exists(cow_sock):
+                break
+            time.sleep(0.02)
+        cow_env = {"KOA_SOCK": cow_sock}
+        s0 = dir_fingerprint(cow)
+        for op in ("cp a.txt b.txt", "mv b.txt c.txt", "rm c.txt", "for i in 1 2 3; do cp a.txt f_$i.txt; done"):
+            before = dir_fingerprint(cow)
+            r = run_koa(op, cow, cow_env)
+            expect(r.returncode == 0, f"cow exec {op!r} failed: {r.stderr!r}")
+            after = dir_fingerprint(cow)
+            ru = run_koa("undo", cow, cow_env)
+            expect(ru.returncode == 0 and dir_fingerprint(cow) == before, f"cow undo after {op!r} failed: {ru.stderr!r}")
+            rr = run_koa("redo", cow, cow_env)
+            expect(rr.returncode == 0 and dir_fingerprint(cow) == after, f"cow redo after {op!r} failed: {rr.stderr!r}")
+        for _ in range(4):
+            run_koa("undo", cow, cow_env)
+        expect(dir_fingerprint(cow) == s0, f"cow did not unwind to its start: {dir_fingerprint(cow)}")
+        run_koa("cp a.txt before_ext.txt", cow, cow_env)
+        run_koa("/usr/bin/env true", cow, cow_env)
+        rclean = run_koa("undo", cow, cow_env)
+        expect(rclean.returncode == 0 and not os.path.exists(os.path.join(cow, "before_ext.txt")), f"undo after a read-only external failed: {rclean.stderr!r}")
+        run_koa("cp a.txt ext_mut.txt", cow, cow_env)
+        run_koa("/bin/sh -c 'echo external >> ext_mut.txt'", cow, cow_env)
+        ropq = run_koa("undo", cow, cow_env)
+        expect(ropq.returncode != 0 and "E_TX_OPAQUE" in ropq.stderr, f"the opaque guard did not block undo after an external mutation: {ropq.stderr!r}")
+        rforce = run_koa("undo --force", cow, cow_env)
+        expect(rforce.returncode == 0 and not os.path.exists(os.path.join(cow, "ext_mut.txt")), f"undo --force did not rewind: {rforce.stderr!r}")
+    finally:
+        cow_daemon.terminate()
+        try:
+            cow_daemon.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cow_daemon.kill()
+            cow_daemon.wait()
+
+    r = run_koa("ls | to json > list.json", root)
+    parsed = json.loads(open(os.path.join(root, "list.json")).read())
+    expect(r.returncode == 0 and isinstance(parsed, list) and len(parsed) >= 3, f"to json through a redirect stopped being JSON: {r.returncode} {parsed!r}")
+
+    r = run_koa("cat -r --lines 2..3 a.txt", cow)
+    expect(r.returncode == 0 and r.stdout == "beta\ngamma\n", f"cat -r --lines 2..3 raw bytes: {r.stdout!r}")
+
+    rows = json.loads(run_koa("cat -L 1:3 a.txt | to json", cow).stdout)
+    r = run_koa(f"printf 'x\\n' | patch a.txt 1:{rows[0]['hash']}..3:zzz --stdin", cow)
+    expect(r.returncode != 0 and "E_HASH_MISMATCH" in r.stderr, f"range patch accepted a stale end hash: {r.stderr!r}")
+    expect(open(os.path.join(cow, "a.txt")).read() == "alpha\nbeta\ngamma\n", "a rejected range patch still mutated the file")
+
     expect(stat.S_IMODE(os.stat(sock).st_mode) == 0o600, f"socket mode is {oct(os.stat(sock).st_mode)}")
 
 finally:
@@ -153,7 +215,4 @@ finally:
         daemon.wait()
     shutil.rmtree(root, ignore_errors=True)
 
-print(f"checked {checked} KOA_SOCK persistent daemon auto-attach cases")
-for line in bad:
-    print("FAIL:", line)
-sys.exit(1 if bad else 0)
+finish("checked {checked} KOA_SOCK persistent daemon auto-attach cases")

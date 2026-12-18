@@ -1,6 +1,7 @@
 import ctypes
 import fcntl
 import functools
+import json
 import os
 import select
 import shutil
@@ -67,6 +68,10 @@ def scrubbed_environ():
     return {k: v for k, v in os.environ.items() if not k.startswith("KOA_")}
 
 
+def hermetic_env(home="/nonexistent", **extra):
+    return {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": home, **extra}
+
+
 def run_with_case_id(argv, cwd=None, env=None, timeout=30, **kw):
     subreaper()
     case_id = uuid.uuid4().hex
@@ -104,6 +109,44 @@ def case_dir(prefix):
     finally:
         case.reap()
         shutil.rmtree(case.root, ignore_errors=True)
+
+
+class RpcClient:
+    """One `koa --rpc` on stdio: call() returns every message up to and including the reply."""
+
+    def __init__(self, koa, cwd, env=None):
+        self.stderr = tempfile.TemporaryFile(mode="w+")
+        self.proc = subprocess.Popen(
+            [koa, "--rpc"],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.stderr,
+            text=True,
+            bufsize=1,
+        )
+        self.n = 0
+
+    def call(self, method, params):
+        self.n += 1
+        self.proc.stdin.write(json.dumps({"id": self.n, "method": method, "params": params}) + "\n")
+        self.proc.stdin.flush()
+        events = []
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                self.stderr.seek(0)
+                raise RuntimeError(f"RPC EOF: {self.stderr.read()}")
+            msg = json.loads(line)
+            events.append(msg)
+            if "result" in msg or "error" in msg or msg.get("event") == "completed":
+                return events
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait(timeout=5)
+        self.stderr.close()
 
 
 def set_winsize(fd, cols, rows=50):
