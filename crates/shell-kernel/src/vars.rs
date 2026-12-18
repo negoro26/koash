@@ -735,6 +735,12 @@ impl Vars {
         Ok(())
     }
 
+    pub fn in_function(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|frame| matches!(frame.kind, FrameKind::Function(_)))
+    }
+
     pub fn push_function(&mut self, name: &str) {
         self.push_frame(FrameKind::Function(name.into()));
     }

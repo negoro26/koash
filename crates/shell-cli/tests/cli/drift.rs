@@ -400,15 +400,15 @@ const PRODUCERS: &[Producer] = &[
         oracle: Oracle::Value,
     },
     Producer {
-        name: "export -p NAME",
+        name: "export -p",
         assign: "qv=VALUE; export qv",
-        show: "export -p qv",
+        show: "export -p | grep -a '^declare -x qv='",
         oracle: Oracle::Value,
     },
     Producer {
-        name: "readonly -p NAME",
+        name: "readonly -p",
         assign: "qv=VALUE; readonly qv",
-        show: "readonly -p qv",
+        show: "readonly -p | grep -a '^declare -r qv='",
         oracle: Oracle::Value,
     },
     Producer {
@@ -488,7 +488,7 @@ fn every_writer_of_shell_syntax_quotes_values_so_that_reading_them_back_restores
     }
     let keys: Vec<String> = found.keys().cloned().collect();
     let examples: Vec<String> = found.iter().map(|(k, v)| format!("{k} ({v})")).collect();
-    assert_drift(&keys, OPEN_QUOTING, &examples);
+    assert_drift(&keys, &[], &examples);
     Ok(())
 }
 
@@ -507,14 +507,6 @@ fn assert_drift(found: &[String], known: &[&str], detail: &[String]) {
         detail.join("\n")
     );
 }
-
-const OPEN_QUOTING: &[&str] = &[
-    "declare -p: cannot read back: koa: E_DECLARE: declare: can only be used in a function",
-    "declare -x -p: cannot read back: koa: E_DECLARE: declare: can only be used in a function",
-    "export -p NAME: reading it back changes the value",
-    "readonly -p NAME: reading it back changes the value",
-    "typeset -p: cannot read back: koa: E_DECLARE: declare: can only be used in a function",
-];
 
 const SAMPLES: &[(&str, &str)] = &[
     ("pushd", "pushd /tmp"),

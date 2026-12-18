@@ -161,7 +161,6 @@ enum Request<'a> {
         names: &'a [&'a str],
     },
     Variables,
-    Nothing,
     Unexport(&'a [&'a str]),
     Define {
         attrs: Attributes,
@@ -187,12 +186,8 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
                 return Request::Variables;
             }
         }
-        Listing::Only(keep) if args.has("p") || (names.is_empty() && !args.has("n")) => {
-            return if names.is_empty() {
-                Request::Declarations { keep, names }
-            } else {
-                Request::Nothing
-            };
+        Listing::Only(keep) if names.is_empty() && (args.has("p") || !args.has("n")) => {
+            return Request::Declarations { keep, names };
         }
         Listing::Only(_) | Listing::Nothing => {}
     }
@@ -219,13 +214,12 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
 
 fn run_decl(spec: &Spec, session: &mut Session, args: &[String]) -> Run {
     let args = Args::parse(spec.sig, args)?;
-    match request(spec, &args, session.call_depth() > 0) {
+    match request(spec, &args, session.vars.in_function()) {
         Request::Functions(names) => Ok(list_functions(session, names)),
         Request::Declarations { keep, names } => {
             Ok(list_declarations(session, spec.sig.name, names, keep))
         }
         Request::Variables => Ok(list_variables(session)),
-        Request::Nothing => Ok(Value::Empty),
         Request::Unexport(names) => {
             for operand in names {
                 let Some(name) = Name::parse(operand) else {
@@ -318,8 +312,10 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
         (true, value)
     } else if let Some(value) = rest.strip_prefix('=') {
         (false, value)
-    } else {
+    } else if rest.is_empty() {
         (false, rest)
+    } else {
+        return None;
     };
     let action = if rest.is_empty() {
         if subscript.is_some() {
