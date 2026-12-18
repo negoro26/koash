@@ -168,11 +168,14 @@ A response is `{"id":..,"result":{..}}` or `{"id":..,"error":{"code":"E_..","mes
 | `session.create` | `policy` | `session_id`, `landlock_abi` |
 | `session.fork` | `session_id`, `isolated` | A new `session_id` and `landlock_abi`. |
 | `session.snapshot` | `session_id` | `snapshot`, a JSON string. |
+| `session.close` | `session_id` | `closed`: the ids ended, the session first, then its isolated forks. `still_running`: those whose process had not exited after 5 seconds. |
 | `session.restore` | `snapshot`, `policy` | A new `session_id` and `landlock_abi`. |
 | `session.schemas` | none | `schemas`: name, description, flags, columns and `reads_input` of every builtin. |
 | `exec` | see below | Events, ending in `completed`. |
 
 Each session keeps its own directory, variables, functions, aliases, options and undo ledger. It expires after 15 idle minutes. A fork copies directory, variables, functions, aliases and options into a new session that has its own undo ledger and expires after 5 idle minutes. Changes in the fork stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent. koa assigns ids such as `sess-1`.
+
+Each session is its own `koa --worker` process and stays until it expires, so a client that makes many forks should close the ones it is done with. A session ends when it is closed, when it expires idle, or when the server exits; whenever a session ends, koa kills every command and background job it started, except processes that detached into a new session. Idle expiry happens only when the session has no running job, so a running `&` job keeps its session alive. `session.close` ends the worker, deletes its undo store, and replies after the process has exited. It also ends the session's isolated forks, and their isolated forks in turn. Forks made without `isolated` keep running. If a worker has not exited after 5 seconds, `still_running` in the reply lists its id; the id is already gone either way. A request still in flight on a closed session gets `E_SESSION_LOST` or, if the kill finished it first, `completed`. Any later request to a closed id, including a second `session.close`, gets `E_SESSION_NOT_FOUND`. Without `session.close`, a client that makes forks faster than they expire can run the host out of processes, and `session.fork` then fails with `E_SPAWN` or `E_RPC_THREAD`.
 
 ### exec
 

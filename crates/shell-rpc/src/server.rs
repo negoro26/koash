@@ -58,6 +58,7 @@ struct Run {
 
 struct Entry {
     slot: Slot,
+    kill: KillSwitch,
     pending: u32,
     runs: u64,
 }
@@ -65,6 +66,7 @@ struct Entry {
 impl Entry {
     fn ready(session: Session) -> Self {
         Self {
+            kill: session.kill.clone(),
             slot: Slot::Ready(Box::new(session)),
             pending: 0,
             runs: 0,
@@ -76,6 +78,7 @@ impl Entry {
 struct Table {
     entries: BTreeMap<String, Entry>,
     waiting: u32,
+    closing: bool,
 }
 
 struct Registry {
@@ -751,6 +754,9 @@ impl RpcServer {
     fn reserve(&self, params: &ExecParams) -> Result<Ticket, StructuredDiagnostic> {
         let key = &params.session_id;
         let mut table = lock(&self.sessions);
+        if table.closing {
+            return Err(ending(key));
+        }
         let entry = match table.entries.entry(key.clone()) {
             btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
             btree_map::Entry::Vacant(vacant) if params.auto_create => {
@@ -769,6 +775,42 @@ impl RpcServer {
             sessions: Arc::clone(&self.sessions),
             key: key.clone(),
         })
+    }
+
+    pub(crate) fn shutdown(&self, sweep_children: impl Fn()) {
+        {
+            let mut table = lock(&self.sessions);
+            table.closing = true;
+            for entry in table.entries.values() {
+                if matches!(entry.slot, Slot::Running(_)) {
+                    entry.kill.kill();
+                }
+            }
+        }
+        sweep_children();
+        let end = Instant::now() + KILL_GRACE;
+        let mut table = lock(&self.sessions);
+        while table
+            .entries
+            .values()
+            .any(|entry| matches!(entry.slot, Slot::Running(_)))
+        {
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            table.waiting += 1;
+            table = self
+                .sessions
+                .freed
+                .wait_timeout(table, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            table.waiting -= 1;
+        }
+        let sessions = std::mem::take(&mut table.entries);
+        drop(table);
+        sweep_children();
+        drop(sessions);
     }
 
     pub(crate) fn orphan(&self) {
@@ -843,8 +885,18 @@ fn confine(
     Ok(session)
 }
 
+fn ending(key: &str) -> StructuredDiagnostic {
+    diag(
+        Code::SessionLost,
+        format!("session `{key}` is ending and takes no more commands"),
+    )
+}
+
 fn take(sessions: &Sessions, key: &str) -> Result<(Box<Session>, Lease), StructuredDiagnostic> {
     let mut table = lock(sessions);
+    if table.closing {
+        return Err(ending(key));
+    }
     let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;
     if !matches!(entry.slot, Slot::Ready(_)) {
         return Err(busy(key));
@@ -1617,6 +1669,40 @@ mod tests {
             Admission::Run { session, lease, .. } => (session, lease),
             _ => panic!("the session was not admitted"),
         }
+    }
+
+    #[test]
+    fn a_worker_that_is_shutting_down_takes_no_more_work_and_creates_no_session() {
+        let server = RpcServer::new();
+        let sid = session_in(&server);
+        let (running, lease) = admit_run(&server, &sid);
+        let kill = running.kill.clone();
+        let sweeps = std::sync::atomic::AtomicU32::new(0);
+        let finisher = thread::spawn({
+            let server = server.clone();
+            move || {
+                while !lock(&server.sessions).closing {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                lease.finish(running);
+            }
+        });
+        server.shutdown(|| {
+            sweeps.fetch_add(1, Ordering::SeqCst);
+        });
+        finisher.join().unwrap();
+        assert!(kill.is_killed());
+        assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+        let mut fresh = exec_params("never-created");
+        fresh.auto_create = true;
+        let refused = server.reserve(&fresh).err().unwrap();
+        assert_eq!(refused.code, Code::SessionLost);
+        let admission = admit(
+            &server.sessions,
+            &exec_params(&sid),
+            shell_syntax::parse("true"),
+        );
+        assert!(matches!(admission, Admission::Reject(ref d) if d.code == Code::SessionLost));
     }
 
     #[test]

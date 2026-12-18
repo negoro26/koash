@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::ops::ControlFlow;
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
@@ -34,6 +34,11 @@ const MAX_TOKEN_SKIPS: usize = 8;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+const CLOSE_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
 const DESCRIPTOR_TABLE: i32 = 4096;
 pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
@@ -220,6 +225,24 @@ struct Shared {
     helper: Mutex<Option<Arc<Worker>>>,
 }
 
+fn isolated_under(table: &BTreeMap<String, Entry>, root: &str) -> Vec<Arc<Worker>> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::from([root.to_string()]);
+    let mut parents = vec![root.to_string()];
+    while let Some(parent) = parents.pop() {
+        for (sid, entry) in table {
+            if let Entry::Live(child) = entry
+                && child.parent.as_deref() == Some(parent.as_str())
+                && seen.insert(sid.clone())
+            {
+                found.push(Arc::clone(child));
+                parents.push(sid.clone());
+            }
+        }
+    }
+    found
+}
+
 #[derive(Clone)]
 struct Monitor(Arc<Shared>);
 
@@ -309,17 +332,7 @@ impl Monitor {
             let mut orphans = Vec::new();
             if mine {
                 table.remove(&worker.sid);
-                let mut gone = vec![worker.sid.clone()];
-                while let Some(parent) = gone.pop() {
-                    for (sid, entry) in table.iter() {
-                        if let Entry::Live(child) = entry
-                            && child.parent.as_deref() == Some(parent.as_str())
-                        {
-                            orphans.push(Arc::clone(child));
-                            gone.push(sid.clone());
-                        }
-                    }
-                }
+                orphans = isolated_under(&table, &worker.sid);
             }
             self.0.settled.notify_all();
             orphans
@@ -327,6 +340,25 @@ impl Monitor {
         for child in orphans {
             let _ = child.tell(&Order::Orphaned, None);
         }
+    }
+
+    fn release(&self, worker: &Arc<Worker>) -> Option<Vec<Arc<Worker>>> {
+        let mut table = lock(&self.0.table);
+        let held = matches!(
+            table.get(&worker.sid),
+            Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)
+        );
+        if !held {
+            return None;
+        }
+        table.remove(&worker.sid);
+        let mut released = vec![Arc::clone(worker)];
+        released.extend(isolated_under(&table, &worker.sid));
+        for gone in &released[1..] {
+            table.remove(&gone.sid);
+        }
+        self.0.settled.notify_all();
+        Some(released)
     }
 
     fn lookup(&self, sid: &str) -> Option<Arc<Worker>> {
@@ -383,7 +415,14 @@ impl Monitor {
 
     fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) -> bool {
         let mut table = lock(&self.0.table);
-        let alive = worker.filter(|worker| !worker.exit.gone());
+        let alive = worker
+            .filter(|worker| !worker.exit.gone())
+            .filter(|worker| {
+                worker
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| matches!(table.get(parent), Some(Entry::Live(_))))
+            });
         match alive {
             Some(worker) => table.insert(sid.to_string(), Entry::Live(Arc::clone(worker))),
             None => table.remove(sid),
@@ -427,7 +466,12 @@ impl Monitor {
             }
         }
         if !self.settle(&sid, Some(&worker)) {
-            return Err(response_line(id, Err(lost(&sid, worker.why()))));
+            let error = match &worker.parent {
+                Some(parent) if !worker.exit.gone() => not_found(parent),
+                _ => lost(&sid, worker.why()),
+            };
+            worker.dismiss();
+            return Err(response_line(id, Err(error)));
         }
         Ok((worker, line))
     }
@@ -819,6 +863,7 @@ impl Conn {
             "session.snapshot" => self.snapshot(&envelope, id, raw),
             "session.create" | "session.restore" => self.create(id, line),
             "session.fork" => self.fork(&envelope, id, line),
+            "session.close" => self.close(&envelope, id),
             "session.schemas" => self.schemas(id, raw),
             other => self.client.respond(
                 id.as_ref(),
@@ -1043,6 +1088,49 @@ impl Conn {
             Err(refusal) => refusal,
         };
         self.client.line(&reply, true);
+    }
+
+    fn close(&mut self, envelope: &Envelope, id: Option<Value>) {
+        let params = match envelope.params::<SessionIdParams>() {
+            Ok(params) => params,
+            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        };
+        if let Err(error) = envelope.route() {
+            return self.client.respond(id.as_ref(), Err(error));
+        }
+        let released = self
+            .monitor
+            .lookup(&params.session_id)
+            .and_then(|worker| self.monitor.release(&worker));
+        let Some(released) = released else {
+            let error = not_found(&params.session_id);
+            return self.client.respond(id.as_ref(), Err(error));
+        };
+        let mut links: Vec<Link> = released
+            .iter()
+            .filter_map(|worker| self.sessions.remove(&worker.sid))
+            .collect();
+        links.iter_mut().for_each(Link::flush);
+        self.flush_links();
+        for worker in &released {
+            worker.dismiss();
+        }
+        let closed: Vec<&str> = released.iter().map(|worker| worker.sid.as_str()).collect();
+        let end = Instant::now() + CLOSE_GRACE;
+        let still_running: Vec<&str> = released
+            .iter()
+            .filter(|worker| {
+                let left = end.saturating_duration_since(Instant::now());
+                worker.exit.describe(left).is_none()
+            })
+            .map(|worker| worker.sid.as_str())
+            .collect();
+        drop(links);
+        let mut result = serde_json::json!({ "closed": closed });
+        if !still_running.is_empty() {
+            result["still_running"] = serde_json::json!(still_running);
+        }
+        self.client.respond(id.as_ref(), Ok(result));
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {

@@ -94,7 +94,11 @@ fn fake_worker(
     parent: Option<&str>,
     channel: impl Fn(UnixStream) + Send + Sync + 'static,
 ) -> Fake {
-    fake_with_control(monitor, sid, parent, None, channel)
+    fake_with_control(monitor, sid, parent, None, false, channel)
+}
+
+fn mortal_worker(monitor: &Monitor, sid: &str, parent: Option<&str>) -> Fake {
+    fake_with_control(monitor, sid, parent, None, true, drop)
 }
 
 fn fake_with_control(
@@ -102,18 +106,24 @@ fn fake_with_control(
     sid: &str,
     parent: Option<&str>,
     answer: Option<String>,
+    mortal: bool,
     channel: impl Fn(UnixStream) + Send + Sync + 'static,
 ) -> Fake {
     let (worker, control) = monitor
         .worker(sid.to_string(), parent.map(str::to_string))
         .unwrap();
+    let (watched, owner) = (Arc::clone(&worker), monitor.clone());
     let (seen, orders): (Sender<String>, Receiver<String>) = mpsc::channel();
     let channel = Arc::new(channel);
     thread::spawn(move || {
+        let mut channels = Vec::new();
         loop {
             match link::receive(&control) {
                 Ok(Some((Order::Channel, Some(fd)))) => {
                     let (channel, stream) = (Arc::clone(&channel), UnixStream::from(fd));
+                    if mortal {
+                        channels.extend(stream.try_clone());
+                    }
                     thread::spawn(move || channel(stream));
                 }
                 Ok(Some((order, _))) => {
@@ -124,6 +134,14 @@ fn fake_with_control(
                 }
                 _ => {
                     let _ = seen.send("control closed".to_string());
+                    if mortal {
+                        for channel in &channels {
+                            let _ = channel.shutdown(Shutdown::Both);
+                        }
+                        watched.exit.mark_dead();
+                        owner.retire(&watched);
+                        watched.exit.finish("exited with status 0".to_string());
+                    }
                     return;
                 }
             }
@@ -147,7 +165,7 @@ fn requests(stream: UnixStream, mut answer: impl FnMut(Value, &mut UnixStream)) 
 fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
     let monitor = Monitor::with(4096);
     let huge = format!("{}\n", "x".repeat(64 * 1024));
-    let fake = fake_with_control(&monitor, "big", None, Some(huge), drop);
+    let fake = fake_with_control(&monitor, "big", None, Some(huge), false, drop);
     let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
     assert_eq!(error.code, Code::SessionLost);
     assert!(error.message.contains("byte limit"), "{error:?}");
@@ -426,6 +444,185 @@ fn retiring_a_worker_that_does_not_hold_the_entry_orphans_nobody() {
     monitor.retire(&parent.worker);
     assert_eq!(child.orders.recv_timeout(PATIENCE).unwrap(), "Orphaned");
     assert!(monitor.lookup("p").is_none());
+}
+
+fn close_line(id: u64, sid: &str) -> String {
+    format!(r#"{{"id":{id},"method":"session.close","params":{{"session_id":"{sid}"}}}}"#)
+}
+
+fn closed_ids(line: &str) -> Vec<String> {
+    let mut ids: Vec<String> = serde_json::from_value(
+        serde_json::from_str::<Value>(line).unwrap()["result"]["closed"].clone(),
+    )
+    .unwrap();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn closing_a_session_ends_its_worker_and_forgets_its_id() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = mortal_worker(&monitor, "gone", None);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &close_line(1, "gone"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 1);
+    assert_eq!(closed_ids(&lines[0]), ["gone"], "{lines:?}");
+    assert_eq!(
+        fake.orders.recv_timeout(PATIENCE).unwrap(),
+        "control closed"
+    );
+    assert!(fake.worker.exit.gone());
+    assert!(monitor.lookup("gone").is_none());
+    for line in [
+        exec_line(2, "gone"),
+        fork_line(3, "gone"),
+        close_line(4, "gone"),
+    ] {
+        send(&mut conn, &line);
+    }
+    let lines = wire.until("three refusals", |l| l.len() == 4);
+    for line in &lines[1..] {
+        assert_eq!(
+            code_of(line).as_deref(),
+            Some("E_SESSION_NOT_FOUND"),
+            "{lines:?}"
+        );
+    }
+    conn.finish();
+}
+
+#[test]
+fn closing_a_session_that_does_not_exist_is_not_found() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &close_line(7, "nowhere"));
+    send(
+        &mut conn,
+        r#"{"id":8,"method":"session.close","params":{}}"#,
+    );
+    let lines = wire.until("two answers", |l| l.len() == 2);
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_NOT_FOUND"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        code_of(&lines[1]).as_deref(),
+        Some("E_RPC_PARAMS"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let parent = mortal_worker(&monitor, "p", None);
+    let isolated = mortal_worker(&monitor, "i", Some("p"));
+    let grandchild = mortal_worker(&monitor, "g", Some("i"));
+    let plain = mortal_worker(&monitor, "f", None);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &close_line(1, "p"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    assert_eq!(closed_ids(&lines[0]), ["g", "i", "p"], "{lines:?}");
+    for fake in [&parent, &isolated, &grandchild] {
+        assert!(fake.worker.exit.gone());
+    }
+    assert!(!plain.worker.exit.gone());
+    assert!(monitor.lookup("f").is_some());
+    for gone in ["p", "i", "g"] {
+        assert!(monitor.lookup(gone).is_none(), "{gone}");
+    }
+    conn.finish();
+}
+
+#[test]
+fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (seen, arrived) = mpsc::channel();
+    let seen = Mutex::new(seen);
+    let fake = fake_with_control(&monitor, "busy", None, None, true, move |stream| {
+        let seen = lock(&seen).clone();
+        requests(stream, move |id, _| {
+            let _ = seen.send(id);
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "busy"));
+    assert_eq!(arrived.recv_timeout(PATIENCE).unwrap(), 1);
+    assert!(wire.lines().is_empty(), "{:?}", wire.lines());
+    send(&mut conn, &close_line(2, "busy"));
+    let lines = wire.until("both answers", |l| l.len() == 2);
+    let exec = lines.iter().find(|l| id_of(l) == 1).unwrap();
+    assert_eq!(
+        code_of(exec).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    let close = lines.iter().find(|l| id_of(l) == 2).unwrap();
+    assert_eq!(closed_ids(close), ["busy"], "{lines:?}");
+    assert!(fake.worker.exit.gone());
+    conn.finish();
+}
+
+#[test]
+fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let stuck = fake_worker(&monitor, "stuck", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &close_line(1, "stuck"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    let reply: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(
+        reply["result"]["closed"],
+        serde_json::json!(["stuck"]),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["result"]["still_running"],
+        serde_json::json!(["stuck"]),
+        "{reply}"
+    );
+    assert!(!stuck.worker.exit.gone());
+    conn.finish();
+}
+
+#[test]
+fn closing_a_session_whose_parent_chain_loops_still_returns() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let old = mortal_worker(&monitor, "b", None);
+    mortal_worker(&monitor, "a", Some("b"));
+    monitor.retire(&old.worker);
+    mortal_worker(&monitor, "b", Some("a"));
+    let (done, finished) = mpsc::channel();
+    let closing = monitor.clone();
+    thread::spawn(move || {
+        let worker = closing.lookup("a").unwrap();
+        let released = closing.release(&worker).map(|workers| workers.len());
+        let _ = done.send(released);
+    });
+    let released = finished
+        .recv_timeout(Duration::from_secs(1))
+        .expect("release never returned");
+    assert_eq!(released, Some(2));
+}
+
+#[test]
+fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (child, _control) = monitor
+        .worker("c".to_string(), Some("p".to_string()))
+        .unwrap();
+    assert!(monitor.claim("c"));
+    assert!(!monitor.settle("c", Some(&child)));
+    assert!(monitor.lookup("c").is_none());
+    let _parent = mortal_worker(&monitor, "p", None);
+    let (child, _control) = monitor
+        .worker("c".to_string(), Some("p".to_string()))
+        .unwrap();
+    assert!(monitor.claim("c"));
+    assert!(monitor.settle("c", Some(&child)));
+    assert!(monitor.lookup("c").is_some());
 }
 
 #[test]
