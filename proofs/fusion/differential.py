@@ -9,6 +9,7 @@ ref = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".lake/build/bin/
 cases = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 rng = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
 alphabet = "abc xyz 019"
+env = {k: v for k, v in os.environ.items() if not k.startswith("KOA_")}
 
 
 def make_file(rng):
@@ -39,10 +40,10 @@ with tempfile.TemporaryDirectory() as tmp:
         n = rng.choice([0, 1, 2, 3, 5, 10, 50, 500, 5000, rng.randint(0, 9000)])
         files = " ".join(names)
         script = f"cat {files} | {verb} {n} | select file line text | to tsv"
-        got = subprocess.run([koa, "-c", script], cwd=tmp, capture_output=True).stdout
+        run = subprocess.run([koa, "-c", script], cwd=tmp, env=env, capture_output=True)
         want = subprocess.run([ref, verb, str(n), *names], cwd=tmp, capture_output=True).stdout
-        got = got.split(b"\n", 1)[1] if b"\n" in got else b""
-        if got != want:
+        got = run.stdout.split(b"\n", 1)[1] if b"\n" in run.stdout else b""
+        if run.returncode != 0 or got != want:
             failures += 1
             print(f"MISMATCH case {case}: {script}", file=sys.stderr)
             if failures >= 5:

@@ -212,10 +212,11 @@ fn lean_reference_agrees_when_available() {
         .expect("spawn lean reference");
     let stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
+    let sent = &requests;
     let answers: Vec<String> = std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut stdin = stdin;
-            for line in &requests {
+            for line in sent {
                 writeln!(stdin, "{line}").expect("write request");
             }
         });
@@ -227,6 +228,6 @@ fn lean_reference_agrees_when_available() {
     assert!(child.wait().expect("wait").success());
     assert_eq!(answers.len(), expected.len());
     for (n, (got, want)) in answers.iter().zip(&expected).enumerate() {
-        assert_eq!(got, want, "request {n}");
+        assert_eq!(got, want, "request {n}: {}", requests[n]);
     }
 }
