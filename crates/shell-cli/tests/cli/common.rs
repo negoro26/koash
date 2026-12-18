@@ -242,6 +242,43 @@ impl RpcClient {
         Ok(out)
     }
 
+    pub fn pipeline(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Vec<Value>>, Box<dyn Error>> {
+        let first = self.next_id;
+        let mut wire = String::new();
+        for (method, params) in calls {
+            let id = self.next_id;
+            self.next_id += 1;
+            wire.push_str(&json!({"id": id, "method": method, "params": params}).to_string());
+            wire.push('\n');
+        }
+        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
+        stdin.write_all(wire.as_bytes())?;
+        stdin.flush()?;
+        let mut replies = vec![Vec::new(); calls.len()];
+        let mut open = calls.len();
+        let end = Instant::now() + self.reply_timeout;
+        while open > 0 {
+            let left = end
+                .checked_duration_since(Instant::now())
+                .ok_or("pipeline timed out")?;
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .map_err(|_| "pipeline timed out")?;
+            let event: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
+            let slot = event["id"]
+                .as_u64()
+                .and_then(|id| id.checked_sub(first))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n < calls.len())
+                .ok_or_else(|| format!("reply for no request: {line}"))?;
+            let done = is_final(&event, first + slot as u64);
+            replies[slot].push(event);
+            open -= usize::from(done);
+        }
+        Ok(replies)
+    }
+
     pub fn exec(
         &mut self,
         sid: &str,

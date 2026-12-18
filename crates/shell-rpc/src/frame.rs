@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 
 use shell_value::{Code, StructuredDiagnostic};
 
-use crate::protocol::{RpcRequest, diag, io_err};
+use crate::protocol::{diag, io_err};
 
 pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
 const RETAINED_FRAME: usize = 1024 * 1024;
@@ -54,7 +54,7 @@ fn read_frame<R: BufRead>(reader: &mut R, frame: &mut Vec<u8>) -> std::io::Resul
     }
 }
 
-fn decode(frame: &[u8]) -> Option<Result<RpcRequest, StructuredDiagnostic>> {
+fn text(frame: &[u8]) -> Option<Result<&str, StructuredDiagnostic>> {
     let parsed = match std::str::from_utf8(frame) {
         Ok(text) => text.trim(),
         Err(e) => {
@@ -64,16 +64,17 @@ fn decode(frame: &[u8]) -> Option<Result<RpcRequest, StructuredDiagnostic>> {
             )));
         }
     };
-    if parsed.is_empty() {
-        return None;
-    }
-    Some(
-        serde_json::from_str::<RpcRequest>(parsed).map_err(|e| diag(Code::RpcParse, e.to_string())),
-    )
+    (!parsed.is_empty()).then_some(Ok(parsed))
+}
+
+pub(crate) fn parse_request<T: serde::de::DeserializeOwned>(
+    line: Result<&str, StructuredDiagnostic>,
+) -> Result<T, StructuredDiagnostic> {
+    serde_json::from_str(line?).map_err(|e| diag(Code::RpcParse, e.to_string()))
 }
 
 pub(crate) struct Arrival<'a> {
-    pub request: Result<RpcRequest, StructuredDiagnostic>,
+    pub line: Result<&'a str, StructuredDiagnostic>,
     pub raw: &'a [u8],
     pub drained: bool,
 }
@@ -85,17 +86,17 @@ pub(crate) fn requests<R: Read>(
     let mut reader = BufReader::with_capacity(READ_BUFFER, source);
     let mut frame = Vec::new();
     loop {
-        let request = match read_frame(&mut reader, &mut frame).map_err(io_err(Code::RpcRead))? {
+        let line = match read_frame(&mut reader, &mut frame).map_err(io_err(Code::RpcRead))? {
             Frame::End => return Ok(()),
             Frame::Oversize => Some(Err(diag(
                 Code::RpcFrame,
                 format!("request frame exceeds {MAX_FRAME} bytes"),
             ))),
-            Frame::Request => decode(&frame),
+            Frame::Request => text(&frame),
         };
-        if let Some(request) = request
+        if let Some(line) = line
             && visit(Arrival {
-                request,
+                line,
                 raw: &frame,
                 drained: reader.buffer().is_empty(),
             })

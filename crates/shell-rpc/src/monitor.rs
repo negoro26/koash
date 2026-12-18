@@ -15,14 +15,16 @@ use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use shell_value::{Code, StructuredDiagnostic};
 
 use crate::frame::{self, Arrival};
 use crate::link::{self, Order};
 use crate::protocol::{
-    ExecParams, ForkParams, RpcRequest, RpcResponse, SessionIdParams, answers, diag, io_err,
-    not_found, parse_params,
+    Envelope, ExecParams, ForkParams, RpcResponse, SessionIdParams, answer_id, diag, io_err,
+    not_found,
 };
 use crate::socket;
 
@@ -31,6 +33,8 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 const DESCRIPTOR_TABLE: i32 = 4096;
+pub(crate) const MAX_WORKER_LINE: usize = 128 * 1024 * 1024;
+const LINE_START: u64 = 64 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -65,24 +69,58 @@ fn lost(sid: &str, how: Option<String>) -> StructuredDiagnostic {
     )
 }
 
-fn failed_reply(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).map_or(true, |reply| reply.get("error").is_some())
+enum Verdict {
+    Succeeded,
+    Failed,
+    Unreadable,
+}
+
+fn verdict(line: &[u8]) -> Verdict {
+    #[derive(Deserialize)]
+    struct Reply {
+        error: Option<IgnoredAny>,
+        result: Option<IgnoredAny>,
+    }
+    match serde_json::from_slice::<Reply>(line) {
+        Ok(Reply { error: Some(_), .. }) => Verdict::Failed,
+        Ok(Reply {
+            result: Some(_), ..
+        }) => Verdict::Succeeded,
+        _ => Verdict::Unreadable,
+    }
+}
+
+fn read_capped(reader: &mut impl BufRead, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let read = reader.take(cap as u64 + 1).read_until(b'\n', &mut line)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.len() > cap {
+        return Err(std::io::Error::other("line over the limit"));
+    }
+    Ok(Some(line))
 }
 
 #[derive(Default)]
 struct Exit {
+    dead: AtomicBool,
     how: Mutex<Option<String>>,
     ended: Condvar,
 }
 
 impl Exit {
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+    }
+
     fn finish(&self, how: String) {
         *lock(&self.how) = Some(how);
         self.ended.notify_all();
     }
 
     fn gone(&self) -> bool {
-        lock(&self.how).is_some()
+        self.dead.load(Ordering::SeqCst)
     }
 
     fn describe(&self, grace: Duration) -> Option<String> {
@@ -98,26 +136,45 @@ impl Exit {
 struct Worker {
     sid: String,
     parent: Option<String>,
+    line_cap: usize,
     orders: Mutex<UnixStream>,
     replies: Mutex<BufReader<UnixStream>>,
+    overran: AtomicBool,
     exit: Exit,
 }
 
 impl Worker {
+    fn why(&self) -> Option<String> {
+        if self.overran.load(Ordering::SeqCst) {
+            return Some(format!(
+                "sent a line over the monitor's {} byte limit and was ended",
+                self.line_cap
+            ));
+        }
+        self.exit.describe(EXIT_GRACE)
+    }
+
+    fn overrun(&self) {
+        self.overran.store(true, Ordering::SeqCst);
+        self.dismiss();
+    }
+
     fn ask(&self, order: &Order) -> Result<String, StructuredDiagnostic> {
         let mut replies = lock(&self.replies);
-        link::send(&lock(&self.orders), order, None)
-            .map_err(|_| lost(&self.sid, self.exit.describe(EXIT_GRACE)))?;
-        let mut line = String::new();
-        match replies.read_line(&mut line) {
-            Ok(n) if n > 0 => Ok(line),
-            _ => Err(lost(&self.sid, self.exit.describe(EXIT_GRACE))),
+        link::send(&lock(&self.orders), order, None).map_err(|_| lost(&self.sid, self.why()))?;
+        match read_capped(&mut *replies, self.line_cap) {
+            Ok(Some(line)) => String::from_utf8(line).map_err(|_| lost(&self.sid, None)),
+            Ok(None) => Err(lost(&self.sid, self.why())),
+            Err(_) => {
+                self.overrun();
+                Err(lost(&self.sid, self.why()))
+            }
         }
     }
 
     fn hand_over(&self, stream: &UnixStream) -> Result<(), StructuredDiagnostic> {
         link::send(&lock(&self.orders), &Order::Channel, Some(stream.as_fd()))
-            .map_err(|_| lost(&self.sid, self.exit.describe(EXIT_GRACE)))
+            .map_err(|_| lost(&self.sid, self.why()))
     }
 
     fn tell(&self, order: &Order) {
@@ -135,6 +192,7 @@ enum Entry {
 }
 
 struct Shared {
+    line_cap: usize,
     table: Mutex<BTreeMap<String, Entry>>,
     settled: Condvar,
     next_id: AtomicU64,
@@ -144,24 +202,24 @@ struct Shared {
 #[derive(Clone)]
 struct Monitor(Arc<Shared>);
 
-enum Claim {
-    Mine,
-    Theirs(Arc<Worker>),
-}
-
 impl Monitor {
     fn start() -> Result<Self, StructuredDiagnostic> {
         if let Ok(fd) = fcntl(0, FcntlArg::F_DUPFD_CLOEXEC(DESCRIPTOR_TABLE)) {
             let _ = nix::unistd::close(fd);
         }
-        let monitor = Self(Arc::new(Shared {
+        let monitor = Self::with(MAX_WORKER_LINE);
+        monitor.helper()?;
+        Ok(monitor)
+    }
+
+    fn with(line_cap: usize) -> Self {
+        Self(Arc::new(Shared {
+            line_cap,
             table: Mutex::new(BTreeMap::new()),
             settled: Condvar::new(),
             next_id: AtomicU64::new(1),
             helper: Mutex::new(None),
-        }));
-        monitor.helper()?;
-        Ok(monitor)
+        }))
     }
 
     fn helper(&self) -> Result<Arc<Worker>, StructuredDiagnostic> {
@@ -175,47 +233,70 @@ impl Monitor {
         Ok(worker)
     }
 
-    fn spawn(&self, sid: String, parent: Option<String>) -> std::io::Result<Arc<Worker>> {
+    fn worker(
+        &self,
+        sid: String,
+        parent: Option<String>,
+    ) -> std::io::Result<(Arc<Worker>, UnixStream)> {
         let (mine, theirs) = UnixStream::pair()?;
         let worker = Arc::new(Worker {
             sid,
             parent,
+            line_cap: self.0.line_cap,
             replies: Mutex::new(BufReader::new(mine.try_clone()?)),
             orders: Mutex::new(mine),
+            overran: AtomicBool::new(false),
             exit: Exit::default(),
         });
+        Ok((worker, theirs))
+    }
+
+    fn spawn(&self, sid: String, parent: Option<String>) -> std::io::Result<Arc<Worker>> {
+        let (worker, theirs) = self.worker(sid, parent)?;
         let (handoff, arrival) = mpsc::channel::<Child>();
         let watcher = Arc::clone(&worker);
         let monitor = self.clone();
         thread::Builder::new().spawn(move || {
             if let Ok(mut child) = arrival.recv() {
-                let how = describe(child.wait());
+                let status = child.wait();
+                watcher.exit.mark_dead();
+                let how = describe(status);
                 monitor.retire(&watcher);
                 watcher.exit.finish(how);
             }
         })?;
-        let child = start_process(theirs)?;
-        let _ = handoff.send(child);
+        let _ = handoff.send(start_process(theirs)?);
         Ok(worker)
     }
 
     fn retire(&self, worker: &Arc<Worker>) {
-        let mut table = lock(&self.0.table);
-        if matches!(table.get(&worker.sid), Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)) {
-            table.remove(&worker.sid);
-        }
-        let mut gone = vec![worker.sid.clone()];
-        while let Some(parent) = gone.pop() {
-            for (sid, entry) in table.iter() {
-                if let Entry::Live(child) = entry
-                    && child.parent.as_deref() == Some(parent.as_str())
-                {
-                    child.tell(&Order::Orphaned);
-                    gone.push(sid.clone());
+        let orphans = {
+            let mut table = lock(&self.0.table);
+            let mine = matches!(
+                table.get(&worker.sid),
+                Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)
+            );
+            let mut orphans = Vec::new();
+            if mine {
+                table.remove(&worker.sid);
+                let mut gone = vec![worker.sid.clone()];
+                while let Some(parent) = gone.pop() {
+                    for (sid, entry) in table.iter() {
+                        if let Entry::Live(child) = entry
+                            && child.parent.as_deref() == Some(parent.as_str())
+                        {
+                            orphans.push(Arc::clone(child));
+                            gone.push(sid.clone());
+                        }
+                    }
                 }
             }
+            self.0.settled.notify_all();
+            orphans
+        };
+        for child in orphans {
+            child.tell(&Order::Orphaned);
         }
-        self.0.settled.notify_all();
     }
 
     fn lookup(&self, sid: &str) -> Option<Arc<Worker>> {
@@ -235,15 +316,15 @@ impl Monitor {
         }
     }
 
-    fn claim(&self, sid: &str) -> Claim {
+    fn claim(&self, sid: &str) -> bool {
         let mut table = lock(&self.0.table);
         loop {
             match table.get(sid) {
                 None => {
                     table.insert(sid.to_string(), Entry::Starting);
-                    return Claim::Mine;
+                    return true;
                 }
-                Some(Entry::Live(worker)) => return Claim::Theirs(Arc::clone(worker)),
+                Some(Entry::Live(_)) => return false,
                 Some(Entry::Starting) => {
                     table = self
                         .0
@@ -266,13 +347,15 @@ impl Monitor {
         }
     }
 
-    fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) {
+    fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) -> bool {
         let mut table = lock(&self.0.table);
-        match worker {
+        let alive = worker.filter(|worker| !worker.exit.gone());
+        match alive {
             Some(worker) => table.insert(sid.to_string(), Entry::Live(Arc::clone(worker))),
             None => table.remove(sid),
         };
         self.0.settled.notify_all();
+        alive.is_some() || worker.is_none()
     }
 
     fn start_worker(
@@ -293,12 +376,24 @@ impl Monitor {
             worker.dismiss();
             refuse(e)
         })?;
-        if failed_reply(&line) {
-            worker.dismiss();
-            self.settle(&sid, None);
-            return Err(line.into_bytes());
+        match verdict(line.as_bytes()) {
+            Verdict::Succeeded => {}
+            Verdict::Failed => {
+                worker.dismiss();
+                self.settle(&sid, None);
+                return Err(line.into_bytes());
+            }
+            Verdict::Unreadable => {
+                worker.dismiss();
+                return Err(refuse(lost(
+                    &sid,
+                    Some("sent an unreadable reply".to_string()),
+                )));
+            }
         }
-        self.settle(&sid, Some(&worker));
+        if !self.settle(&sid, Some(&worker)) {
+            return Err(response_line(id, Err(lost(&sid, worker.why()))));
+        }
         Ok((worker, line))
     }
 
@@ -373,49 +468,128 @@ impl Client {
     }
 }
 
+struct Slot {
+    id: Option<Value>,
+    capture: Option<mpsc::Sender<Result<Vec<u8>, StructuredDiagnostic>>>,
+}
+
+impl Slot {
+    fn relay(id: Option<Value>) -> Self {
+        Self { id, capture: None }
+    }
+}
+
 #[derive(Default)]
-struct Pending(Mutex<VecDeque<Option<Value>>>);
+struct Queue {
+    slots: VecDeque<Slot>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Pending(Mutex<Queue>);
 
 impl Pending {
-    fn push(&self, id: Option<Value>) {
-        lock(&self.0).push_back(id);
-    }
-
-    fn answered(&self, id: &Option<Value>) {
+    fn push(&self, slot: Slot) -> Result<(), Slot> {
         let mut queue = lock(&self.0);
-        if let Some(at) = queue.iter().position(|held| held == id) {
-            queue.remove(at);
+        if queue.closed {
+            return Err(slot);
         }
+        queue.slots.push_back(slot);
+        Ok(())
     }
 
-    fn drain(&self) -> VecDeque<Option<Value>> {
-        std::mem::take(&mut *lock(&self.0))
+    fn answered(&self, id: &Option<Value>) -> Option<Slot> {
+        let mut queue = lock(&self.0);
+        let at = queue.slots.iter().position(|held| held.id == *id)?;
+        queue.slots.remove(at)
     }
+
+    fn close(&self) -> VecDeque<Slot> {
+        let mut queue = lock(&self.0);
+        queue.closed = true;
+        std::mem::take(&mut queue.slots)
+    }
+}
+
+fn relay(client: &Client, chunk: &[u8], last: bool, drained: bool) -> bool {
+    client.line(chunk, last && drained)
 }
 
 fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pending) {
     let mut reader = BufReader::with_capacity(CHANNEL_BUFFER, stream);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
+    let mut chunk = Vec::new();
+    'lines: loop {
+        chunk.clear();
+        match reader
+            .by_ref()
+            .take(LINE_START)
+            .read_until(b'\n', &mut chunk)
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if let Some(id) = answers(&line) {
-            pending.answered(&id);
+        let mut complete = chunk.last() == Some(&b'\n');
+        let captured = answer_id(&chunk).and_then(|id| pending.answered(&id));
+        if let Some(Slot {
+            capture: Some(sender),
+            ..
+        }) = captured
+        {
+            let mut whole = std::mem::take(&mut chunk);
+            let mut over = false;
+            let mut ended = false;
+            while !complete && !over && !ended {
+                over = whole.len() > worker.line_cap;
+                match reader
+                    .by_ref()
+                    .take(LINE_START)
+                    .read_until(b'\n', &mut whole)
+                {
+                    _ if over => {}
+                    Ok(0) | Err(_) => ended = true,
+                    Ok(_) => complete = whole.last() == Some(&b'\n'),
+                }
+            }
+            if over {
+                worker.overrun();
+            }
+            if over || ended {
+                let _ = sender.send(Err(lost(&worker.sid, worker.why())));
+                break 'lines;
+            }
+            let _ = sender.send(Ok(whole));
+            continue;
         }
-        if !client.line(&line, reader.buffer().is_empty()) {
-            let _ = reader.get_ref().shutdown(Shutdown::Both);
+        loop {
+            let drained = reader.buffer().is_empty();
+            if !relay(client, &chunk, complete, drained) {
+                let _ = reader.get_ref().shutdown(Shutdown::Both);
+            }
+            if complete {
+                break;
+            }
+            chunk.clear();
+            match reader
+                .by_ref()
+                .take(LINE_START)
+                .read_until(b'\n', &mut chunk)
+            {
+                Ok(0) | Err(_) => break 'lines,
+                Ok(_) => complete = chunk.last() == Some(&b'\n'),
+            }
         }
     }
-    let unanswered = pending.drain();
+    let unanswered = pending.close();
     if unanswered.is_empty() {
         return;
     }
-    let how = worker.exit.describe(EXIT_GRACE);
-    for id in unanswered {
-        client.respond(id.as_ref(), Err(lost(&worker.sid, how.clone())));
+    let how = worker.why();
+    for slot in unanswered {
+        let error = lost(&worker.sid, how.clone());
+        match slot.capture {
+            Some(sender) => drop(sender.send(Err(error))),
+            None => client.respond(slot.id.as_ref(), Err(error)),
+        }
     }
 }
 
@@ -453,8 +627,11 @@ impl Link {
         })
     }
 
-    fn send(&mut self, id: Option<Value>, raw: &[u8]) {
-        self.pending.push(id);
+    fn send(&mut self, slot: Slot, raw: &[u8]) -> Result<(), Slot> {
+        if self.worker.exit.gone() {
+            return Err(slot);
+        }
+        self.pending.push(slot)?;
         self.dirty = true;
         let sent = self
             .writer
@@ -463,6 +640,7 @@ impl Link {
         if sent.is_err() {
             let _ = self.writer.get_ref().shutdown(Shutdown::Both);
         }
+        Ok(())
     }
 
     fn flush(&mut self) {
@@ -487,18 +665,10 @@ struct Conn {
     helper: Option<Link>,
 }
 
-fn session_id(params: &Value) -> Option<&str> {
-    params.get("session_id")?.as_str()
-}
-
-fn wants_auto_create(params: &Value) -> bool {
-    params.get("auto_create").and_then(Value::as_bool) == Some(true)
-}
-
 impl Conn {
     fn handle(&mut self, arrival: Arrival) -> ControlFlow<()> {
-        match arrival.request {
-            Ok(request) => self.route(request, arrival.raw),
+        match arrival.line {
+            Ok(line) => self.route(line, arrival.raw),
             Err(error) => self.client.respond(None, Err(error)),
         }
         if self.client.is_broken() {
@@ -527,173 +697,202 @@ impl Conn {
         self.client.flush();
     }
 
-    fn route(&mut self, request: RpcRequest, raw: &[u8]) {
-        match request.method.as_str() {
-            "exec" => self.exec(request, raw),
-            "session.snapshot" => self.snapshot(request, raw),
-            "session.create" | "session.restore" => self.create(request),
-            "session.fork" => self.fork(request),
-            "session.schemas" => self.schemas(request, raw),
+    fn route(&mut self, line: &str, raw: &[u8]) {
+        let envelope = match frame::parse_request::<Envelope>(Ok(line)) {
+            Ok(envelope) => envelope,
+            Err(error) => return self.client.respond(None, Err(error)),
+        };
+        let id = match envelope.id() {
+            Ok(id) => id,
+            Err(error) => return self.client.respond(None, Err(error)),
+        };
+        match envelope.method.as_str() {
+            "exec" => self.exec(&envelope, id, line, raw),
+            "session.snapshot" => self.snapshot(&envelope, id, raw),
+            "session.create" | "session.restore" => self.create(id, line),
+            "session.fork" => self.fork(&envelope, id, line, raw),
+            "session.schemas" => self.schemas(id, raw),
             other => self.client.respond(
-                request.id.as_ref(),
+                id.as_ref(),
                 Err(diag(Code::RpcMethod, format!("unknown method `{other}`"))),
             ),
         }
     }
 
-    fn open(&mut self, sid: &str, worker: Arc<Worker>) -> Result<&mut Link, StructuredDiagnostic> {
-        let link = Link::open(worker, &self.client)?;
-        Ok(self
-            .sessions
-            .entry(sid.to_string())
-            .insert_entry(link)
-            .into_mut())
-    }
-
-    fn deliver(&mut self, sid: &str, id: Option<Value>, raw: &[u8]) -> bool {
-        if let Some(link) = self.sessions.get_mut(sid)
-            && !link.worker.exit.gone()
-        {
-            link.send(id, raw);
-            return true;
-        }
-        self.sessions.remove(sid);
-        let Some(worker) = self.monitor.lookup(sid) else {
-            return false;
-        };
-        self.deliver_to(sid, worker, id, raw);
-        true
-    }
-
-    fn deliver_to(&mut self, sid: &str, worker: Arc<Worker>, id: Option<Value>, raw: &[u8]) {
-        match self.open(sid, worker) {
-            Ok(link) => link.send(id, raw),
-            Err(error) => self.client.respond(id.as_ref(), Err(error)),
+    fn refuse(&self, slot: &Slot, error: StructuredDiagnostic) {
+        if slot.capture.is_none() {
+            self.client.respond(slot.id.as_ref(), Err(error));
         }
     }
 
-    fn refuse_missing<T: serde::de::DeserializeOwned>(&self, request: RpcRequest, sid: &str) {
-        let error = match parse_params::<T>(request.params) {
-            Err(error) => error,
-            Ok(_) => not_found(sid),
-        };
-        self.client.respond(request.id.as_ref(), Err(error));
-    }
-
-    fn exec(&mut self, request: RpcRequest, raw: &[u8]) {
-        let Some(sid) = session_id(&request.params) else {
-            return self.refuse_unaddressed::<ExecParams>(request);
-        };
-        if self.deliver(sid, request.id.clone(), raw) {
-            return;
-        }
-        if !wants_auto_create(&request.params) {
-            let sid = sid.to_string();
-            return self.refuse_missing::<ExecParams>(request, &sid);
-        }
-        let sid = sid.to_string();
-        match self.monitor.claim(&sid) {
-            Claim::Theirs(worker) => self.deliver_to(&sid, worker, request.id, raw),
-            Claim::Mine => {
-                let id = request.id.clone();
-                let order = Order::Birth {
-                    sid: sid.clone(),
-                    request,
-                };
-                match self
-                    .monitor
-                    .start_worker(sid.clone(), None, &order, id.as_ref())
-                {
-                    Ok((worker, _)) => self.deliver_to(&sid, worker, id, raw),
-                    Err(line) => {
-                        self.client.line(&line, true);
-                    }
+    fn deliver(&mut self, sid: &str, mut slot: Slot, raw: &[u8]) -> Result<(), Slot> {
+        for _ in 0..2 {
+            if let Some(link) = self.sessions.get_mut(sid) {
+                match link.send(slot, raw) {
+                    Ok(()) => return Ok(()),
+                    Err(back) => slot = back,
+                }
+            }
+            self.sessions.remove(sid);
+            let Some(worker) = self.monitor.lookup(sid) else {
+                return Err(slot);
+            };
+            match Link::open(worker, &self.client) {
+                Ok(link) => {
+                    self.sessions.insert(sid.to_string(), link);
+                }
+                Err(error) => {
+                    self.refuse(&slot, error);
+                    return Ok(());
                 }
             }
         }
+        self.refuse(&slot, lost(sid, None));
+        Ok(())
     }
 
-    fn refuse_unaddressed<T: serde::de::DeserializeOwned>(&self, request: RpcRequest) {
-        let error = parse_params::<T>(request.params)
+    fn refuse_unaddressed<T: serde::de::DeserializeOwned>(
+        &self,
+        envelope: &Envelope,
+        id: Option<&Value>,
+    ) {
+        let error = envelope
+            .params::<T>()
             .err()
             .unwrap_or_else(|| diag(Code::RpcParams, "session_id must be a string"));
-        self.client.respond(request.id.as_ref(), Err(error));
+        self.client.respond(id, Err(error));
     }
 
-    fn snapshot(&mut self, request: RpcRequest, raw: &[u8]) {
-        let Some(sid) = session_id(&request.params) else {
-            return self.refuse_unaddressed::<SessionIdParams>(request);
+    fn refuse_missing<T: serde::de::DeserializeOwned>(
+        &self,
+        envelope: &Envelope,
+        id: Option<&Value>,
+        sid: &str,
+    ) {
+        let error = envelope
+            .params::<T>()
+            .err()
+            .unwrap_or_else(|| not_found(sid));
+        self.client.respond(id, Err(error));
+    }
+
+    fn exec(&mut self, envelope: &Envelope, id: Option<Value>, line: &str, raw: &[u8]) {
+        let route = envelope.route();
+        let Some(sid) = route.session_id else {
+            return self.refuse_unaddressed::<ExecParams>(envelope, id.as_ref());
         };
-        if self.deliver(sid, request.id.clone(), raw) {
+        let Err(slot) = self.deliver(&sid, Slot::relay(id.clone()), raw) else {
             return;
+        };
+        if !route.auto_create {
+            return self.refuse_missing::<ExecParams>(envelope, id.as_ref(), &sid);
         }
-        let sid = sid.to_string();
-        self.refuse_missing::<SessionIdParams>(request, &sid);
+        if self.monitor.claim(&sid) {
+            let order = Order::Birth {
+                sid: sid.clone(),
+                line: line.to_string(),
+            };
+            if let Err(refusal) = self
+                .monitor
+                .start_worker(sid.clone(), None, &order, id.as_ref())
+            {
+                self.client.line(&refusal, true);
+                return;
+            }
+        }
+        if self.deliver(&sid, slot, raw).is_err() {
+            self.client.respond(id.as_ref(), Err(not_found(&sid)));
+        }
     }
 
-    fn create(&mut self, request: RpcRequest) {
+    fn snapshot(&mut self, envelope: &Envelope, id: Option<Value>, raw: &[u8]) {
+        let Some(sid) = envelope.route().session_id else {
+            return self.refuse_unaddressed::<SessionIdParams>(envelope, id.as_ref());
+        };
+        if self.deliver(&sid, Slot::relay(id.clone()), raw).is_err() {
+            self.refuse_missing::<SessionIdParams>(envelope, id.as_ref(), &sid);
+        }
+    }
+
+    fn create(&mut self, id: Option<Value>, line: &str) {
         let sid = self.monitor.allocate();
-        let id = request.id.clone();
         let order = Order::Birth {
             sid: sid.clone(),
-            request,
+            line: line.to_string(),
         };
-        let line = match self.monitor.start_worker(sid, None, &order, id.as_ref()) {
-            Ok((_, line)) => line.into_bytes(),
-            Err(line) => line,
+        let reply = match self.monitor.start_worker(sid, None, &order, id.as_ref()) {
+            Ok((_, reply)) => reply.into_bytes(),
+            Err(refusal) => refusal,
         };
-        self.client.line(&line, true);
+        self.client.line(&reply, true);
     }
 
-    fn fork(&mut self, request: RpcRequest) {
-        let id = request.id.clone();
-        let params = match parse_params::<ForkParams>(request.params.clone()) {
+    fn fork(&mut self, envelope: &Envelope, id: Option<Value>, line: &str, raw: &[u8]) {
+        let params = match envelope.params::<ForkParams>() {
             Ok(params) => params,
             Err(error) => return self.client.respond(id.as_ref(), Err(error)),
         };
-        let Some(parent) = self.monitor.lookup(&params.session_id) else {
+        let (sender, receiver) = mpsc::channel();
+        let slot = Slot {
+            id: id.clone(),
+            capture: Some(sender),
+        };
+        if self.deliver(&params.session_id, slot, raw).is_err() {
             let error = not_found(&params.session_id);
             return self.client.respond(id.as_ref(), Err(error));
+        }
+        if let Some(link) = self.sessions.get_mut(&params.session_id) {
+            link.flush();
+        }
+        let captured = match receiver.recv() {
+            Ok(Ok(captured)) => captured,
+            Ok(Err(error)) => return self.client.respond(id.as_ref(), Err(error)),
+            Err(_) => {
+                let error = lost(&params.session_id, None);
+                return self.client.respond(id.as_ref(), Err(error));
+            }
         };
-        let asked = Order::Image {
-            id: id.clone(),
-            sid: params.session_id.clone(),
-            isolated: params.isolated,
-        };
-        let line = match parent.ask(&asked) {
-            Ok(line) => line,
-            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
-        };
-        let image = match serde_json::from_str::<Value>(&line) {
-            Ok(mut reply) if reply.get("error").is_none() => reply["result"]["image"].take(),
-            _ => {
-                self.client.line(line.as_bytes(), true);
+        let reply = match verdict(&captured) {
+            Verdict::Failed => {
+                self.client.line(&captured, true);
                 return;
             }
+            Verdict::Unreadable => {
+                let error = diag(Code::Snapshot, "the worker's fork reply was unreadable");
+                return self.client.respond(id.as_ref(), Err(error));
+            }
+            Verdict::Succeeded => String::from_utf8(captured),
+        };
+        let Ok(reply) = reply else {
+            let error = diag(Code::Snapshot, "the worker's fork reply was unreadable");
+            return self.client.respond(id.as_ref(), Err(error));
         };
         let sid = self.monitor.allocate();
         let isolated = params.isolated.then_some(params.session_id);
         let order = Order::Adopt {
             sid: sid.clone(),
-            request,
-            image,
+            line: line.to_string(),
+            reply,
         };
-        let line = match self
+        let adopted = match self
             .monitor
             .start_worker(sid, isolated, &order, id.as_ref())
         {
-            Ok((_, line)) => line.into_bytes(),
-            Err(line) => line,
+            Ok((_, adopted)) => adopted.into_bytes(),
+            Err(refusal) => refusal,
         };
-        self.client.line(&line, true);
+        self.client.line(&adopted, true);
     }
 
-    fn schemas(&mut self, request: RpcRequest, raw: &[u8]) {
-        let ready = self
-            .helper
-            .as_ref()
-            .is_some_and(|link| !link.worker.exit.gone());
-        if !ready {
+    fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {
+        let mut slot = Slot::relay(id);
+        for _ in 0..2 {
+            if let Some(link) = self.helper.as_mut() {
+                match link.send(slot, raw) {
+                    Ok(()) => return,
+                    Err(back) => slot = back,
+                }
+            }
             self.helper = None;
             let opened = self
                 .monitor
@@ -701,12 +900,10 @@ impl Conn {
                 .and_then(|worker| Link::open(worker, &self.client));
             match opened {
                 Ok(link) => self.helper = Some(link),
-                Err(error) => return self.client.respond(request.id.as_ref(), Err(error)),
+                Err(error) => return self.refuse(&slot, error),
             }
         }
-        if let Some(link) = self.helper.as_mut() {
-            link.send(request.id, raw);
-        }
+        self.refuse(&slot, lost("", None));
     }
 }
 
@@ -782,3 +979,6 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

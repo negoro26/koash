@@ -5,8 +5,6 @@ use std::os::unix::net::UnixStream;
 use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::RpcRequest;
-
 const MAX_ORDER: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,17 +14,12 @@ pub(crate) enum Order {
     Janitor,
     Birth {
         sid: String,
-        request: RpcRequest,
+        line: String,
     },
     Adopt {
         sid: String,
-        request: RpcRequest,
-        image: serde_json::Value,
-    },
-    Image {
-        id: Option<serde_json::Value>,
-        sid: String,
-        isolated: bool,
+        line: String,
+        reply: String,
     },
     Orphaned,
 }
@@ -37,8 +30,10 @@ pub(crate) fn send(
     descriptor: Option<BorrowedFd<'_>>,
 ) -> io::Result<()> {
     let body = serde_json::to_vec(order).map_err(io::Error::other)?;
-    let len = u32::try_from(body.len()).map_err(|_| io::Error::other("order too large"))?;
-    let header = len.to_le_bytes();
+    if body.len() > MAX_ORDER {
+        return Err(io::Error::other("order too large"));
+    }
+    let header = (body.len() as u32).to_le_bytes();
     let fds = descriptor.map(|fd| [fd.as_raw_fd()]);
     let rights = fds.as_ref().map(|fds| ControlMessage::ScmRights(fds));
     let sent = sendmsg::<()>(
@@ -48,12 +43,13 @@ pub(crate) fn send(
         MsgFlags::empty(),
         None,
     )?;
-    let sent = sent.saturating_sub(header.len());
-    if sent < body.len() {
-        let mut socket = socket;
-        socket.write_all(&body[sent..])?;
+    let mut socket = socket;
+    if sent < header.len() {
+        socket.write_all(&header[sent..])?;
+        socket.write_all(&body)
+    } else {
+        socket.write_all(&body[sent - header.len()..])
     }
-    Ok(())
 }
 
 pub(crate) fn receive(socket: &UnixStream) -> io::Result<Option<(Order, Option<OwnedFd>)>> {

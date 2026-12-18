@@ -542,6 +542,63 @@ fn a_worker_that_dies_answers_its_pending_request_and_leaves_other_sessions_alon
 }
 
 #[test]
+fn a_fork_pipelined_behind_an_exec_sees_what_the_exec_did() -> Test {
+    let dir = Scratch::new("rpc-fork-pipelined")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    let setup = format!("export API_TOKEN={SECRET}; curl --version >/dev/null 2>&1; kept=yes");
+    let replies = rpc.pipeline(&[
+        ("exec", json!({"session_id": parent, "command": setup})),
+        ("session.fork", json!({"session_id": parent})),
+    ])?;
+    let child = replies[1]
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or_else(|| format!("session.fork reply: {replies:?}"))?
+        .to_string();
+    let seen = rpc.exec(&child, "echo $kept $API_TOKEN", None)?;
+    assert!(
+        !mentions(&seen, SECRET),
+        "the fork missed the taint: {seen:?}"
+    );
+    assert_eq!(stream(&seen, "stdout"), "yes [REDACTED]\n", "{seen:?}");
+    Ok(())
+}
+
+#[test]
+fn a_session_that_lowered_a_limit_still_forks() -> Test {
+    let dir = Scratch::new("rpc-fork-ulimit")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    rpc.exec(&parent, "ulimit -n 256", None)?;
+    let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
+    let child = forked
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or_else(|| format!("session.fork reply: {forked:?}"))?
+        .to_string();
+    let seen = rpc.exec(&child, "ulimit -n", None)?;
+    assert_eq!(stream(&seen, "stdout"), "256\n", "{seen:?}");
+    Ok(())
+}
+
+#[test]
+fn a_session_in_a_directory_that_is_not_utf8_refuses_a_fork_and_keeps_running() -> Test {
+    let dir = Scratch::new("rpc-fork-bytes")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    rpc.exec(&parent, "mkdir $'odd\\377' && cd $'odd\\377'", None)?;
+    let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
+    let reply = forked.last().ok_or("no reply")?;
+    let forks = reply["result"]["session_id"].is_string();
+    let refuses_clearly = reply["error"]["code"] == "E_SNAPSHOT"
+        && reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("UTF-8"));
+    assert!(forks || refuses_clearly, "{reply}");
+    let alive = rpc.exec(&parent, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
 fn a_fork_starts_from_the_parents_state_and_never_shares_it_afterwards() -> Test {
     let dir = Scratch::new("rpc-fork-state")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;

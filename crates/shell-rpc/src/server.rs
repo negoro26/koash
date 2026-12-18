@@ -28,8 +28,8 @@ use shell_value::{
 
 use crate::frame;
 use crate::protocol::{
-    CreateParams, ExecParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
-    SessionIdParams, StreamRule, diag, io_err, not_found, parse_params,
+    CreateParams, ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
+    RpcResponse, SessionIdParams, StreamRule, diag, io_err, not_found, parse_params,
 };
 
 pub(crate) const STACK: usize = 256 * 1024 * 1024;
@@ -556,7 +556,7 @@ impl RpcServer {
             .spawn(move || server.dispatch(rx, &writer))
             .map_err(io_err(Code::RpcThread))?;
         let read = frame::requests(source, |arrival| {
-            let parsed = arrival.request.map(classify);
+            let parsed = frame::parse_request::<RpcRequest>(arrival.line).map(classify);
             match tx.send(parsed) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(_) => ControlFlow::Break(()),
@@ -610,6 +610,7 @@ impl RpcServer {
     fn handle_request(&self, req: RpcRequest, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
+            "session.fork" => self.params_call(req, writer, Self::fork),
             "session.schemas" => {
                 let schemas = catalog().map(schema_json).collect::<Vec<_>>();
                 respond(
@@ -650,8 +651,10 @@ impl RpcServer {
     pub(crate) fn birth(
         &self,
         sid: &str,
-        request: RpcRequest,
+        line: &str,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let request: RpcRequest =
+            serde_json::from_str(line).map_err(|e| diag(Code::RpcParse, e.to_string()))?;
         let session = match request.method.as_str() {
             "session.create" => {
                 let params: CreateParams = parse_params(request.params)?;
@@ -677,20 +680,28 @@ impl RpcServer {
     pub(crate) fn adopt(
         &self,
         sid: &str,
-        image: serde_json::Value,
+        reply: &str,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let image: ForkImage =
-            serde_json::from_value(image).map_err(|e| diag(Code::Restore, e.to_string()))?;
-        Ok(self.register_as(sid, Session::from_fork_image(image)))
+        #[derive(serde::Deserialize)]
+        struct Offered {
+            result: Image,
+        }
+        #[derive(serde::Deserialize)]
+        struct Image {
+            image: ForkImage,
+        }
+        let offered: Offered =
+            serde_json::from_str(reply).map_err(|e| diag(Code::Restore, e.to_string()))?;
+        Ok(self.register_as(sid, Session::from_fork_image(offered.result.image)))
     }
 
-    pub(crate) fn image(
-        &self,
-        sid: &str,
-        isolated: bool,
-    ) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let image = self.with_session(sid, |session| Ok(session.fork_image(isolated)))?;
-        serde_json::to_value(image).map_err(|e| diag(Code::Snapshot, e.to_string()))
+    fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let image = self.with_session(&params.session_id, |session| {
+            Ok(session.fork_image(params.isolated))
+        })?;
+        let image = serde_json::to_value(image)
+            .map_err(|e| diag(Code::Snapshot, format!("the session cannot be copied: {e}")))?;
+        Ok(serde_json::json!({ "image": image }))
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {

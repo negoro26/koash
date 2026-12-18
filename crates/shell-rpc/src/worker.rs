@@ -9,7 +9,7 @@ use std::time::Duration;
 use shell_value::{Code, StructuredDiagnostic};
 
 use crate::link::{self, Order};
-use crate::protocol::{RpcResponse, io_err};
+use crate::protocol::{RpcRequest, RpcResponse, io_err};
 use crate::server::{RpcServer, STACK};
 
 const REAPER_INTERVAL: Duration = if cfg!(test) {
@@ -85,6 +85,10 @@ fn reap_when_done(server: RpcServer, control: UnixStream) {
     });
 }
 
+fn request_id(line: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<RpcRequest>(line).ok()?.id
+}
+
 fn report_birth(
     server: &RpcServer,
     control: &UnixStream,
@@ -121,34 +125,15 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
                 janitor();
                 answer(&replies, None, Ok(serde_json::json!({})));
             }
-            Order::Birth { sid, request } => {
-                let id = request.id.clone();
-                let born = server.birth(&sid, request);
+            Order::Birth { sid, line } => {
+                let id = request_id(&line);
+                let born = server.birth(&sid, &line);
                 report_birth(&server, &control, &replies, &mut reaping, id.as_ref(), born)?;
             }
-            Order::Adopt {
-                sid,
-                request,
-                image,
-            } => {
-                let born = server.adopt(&sid, image);
-                report_birth(
-                    &server,
-                    &control,
-                    &replies,
-                    &mut reaping,
-                    request.id.as_ref(),
-                    born,
-                )?;
-            }
-            Order::Image { id, sid, isolated } => {
-                let (server, replies) = (server.clone(), Arc::clone(&replies));
-                let _ = thread::Builder::new().spawn(move || {
-                    let image = server
-                        .image(&sid, isolated)
-                        .map(|image| serde_json::json!({ "image": image }));
-                    answer(&replies, id.as_ref(), image);
-                });
+            Order::Adopt { sid, line, reply } => {
+                let id = request_id(&line);
+                let born = server.adopt(&sid, &reply);
+                report_birth(&server, &control, &replies, &mut reaping, id.as_ref(), born)?;
             }
             Order::Orphaned => server.orphan(),
         }
