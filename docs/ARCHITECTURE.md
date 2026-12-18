@@ -70,12 +70,11 @@ A preimage is a snapshot file in `.koa/undo/<pid>-<session>/`, never bytes in me
 
 ## Verification
 
-`scripts/check.sh` runs every layer except `parse-corpus.py`, the fuzzer and the proofs.
+`scripts/check.sh` runs every layer except the fuzzer and the proofs.
 
 - `cargo nextest run`: unit tests, parser property tests, the undo ledger exhaustive test (`scripts/verify-undo.sh`), and `crates/shell-cli/tests`, which drive the built binary and the RPC server. Cases for koa's own commands are `crates/shell-cli/tests/cases/*.txt`.
 - The bash-oracle corpus, `scripts/posix-cases/*.sh`. `scripts/verify-posix.py` runs every case under bash and koa and compares stdout and exit status. A deliberate difference needs a `## koa-divergence:` line with the reason, and the runner fails once koa stops differing.
 - `scripts/verify-*.py` run the real binary. They compare builtin options with GNU coreutils and drive the terminal through a pty.
-- `scripts/parse-corpus.py` parses real bash scripts and groups the failures by error code.
 - `scripts/fuzz-posix.py KOA` runs seeded snippets under bash and koa, compares stdout and exit status, and shrinks a failing snippet by delta debugging. A divergence it finds becomes a case in `scripts/posix-cases/`.
 - `proofs/fusion` is a Lean 4 model of `cat FILE... | first|last|skip N`. Its proofs, which use only the standard axioms, show that for any byte-cut function that meets the stated cut conditions the fused window equals `cat` followed by the window. The Rust code that finds the cuts is not proven. `proofs/fusion/differential.py KOA [CASES [SEED]]` compares it with `fusion-ref` (`lake build fusion-ref`), built from the Lean spec, on random files. The model takes the hash as a parameter, so neither layer checks hash values.
 - `proofs/glob` is a Lean 4 model of `shell_kernel::pattern`: greedy `matches` equals the match relation, and the position-set NFA behind `match_prefix`, `match_suffix` and `find` equals the boundary-testing definitions (standard axioms only). The Rust NFA mirrors the model and is differential-tested against the old boundary-testing code (`crates/shell-kernel/src/pattern/equiv.rs`, 100k pairs, `KOA_PAIRS` for more) and against `globref` built from the Lean model (`KOA_LEAN_REF`).
