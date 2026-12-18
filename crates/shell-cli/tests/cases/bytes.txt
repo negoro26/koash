@@ -123,3 +123,38 @@ h=$(cat -L 2:2 f | select hash | to compact | tail -n 1); patch f 2:$h X > /dev/
 cmp -s f want && echo same
 ---
 same
+
+#### grep and cat read a process substitution once
+## setup: printf 'hello\nworld\n' > f
+grep hello <(cat f); echo $?
+cat <(cat f) | grep hello; echo $?
+cat <(cat f) | grep -c o
+---
+hello
+0
+hello
+0
+2
+
+#### grep reads a named pipe with a one-shot writer without opening it twice
+## setup: mkfifo p q
+echo hello > p & grep hello p; echo $?
+echo hello > q & cat q | grep hello; echo $?
+---
+hello
+0
+hello
+0
+
+#### lines that differ only in invalid bytes get different tags and anchors
+## setup: printf 'a\377\nb\n' > f; printf 'a\376\nb\n' > g; printf 'a\376\nb\n' > keep; printf 'X\nb\n' > want
+h=$(cat -L 1:1 f | select hash | to compact | tail -n 1); h2=$(cat -L 1:1 g | select hash | to compact | tail -n 1)
+[ "$h" != "$h2" ] && echo differ
+patch g 1:$h X > /dev/null 2>&1; echo $?
+cmp -s g keep && echo unchanged
+patch g 1:$h2 X > /dev/null; cmp -s g want && echo patched
+---
+differ
+1
+unchanged
+patched

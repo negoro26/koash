@@ -124,6 +124,10 @@ fn parse_options<'a>(
     Ok(options)
 }
 
+fn line_tag(raw: &[u8]) -> String {
+    String::from_utf8_lossy(&Line::new(raw).tag()).into_owned()
+}
+
 fn spliced(raws: &[&[u8]], replaced: Range<usize>, new_lines: &[String]) -> Vec<u8> {
     let ending = |at: usize| Line::new(raws[at]).terminator();
     let fallback = raws
@@ -208,7 +212,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
             ));
         };
-        let actual = hashline_tag(Line::new(raw).text());
+        let actual = line_tag(raw);
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(StructuredDiagnostic::new(
                 Code::HashMismatch,
@@ -220,7 +224,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             ));
         }
     }
-    let old_hash = hashline_tag(Line::new(raws[start - 1]).text());
+    let old_hash = line_tag(raws[start - 1]);
     let new_hash = new_lines
         .first()
         .map(|line| hashline_tag(line))

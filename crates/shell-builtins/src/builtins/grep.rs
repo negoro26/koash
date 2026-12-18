@@ -1,6 +1,9 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::rc::Rc;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
@@ -198,38 +201,70 @@ enum Source<'a> {
     Bytes(&'a [u8]),
 }
 
-impl Source<'_> {
+struct NulMap<R> {
+    inner: R,
+    binary: Rc<Cell<bool>>,
+}
+
+impl<R: io::Read> io::Read for NulMap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if !self.binary.get() && memchr::memchr(0, &buf[..read]).is_some() {
+            self.binary.set(true);
+        }
+        if self.binary.get() {
+            zap_nuls(&mut buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
+enum Input<'a> {
+    Slice(&'a [u8]),
+    Reader(Box<dyn io::Read + 'a>),
+}
+
+struct Probed<'a> {
+    input: Input<'a>,
+    binary: Rc<Cell<bool>>,
+}
+
+impl Probed<'_> {
     fn search(
         self,
         searcher: &mut Searcher,
         matcher: &LineMatcher,
         sink: impl FnMut(u64, &[u8]) -> io::Result<bool>,
     ) -> io::Result<()> {
-        match self {
-            Source::Path(path) => searcher.search_path(matcher, path, Bytes(sink)),
-            Source::Bytes(bytes) => searcher.search_slice(matcher, bytes, Bytes(sink)),
+        match self.input {
+            Input::Slice(bytes) => searcher.search_slice(matcher, bytes, Bytes(sink)),
+            Input::Reader(reader) => searcher.search_reader(matcher, reader, Bytes(sink)),
         }
     }
 }
 
-fn sniff<'a>(source: Source<'a>, held: &'a mut Vec<u8>) -> io::Result<(Source<'a>, bool)> {
-    match source {
-        Source::Bytes(bytes) if has_nul(bytes) => {
-            held.extend_from_slice(bytes);
-        }
-        Source::Bytes(_) => return Ok((source, false)),
+fn probe(source: Source<'_>) -> io::Result<Probed<'_>> {
+    let binary = Rc::new(Cell::new(false));
+    let input = match source {
+        Source::Bytes(bytes) if !has_nul(bytes) => Input::Slice(bytes),
+        Source::Bytes(bytes) => Input::Reader(Box::new(NulMap {
+            inner: bytes,
+            binary: Rc::clone(&binary),
+        })),
         Source::Path(path) => {
-            let mut file = std::fs::File::open(path)?;
-            io::Read::read_to_end(&mut io::Read::take(&mut file, CHUNK as u64), held)?;
-            if !has_nul(held) {
-                held.clear();
-                return Ok((source, false));
+            let mut file = File::open(path)?;
+            let mut head = Vec::new();
+            if file.metadata()?.is_file() {
+                io::Read::read_to_end(&mut io::Read::take(&mut file, CHUNK as u64), &mut head)?;
+                binary.set(has_nul(&head));
             }
-            io::Read::read_to_end(&mut file, held)?;
+            Input::Reader(Box::new(NulMap {
+                inner: io::Read::chain(io::Cursor::new(head), file),
+                binary: Rc::clone(&binary),
+            }))
         }
-    }
-    zap_nuls(held);
-    Ok((Source::Bytes(held.as_slice()), true))
+    };
+    Ok(Probed { input, binary })
 }
 
 fn search_target_file(
@@ -239,12 +274,12 @@ fn search_target_file(
     label: &str,
     found: &mut Found,
 ) -> io::Result<()> {
-    let mut held = Vec::new();
-    let (source, binary) = sniff(source, &mut held)?;
+    let probed = probe(source)?;
+    let binary = Rc::clone(&probed.binary);
     match &mut found.collect {
         Collect::Quiet => {
             let mut hit = false;
-            let result = source.search(searcher, matcher, |_, _| {
+            let result = probed.search(searcher, matcher, |_, _| {
                 hit = true;
                 Ok(false)
             });
@@ -253,7 +288,7 @@ fn search_target_file(
         }
         Collect::Counts(rows) => {
             let mut count: u64 = 0;
-            let result = source.search(searcher, matcher, |_, _| {
+            let result = probed.search(searcher, matcher, |_, _| {
                 count += 1;
                 Ok(true)
             });
@@ -265,7 +300,7 @@ fn search_target_file(
         }
         Collect::Files(rows) => {
             let mut hit = false;
-            let result = source.search(searcher, matcher, |_, _| {
+            let result = probed.search(searcher, matcher, |_, _| {
                 hit = true;
                 Ok(false)
             });
@@ -277,15 +312,15 @@ fn search_target_file(
         }
         Collect::Lines(rows) => {
             let mut hit = false;
-            let result = source.search(searcher, matcher, |line_number, raw| {
+            let result = probed.search(searcher, matcher, |line_number, raw| {
                 hit = true;
-                if binary {
+                if binary.get() {
                     return Ok(false);
                 }
                 push_hashline_line(rows, label, line_number, Line::new(raw).terminated());
                 Ok(true)
             });
-            if hit && binary {
+            if hit && binary.get() {
                 found.binary.push(label.to_string());
             }
             found.selected |= hit;
@@ -297,9 +332,9 @@ fn search_target_file(
             numbered,
         } => {
             let mut hit = false;
-            let result = source.search(searcher, matcher, |line_number, raw| {
+            let result = probed.search(searcher, matcher, |line_number, raw| {
                 hit = true;
-                if binary {
+                if binary.get() {
                     return Ok(false);
                 }
                 if *labeled {
@@ -316,7 +351,7 @@ fn search_target_file(
                 }
                 Ok(true)
             });
-            if hit && binary {
+            if hit && binary.get() {
                 found.binary.push(label.to_string());
             }
             found.selected |= hit;
@@ -864,7 +899,7 @@ fn newlines(bytes: &[u8]) -> u64 {
     bytes.iter().filter(|&&b| b == b'\n').count() as u64
 }
 
-fn read_fill(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+fn read_fill(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match io::Read::read(file, &mut buf[filled..]) {
@@ -886,7 +921,7 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn file(&mut self, file: &mut std::fs::File, each: Each<'_>) -> io::Result<()> {
+    fn file(&mut self, file: &mut File, each: Each<'_>) -> io::Result<()> {
         let mut filled = 0;
         let mut base = 0;
         loop {
@@ -941,27 +976,46 @@ impl Scan<'_> {
     }
 }
 
-fn opens_with_nul(session: &Session, files: &[&str]) -> bool {
+const PROBED_FILES: usize = 64;
+
+type Handles = Vec<Option<io::Result<File>>>;
+
+fn probe_heads(session: &Session, files: &[&str]) -> (bool, Handles) {
     let mut room = CHUNK as u64;
     let mut head = Vec::new();
-    for operand in files {
-        let Ok(file) = std::fs::File::open(resolve_path(session, operand)) else {
+    let mut handles: Handles = Vec::new();
+    for operand in files.iter().take(PROBED_FILES) {
+        let path = resolve_path(session, operand);
+        if room == 0 || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            handles.push(None);
             continue;
+        }
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                handles.push(Some(Err(e)));
+                continue;
+            }
         };
         head.clear();
-        let read = io::Read::read_to_end(&mut io::Read::take(file, room), &mut head);
-        if read.is_ok_and(|read| read > 0 && has_nul(&head)) {
-            return true;
+        let ready = io::Read::read_to_end(&mut io::Read::take(&mut file, room), &mut head)
+            .and_then(|_| io::Seek::seek(&mut file, io::SeekFrom::Start(0)));
+        if let Err(e) = ready {
+            handles.push(Some(Err(e)));
+            continue;
+        }
+        handles.push(Some(Ok(file)));
+        if has_nul(&head) {
+            return (true, handles);
         }
         room = room.saturating_sub(head.len() as u64);
-        if room == 0 {
-            break;
-        }
     }
-    false
+    (false, handles)
 }
+
 pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan) -> Run {
     let matcher = plan.pattern.matcher()?;
+    let (binary, mut probed) = probe_heads(session, files);
     let mut scan = Scan {
         matcher: &matcher,
         searcher: SearcherBuilder::new()
@@ -970,7 +1024,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
             .bom_sniffing(false)
             .build(),
         numbered: !plan.count,
-        binary: opens_with_nul(session, files),
+        binary,
         buf: vec![0; CHUNK],
     };
     let mut keep = Keep {
@@ -985,7 +1039,10 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
     let mut total = 0u64;
     for (index, &operand) in files.iter().enumerate() {
         let path = resolve_path(session, operand);
-        let opened = std::fs::File::open(&path);
+        let opened = probed
+            .get_mut(index)
+            .and_then(Option::take)
+            .unwrap_or_else(|| File::open(&path));
         if opened.is_ok() {
             session.record_read(&path);
         }

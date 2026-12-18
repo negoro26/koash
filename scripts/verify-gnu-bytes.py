@@ -69,6 +69,38 @@ SINGLE = [
     "cat {f} | tee sink",
     "head -n 2 {f} | cat",
     "tail -n 2 {f} | tail -n 1",
+    "grep a <(cat {f})",
+    "grep -c a <(cat {f})",
+    "grep -v a <(cat {f})",
+    "cat <(cat {f})",
+    "cat <(cat {f}) | grep a",
+    "cat <(cat {f}) | cat",
+    "head -n 1 <(cat {f})",
+    "cat {f} > fifo & grep a fifo; wait",
+    "cat {f} > fifo & grep -c a fifo; wait",
+    "cat {f} > fifo & cat fifo | grep a; wait",
+    "cat {f} > fifo & cat fifo; wait",
+]
+PAIRED_PROCSUBST = [
+    "grep a {f} <(cat {g})",
+    "cat {f} <(cat {g}) | grep b",
+]
+BIG_BYTES = 3 << 20
+BIG = {
+    "big-nul-lead": b"\0" + b"abc\n" * (BIG_BYTES // 4),
+    "big-nul-after-head": b"abc\n" * (BIG_BYTES // 4) + b"\0abc\n",
+    "big-text": b"abc\n" * (BIG_BYTES // 4),
+    "big-crlf": b"abc\r\n" * (BIG_BYTES // 5),
+}
+BIG_COMMANDS = [
+    "grep -q a {big}",
+    "grep -l a {big}",
+    "grep -c a {big}",
+    "grep a {big}",
+    "grep -v a {big}",
+    "cat {big} | grep -c a",
+    "cat {big} | grep -q a",
+    "grep a <(cat {big})",
 ]
 PAIRED = [
     "cat {f} {g}",
@@ -123,6 +155,7 @@ def script_for(cmd, gnu):
 
 def fixture():
     root = os.path.realpath(tempfile.mkdtemp())
+    os.mkfifo(os.path.join(root, "fifo"))
     for name, data in INPUTS.items():
         with open(os.path.join(root, name), "wb") as fh:
             fh.write(data)
@@ -130,8 +163,11 @@ def fixture():
 
 
 def run(argv, root):
-    out = run_with_case_id(argv, root, ENV, capture_output=True, stdin=subprocess.DEVNULL)
-    got = {"stdout": out.stdout}
+    try:
+        out = run_with_case_id(argv, root, ENV, timeout=20, capture_output=True, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return {key: b"<hung>" for key in ("stdout", "redirect", "pipe", "subst", "status-stdout", "status-redirect", "status-pipe")}
+    got = {"stdout": FD_NAME.sub(b"/dev/fd/N", out.stdout)}
     for sink in ("redirect", "pipe", "subst"):
         got[sink] = read_back(root, f"out-{sink}")
     for sink in ("stdout", "redirect", "pipe"):
@@ -139,12 +175,15 @@ def run(argv, root):
     return got
 
 
+FD_NAME = re.compile(rb"/dev/fd/\d+")
+
+
 def read_back(root, name):
     path = os.path.join(root, name)
     if not os.path.exists(path):
         return b"<missing>"
     with open(path, "rb") as fh:
-        return fh.read()
+        return FD_NAME.sub(b"/dev/fd/N", fh.read())
 
 
 def show(data):
@@ -186,12 +225,28 @@ def drive(cmd, f, g_name=None):
 
 
 total = 0
+bigdir = tempfile.mkdtemp()
+BIG_PATHS = {}
+for name, data in BIG.items():
+    BIG_PATHS[name] = os.path.join(bigdir, name)
+    with open(BIG_PATHS[name], "wb") as fh:
+        fh.write(data)
+for name, path in BIG_PATHS.items():
+    for template in BIG_COMMANDS:
+        if name == "big-nul-after-head" and not any(flag in template for flag in (" -q", " -l", " -c")):
+            continue
+        total += 1
+        drive(template.format(big=path), "lf")
+shutil.rmtree(bigdir, ignore_errors=True)
 for name in INPUTS:
     for template in SINGLE:
         total += 1
         drive(template.format(f=name), name)
     for partner in PARTNERS:
         for template in PAIRED:
+            total += 1
+            drive(template.format(f=name, g=partner), name, partner)
+        for template in PAIRED_PROCSUBST:
             total += 1
             drive(template.format(f=name, g=partner), name, partner)
 

@@ -62,6 +62,10 @@ impl<'a> Line<'a> {
         &self.text
     }
 
+    pub fn tag(&self) -> [u8; 3] {
+        crate::hashline_bytes(self.body)
+    }
+
     pub fn terminator(&self) -> &'static [u8] {
         self.end.bytes()
     }
@@ -133,5 +137,16 @@ mod tests {
         assert_eq!(Line::new(b"a").terminated().end(), End::Lf);
         assert_eq!(Line::new(b"a\r").terminated().end(), End::CrLf);
         assert_eq!(Line::new(b"a\r\n").terminated().end(), End::CrLf);
+    }
+
+    #[test]
+    fn the_tag_covers_the_raw_bytes_of_a_line_and_not_its_ending() {
+        assert_eq!(Line::new(b"alpha\r\n").tag(), *b"nnw");
+        assert_eq!(Line::new(b"alpha").tag(), Line::new(b"alpha\n").tag());
+        assert_ne!(Line::new(b"a\xff").tag(), Line::new(b"a\xfe").tag());
+        assert_ne!(
+            Line::new(b"a\xff").tag(),
+            Line::new("a\u{fffd}".as_bytes()).tag()
+        );
     }
 }

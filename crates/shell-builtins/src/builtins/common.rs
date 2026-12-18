@@ -5,8 +5,7 @@ use std::path::PathBuf;
 
 use shell_kernel::Session;
 use shell_value::{
-    Code, Column, Line, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes,
-    record,
+    Code, Column, Line, Record, RecordBatch, Rows, StructuredDiagnostic, Value, record,
 };
 
 use super::line_matcher::{LineMatcher, LineMatcherBuilder};
@@ -77,7 +76,7 @@ pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
 }
 
 pub(crate) fn push_hashline_line(rows: &mut Rows, file: &str, line: u64, text: Line<'_>) {
-    let tag = hashline_bytes(text.text().as_bytes());
+    let tag = text.tag();
     rows.push(&HashlineRow {
         file,
         line,
