@@ -523,6 +523,53 @@ fn new_session(rpc: &mut RpcClient) -> Result<String, Box<dyn std::error::Error>
         .to_string())
 }
 
+fn error_code(events: &[Value]) -> Option<&str> {
+    events.last()?["error"]["code"].as_str()
+}
+
+#[test]
+fn a_worker_that_dies_answers_its_pending_request_and_leaves_other_sessions_alone() -> Test {
+    let dir = Scratch::new("rpc-worker-lost")?;
+    let (mut rpc, doomed) = RpcClient::session(&dir)?;
+    let other = new_session(&mut rpc)?;
+    let lost = rpc.exec(&doomed, "kill -9 $$", None)?;
+    assert_eq!(error_code(&lost), Some("E_SESSION_LOST"), "{lost:?}");
+    let gone = rpc.exec(&doomed, "true", None)?;
+    assert_eq!(error_code(&gone), Some("E_SESSION_NOT_FOUND"), "{gone:?}");
+    let alive = rpc.exec(&other, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn a_fork_starts_from_the_parents_state_and_never_shares_it_afterwards() -> Test {
+    let dir = Scratch::new("rpc-fork-state")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    std::fs::create_dir(dir.join("sub"))?;
+    rpc.exec(&parent, "x=before; cd sub; f() { echo from-f; }", None)?;
+    let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
+    let child = forked
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("session.fork reply")?
+        .to_string();
+    let seen = rpc.exec(&child, "echo $x $PWD; f", None)?;
+    assert_eq!(
+        stream(&seen, "stdout"),
+        format!("before {}\nfrom-f\n", dir.join("sub").display()),
+        "{seen:?}"
+    );
+    rpc.exec(&child, "x=child", None)?;
+    rpc.exec(&parent, "x=parent", None)?;
+    let (child_x, parent_x) = (
+        rpc.exec(&child, "echo $x", None)?,
+        rpc.exec(&parent, "echo $x", None)?,
+    );
+    assert_eq!(stream(&child_x, "stdout"), "child\n", "{child_x:?}");
+    assert_eq!(stream(&parent_x, "stdout"), "parent\n", "{parent_x:?}");
+    Ok(())
+}
+
 fn mode_of(dir: &std::path::Path, name: &str) -> Result<u32, Box<dyn std::error::Error>> {
     use std::os::unix::fs::PermissionsExt;
     Ok(std::fs::metadata(dir.join(name))?.permissions().mode() & 0o777)
@@ -2187,6 +2234,32 @@ mod heavy {
         Ok(())
     }
 
+    fn newest_worker_of(server: u32) -> Result<u32, Box<dyn std::error::Error>> {
+        let mut found = None;
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let parent = stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().nth(1))
+                .and_then(|ppid| ppid.parse::<u32>().ok());
+            if parent == Some(server) {
+                found = found.max(Some(pid));
+            }
+        }
+        found.ok_or_else(|| "the server has no worker".into())
+    }
+
     fn growth_while(
         command: &str,
         dir: &std::path::Path,
@@ -2194,9 +2267,10 @@ mod heavy {
         let (server, sock) = serve(dir)?;
         let mut peer = Peer::connect_patient(&sock)?;
         let sid = peer.session(1)?;
-        let before = rss_kib(server.0.id(), "VmHWM")?;
+        let worker = newest_worker_of(server.0.id())?;
+        let before = rss_kib(worker, "VmHWM")?;
         let events = peer.call(2, exec_request(2, &sid, command))?;
-        let after = rss_kib(server.0.id(), "VmHWM")?;
+        let after = rss_kib(worker, "VmHWM")?;
         let again = peer.call(3, exec_request(3, &sid, "echo still-here"))?;
         assert!(again.iter().any(|l| l.contains("still-here")), "{again:?}");
         Ok((events, after.saturating_sub(before)))
@@ -2206,7 +2280,7 @@ mod heavy {
         let (events, grew) = growth_while(command, dir)?;
         let text = events.concat();
         assert!(text.contains("E_EXPANSION"), "{:.300}", text);
-        assert!(grew < limit_kib, "server grew {grew} KiB before refusing");
+        assert!(grew < limit_kib, "worker grew {grew} KiB before refusing");
         Ok(())
     }
 
