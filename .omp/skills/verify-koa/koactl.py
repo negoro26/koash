@@ -23,7 +23,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(HERE))
-from harness_proc import pump, reap, reap_strays, set_winsize, subreaper  # noqa: E402
+from harness_proc import hermetic_env, pump, reap, reap_strays, set_winsize, subreaper  # noqa: E402
 
 EVIDENCE = pathlib.Path(os.environ.get("KOA_VERIFY_EVIDENCE", "~/.local/state/koa-verify")).expanduser()
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -39,7 +39,7 @@ def default_koa():
 
 
 def base_env(home, extra=()):
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "LC_ALL": "C.UTF-8"}
+    env = hermetic_env(home=str(home))
     for pair in extra:
         key, _, value = pair.partition("=")
         env[key] = value

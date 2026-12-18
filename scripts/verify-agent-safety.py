@@ -1,25 +1,10 @@
 #!/usr/bin/env python3
-import json
-import os
-import shutil
 import socket
-import subprocess
-import sys
-import tempfile
 import threading
 
-koa = os.path.abspath(sys.argv[1])
-ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}
+from verify_harness import *
 
-bad = []
-checked = 0
-
-
-def expect(ok, msg):
-    global checked
-    checked += 1
-    if not ok:
-        bad.append(msg)
+ENV = hermetic_env()
 
 
 def tree_snapshot(root):
@@ -41,42 +26,6 @@ def tree_snapshot(root):
 
 def run_cli(script, cwd):
     return subprocess.run([koa, "-c", script], cwd=cwd, env=ENV, capture_output=True, text=True, timeout=15)
-
-
-class RpcClient:
-    def __init__(self, cwd):
-        self.proc = subprocess.Popen(
-            [koa, "--rpc"],
-            cwd=cwd,
-            env=ENV,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        self.req_id = 0
-
-    def call(self, method, params):
-        self.req_id += 1
-        rid = self.req_id
-        self.proc.stdin.write(json.dumps({"id": rid, "method": method, "params": params}) + "\n")
-        self.proc.stdin.flush()
-        events = []
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError(f"RPC EOF: {self.proc.stderr.read()}")
-            msg = json.loads(line)
-            if "result" in msg or "error" in msg:
-                return msg
-            events.append(msg)
-            if msg.get("event") == "completed":
-                return events
-
-    def close(self):
-        self.proc.stdin.close()
-        self.proc.wait(timeout=5)
 
 
 root = tempfile.mkdtemp()
@@ -113,8 +62,8 @@ for label, cmd, want_action in [
 after = tree_snapshot(root)
 expect(before == after, f"--what-if mutated filesystem! before={before} after={after}")
 
-rpc = RpcClient(allowed)
-created = rpc.call("session.create", {})["result"]
+rpc = RpcClient(koa, allowed, ENV)
+created = rpc.call("session.create", {})[-1]["result"]
 sid = created["session_id"]
 abi = created.get("landlock_abi")
 expect(isinstance(sid, str) and sid.startswith("sess-"), f"bad session_id: {created}")
@@ -282,7 +231,7 @@ for label, cmd in [
     ("EXIT trap", f"trap '{chmod_cmd}' EXIT"),
     ("arithmetic command substitution", f"x='$({chmod_cmd})'; echo $((x))"),
 ]:
-    other = rpc.call("session.create", {})["result"]["session_id"]
+    other = rpc.call("session.create", {})[-1]["result"]["session_id"]
     rpc.call("exec", {"session_id": other, "command": f"export PATH={allowed}:$PATH"})
     for policy in ({"dry_run": True}, {"dry_run": True, "writable_paths": [allowed]}):
         events = rpc.call("exec", {"session_id": other, "command": cmd, "policy": policy})
@@ -308,7 +257,4 @@ if abi is not None and abi >= 9:
 
 rpc.close()
 shutil.rmtree(root)
-print(f"checked {checked} agent safety, provenance, what-if, and Landlock (ABI {abi}) cases")
-for line in bad:
-    print("FAIL:", line)
-sys.exit(1 if bad else 0)
+finish(f"checked {{checked}} agent safety, provenance, what-if, and Landlock (ABI {abi}) cases")

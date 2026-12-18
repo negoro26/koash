@@ -17,23 +17,11 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from harness_proc import RpcClient  # noqa: E402
 
-class Rpc:
-    def __init__(self, koa, cwd):
-        self.proc = subprocess.Popen([koa, "--rpc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=cwd)
-        self.n = 0
 
-    def call(self, method, params):
-        self.n += 1
-        self.proc.stdin.write(json.dumps({"id": self.n, "method": method, "params": params}) + "\n")
-        self.proc.stdin.flush()
-        out = []
-        while True:
-            line = json.loads(self.proc.stdout.readline())
-            out.append(line)
-            if line.get("event") == "completed" or "result" in line or "error" in line:
-                return out
-
+class Rpc(RpcClient):
     def exec(self, sid, command, policy=None, **extra):
         params = {"session_id": sid, "command": command, **extra}
         if policy is not None:
@@ -54,10 +42,6 @@ class Rpc:
 
     def close_session(self, sid):
         return self.call("session.close", {"session_id": sid})[-1]
-
-    def close(self):
-        self.proc.stdin.close()
-        self.proc.wait()
 
 
 def run(koa):

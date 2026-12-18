@@ -1,25 +1,9 @@
 #!/usr/bin/env python3
-import json
-import os
-import shutil
 import stat
-import subprocess
-import sys
-import tempfile
-import time
 
-koa = os.path.abspath(sys.argv[1])
-BASE_ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}
+from verify_harness import *
 
-bad = []
-checked = 0
-
-
-def expect(ok, msg):
-    global checked
-    checked += 1
-    if not ok:
-        bad.append(msg)
+BASE_ENV = hermetic_env()
 
 
 def run_koa(cmd, cwd, extra_env=None):
@@ -153,7 +137,4 @@ finally:
         daemon.wait()
     shutil.rmtree(root, ignore_errors=True)
 
-print(f"checked {checked} KOA_SOCK persistent daemon auto-attach cases")
-for line in bad:
-    print("FAIL:", line)
-sys.exit(1 if bad else 0)
+finish("checked {checked} KOA_SOCK persistent daemon auto-attach cases")

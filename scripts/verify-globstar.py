@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-import os
-import shutil
 import socket
-import subprocess
-import sys
-import tempfile
 
-koa = os.path.abspath(sys.argv[1])
-bad = []
-checked = 0
-ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C", "HOME": "/nonexistent"}
+from verify_harness import *
+
+ENV = hermetic_env()
 
 FILES = [
     "root.rs", "root.txt", "Upper.RS", ".hidden.rs", "a/one.rs", "a/two.txt", "a/b/c/deep.rs", "a/b/mid.rs",

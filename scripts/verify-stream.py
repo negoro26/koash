@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
-import json
-import os
 import resource
-import shutil
-import subprocess
-import sys
-import tempfile
 import threading
-import time
 
-koa = os.path.abspath(sys.argv[1])
+from verify_harness import *
+
 bash = shutil.which("bash")
-ENV = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8", "HOME": "/nonexistent"}
+ENV = hermetic_env()
 MEM_CAP = 512 * 1024 * 1024
 MAX_RSS_KIB = 64 * 1024
 MAX_ELAPSED_S = 2.0
@@ -73,7 +67,6 @@ def run_measured(argv, cwd, timeout=3):
 
 
 root = tempfile.mkdtemp()
-bad = []
 checked = 0
 peak_rss = 0
 
