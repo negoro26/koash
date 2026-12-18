@@ -39,7 +39,7 @@ fn answer(
 ) {
     let response = match result {
         Ok(result) => RpcResponse::Ok { id, result },
-        Err(error) => RpcResponse::Err { id, error },
+        Err(error) => RpcResponse::failed(id, error),
     };
     let mut line = serde_json::to_vec(&response).unwrap_or_default();
     line.push(b'\n');
@@ -60,29 +60,35 @@ fn serve_channel(server: &RpcServer, stream: UnixStream) {
     }
 }
 
-fn janitor() {
+fn janitor() -> Result<(), StructuredDiagnostic> {
     if let Ok(cwd) = std::env::current_dir() {
         let _ = shell_kernel::sweep_orphans(&cwd);
     }
     let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
-    let _ = thread::Builder::new().spawn(|| {
-        loop {
-            thread::sleep(REAPER_INTERVAL);
-            let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
-        }
-    });
+    thread::Builder::new()
+        .spawn(|| {
+            loop {
+                thread::sleep(REAPER_INTERVAL);
+                let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
+            }
+        })
+        .map(drop)
+        .map_err(io_err(Code::RpcThread))
 }
 
-fn reap_when_done(server: RpcServer, control: UnixStream) {
-    let _ = thread::Builder::new().spawn(move || {
-        loop {
-            thread::sleep(REAPER_INTERVAL);
-            if server.reap() {
-                let _ = control.shutdown(Shutdown::Both);
-                return;
+fn reap_when_done(server: RpcServer, control: UnixStream) -> Result<(), StructuredDiagnostic> {
+    thread::Builder::new()
+        .spawn(move || {
+            loop {
+                thread::sleep(REAPER_INTERVAL);
+                if server.reap() {
+                    let _ = control.shutdown(Shutdown::Both);
+                    return;
+                }
             }
-        }
-    });
+        })
+        .map(drop)
+        .map_err(io_err(Code::RpcThread))
 }
 
 fn request_id(line: &str) -> Option<serde_json::Value> {
@@ -97,11 +103,15 @@ fn report_birth(
     id: Option<&serde_json::Value>,
     born: Result<serde_json::Value, StructuredDiagnostic>,
 ) -> Result<(), StructuredDiagnostic> {
-    if born.is_ok() && !std::mem::replace(reaping, true) {
-        reap_when_done(
-            server.clone(),
-            control.try_clone().map_err(io_err(Code::Stdin))?,
-        );
+    let born = match born {
+        Ok(born) if !std::mem::replace(reaping, true) => {
+            let control = control.try_clone().map_err(io_err(Code::Stdin))?;
+            reap_when_done(server.clone(), control).map(|()| born)
+        }
+        other => other,
+    };
+    if let Err(error) = &born {
+        eprintln!("koa: a session did not start: {error}");
     }
     answer(replies, id, born);
     Ok(())
@@ -122,8 +132,11 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
                 }
             }
             Order::Janitor => {
-                janitor();
-                answer(&replies, None, Ok(serde_json::json!({})));
+                let started = janitor().map(|()| serde_json::json!({}));
+                if let Err(error) = &started {
+                    eprintln!("koa: the janitor did not start: {error}");
+                }
+                answer(&replies, None, started);
             }
             Order::Birth { sid, line } => {
                 let id = request_id(&line);
@@ -162,7 +175,7 @@ mod tests {
 
     #[test]
     fn the_janitor_sweeps_spills_that_went_stale_after_startup() {
-        janitor();
+        janitor().unwrap();
         let path = shell_kernel::spill::write(b"old", "log").unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))

@@ -4,8 +4,7 @@ use shell_value::{Code, Records, Status, StructuredDiagnostic};
 
 const MAX_MESSAGE: usize = 2048;
 
-pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
-    let mut message = message.into();
+fn clip(mut message: String) -> String {
     if message.len() > MAX_MESSAGE {
         let mut end = MAX_MESSAGE;
         while !message.is_char_boundary(end) {
@@ -14,7 +13,22 @@ pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnost
         message.truncate(end);
         message.push('…');
     }
-    StructuredDiagnostic::new(code, message, None, None)
+    message
+}
+
+pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(code, clip(message.into()), None, None)
+}
+
+impl RpcResponse<'_> {
+    pub(crate) fn failed(
+        id: Option<&serde_json::Value>,
+        mut error: StructuredDiagnostic,
+    ) -> RpcResponse<'_> {
+        error.message = clip(error.message);
+        error.hint = error.hint.map(clip);
+        RpcResponse::Err { id, error }
+    }
 }
 
 pub(crate) fn not_found(id: &str) -> StructuredDiagnostic {

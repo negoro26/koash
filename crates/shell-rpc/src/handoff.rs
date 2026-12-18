@@ -13,6 +13,7 @@ use crate::protocol::diag;
 pub(crate) const MAX_FORK_IMAGE: usize = 128 * 1024 * 1024;
 const TOKEN_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_OUTSTANDING: usize = 64;
+const MAX_HELD: usize = 2 * MAX_OUTSTANDING;
 
 #[derive(Default)]
 pub(crate) struct Handoffs {
@@ -23,7 +24,7 @@ pub(crate) struct Handoffs {
 impl Handoffs {
     pub(crate) fn put(&self, token: String, pipe: UnixStream) {
         let mut held = self.pipes.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.len() < MAX_OUTSTANDING {
+        if held.len() < MAX_HELD {
             held.insert(token, pipe);
         }
         self.arrived.notify_all();
@@ -138,13 +139,13 @@ mod tests {
     #[test]
     fn a_revoked_or_surplus_token_holds_no_pipe() {
         let handoffs = Handoffs::default();
-        for n in 0..MAX_OUTSTANDING + 5 {
+        for n in 0..MAX_HELD + 5 {
             handoffs.put(format!("t{n}"), UnixStream::pair().unwrap().0);
         }
-        assert!(handoffs.pipes.lock().unwrap().len() == MAX_OUTSTANDING);
+        assert!(handoffs.pipes.lock().unwrap().len() == MAX_HELD);
         handoffs.revoke("t0");
         assert!(!handoffs.pipes.lock().unwrap().contains_key("t0"));
-        assert!(handoffs.pipes.lock().unwrap().len() == MAX_OUTSTANDING - 1);
+        assert!(handoffs.pipes.lock().unwrap().len() == MAX_HELD - 1);
     }
 
     #[test]
