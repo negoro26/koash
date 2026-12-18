@@ -205,6 +205,15 @@ A response is `{"id":..,"result":{..}}` or `{"id":..,"error":{"code":"E_..","mes
 Each session keeps its own directory, variables, functions, aliases, options and undo ledger. It expires after 15 idle minutes. A fork copies directory, variables, functions, aliases and options into a new session that has its own undo ledger and expires after 5 idle minutes. Changes in the fork stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent. koa assigns ids such as `sess-1`.
 
 Each session is its own `koa --worker` process and stays until it expires, so a client that makes many forks should close the ones it is done with. A session ends when it is closed, when it expires idle, or when the server exits; whenever a session ends, koa kills every command and background job it started, except processes that detached into a new session. Idle expiry happens only when the session has no running job, so a running `&` job keeps its session alive. `session.close` ends the worker, deletes its undo store, and replies after the process has exited. It also ends the session's isolated forks, and their isolated forks in turn. Forks made without `isolated` keep running. If a worker has not exited after 5 seconds, `still_running` in the reply lists its id; the id is already gone either way. A request still in flight on a closed session gets `E_SESSION_LOST` or, if the kill finished it first, `completed`. Any later request to a closed id, including a second `session.close`, gets `E_SESSION_NOT_FOUND`. Without `session.close`, a client that makes forks faster than they expire can run the host out of processes, and `session.fork` then fails with `E_SPAWN` or `E_RPC_THREAD`.
+### Session processes and limits
+
+The server only routes requests. Each session runs in its own worker process, started by `session.create`, `session.restore`, `session.fork` or an `exec` with `auto_create`, so one session's crash or memory blow-up cannot reach another. The `pid` in `process_spawned` is the worker's.
+
+- **Worker loss.** If a worker is killed, aborts or hits its memory limit, its pending requests get `E_SESSION_LOST` (the message says how it ended), and later requests for the session get `E_SESSION_NOT_FOUND`.
+- **Memory.** A worker's data segment is capped at `KOA_SESSION_MEMORY_MB` MiB (set in the server's environment; default 4096, minimum 1024, a smaller value refuses to start) and its address space at that plus 512 MiB. Where cgroup v2 is delegated to you, the whole session, children included, is also held to `memory.max` of the same size with swap off, and to 1024 processes. Without delegation only the rlimit applies. A session's children do not inherit the rlimit.
+- **Ids.** A request id is at most 4096 bytes and a `session_id` at most 256. A request whose id is already in flight on the same session, or a second id-less request while one is in flight, is refused with `E_RPC_PARAMS`; reuse an id once its `completed` event or response has arrived.
+- **Fork.** `session.fork` runs after the requests that came before it on that connection. The copy is at most 128 MiB: a larger session answers `E_SNAPSHOT` naming the limit and keeps running. More than 64 forks of one session outstanding at once get `E_SESSION_BUSY`.
+- **Trust.** Any connection of your user can use any session id, as `KOA_SOCK` attach already does.
 
 ### exec
 
@@ -225,7 +234,7 @@ Each session is its own `koa --worker` process and stays until it expires, so a 
 
 | Event | Fields |
 | --- | --- |
-| `process_spawned` | `pid` of the server, `argv` (the command text) and `cwd`. Sent once per exec. |
+| `process_spawned` | `pid` of the session's worker process, `argv` (the command text) and `cwd`. Sent once per exec. |
 | `stream_chunk` | One of `records`, `compact`, `stdout` or `stderr`. |
 | `policy_blocked` | `reason` and `command`. Nothing ran. `completed` follows with exit code 1. |
 | `rule_triggered` | `rule` and `matched_line`. |
