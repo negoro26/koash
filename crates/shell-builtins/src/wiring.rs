@@ -79,13 +79,11 @@ fn feed<'scope, 'env>(
     }
     spawn(scope, move || {
         let mut writer = File::from(writer);
-        // A child that exits early closes the pipe; EPIPE just ends the feed.
         let _ = writer.write_all(&bytes);
     })?;
     Ok(Some(reader))
 }
 
-/// Reads on a helper thread: a producer stopped by Ctrl-Z would leave an inline read blocked.
 pub(crate) fn read_pipe_watching(
     plan: &Plan,
     fd: OwnedFd,
@@ -209,7 +207,6 @@ pub(crate) fn launch_external(
         extra_fds.push((STATE_FD, copy));
     }
 
-    // Groups serve the terminal, the kill switch and background jobs; a foreground `koa -c` stays in the shell's group.
     let captured = [1, 2].iter().any(|&fd| {
         matches!(
             session.fds.get(fd),

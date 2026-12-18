@@ -16,7 +16,6 @@ const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const RESET: &str = "\x1b[0m";
 
-/// A host that ships `/usr/bin/jobs` would pass without the builtin registry, so the assertions run with an empty `PATH`.
 #[test]
 fn builtin_commands_complete_and_highlight_as_commands() {
     if std::env::var_os(CHILD_MARKER).is_some() {
