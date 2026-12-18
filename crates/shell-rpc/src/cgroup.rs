@@ -1,3 +1,7 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "cgroup control files belong to the server and are written by path; no agent names them"
+)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

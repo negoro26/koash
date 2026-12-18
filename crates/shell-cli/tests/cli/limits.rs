@@ -1,3 +1,7 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the fork storm test kills its own cgroup by path"
+)]
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
