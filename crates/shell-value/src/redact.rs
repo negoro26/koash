@@ -176,6 +176,11 @@ impl Redactor {
                 }
             };
             needles.extend(FORMS.iter().map(|form| form(&text)));
+            if text.contains(['\n', '\r']) {
+                for line in text.split(['\n', '\r']) {
+                    needles.extend(FORMS.iter().map(|form| form(line)));
+                }
+            }
         }
         needles.retain(|needle| needle.len() >= MIN_SECRET_LEN);
         Self { needles, raw }.ordered()
@@ -381,6 +386,18 @@ mod tests {
             let line = format!("x={written};");
             assert_eq!(r.text(&line), "x=[REDACTED];", "{line}");
         }
+    }
+
+    #[test]
+    fn every_line_of_a_multi_line_secret_is_masked_on_its_own() {
+        let r = Redactor::from_env(&BTreeMap::from([(
+            "K_KEY".into(),
+            "-----BEGIN-----\nabcdefgh1\nxy\nijklmnop2\r\n".into(),
+        )]));
+        assert_eq!(
+            r.text("a: abcdefgh1 b: ijklmnop2 c: xy"),
+            "a: [REDACTED] b: [REDACTED] c: xy"
+        );
     }
 
     #[test]

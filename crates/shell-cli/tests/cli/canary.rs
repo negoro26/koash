@@ -126,27 +126,6 @@ impl Open {
     }
 }
 
-const LINE_SPLIT: Open = Open {
-    canaries: &["CANARY_PEM_KEY"],
-    labels: &[
-        "channel:expansion",
-        "channel:output across chunks",
-        "from",
-        "mapfile",
-        "reject",
-        "select",
-        "skip",
-        "tee",
-        "uniq",
-        "where",
-    ],
-};
-
-const QUOTED_PATH_HINT: Open = Open {
-    canaries: &["CANARY_PEM_KEY"],
-    labels: &["rm"],
-};
-
 const LEADING_ZEROS: Open = Open {
     canaries: &["CANARY_PIN_PASSWORD"],
     labels: &[
@@ -178,13 +157,7 @@ const REGEX_ERROR: Open = Open {
     labels: &["grep"],
 };
 
-const OPEN: &[&Open] = &[
-    &LINE_SPLIT,
-    &QUOTED_PATH_HINT,
-    &LEADING_ZEROS,
-    &NON_IDENTIFIER_NAME,
-    &REGEX_ERROR,
-];
+const OPEN: &[&Open] = &[&LEADING_ZEROS, &NON_IDENTIFIER_NAME];
 
 const DRIVERS: &[(&str, &[&str])] = &[
     (
@@ -1342,17 +1315,10 @@ fn no_output_channel_carries_a_secret_of_a_tainted_session() -> Test {
 }
 
 #[test]
-#[ignore = "open: a multi-line secret is cut into one record per line, so no cell holds the whole value (shell-value batch.rs RecordBatch::redact), and the compact sigil joins the rows after redaction (shell-rpc server.rs send_records)"]
 fn a_multi_line_secret_is_redacted_when_a_command_cuts_it_into_records() -> Test {
     let outcome = run_everything(&|canary, _| canary.name == "CANARY_PEM_KEY", true)?;
     assert_no_leaks(&outcome);
     Ok(())
-}
-
-#[test]
-#[ignore = "open: a path that starts with `-` is handed to the system rm, whose error quotes it as 'a'$'\\n''b' (shell-builtins pipeline.rs defers_to_executable)"]
-fn a_secret_path_handed_to_the_system_rm_is_not_echoed_in_its_quoting() -> Test {
-    assert_open_is_closed(&QUOTED_PATH_HINT)
 }
 
 #[test]
@@ -1367,7 +1333,6 @@ fn a_secret_given_to_declare_as_a_name_is_not_kept_in_the_snapshot() -> Test {
 }
 
 #[test]
-#[ignore = "open: a grep pattern that fails to compile is echoed after basic_to_extended_regex rewrote `|` as `\\|` (shell-builtins common.rs Pattern::matcher)"]
 fn a_regex_error_does_not_echo_a_secret_pattern() -> Test {
     assert_open_is_closed(&REGEX_ERROR)
 }

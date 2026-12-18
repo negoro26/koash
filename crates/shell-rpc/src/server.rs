@@ -1622,7 +1622,7 @@ fn send_output(
         spill_uri: None,
     };
     let max = params.max_output_bytes.unwrap_or(usize::MAX);
-    send_records(call, params, &out.batches, max, &mut summary)?;
+    send_records(call, params, &out.batches, max, redactor, &mut summary)?;
     // Chunks are merged per kind, so notices like "running the real ls" must be sent before the output they announce.
     if !out.stderr.bytes.is_empty() {
         let text = String::from_utf8_lossy(&out.stderr.bytes).into_owned();
@@ -1637,6 +1637,7 @@ fn send_records(
     params: &ExecParams,
     batches: &[RecordBatch],
     max: usize,
+    redactor: &Redactor,
     summary: &mut OutputSummary,
 ) -> Result<(), StructuredDiagnostic> {
     let records = Records::of(batches);
@@ -1661,7 +1662,7 @@ fn send_records(
     let payload = match params.format {
         OutputFormat::Compact => {
             let sigil = batch_to_compact_sigil(&RecordBatch::merged(batches, kept));
-            Payload::Compact(sigil)
+            Payload::Compact(redactor.text(&sigil).into_owned())
         }
         OutputFormat::Text => {
             let mut text = Vec::new();
@@ -1675,7 +1676,7 @@ fn send_records(
                 left -= batch.nrows();
                 Value::from_batch(batch).render_tty(&mut text, false, None);
             }
-            Payload::Stdout(String::from_utf8_lossy(&text).into_owned())
+            Payload::Stdout(redactor.text(&String::from_utf8_lossy(&text)).into_owned())
         }
         OutputFormat::Json => Payload::Records(records.take(kept)),
     };
