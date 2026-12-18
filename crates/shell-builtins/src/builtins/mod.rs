@@ -185,8 +185,7 @@ pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
 
 pub fn would_defer(name: &str, args: &[String]) -> bool {
     lookup(name).is_some_and(|builtin| {
-        let sig = builtin.signature();
-        sig.strict_options && crate::args::Args::unknown_option(sig, args).is_some()
+        builtin.signature().strict_options && builtin.unsupported_option(args).is_some()
     })
 }
 

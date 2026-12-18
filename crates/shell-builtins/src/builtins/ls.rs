@@ -6,8 +6,8 @@ use std::path::Path;
 use globset::{Glob, GlobMatcher};
 use shell_kernel::Session;
 use shell_value::{
-    Code, Datum, FileMode, OrBlank, Record, RecordBatch, RowOrder, Rows, StructuredDiagnostic,
-    UnixTime, Value, record,
+    Code, Datum, FileMode, OrBlank, Record, RecordBatch, RowOrder, Rows, Status,
+    StructuredDiagnostic, UnixTime, Value, record,
 };
 
 use super::common::{kind_of, resolve_path, usage_error};
@@ -175,6 +175,7 @@ static SIGNATURE: Signature = Signature {
     ],
     columns: <LsRow<'static> as Record>::COLUMNS,
     strict_options: true,
+    write_error: Status::USAGE,
     ..Signature::BASE
 };
 

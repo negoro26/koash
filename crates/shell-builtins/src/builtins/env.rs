@@ -7,6 +7,7 @@ static SIGNATURE: Signature = Signature {
     name: "env",
     description: "List environment variables",
     columns: <EnvRow<'static> as Record>::COLUMNS,
+    takes_arguments: false,
     ..Signature::BASE
 };
 

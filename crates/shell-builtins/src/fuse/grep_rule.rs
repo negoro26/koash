@@ -1,4 +1,4 @@
-use super::{Fused, absorb, is_plain_cat};
+use super::{Fused, absorb, is_plain_cat, window_of};
 use crate::builtins::common::{GrepPlan, Pattern, Window};
 use crate::pipeline::{Kind, Stage};
 
@@ -73,7 +73,9 @@ pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
         return false;
     }
     if !plan.count
-        && let Some(window) = rest.first_mut().and_then(absorb)
+        && let Some(next) = rest.first_mut()
+        && window_of(next).is_some_and(|(window, _)| !window.is_empty())
+        && let Some(window) = absorb(next)
     {
         plan.window = window;
     }
@@ -96,6 +98,19 @@ mod tests {
     fn fuses(grep: &[&str]) -> Option<bool> {
         let mut stages = [stage(&["cat", "a"])?, stage(grep)?];
         Some(apply(&mut stages) && matches!(stages[0].fused, Some(Fused::Grep(_))))
+    }
+
+    fn window(words: &[&str]) -> Option<Window> {
+        let mut stages = [
+            stage(&["cat", "a"])?,
+            stage(&["grep", words[0]])?,
+            stage(&words[1..])?,
+        ];
+        apply(&mut stages);
+        match stages[0].fused.as_ref()? {
+            Fused::Grep(plan) => Some(plan.window),
+            _ => None,
+        }
     }
 
     #[test]
@@ -123,20 +138,15 @@ mod tests {
 
     #[test]
     fn a_trailing_window_folds_into_the_plan_unless_counting() {
-        let window = |words: &[&str]| {
-            let mut stages = [
-                stage(&["cat", "a"])?,
-                stage(&["grep", words[0]])?,
-                stage(&words[1..])?,
-            ];
-            apply(&mut stages);
-            match stages[0].fused.as_ref()? {
-                Fused::Grep(plan) => Some(plan.window),
-                _ => None,
-            }
-        };
         assert_eq!(window(&["x", "first", "3"]), Some(Window::First(3)));
         assert_eq!(window(&["x", "skip", "2"]), Some(Window::From(3)));
         assert_eq!(window(&["x", "sort-by", "file"]), Some(Window::From(1)));
+    }
+
+    #[test]
+    fn a_window_that_keeps_nothing_stays_out_of_the_plan() {
+        assert_eq!(window(&["x", "first", "0"]), Some(Window::From(1)));
+        assert_eq!(window(&["x", "last", "0"]), Some(Window::From(1)));
+        assert_eq!(window(&["x", "head", "-n", "0"]), Some(Window::From(1)));
     }
 }

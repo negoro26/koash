@@ -49,7 +49,12 @@ fn parse_window(
     match (end, raw.strip_prefix('+')) {
         (End::Tail, Some(from)) => from.parse().map(Window::From).map_err(|_| invalid()),
         (End::Head, _) => raw.parse().map(Window::First).map_err(|_| invalid()),
-        (End::Tail, None) => raw.parse().map(Window::Last).map_err(|_| invalid()),
+        (End::Tail, None) => raw
+            .strip_prefix('-')
+            .unwrap_or(raw)
+            .parse()
+            .map(Window::Last)
+            .map_err(|_| invalid()),
     }
 }
 
@@ -88,6 +93,19 @@ fn bound(unit: Unit, window: Window) -> Option<ReadBound> {
         Window::First(n) => Some(first(unit, n)),
         Window::Last(_) | Window::From(_) => None,
     }
+}
+
+pub(super) fn trims_from_end(sig: &'static Signature, raw_args: &[String]) -> Option<String> {
+    if let Some(spelling) = Args::unknown_option(sig, raw_args) {
+        return Some(spelling);
+    }
+    let args = Args::parse(sig, raw_args).ok()?;
+    let key = args.last_of(&["n", "c"])?;
+    let value = args.value(key)?;
+    value
+        .strip_prefix('-')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("-{key} {value}"))
 }
 
 pub(super) fn head_read_bound(sig: &'static Signature, raw_args: &[String]) -> Option<ReadBound> {

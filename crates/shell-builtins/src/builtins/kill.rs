@@ -1,7 +1,7 @@
 use nix::sys::signal::{Signal, kill as nix_kill, killpg};
 use nix::unistd::Pid;
 use shell_kernel::{JobState, Session};
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
@@ -50,10 +50,17 @@ fn run_kill(session: &mut Session, args: &[String]) -> Run {
         return Err(usage_error("kill requires at least one PID or %JOB", USAGE));
     }
 
+    let mut delivered = false;
     for (operand, target) in operands.iter().zip(targets) {
-        if let Err(what) = deliver(session, target, sig) {
-            fail(session, Code::Kill, format!("kill: ({operand}): {what}"));
+        match deliver(session, target, sig) {
+            Ok(()) => delivered = true,
+            Err(what) => {
+                fail(session, Code::Kill, format!("kill: ({operand}): {what}"));
+            }
         }
+    }
+    if delivered {
+        session.settle_status(Status::OK);
     }
     Ok(Value::Empty)
 }

@@ -478,7 +478,7 @@ impl<'a> Scanner<'a> {
             return i;
         };
         match c {
-            b'%' => self.out.push(b'%'),
+            b'%' if i == start + 1 => self.out.push(b'%'),
             b's' | b'b' | b'c' | b'q' => self.conv_text(&spec, c),
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => self.conv_int(&spec, c),
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
