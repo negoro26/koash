@@ -17,6 +17,7 @@ impl Status {
     pub const NOT_EXECUTABLE: Self = Self(126);
     pub const NOT_FOUND: Self = Self(127);
     pub const INTERRUPTED: Self = Self::signaled(2);
+    pub const BROKEN_PIPE: Self = Self::signaled(13);
     pub const READ_TIMEOUT: Self = Self::signaled(14);
 
     pub const fn from_code(code: i32) -> Self {

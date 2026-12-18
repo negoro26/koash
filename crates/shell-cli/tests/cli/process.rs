@@ -353,3 +353,59 @@ fn a_state_handoff_without_a_sandbox_policy_is_refused_not_read_as_unrestricted(
     );
     Ok(())
 }
+
+fn exit_after_reader_closes(
+    flags: &[&str],
+    script: &str,
+    watch_stderr: bool,
+) -> Result<Option<i32>, Box<dyn std::error::Error>> {
+    let dir = Scratch::new("broken-pipe")?;
+    let mut child = crate::common::KillOnDrop(
+        hermetic(KOA, &dir)
+            .args(flags)
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut reader: Box<dyn std::io::Read> = if watch_stderr {
+        Box::new(child.0.stderr.take().ok_or("stderr")?)
+    } else {
+        Box::new(child.0.stdout.take().ok_or("stdout")?)
+    };
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first)?;
+    drop(reader);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(status) = child.0.try_wait()? {
+            return Ok(status.code());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err("koa kept writing into a closed pipe".into())
+}
+
+#[test]
+fn every_builtin_output_path_ends_the_shell_with_141_when_its_reader_closes() -> Test {
+    let rows = "echo '[{\"a\":1},{\"a\":2}]' | from json";
+    let cases: [(&[&str], String, bool); 7] = [
+        (&[], "while true; do echo x; done".into(), false),
+        (&[], "while true; do printf 'x\\n'; done".into(), false),
+        (&[], format!("while true; do {rows}; done"), false),
+        (&[], format!("while true; do {rows} | to json; done"), false),
+        (
+            &[],
+            format!("while true; do {rows} | to compact; done"),
+            false,
+        ),
+        (&["--tsp"], format!("while true; do {rows}; done"), false),
+        (&[], "while true; do echo x >&2; done".into(), true),
+    ];
+    for (flags, script, watch_stderr) in cases {
+        let code = exit_after_reader_closes(flags, &script, watch_stderr)?;
+        assert_eq!(code, Some(141), "{script}");
+    }
+    Ok(())
+}
