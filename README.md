@@ -72,7 +72,7 @@ Snapshots live in `.koa/undo/` under the directory where koa started and are rem
 
 ## Safe edits
 
-`cat` shows a short hash for each line. `patch` changes a line only if it still has that hash, so an edit based on an old read fails with `E_HASH_MISMATCH` instead of overwriting newer text.
+`cat` shows a 3-character hash for each line, written in the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` accepts it in either case. It changes a line only if it still has that hash, so an edit based on an old read fails with `E_HASH_MISMATCH` instead of overwriting newer text.
 
 ```bash
 koa -c 'patch main.rs 12:4c7 "let x = 2;"'

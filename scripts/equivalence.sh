@@ -40,15 +40,6 @@ s() { add c "$2" "$1"; }
 t() { add t "$1" ""; }
 r() { add r "$1" ""; }
 
-fnv_tag() {
-    local h=$((0x811c9dc5)) i byte
-    for ((i = 0; i < ${#1}; i++)); do
-        printf -v byte '%d' "'${1:i:1}"
-        h=$(((h ^ byte) * 0x01000193 & 0xffffffff))
-    done
-    printf '%03x' $((h & 0xfff))
-}
-
 fixtures() {
     rm -rf "$ROOT/work" "$ROOT/home" "$ROOT/spill"
     mkdir -p "$SCRATCH/sub/deep" "$SCRATCH/proj/src" "$SCRATCH/empty_dir" "$HOME_DIR" "$ROOT/spill"
@@ -107,6 +98,9 @@ run_one() {
     cd "$SCRATCH" || exit 2
     printf '%s' "$input" >"$ROOT/stdin"
     local runner=(env -i HOME="$HOME_DIR" PATH=/usr/bin:/bin TERM=dumb LANG=C)
+    local beta_hash
+    beta_hash=$("${runner[@]}" "$bin" -c 'cat -L 2:2 a.txt | select hash | to compact | tail -n 1')
+    cmd=${cmd//BETAHASH/$beta_hash}
     case $kind in
         c) timeout 30 "${runner[@]}" "$bin" -c "$cmd" <"$ROOT/stdin" >"$dest/stdout.raw" 2>"$dest/stderr.raw" ;;
         t) timeout 30 "${runner[@]}" "$bin" --tsp -c "$cmd" <"$ROOT/stdin" >"$dest/stdout.raw" 2>"$dest/stderr.raw" ;;
@@ -701,7 +695,7 @@ main() {
     local total=${#CMDS[@]} diffs=0 i kind cmd input
     for ((i = 0; i < total; i++)); do
         kind=${KINDS[$i]}
-        cmd=${CMDS[$i]//BETAHASH/$BETA_HASH}
+        cmd=${CMDS[$i]}
         input=${INPUTS[$i]}
         run_one "$OLD" "$OUT/$i/old" "$kind" "$cmd" "$input"
         run_one "$NEW" "$OUT/$i/new" "$kind" "$cmd" "$input"
@@ -714,7 +708,5 @@ main() {
     printf 'commands: %d, differences: %d\n' "$total" "$diffs"
     [ "$diffs" -eq 0 ]
 }
-
-BETA_HASH=$(fnv_tag beta)
 
 main

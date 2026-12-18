@@ -177,7 +177,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             ));
         };
         let actual = hashline_tag(text);
-        if actual != expected {
+        if !actual.eq_ignore_ascii_case(expected) {
             return Err(StructuredDiagnostic::new(
                 Code::HashMismatch,
                 format!(

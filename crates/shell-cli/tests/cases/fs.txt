@@ -618,7 +618,7 @@ l3
 l1
 l2
 @schema:file|line|hash|text
-f¦3¦b28¦l3
+f¦3¦nta¦l3
 
 #### cat -L rejects an empty or backwards range
 ## stderr: invalid line range
@@ -647,6 +647,24 @@ patch¦delete lines 1..2
 a
 b
 c
+
+#### patch accepts the anchor tag in upper case
+## setup: printf 'alpha\nbeta\n' > f
+patch f 1:NNW gamma | select status | to compact; cat -r f
+---
+@schema:status
+patched
+gamma
+beta
+
+#### patch rejects a different tag and leaves the file alone
+## setup: printf 'alpha\nbeta\n' > f
+## stderr: hash mismatch
+patch f 1:nnx gamma; echo st=$?; cat -r f
+---
+st=1
+alpha
+beta
 
 #### where combines clauses with and, or
 ## setup: echo xx > a; echo xxxxxxxxxxxx > b; echo x > c; mkdir d
