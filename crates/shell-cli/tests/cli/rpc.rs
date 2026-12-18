@@ -2180,8 +2180,10 @@ fn a_variable_repeated_by_a_brace_is_charged_for_its_value() -> Test {
 #[test]
 fn the_stages_of_one_pipeline_share_one_expansion_budget() -> Test {
     let dir = Scratch::new("rpc-pipeline-budget")?;
-    let stages = vec!["echo {1..1000000}"; 100].join(" | ");
-    assert_refused_under(&format!("{stages} | wc -c"), &dir, 700 * 1024)
+    let word = "\"".to_string() + &"$x".repeat(32) + "\"";
+    let stages = vec![format!("echo {word}"); 20].join(" | ");
+    let setup = "x=$(printf '%01048576d' 1)";
+    assert_refused_under(&format!("{setup}; {stages} | wc -c"), &dir, 700 * 1024)
 }
 
 #[test]
