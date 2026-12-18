@@ -73,6 +73,11 @@ while IFS= read -r hit; do
   fail "banned dependency in Cargo.lock: $hit; tokio/rusqlite/tree-sitter/thiserror were removed on purpose - drop it from the Cargo.toml that needs it and run cargo check to refresh the lock"
 done < <(grep -E '^name = "(tokio|rusqlite|tree-sitter|thiserror)' Cargo.lock || true)
 
+regex_features=$(cargo tree --locked --offline -e features -i regex-automata --depth 1)
+if grep -qF 'feature "dfa-build"' <<<"$regex_features"; then
+  fail "regex-automata dfa-build is enabled again; a dependency turned on regex-automata default features (130 KiB of code and a slower Unicode regex start) - find it with cargo tree -e features -i regex-automata and drop or replace that dependency"
+fi
+
 metadata=$(cargo metadata --no-deps --format-version 1 --offline)
 dep_check() {
   local pkg=$1 want got

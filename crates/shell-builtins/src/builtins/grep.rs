@@ -4,7 +4,6 @@ use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
-use grep_regex::RegexMatcher;
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::UTF8};
 use ignore::WalkBuilder;
 use rustc_hash::FxHashSet;
@@ -18,6 +17,7 @@ use super::common::{
     resolve_path,
 };
 use super::fs_ops::{describe, fail, fail_io};
+use super::line_matcher::LineMatcher;
 use crate::args::Args;
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
@@ -73,7 +73,7 @@ impl Source<'_> {
     fn search(
         self,
         searcher: &mut Searcher,
-        matcher: &RegexMatcher,
+        matcher: &LineMatcher,
         sink: impl FnMut(u64, &str) -> io::Result<bool>,
     ) {
         match self {
@@ -89,7 +89,7 @@ impl Source<'_> {
 
 fn search_target_file(
     searcher: &mut Searcher,
-    matcher: &RegexMatcher,
+    matcher: &LineMatcher,
     source: Source<'_>,
     label: &str,
     found: &mut Found,
@@ -357,7 +357,7 @@ fn path_matches_filters(opts: &GrepOpts, path: &Path) -> bool {
 fn grep_table(
     session: &mut Session,
     opts: &GrepOpts,
-    matcher: &RegexMatcher,
+    matcher: &LineMatcher,
     mut batch: RecordBatch,
 ) -> Result<Value, StructuredDiagnostic> {
     let cols = batch
@@ -518,7 +518,7 @@ fn read_fill(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 struct Scan<'a> {
-    matcher: &'a RegexMatcher,
+    matcher: &'a LineMatcher,
     searcher: Searcher,
     invert: bool,
     numbered: bool,

@@ -317,6 +317,17 @@ printf 'alpha\nbeta\n' > g
 printf 'a\nb\n' | grep -q a; echo rc=$?
 printf 'a\n' | grep -q z; echo rc=$?
 
+#### builtins grep patterns that could match a newline stay inside one line
+printf 'ab\ncd\nxx\n' > nl
+grep '[^z]c' nl | wc -l
+grep 'b[[:space:]]c' nl | wc -l
+grep -E 'b\Wc' nl | wc -l
+grep -E 'b.c' nl | wc -l
+grep -E '^c' nl
+grep -E 'b$' nl
+grep -E '[^z]d$' nl
+grep -E 'x[^z]*$' nl
+
 #### builtins grep -q missing files report status 2
 printf 'alpha\n' > g
 (grep -q zzz missing); echo rc=$?
