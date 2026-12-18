@@ -233,8 +233,6 @@ for name, data in BIG.items():
         fh.write(data)
 for name, path in BIG_PATHS.items():
     for template in BIG_COMMANDS:
-        if name == "big-nul-after-head" and not any(flag in template for flag in (" -q", " -l", " -c")):
-            continue
         total += 1
         drive(template.format(big=path), "lf")
 shutil.rmtree(bigdir, ignore_errors=True)
@@ -250,4 +248,64 @@ for name in INPUTS:
             total += 1
             drive(template.format(f=name, g=partner), name, partner)
 
+
+def binary_fixture():
+    root = os.path.realpath(tempfile.mkdtemp())
+    files = {}
+    for i in range(1, 66):
+        files[f"f{i:02d}"] = b"\0secret in 65\n" if i == 65 else f"secret in {i}\n".encode()
+    files["deepnul"] = b"x\n" * 200000 + b"\0secret\n"
+    long = bytearray(b"q" * 300000)
+    long[100:102] = b"zz"
+    long[280000] = 0
+    files["longline"] = bytes(long) + b"\n"
+    files["lastbuf"] = b"secret\n" + b"x\n" * 200000 + b"\0secret\n"
+    for name, data in files.items():
+        with open(os.path.join(root, name), "wb") as fh:
+            fh.write(data)
+    return root
+
+
+def drive_bin(cmd):
+    gnu_root, koa_root = binary_fixture(), binary_fixture()
+    try:
+        g = run(["bash", "-c", script_for(cmd, True)], gnu_root)
+        k = run([koa, "-c", script_for(cmd, False)], koa_root)
+    finally:
+        dispose(gnu_root, koa_root)
+    reason, _ = judge(cmd, g, k, "lf", None)
+    if reason:
+        bad.append(f"[binary] {cmd!r} {reason}")
+
+
+for cmd in (
+    "grep secret < deepnul",
+    "cat deepnul | grep secret",
+    "cat longline | grep zz",
+    "grep zz longline",
+    "grep secret lastbuf",
+):
+    total += 1
+    drive_bin(cmd)
+
+
+def drive_fused(cmd):
+    gnu_root, koa_root = binary_fixture(), binary_fixture()
+    try:
+        g = run_with_case_id(["bash", "-c", gnu_form(cmd)], gnu_root, ENV, timeout=20, capture_output=True, stdin=subprocess.DEVNULL)
+        k = run_with_case_id([koa, "-c", cmd], koa_root, ENV, timeout=20, capture_output=True, stdin=subprocess.DEVNULL)
+        hung = False
+    except subprocess.TimeoutExpired:
+        hung = True
+    dispose(gnu_root, koa_root)
+    if hung:
+        bad.append(f"[fused] {cmd!r} hung")
+    elif g.stdout != k.stdout:
+        bad.append(f"[fused] {cmd!r} stdout: gnu {show(g.stdout)}, koa {show(k.stdout)}")
+
+# The fused 65-operand case lives in bytes.txt: GNU's own output there depends on
+# pipe-read timing (0, partial and full pre-NUL output all occur), so there is no
+# stable reference to compare against. The long-line shape is deterministic.
+total += 1
+drive_fused("cat longline | grep zz")
 finish(f"checked {total} commands on {len(INPUTS)} inputs through stdout, a redirect, a pipe and $( ) against the system programs", limit=None, width=330)
