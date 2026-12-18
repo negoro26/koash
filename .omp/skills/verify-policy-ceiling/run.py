@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Check koash's session policy ceiling.
 
-    python3 .omp/skills/verify-policy-ceiling/run.py [--deep] [--mutants] [--known] [--breaks] [--all] [--no-extract] [--no-replay]
+    python3 .omp/skills/verify-policy-ceiling/run.py [--deep] [--mutants] [--known] [--breaks] [--all] [--sync] [--no-extract] [--no-replay]
 
-Default run: report covered code that changed since the sync commit, rebuild the
+Default run: report covered code that changed since sync.json, rebuild the
 kernel tables from the real shell-kernel, probe what Landlock does on this machine,
 replay scenarios against a built koa, then model-check the ceiling. Exit 0 = passes and nothing drifted, 1 = a property
 is violated (a finding), 2 = the tooling or the model is broken, 3 = passes but
-covered code changed since the sync commit.
+covered code changed since sync.json.
 """
 
 import argparse
@@ -26,6 +26,8 @@ HERE = Path(__file__).resolve().parent
 REPO = Path(subprocess.check_output(["git", "-C", str(HERE), "rev-parse", "--show-toplevel"], text=True).strip())
 MODEL = HERE / "model"
 SKILL = HERE / "SKILL.md"
+SYNC = HERE / "sync.json"
+STATE = HERE / ".state"
 TLA_VERSION = "v1.8.0"
 TLA_SHA256 = "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 TLA_URL = f"https://github.com/tlaplus/tlaplus/releases/download/{TLA_VERSION}/tla2tools.jar"
@@ -84,9 +86,6 @@ def say(text=""):
 
 def read_skill():
     text = SKILL.read_text()
-    sync = re.search(r"^Sync commit: `([0-9a-f]{7,40})`", text, re.M)
-    if not sync:
-        raise SystemExit("SKILL.md has no `Sync commit: `<sha>`` line")
     rows = []
     for line in text.splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -94,7 +93,7 @@ def read_skill():
             path = cells[0].strip("`")
             items = re.findall(r"`([^`]+)`", cells[1])
             rows.append((path, items, cells[2]))
-    return sync.group(1), rows
+    return rows
 
 
 IMPL = re.compile(r"^impl(?:<[^>]*>)?\s+(?:[\w:]+(?:<[^>]*>)?\s+for\s+)?(\w+)")
@@ -147,20 +146,27 @@ def rust_items(text):
     return items
 
 
-def git_show(rev, path):
-    r = subprocess.run(["git", "-C", str(REPO), "show", f"{rev}:{path}"], capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else None
+def item_hashes(rows, read):
+    """Map each covered path to {item: sha256 of its source}, or None when the file is missing."""
+    out = {}
+    for path, items, _ in rows:
+        text = read(path)
+        if text is None:
+            out[path] = None
+            continue
+        found = rust_items(text)
+        out[path] = {item: hashlib.sha256(found[item].encode()).hexdigest()[:16] for item in items if item in found}
+    return out
 
 
-def drift_items(rows, old_of, new_of):
-    """Return [(path, item, status, model part)] for covered items that differ."""
+def drift_items(rows, old, new):
+    """Return [(path, item, status, model part)] for covered items whose hash differs between two snapshots."""
     found = []
     for path, items, part in rows:
-        old, new = old_of(path), new_of(path)
-        if old is None or new is None:
-            found.append((path, "(file)", "missing at " + ("sync" if old is None else "now"), part))
+        a, b = old.get(path), new.get(path)
+        if a is None or b is None:
+            found.append((path, "(file)", "missing at " + ("sync" if a is None else "now"), part))
             continue
-        a, b = rust_items(old), rust_items(new)
         for item in items:
             if item not in a and item not in b:
                 found.append((path, item, "not found in either version: fix the coverage table", part))
@@ -173,39 +179,48 @@ def drift_items(rows, old_of, new_of):
     return found
 
 
-def call_sites(read_files):
+def call_sites():
     sites = []
-    for path, text in read_files():
-        lines = text.split("\n")
+    for p in sorted((REPO / "crates").rglob("*.rs")):
+        rel = str(p.relative_to(REPO))
+        if "/tests/" in rel or "/target/" in rel or "/benches/" in rel:
+            continue
+        lines = p.read_text().split("\n")
         cut = next((i for i, l in enumerate(lines) if l.startswith("#[cfg(test)]")), len(lines))
         for line in lines[:cut]:
             if SENSITIVE.search(line) and not line.lstrip().startswith(("//", "///")):
-                sites.append((path, line.strip()))
+                sites.append([rel, line.strip()])
     return sorted(sites)
 
 
-def source_files(rev):
-    names = subprocess.check_output(["git", "-C", str(REPO), "ls-tree", "-r", "--name-only", rev, "crates"], text=True).split()
-    return [n for n in names if n.endswith(".rs") and "/tests/" not in n and "/benches/" not in n]
+def read_now(path):
+    return (REPO / path).read_text() if (REPO / path).exists() else None
 
 
-def report_drift():
-    sync, rows = read_skill()
-    changed = drift_items(rows, lambda p: git_show(sync, p), lambda p: (REPO / p).read_text() if (REPO / p).exists() else None)
+def current_record(rows):
+    return {"items": item_hashes(rows, read_now), "call_sites": call_sites()}
 
-    def at_sync():
-        return [(n, t) for n in source_files(sync) if (t := git_show(sync, n)) is not None]
 
-    def now():
-        return [(str(p.relative_to(REPO)), p.read_text()) for p in sorted((REPO / "crates").rglob("*.rs"))
-                if "/tests/" not in str(p) and "/target/" not in str(p) and "/benches/" not in str(p)]
+def state_hash(rows):
+    files = [p for d in ("model", "extract/src") for p in sorted((HERE / d).rglob("*")) if p.is_file()]
+    files.append(HERE / "breaks.json")
+    blob = json.dumps([current_record(rows), [[str(p.relative_to(HERE)), hashlib.sha256(p.read_bytes()).hexdigest()] for p in files]], sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
 
-    before, after = call_sites(at_sync), call_sites(now)
-    added = [s for s in after if s not in before]
-    removed = [s for s in before if s not in after]
-    say(f"== Drift against sync commit {sync}")
+
+def report_drift(rows):
+    new = current_record(rows)
+    if not SYNC.exists():
+        say("== Drift: sync.json does not exist, so nothing has been confirmed against this code")
+        say("run --all, then --sync, once the model describes the code.")
+        return True
+    old = json.loads(SYNC.read_text())
+    changed = drift_items(rows, old["items"], new["items"])
+    added = [s for s in new["call_sites"] if s not in old["call_sites"]]
+    removed = [s for s in old["call_sites"] if s not in new["call_sites"]]
+    say("== Drift against sync.json")
     if not changed and not added and not removed:
-        say("covered code and policy call sites are unchanged since the sync commit")
+        say("covered code and policy call sites are unchanged since the last sync")
         return False
     for path, item, status, part in changed:
         say(f"  {status.upper():<9} {path} :: {item}\n            model part: {part}")
@@ -214,8 +229,18 @@ def report_drift():
     for path, line in removed:
         say(f"  GONE CALL SITE {path}: {line}")
     say("Read each change against its model part. If the model still describes the code,")
-    say("move the sync commit; otherwise update the model first (SKILL.md, 'When the code changes').")
+    say("run --all, then --sync; otherwise update the model first (SKILL.md, 'When the code changes').")
     return True
+
+
+def write_sync(rows):
+    stamp = STATE / "passed"
+    if not stamp.exists() or stamp.read_text() != state_hash(rows):
+        say("refusing to sync: run.py --all has not passed on this exact content; run it first")
+        return 2
+    SYNC.write_text(json.dumps(current_record(rows), indent=1, sort_keys=True) + "\n")
+    say(f"sync.json rewritten: {sum(len(v) for v in current_record(rows)['items'].values() if v)} items, {len(call_sites())} call sites")
+    return 0
 
 
 # ------------------------------------------------------------------ tooling
@@ -443,7 +468,11 @@ def run_breaks(rows, replay_too):
                     break
                 path.write_text(text.replace(edit["old"], edit["new"]))
             else:
-                flagged = drift_items(rows, lambda p: before.get(p) or (REPO / p).read_text(), lambda p: (root / p).read_text())
+                flagged = drift_items(
+                    rows,
+                    item_hashes(rows, lambda p: before.get(p) or (REPO / p).read_text()),
+                    item_hashes(rows, lambda p: (root / p).read_text()),
+                )
                 items = sorted({i for _, i, s, _ in flagged if s == "changed"})
                 say(f"  {b['name']}: drift flags {items or 'NOTHING'}")
                 if not items:
@@ -483,15 +512,18 @@ def main():
     ap.add_argument("--known", action="store_true", help="known kernel gaps must reproduce their counterexample")
     ap.add_argument("--breaks", action="store_true", help="apply the real-code breaks in breaks.json to a scratch copy")
     ap.add_argument("--all", action="store_true", help="--mutants --known --breaks")
+    ap.add_argument("--sync", action="store_true", help="rewrite sync.json; refused unless --all passed on this exact content")
     ap.add_argument("--no-replay", action="store_true", help="skip building koa and replaying scenarios against it")
     ap.add_argument("--no-extract", action="store_true", help="skip cargo; use the committed RealKernel.tla")
     args = ap.parse_args()
     if args.all:
         args.mutants = args.known = args.breaks = True
 
+    rows = read_skill()
+    if args.sync:
+        return write_sync(rows)
     status = 0
-    drifted = report_drift()
-    _, rows = read_skill()
+    drifted = report_drift(rows)
 
     if not args.no_extract:
         before = (MODEL / "RealKernel.tla").read_text()
@@ -531,8 +563,12 @@ def main():
         status = 2
     if status == 0 and drifted:
         status = 3
+    full = args.all and not args.no_extract and not args.no_replay
+    if full and status in (0, 3):
+        STATE.mkdir(exist_ok=True)
+        (STATE / "passed").write_text(state_hash(rows))
     say({0: "RESULT: pass", 1: "RESULT: a property is violated (see above)", 2: "RESULT: tooling, model or expectations are broken (see above)",
-         3: "RESULT: pass, but covered code changed since the sync commit"}[status])
+         3: "RESULT: pass, but covered code changed since sync.json"}[status])
     return status
 
 

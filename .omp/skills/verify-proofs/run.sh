@@ -86,9 +86,43 @@ table() {
   grep -v '^$' "$here/coverage.tsv"
 }
 
+state="$here/.state"
+
 fail() {
   echo "FAIL: $*" >&2
   exit 1
+}
+
+covered_files() {
+  git ls-files --cached --others --exclude-standard -- "$@" | sort
+}
+
+snapshot() {
+  local want=${1:-all} check files symbols f
+  while IFS=$'\t' read -r check files symbols; do
+    [ "$want" = all ] || [ "$want" = "$check" ] || continue
+    for f in $(covered_files $files); do
+      printf '%s\t%s\t%s\n' "$check" "$f" "$(git hash-object -- "$f")"
+    done
+  done < <(table)
+}
+
+content_hash() {
+  {
+    snapshot
+    local f
+    for f in $(git ls-files --cached --others --exclude-standard proofs); do
+      printf 'proofs\t%s\t%s\n' "$f" "$(git hash-object -- "$f")"
+    done
+    for f in coverage.tsv break.py run.sh; do
+      printf 'skill\t%s\t%s\n' "$f" "$(git hash-object -- "$here/$f")"
+    done
+  } | sha256sum | cut -d' ' -f1
+}
+
+stamp() {
+  mkdir -p "$state"
+  content_hash > "$state/$1"
 }
 
 lint() {
@@ -97,16 +131,15 @@ lint() {
   for tool in git cargo python3 lake; do
     command -v "$tool" > /dev/null || fail "$tool is not on PATH; Lean comes from elan (~/.elan/bin), toolchains are pinned by proofs/*/lean-toolchain"
   done
-  local check sync files symbols p symbol targets
-  while IFS=$'\t' read -r check sync files symbols; do
-    git merge-base --is-ancestor "$sync" HEAD 2> /dev/null ||
-      fail "coverage.tsv: $check sync $sync is not an ancestor of HEAD; set it to a commit where this check passed"
+  local check files symbols p symbol targets
+  while IFS=$'\t' read -r check files symbols; do
     for p in $files; do
-      [ -e "$p" ] || fail "coverage.tsv: $check path $p is gone; find where the code moved (git log --follow) and update the row"
+      [ -n "$(covered_files "$p")" ] || fail "coverage.tsv: $check path $p has no files; find where the code moved (git log --follow) and update the row"
     done
     for symbol in $symbols; do
       git grep -qF -e "$symbol" -- crates || fail "coverage.tsv: $check symbol $symbol appears nowhere in crates; update the row to the new name"
     done
+    cut -f1 "$here/sync.tsv" | grep -qx "$check" || fail "sync.tsv has no record for $check; run run.sh all, break.py all, then run.sh sync"
   done < <(table)
   python3 "$here/break.py" verify || exit 1
   targets=$(table | cut -f1 | sed 's/-.*//' | sort -u)
@@ -115,30 +148,46 @@ lint() {
 }
 
 drift() {
-  local check sync files symbols changed=0
-  while IFS=$'\t' read -r check sync files symbols; do
+  local check files symbols changed=0 diffs p symbol
+  while IFS=$'\t' read -r check files symbols; do
     [ -n "${1:-}" ] && [ "$1" != all ] && [ "$1" != "$check" ] && continue
-    local paths=() p
-    for p in $files; do paths+=("$p"); done
-    step "$check: covered files changed since $sync"
-    if ! git diff --quiet "$sync" -- "${paths[@]}"; then changed=1; fi
-    git diff --stat --find-renames "$sync" -- "${paths[@]}" || true
-    step "$check: files added, renamed or deleted since $sync"
-    git diff --name-status --diff-filter=ARD "$sync" -- "${paths[@]}" || true
+    step "$check: covered files against sync.tsv"
+    diffs=$(awk -F'\t' -v want="$check" '
+      FILENAME == ARGV[1] { if ($1 == want) old[$2] = $3; next }
+      { if (!($2 in old)) print "ADDED   " $2; else if (old[$2] != $3) print "CHANGED " $2; delete old[$2] }
+      END { for (f in old) print "REMOVED " f }' "$here/sync.tsv" <(snapshot "$check") | sort)
+    if [ -n "$diffs" ]; then
+      changed=1
+      printf '%s\n' "$diffs"
+    fi
     step "$check: other crates that mention its symbols"
-    local pattern=() excludes=() symbol
+    local pattern=() excludes=()
     for symbol in $symbols; do pattern+=(-e "$symbol"); done
-    for p in "${paths[@]}"; do excludes+=(":!$p"); done
+    for p in $files; do excludes+=(":!$p"); done
     git grep -nF "${pattern[@]}" -- crates "${excludes[@]}" || true
   done < <(table)
   if [ "$changed" = 1 ]; then
-    echo "DRIFT: covered code changed since its sync commit; read the diffs, run run.sh all, run break.py for any check you updated, then set the sync in coverage.tsv" >&2
+    echo "DRIFT: covered files differ from sync.tsv; read the diffs against the last sync (git diff), run run.sh all and break.py all, then run.sh sync" >&2
     exit 1
   fi
 }
 
+sync() {
+  local now
+  now=$(content_hash)
+  [ -f "$state/all" ] && [ "$(cat "$state/all")" = "$now" ] ||
+    fail "refusing to sync: run.sh all has not passed on this exact content; run it"
+  [ -f "$state/breaks" ] && [ "$(cat "$state/breaks")" = "$now" ] ||
+    fail "refusing to sync: break.py all has not passed on this exact content; run python3 .omp/skills/verify-proofs/break.py all"
+  snapshot > "$here/sync.tsv"
+  echo "sync.tsv rewritten for $(wc -l < "$here/sync.tsv") files"
+}
+
 case "${1:-all}" in
   lint) lint ;;
+  sync) sync ;;
+  snapshot) snapshot "${2:-all}" ;;
+  stamp) stamp "$2" ;;
   glob) glob ;;
   window) window ;;
   grep) grep_check ;;
@@ -150,9 +199,10 @@ case "${1:-all}" in
     window
     grep_check
     late
+    stamp all
     ;;
   *)
-    echo "usage: run.sh [all|lint|glob|window|grep|late|drift [check]]" >&2
+    echo "usage: run.sh [all|lint|glob|window|grep|late|drift [check]|sync]" >&2
     exit 2
     ;;
 esac
