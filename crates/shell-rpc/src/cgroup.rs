@@ -35,6 +35,29 @@ fn own_path() -> Option<PathBuf> {
     Some(Path::new(ROOT).join(line.trim_start_matches('/')))
 }
 
+fn meminfo_mb(text: &str) -> Option<u64> {
+    let line = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib = line.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+    Some(kib / 1024)
+}
+
+fn smallest_memory_max_mb(own: &Path, root: &Path) -> Option<u64> {
+    own.ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| fs::read_to_string(dir.join("memory.max")).ok())
+        .filter_map(|text| text.trim().parse::<u64>().ok())
+        .min()
+        .map(|bytes| bytes >> 20)
+}
+
+pub(crate) fn memory_budget_mb() -> Option<u64> {
+    let total = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| meminfo_mb(&text));
+    let capped = own_path().and_then(|own| smallest_memory_max_mb(&own, Path::new(ROOT)));
+    [total, capped].into_iter().flatten().min()
+}
+
 fn pid_namespace() -> u64 {
     fs::read_link("/proc/self/ns/pid")
         .ok()
@@ -294,6 +317,22 @@ mod tests {
         assert!(!base.join("s-gone").exists());
         group.kill_and_remove();
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_memory_budget_is_the_smaller_of_ram_and_the_tightest_cgroup_above_us() {
+        assert_eq!(meminfo_mb("MemFree: 1 kB\nMemTotal:       16384000 kB\n"), Some(16000));
+        assert_eq!(meminfo_mb("nothing"), None);
+        let root = scratch();
+        let leaf = root.join("a").join("b");
+        fs::create_dir_all(&leaf).unwrap();
+        assert_eq!(smallest_memory_max_mb(&leaf, &root), None);
+        fs::write(root.join("a").join("memory.max"), "max\n").unwrap();
+        fs::write(leaf.join("memory.max"), (6u64 << 30).to_string()).unwrap();
+        fs::write(root.join("memory.max"), (2u64 << 30).to_string()).unwrap();
+        assert_eq!(smallest_memory_max_mb(&leaf, &root), Some(2048));
+        fs::remove_dir_all(&root).unwrap();
+        assert!(memory_budget_mb().is_some_and(|mb| mb > 0));
     }
 
     #[test]
