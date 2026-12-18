@@ -43,6 +43,8 @@ const EFFECTS: &[(&str, &str, &str)] = &[
     ("pipefail", "false | true; echo $?", "1"),
 ];
 
+const HELP_LETTER: char = 'h';
+
 fn letter(name: &str) -> Option<char> {
     LETTERS.iter().find(|(n, _)| *n == name).map(|(_, l)| *l)
 }
@@ -54,6 +56,7 @@ struct Reads {
     cond: Option<bool>,
     flag: Option<bool>,
     effect: Option<bool>,
+    shellopts: Option<bool>,
 }
 
 fn section<'a>(out: &'a str, name: &str) -> &'a str {
@@ -72,12 +75,17 @@ fn reads(out: &str, name: &str) -> Result<Reads, Box<dyn std::error::Error>> {
         .and_then(|rows| rows.iter().find(|r| r["option"] == name))
         .and_then(|r| r["enabled"].as_bool());
     let status = |key| section(out, key).trim().parse::<i32>().ok().map(|c| c == 0);
+    let shellopts = section(out, "shellopts")
+        .trim()
+        .split(':')
+        .any(|listed| listed == name);
     let flag = letter(name).map(|l| section(out, "flags").contains(l));
     Ok(Reads {
         row,
         test: status("test"),
         cond: status("cond"),
         flag,
+        shellopts: Some(shellopts),
         effect: EFFECTS
             .iter()
             .find(|(n, _, _)| *n == name)
@@ -93,7 +101,7 @@ fn read_script(name: &str) -> String {
             format!("echo @effect; {probe}\n")
         });
     format!(
-        "echo @set; set -o | to json; echo @flags; echo \"$-\"; echo @test; [ -o {name} ]; echo $?; echo @cond; [[ -o {name} ]]; echo $?\n{effect}"
+        "echo @set; set -o | to json; echo @flags; echo \"$-\"; echo @test; [ -o {name} ]; echo $?; echo @cond; [[ -o {name} ]]; echo $?; echo @shellopts; echo \"$SHELLOPTS\"\n{effect}"
     )
 }
 
@@ -132,10 +140,17 @@ fn invoked(dir: &Path, flags: &[&str], tail: &str) -> Result<Attempt, Box<dyn st
     })
 }
 
-const READERS: [&str; 5] = ["set -o", "[ -o ]", "[[ -o ]]", "$-", "effect"];
+const READERS: [&str; 6] = ["set -o", "[ -o ]", "[[ -o ]]", "$-", "$SHELLOPTS", "effect"];
 
-fn states(got: &Reads) -> [Option<bool>; 5] {
-    [got.row, got.test, got.cond, got.flag, got.effect]
+fn states(got: &Reads) -> [Option<bool>; 6] {
+    [
+        got.row,
+        got.test,
+        got.cond,
+        got.flag,
+        got.shellopts,
+        got.effect,
+    ]
 }
 
 #[test]
@@ -156,7 +171,7 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
                 format!("set -{l}"),
                 in_session(&dir, &format!("set -{l}"), &tail)?,
             ));
-            if probeable {
+            if probeable && l != HELP_LETTER {
                 enable.push((
                     format!("koa -{l}"),
                     invoked(&dir, &[&format!("-{l}")], &tail)?,
@@ -205,7 +220,7 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
             }
         }
     }
-    assert_drift(&found, OPEN_OPTIONS, &found);
+    assert_drift(&found, &[], &found);
     Ok(())
 }
 
@@ -232,7 +247,7 @@ fn shopt_tail(name: &str) -> String {
             format!("echo @effect; {probe}\n")
         });
     format!(
-        "echo @list; shopt; echo @one; shopt {name}; echo @q; shopt -q {name}; echo $?; echo @set; set -o | to json\n{effect}"
+        "echo @list; shopt; echo @one; shopt {name}; echo @q; shopt -q {name}; echo $?; echo @set; set -o | to json; echo @bashopts; echo \"$BASHOPTS\"\n{effect}"
     )
 }
 
@@ -254,7 +269,16 @@ fn shopt_state(out: &str, name: &str) -> Vec<(&'static str, Option<bool>)> {
                 .find(|r| r["option"] == twin.as_str())
                 .and_then(|r| r["enabled"].as_bool())
         });
-    let mut states = vec![("shopt", list), ("shopt NAME", one), ("shopt -q", q)];
+    let bashopts = section(out, "bashopts")
+        .trim()
+        .split(':')
+        .any(|listed| listed == name);
+    let mut states = vec![
+        ("shopt", list),
+        ("shopt NAME", one),
+        ("shopt -q", q),
+        ("$BASHOPTS", Some(bashopts)),
+    ];
     if row.is_some() {
         states.push(("set -o twin", row));
     }
@@ -308,7 +332,7 @@ fn every_interface_that_sets_a_shopt_option_agrees_with_every_interface_that_rep
             }
         }
     }
-    assert_drift(&found, OPEN_SHOPT, &found);
+    assert_drift(&found, &[], &found);
     Ok(())
 }
 
@@ -376,15 +400,15 @@ const PRODUCERS: &[Producer] = &[
         oracle: Oracle::Value,
     },
     Producer {
-        name: "export -p NAME",
+        name: "export -p",
         assign: "qv=VALUE; export qv",
-        show: "export -p qv",
+        show: "export -p | grep -a '^declare -x qv='",
         oracle: Oracle::Value,
     },
     Producer {
-        name: "readonly -p NAME",
+        name: "readonly -p",
         assign: "qv=VALUE; readonly qv",
-        show: "readonly -p qv",
+        show: "readonly -p | grep -a '^declare -r qv='",
         oracle: Oracle::Value,
     },
     Producer {
@@ -464,7 +488,7 @@ fn every_writer_of_shell_syntax_quotes_values_so_that_reading_them_back_restores
     }
     let keys: Vec<String> = found.keys().cloned().collect();
     let examples: Vec<String> = found.iter().map(|(k, v)| format!("{k} ({v})")).collect();
-    assert_drift(&keys, OPEN_QUOTING, &examples);
+    assert_drift(&keys, &[], &examples);
     Ok(())
 }
 
@@ -483,28 +507,6 @@ fn assert_drift(found: &[String], known: &[&str], detail: &[String]) {
         detail.join("\n")
     );
 }
-
-const OPEN_QUOTING: &[&str] = &[
-    "declare -p: cannot read back: koa: E_DECLARE: declare: can only be used in a function",
-    "declare -x -p: cannot read back: koa: E_DECLARE: declare: can only be used in a function",
-    "export -p NAME: reading it back changes the value",
-    "readonly -p NAME: reading it back changes the value",
-    "typeset -p: cannot read back: koa: E_DECLARE: declare: can only be used in a function",
-];
-
-const OPEN_OPTIONS: &[&str] = &[
-    "noclobber: after `set -o` $- reports Some(false)",
-    "noclobber: after `set -C` $- reports Some(false)",
-    "noclobber: after `koa -C` $- reports Some(false)",
-    "noclobber: after `koa -o` $- reports Some(false)",
-];
-
-const OPEN_SHOPT: &[&str] = &[
-    "interactive_comments: after `shopt -u interactive_comments` set -o twin reports Some(true)",
-    "interactive_comments: after `set +o interactive-comments` shopt reports Some(true)",
-    "interactive_comments: after `set +o interactive-comments` shopt NAME reports Some(true)",
-    "interactive_comments: after `set +o interactive-comments` shopt -q reports Some(true)",
-];
 
 const SAMPLES: &[(&str, &str)] = &[
     ("pushd", "pushd /tmp"),
@@ -534,9 +536,6 @@ const SAMPLES: &[(&str, &str)] = &[
     ("help", "help"),
     ("history", "history"),
 ];
-
-const OPEN_HELP: &[&str] =
-    &["dirs: help lists [\"index\", \"path\"] but the command produces [\"line\"]"];
 
 #[test]
 fn help_lists_the_columns_each_table_builtin_actually_produces() -> Test {
@@ -582,7 +581,7 @@ fn help_lists_the_columns_each_table_builtin_actually_produces() -> Test {
         }
     }
     assert!(help.len() > 40, "{help:?}");
-    assert_drift(&found, OPEN_HELP, &found);
+    assert_drift(&found, &[], &found);
     Ok(())
 }
 

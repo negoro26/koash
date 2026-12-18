@@ -94,7 +94,10 @@ impl Expander<'_> {
         match expr {
             Arith::Number(n) => Ok(*n),
             Arith::Var(name) => {
-                let text = self.session.vars.scalar(name.as_str());
+                let text = self
+                    .session
+                    .vars
+                    .scalar(name.as_str(), &self.session.options);
                 if let Some(n) = text.as_deref().and_then(plain_int) {
                     return Ok(n);
                 }

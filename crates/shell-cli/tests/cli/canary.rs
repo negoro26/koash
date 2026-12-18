@@ -1362,7 +1362,6 @@ fn a_numeric_secret_with_leading_zeros_is_redacted_in_typed_cells() -> Test {
 }
 
 #[test]
-#[ignore = "open: declare, export and readonly accept `name$rest` as a scalar assignment, so the snapshot keeps the secret split into a name and a value (shell-builtins declare.rs parse_operand)"]
 fn a_secret_given_to_declare_as_a_name_is_not_kept_in_the_snapshot() -> Test {
     assert_open_is_closed(&NON_IDENTIFIER_NAME)
 }
