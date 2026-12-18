@@ -76,6 +76,8 @@ MUTANTS = {
     "fds_carried_across_policies": ({}, {"HeldDescriptorsStayInScope"}, "reconcile_descriptors: descriptors survive a change of write scope"),
     "kernel_refusal_removed": ({"Abi": "3", "SocketsClosed": "TRUE"}, {"EffectsWithinCeiling", "EffectsWithinEffective"},
                                "check_policy and ruleset_at both stop refusing what the kernel cannot confine"),
+    "close_keeps_isolated": ({}, {"CloseReleasesIsolated"}, "session.close leaves an isolated child in the table, so a closed session keeps a live worker"),
+    "ending_admits_work": ({}, {"EndingRefusesWork"}, "a worker whose control stream closed admits work although its session is ending"),
 }
 
 SENSITIVE = re.compile(

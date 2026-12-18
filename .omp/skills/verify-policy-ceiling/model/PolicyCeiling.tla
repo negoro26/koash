@@ -198,14 +198,16 @@ VARIABLES
     sb,         \* Session::sandbox, the policy in force, per live session
     run,        \* TRUE while an exec holds the session (the slot is Running)
     held,       \* the descriptor a session keeps open between execs, per live session
+    isoKids,    \* isolated children of a session: the tree session.close releases
+    closing,    \* sessions whose worker began shutting down: the id is let go, no more work
     created,    \* sessions born so far
     execs,      \* execs admitted so far
     localRuns,  \* attaches that ran the command in the client process: constrained or not
     viol,       \* names of the properties an action has broken
     step        \* ghost: the last request, for reading a counterexample; left out of the state identity
 
-vars == <<live, ceil, sb, run, held, created, execs, localRuns, viol, step>>
-View == <<live, ceil, sb, run, held, created, execs, localRuns, viol>>
+vars == <<live, ceil, sb, run, held, isoKids, closing, created, execs, localRuns, viol, step>>
+View == <<live, ceil, sb, run, held, isoKids, closing, created, execs, localRuns, viol>>
 
 Sent(a, rpc, detail) == [rpc |-> rpc, from |-> a.who, host |-> a.host, detail |-> detail]
 
@@ -235,6 +237,8 @@ Init ==
     /\ sb = [s \in Sessions |-> Top]
     /\ run = [s \in Sessions |-> FALSE]
     /\ held = [s \in Sessions |-> HeldNone]
+    /\ isoKids = [s \in Sessions |-> {}]
+    /\ closing = {}
     /\ created = 0
     /\ execs = 0
     /\ localRuns = {}
@@ -263,7 +267,7 @@ Create(a, via, r) ==
     /\ step' = Sent(a, CASE via = "restore" -> "session.restore"
                           [] via = "create" -> "session.create"
                           [] OTHER -> "exec with auto_create on an id with no worker", [policy |-> r])
-    /\ UNCHANGED <<run, held, execs, localRuns>>
+    /\ UNCHANGED <<run, held, execs, localRuns, isoKids, closing>>
 
 (***************************************************************************)
 (* session.fork: the monitor sends worker.fork to the parent's worker,     *)
@@ -279,12 +283,13 @@ ForkOp(a, s, isolated) ==
         IN /\ live' = live \cup {t}
            /\ ceil' = [ceil EXCEPT ![t] = child[1]]
            /\ sb' = [sb EXCEPT ![t] = child[2]]
+           /\ isoKids' = IF isolated THEN [isoKids EXCEPT ![s] = @ \cup {t}] ELSE isoKids
            /\ viol' = viol \cup Who(a)
                 \cup Flag("ForkNeverWidens", ~Leq(child[1], ceil[s]))
                 \cup Flag("NoEscalationByReach", ~Leq(child[1], a.auth))
     /\ created' = created + 1
     /\ step' = Sent(a, IF isolated THEN "session.fork isolated" ELSE "session.fork", [parent |-> s])
-    /\ UNCHANGED <<run, held, execs, localRuns>>
+    /\ UNCHANGED <<run, held, execs, localRuns, closing>>
 
 (***************************************************************************)
 (* exec: the monitor routes it to the worker of the id. In the worker,     *)
@@ -309,6 +314,7 @@ UsesNet(p, c) == c.net /\ (IF c.kind = "visible" THEN p.allow_network
 
 ExecOp(a, s, r, c, inst) ==
     /\ s \in live /\ ~run[s]
+    /\ (Variant = "ending_admits_work" \/ s \notin closing)
     /\ execs < MaxExecs
     /\ LET nr == Narrow(ceil[s], r)
            p == nr.pol
@@ -338,6 +344,7 @@ ExecOp(a, s, r, c, inst) ==
                /\ execs' = execs + 1
                /\ step' = Sent(a, "exec admitted", [session |-> s, policy |-> r, command |-> c, runs_with |-> p])
                /\ viol' = viol \cup Who(a)
+                    \cup Flag("EndingRefusesWork", s \in closing)
                     \cup Flag("ExecWithinCeiling", ~Leq(p, ceil[s]))
                     \cup Flag("ExecWithinRequest", r.kind = "policy" /\ ~Leq(p, r.pol))
                     \cup Flag("AdmissionChecksTheEffectivePolicy", Rejects(p, c))
@@ -350,7 +357,7 @@ ExecOp(a, s, r, c, inst) ==
                               (Writes(p, c) /\ ~SpecPermits(p, c.w))
                               \/ (UsesNet(p, c) /\ ~p.allow_network))
                     \cup Flag("HeldDescriptorsStayInScope", fdWrites /\ ~SpecPermits(p, h1.t))
-    /\ UNCHANGED <<live, ceil, created, localRuns>>
+    /\ UNCHANGED <<live, ceil, created, localRuns, isoKids, closing>>
 
 \* Lease::finish: release_sandbox, then the slot is Ready again.
 Finish(s) ==
@@ -359,7 +366,7 @@ Finish(s) ==
     /\ sb' = [sb EXCEPT ![s] = IF Variant \in {"install_first_no_release", "finish_rewrites_ceiling"} THEN sb[s] ELSE ceil[s]]
     /\ ceil' = IF Variant = "finish_rewrites_ceiling" THEN [ceil EXCEPT ![s] = sb[s]] ELSE ceil
     /\ step' = Sent(Outside, "exec finished", [session |-> s])
-    /\ UNCHANGED <<live, held, created, execs, localRuns, viol>>
+    /\ UNCHANGED <<live, held, created, execs, localRuns, viol, isoKids, closing>>
 
 (***************************************************************************)
 (* A worker ends: its reaper found the session expired (RpcServer::reap    *)
@@ -372,8 +379,9 @@ WorkerEnds(s) ==
     /\ ceil' = [ceil EXCEPT ![s] = Top]
     /\ sb' = [sb EXCEPT ![s] = Top]
     /\ held' = [held EXCEPT ![s] = HeldNone]
+    /\ closing' = closing \ {s}
     /\ step' = Sent(Outside, "the worker of the session ended", [session |-> s])
-    /\ UNCHANGED <<run, created, execs, localRuns, viol>>
+    /\ UNCHANGED <<run, created, execs, localRuns, viol, isoKids>>
 
 (***************************************************************************)
 (* exec with auto_create after the worker of the id ended: Monitor::claim  *)
@@ -394,9 +402,51 @@ Rebirth(a, s, r) ==
                \cup Flag("NoEscalationByReach", ~Leq(res.pol, a.auth))
                \cup Flag("RebirthKeepsCeiling", StableIds /\ ~Leq(res.pol, ceil[s]))
     /\ held' = [held EXCEPT ![s] = HeldNone]
+    /\ closing' = closing \ {s}
     /\ created' = created + 1
     /\ step' = Sent(a, "exec with auto_create after the worker of the session ended", [session |-> s, policy |-> r])
-    /\ UNCHANGED <<live, run, execs, localRuns>>
+    /\ UNCHANGED <<live, run, execs, localRuns, isoKids>>
+
+(***************************************************************************)
+(* session.close. Conn::close looks the id up; Monitor::release removes   *)
+(* it and its isolated descendants (isolated_under walks the parent       *)
+(* relation), the links are flushed, the workers are dismissed and the    *)
+(* reply waits briefly for them to exit. In the worker, serve_orders ends *)
+(* when the control stream closes and RpcServer::shutdown sets closing:   *)
+(* reserve and take then answer "is ending" (fn ending), and              *)
+(* kill_own_children sweeps what the worker started. The model splits     *)
+(* this into CloseBegins, the close is requested and no more work is      *)
+(* admitted, and CloseEnds, the worker exited and the session is gone     *)
+(* with its isolated descendants. A later auto_create exec on the freed   *)
+(* id is a rebirth: Create, with the ceiling of the new request.          *)
+(***************************************************************************)
+IsoKidsOf(p) == {t \in isoKids[p] : t \in live}
+CloseRelease(s) ==
+    LET k1 == IsoKidsOf(s)
+        k2 == {t \in Sessions : \E p \in k1 : t \in isoKids[p] /\ t \in live}
+        k3 == {t \in Sessions : \E p \in k2 : t \in isoKids[p] /\ t \in live}
+    IN {s} \cup k1 \cup k2 \cup k3
+
+CloseBegins(a, s) ==
+    /\ s \in live
+    /\ closing' = closing \cup {s}
+    /\ viol' = viol \cup Who(a)
+    /\ step' = Sent(a, "session.close begins: the worker is dismissed and takes no more work", [session |-> s])
+    /\ UNCHANGED <<live, ceil, sb, run, held, isoKids, created, execs, localRuns>>
+
+CloseEnds(s) ==
+    /\ s \in closing
+    /\ LET rel == CloseRelease(s)
+           kept == IF Variant = "close_keeps_isolated" THEN {s} ELSE rel
+       IN /\ live' = live \ kept
+          /\ ceil' = [x \in Sessions |-> IF x \in kept THEN Top ELSE ceil[x]]
+          /\ sb' = [x \in Sessions |-> IF x \in kept THEN Top ELSE sb[x]]
+          /\ held' = [x \in Sessions |-> IF x \in kept THEN HeldNone ELSE held[x]]
+          /\ run' = [x \in Sessions |-> IF x \in kept THEN FALSE ELSE run[x]]
+          /\ closing' = closing \ {s}
+          /\ viol' = viol \cup Flag("CloseReleasesIsolated", \E t \in rel \ {s} : t \in live')
+          /\ step' = Sent(Outside, "session.close ended: the worker exited", [session |-> s, released |-> kept])
+    /\ UNCHANGED <<created, execs, localRuns, isoKids>>
 
 \* try_attach_socket (attach.rs): the server could not be used.
 AttachUnavailable(constrained) ==
@@ -404,7 +454,7 @@ AttachUnavailable(constrained) ==
        \/ constrained /\ Variant = "attach_falls_back_when_constrained"
     /\ localRuns' = localRuns \cup {constrained}
     /\ step' = Sent(Outside, "koa attach found no usable server and ran the command itself", [policy_variable_set |-> constrained])
-    /\ UNCHANGED <<live, ceil, sb, run, held, created, execs, viol>>
+    /\ UNCHANGED <<live, ceil, sb, run, held, created, execs, viol, isoKids, closing>>
 
 CreateSession == \E a \in Actors, via \in {"create", "restore", "exec_auto_create"}, r \in Reqs : Create(a, via, r)
 ForkSession == \E a \in Actors, s \in Sessions, iso \in BOOLEAN : ForkOp(a, s, iso)
@@ -413,9 +463,12 @@ FinishExec == \E s \in Sessions : Finish(s)
 WorkerEndsOnItsOwn == \E s \in Sessions : WorkerEnds(s)
 ExecAutoCreateAfterEnd == \E a \in Actors, s \in Sessions, r \in Reqs : Rebirth(a, s, r)
 AttachFindsNoServer == \E b \in BOOLEAN : AttachUnavailable(b)
+SessionCloseBegins == \E a \in Actors, s \in Sessions : CloseBegins(a, s)
+SessionCloseEnds == \E s \in Sessions : CloseEnds(s)
 
 Next == CreateSession \/ ForkSession \/ ExecCommand \/ FinishExec
         \/ WorkerEndsOnItsOwn \/ ExecAutoCreateAfterEnd \/ AttachFindsNoServer
+        \/ SessionCloseBegins \/ SessionCloseEnds
 
 Spec == Init /\ [][Next]_vars
 
@@ -428,6 +481,8 @@ TypeOK ==
     /\ sb \in [Sessions -> Pols]
     /\ run \in [Sessions -> BOOLEAN]
     /\ held \in [Sessions -> HeldSet]
+    /\ isoKids \in [Sessions -> SUBSET Sessions]
+    /\ closing \subseteq Sessions
 
 \* A confined command that reaches the server never obtains a policy wider than its own.
 NoEscalationByReach == "NoEscalationByReach" \notin viol
@@ -458,6 +513,10 @@ CeilingNeverChanges == [][\A s \in live \cap live' : ceil'[s] = ceil[s]
                           \/ step'.rpc = "exec with auto_create after the worker of the session ended"]_vars
 \* An id keeps its ceiling after its worker ended. It does not: only StableIds = TRUE checks it.
 RebirthKeepsCeiling == "RebirthKeepsCeiling" \notin viol
+\* A close released the session and every isolated descendant of it.
+CloseReleasesIsolated == "CloseReleasesIsolated" \notin viol
+\* No work is admitted to a session whose worker is already shutting down.
+EndingRefusesWork == "EndingRefusesWork" \notin viol
 
 \* Conformance: the model's reading of the code is the code's.
 ASSUME HandMatchesReal == Conformance => \A c \in Pols, r \in Reqs : HandNarrow(c, r, "faithful") = RealNarrow(c, r)
