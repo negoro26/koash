@@ -994,6 +994,38 @@ fn a_signal_to_the_shell_pid_ends_at_most_its_own_session() -> Test {
 }
 
 #[test]
+fn a_server_whose_stderr_nobody_reads_still_answers_a_refused_birth() -> Test {
+    let dir = Scratch::new("rpc-stderr-pipe")?;
+    let mut server = KillOnDrop(
+        hermetic(KOA, &dir)
+            .arg("--rpc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut stdin = server.0.stdin.take().ok_or("stdin")?;
+    let stdout = server.0.stdout.take().ok_or("stdout")?;
+    let (lines, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let path = format!("/nonexistent/{}", "a".repeat(100 * 1024));
+    for id in 1..=4 {
+        let request = json!({"id": id, "method": "session.create", "params": {"policy": {"writable_paths": [path]}}});
+        writeln!(stdin, "{request}")?;
+        stdin.flush()?;
+        let reply = answers
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| format!("request {id} was never answered"))?;
+        assert!(reply.contains("E_POLICY"), "{:.200}", reply);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_session_that_lowered_a_limit_still_forks() -> Test {
     let dir = Scratch::new("rpc-fork-ulimit")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;

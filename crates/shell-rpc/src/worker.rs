@@ -109,13 +109,12 @@ fn report_birth(
     let born = match born {
         Ok(born) if !std::mem::replace(reaping, true) => {
             let control = control.try_clone().map_err(io_err(Code::Stdin))?;
-            reap_when_done(server.clone(), control).map(|()| born)
+            reap_when_done(server.clone(), control)
+                .map(|()| born)
+                .inspect_err(|error| eprintln!("koa: the session reaper did not start: {error}"))
         }
         other => other,
     };
-    if let Err(error) = &born {
-        eprintln!("koa: a session did not start: {error}");
-    }
     answer(replies, id, born);
     Ok(())
 }
