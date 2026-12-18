@@ -122,6 +122,11 @@ fn finish(ended: Option<WaitStatus>) -> ! {
 }
 
 pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
+    let mut open = SigSet::empty();
+    open.add(Signal::SIGTERM);
+    open.add(Signal::SIGINT);
+    sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&open), None)
+        .map_err(|e| broken("cannot restore signal handling", e))?;
     let _ = setsid();
     prctl::set_child_subreaper(true).map_err(|e| broken("cannot become a subreaper", e))?;
     prctl::set_dumpable(false).map_err(|e| broken("cannot disable core dumps", e))?;
@@ -168,7 +173,7 @@ pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
         if gate_ready {
             let mut byte = [0u8; 1];
             match gate.read(&mut byte) {
-                Ok(1) if byte[0] == KILL => break,
+                Ok(1) if byte[0] == KILL => deadline = Some(Instant::now() + GRACE),
                 Ok(1) => {}
                 _ => {
                     watching_gate = false;
