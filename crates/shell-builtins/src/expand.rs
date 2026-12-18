@@ -16,6 +16,7 @@ use crate::quote::{Quote, quote};
 pub(crate) enum Failure {
     Unbound(String),
     Abort,
+    Errexit,
     Line,
     Plain,
 }
@@ -38,16 +39,23 @@ impl From<StructuredDiagnostic> for ExpandError {
 
 impl From<VarError> for ExpandError {
     fn from(err: VarError) -> Self {
-        let mut out = error(Code::Assign, err.to_string());
-        if matches!(err, VarError::Readonly(_)) {
-            out.failure = Failure::Line;
+        let failure = if matches!(err, VarError::Readonly(_)) {
+            Failure::Errexit
+        } else {
+            Failure::Plain
+        };
+        Self {
+            diag: StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None),
+            failure,
         }
-        out
     }
 }
 
 pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
-    StructuredDiagnostic::new(code, message, None, None).into()
+    ExpandError {
+        diag: StructuredDiagnostic::new(code, message, None, None),
+        failure: Failure::Errexit,
+    }
 }
 
 fn over(overrun: Overrun, what: &str) -> ExpandError {
@@ -508,11 +516,7 @@ impl<'a> Expander<'a> {
                             None,
                             None,
                         ),
-                        failure: if self.session.options.errexit {
-                            Failure::Abort
-                        } else {
-                            Failure::Line
-                        },
+                        failure: Failure::Errexit,
                     });
                 }
                 if self.session.options.nullglob {
@@ -794,7 +798,7 @@ impl<'a> Expander<'a> {
 
     pub(crate) fn readable(&mut self, key: Expanded<Key>) -> Expanded<Option<Key>> {
         match key {
-            Err(err) if err.diag.code == Code::Subscript => {
+            Err(err) if err.diag.code == Code::Subscript && !self.session.options.errexit => {
                 crate::pipeline::report(self.session, self.ctx, &err.diag);
                 Ok(None)
             }
@@ -897,7 +901,7 @@ impl<'a> Expander<'a> {
             && self.session.vars.get(name.as_str()).is_none()
         {
             return Err(ExpandError {
-                failure: Failure::Line,
+                failure: Failure::Errexit,
                 ..unbound(name.to_string())
             });
         }
@@ -1023,7 +1027,10 @@ impl<'a> Expander<'a> {
     }
 
     fn slice(&self, param: &Param, val: Val, offset: i64, length: Option<i64>) -> Expanded<Val> {
-        let negative = || error(Code::Param, "substring expression < 0");
+        let negative = || ExpandError {
+            failure: Failure::Line,
+            ..error(Code::Param, "substring expression < 0")
+        };
         Ok(match val {
             Val::Unset => Val::Unset,
             Val::One(s) => {
