@@ -1,3 +1,4 @@
+mod canary;
 mod cases;
 mod common;
 mod drift;
