@@ -1052,6 +1052,7 @@ impl Worker {
         let mut env: Vec<(&str, &OsStr)> = vec![
             ("HOME", dir.as_os_str()),
             ("XDG_RUNTIME_DIR", runtime.as_os_str()),
+            ("KOA_MAX_SESSIONS", OsStr::new("100000")),
         ];
         for canary in CANARIES
             .iter()
