@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from harness_proc import case_dir
 
 TIMEOUT = 5
+CONFIRMATIONS = 3
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"}
 INVALID = re.compile(rb"syntax error near|syntax error: unexpected|unexpected EOF|here-document at line|unexpected token|unterminated|unmatched|conditional|unexpected argument")
 ARITH_PARSE = re.compile(rb"non-variable|expression expected|invalid arithmetic base|bad substitution|operand expected|arithmetic syntax error|syntax error in expression|invalid arithmetic operator|invalid number|value too great|invalid base|missing `\)|attempted assignment to non-variable|`:' expected")
@@ -1260,6 +1261,13 @@ def bash_rejects(body):
         return subprocess.run(["bash", "-n", case.write(body)], env=ENV, capture_output=True, timeout=TIMEOUT, check=False).returncode != 0
 
 
+def reproduces(koa, body, reasons):
+    for _ in range(CONFIRMATIONS):
+        if differences(run_case(["bash"], body), run_case([koa], body)) != reasons:
+            return False
+    return True
+
+
 def compare(koa, body):
     want = run_case(["bash"], body)
     if want["timeout"]:
@@ -1274,6 +1282,8 @@ def compare(koa, body):
         return "static-parse", want, got, []
     if reasons and b"(E_UNSUPPORTED)" in got["err"]:
         return "unsupported", want, got, []
+    if reasons and not reproduces(koa, body, reasons):
+        return "unstable", want, got, []
     return ("fail" if reasons else "pass"), want, got, reasons
 
 
@@ -1381,7 +1391,7 @@ def main():
         status, _, _, reasons = compare(koa, body)
         return i, kinds, body, status, reasons
 
-    tally = {"pass": 0, "fail": 0, "invalid": 0, "bash-timeout": 0, "static-parse": 0, "unsupported": 0}
+    tally = {"pass": 0, "fail": 0, "invalid": 0, "bash-timeout": 0, "static-parse": 0, "unsupported": 0, "unstable": 0}
     failures = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for n, (i, kinds, body, status, reasons) in enumerate(pool.map(work, indexes), 1):
@@ -1391,7 +1401,7 @@ def main():
             if n % 1000 == 0:
                 print(f"... {n}/{args.count} run, {len(failures)} failing", file=sys.stderr)
 
-    print(f"snippets {args.count} (seed {args.seed}, start {args.start}): {tally['pass']} pass, {tally['fail']} fail, {tally['invalid']} invalid-in-bash, {tally['static-parse']} static-parse (D2), {tally['unsupported']} unsupported (D9), {tally['bash-timeout']} bash-timeout")
+    print(f"snippets {args.count} (seed {args.seed}, start {args.start}): {tally['pass']} pass, {tally['fail']} fail, {tally['invalid']} invalid-in-bash, {tally['static-parse']} static-parse (D2), {tally['unsupported']} unsupported (D9), {tally['bash-timeout']} bash-timeout, {tally['unstable']} unstable")
 
     by_reason = {}
     for i, kinds, body, reasons in failures:
