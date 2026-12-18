@@ -34,18 +34,63 @@ fn answers(rpc: &mut RpcClient, sid: &str) -> Test {
 }
 
 #[test]
-fn a_session_sees_no_cap_and_neither_do_its_children() -> Test {
-    let dir = Scratch::new("limits-children")?;
-    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[memory()])?;
-    let own = rpc.exec(&sid, "ulimit -v; ulimit -d", None)?;
-    assert_eq!(stream(&own, "stdout"), "unlimited\nunlimited\n", "{own:?}");
-    let child = rpc.exec(
+fn a_session_carries_its_memory_cap_and_cannot_lift_it() -> Test {
+    for mode in ["off", "inherit"] {
+        let dir = Scratch::new("limits-carried")?;
+        let mut rpc = RpcClient::start_with_env(&dir, &cgroup_mode(mode))?;
+        let made = created(&mut rpc)?;
+        let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
+        let has_cgroup = made["limits"]["cgroup"] == true;
+        let shown = if has_cgroup { "unlimited" } else { "1048576" };
+        let own = rpc.exec(&sid, "ulimit -d", None)?;
+        assert_eq!(
+            stream(&own, "stdout"),
+            format!("{shown}\n"),
+            "{mode}: {own:?}"
+        );
+        let child = rpc.exec(
+            &sid,
+            "/usr/bin/cat /proc/self/limits | /usr/bin/grep 'Max data size'",
+            None,
+        )?;
+        let text = stream(&child, "stdout");
+        let expected = if has_cgroup {
+            "unlimited"
+        } else {
+            "1073741824"
+        };
+        assert_eq!(
+            text.matches(expected).count(),
+            2,
+            "{mode}: the child does not carry the cap: {text}"
+        );
+        if !has_cgroup {
+            let raised = rpc.exec(&sid, "ulimit -d unlimited", None)?;
+            assert!(
+                stream(&raised, "stderr").contains("cannot set limit"),
+                "{mode}: the session raised its own cap: {raised:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fallback_memory_cap_reaches_the_processes_of_a_session() -> Test {
+    let dir = Scratch::new("limits-data-bomb")?;
+    let env = [memory(), ("KOA_SESSION_CGROUPS", OsStr::new("off"))];
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &env)?;
+    rpc.patient();
+    let bomb = rpc.exec(
         &sid,
-        "/usr/bin/cat /proc/self/limits | /usr/bin/grep -E 'Max (address space|data size)'",
+        "/usr/bin/python3 -c 'b = bytearray(3*1024**3); print(len(b))'",
         None,
     )?;
-    let text = stream(&child, "stdout");
-    assert_eq!(text.matches("unlimited").count(), 4, "{text}");
+    assert!(
+        completed(&bomb).is_ok_and(|done| done["exit_code"] != 0),
+        "a 3 GiB allocation succeeded in a 1 GiB session: {bomb:?}"
+    );
+    answers(&mut rpc, &sid)?;
     Ok(())
 }
 

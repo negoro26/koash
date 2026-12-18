@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -223,6 +224,20 @@ impl RpcClient {
         self.child.0.stdin.take();
     }
 
+    pub fn exit_status(&mut self, patience: Duration) -> Result<i32, Box<dyn Error>> {
+        let end = Instant::now() + patience;
+        loop {
+            if let Some(status) = self.child.0.try_wait()? {
+                return Ok(match status.code() {
+                    Some(code) => code,
+                    None => 128 + status.signal().unwrap_or(0),
+                });
+            }
+            assert!(Instant::now() < end, "the monitor never exited");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     pub fn patient(&mut self) {
         self.reply_timeout = HEAVY_REPLY_TIMEOUT;
     }
@@ -400,5 +415,7 @@ pub fn kill(pid: u32) {
 }
 
 pub fn signal(pid: u32, name: &str) {
-    let _ = Command::new("kill").args([name, &pid.to_string()]).status();
+    let _ = Command::new("kill")
+        .args(["-s", name, &pid.to_string()])
+        .status();
 }

@@ -994,6 +994,17 @@ fn a_signal_to_the_shell_pid_ends_at_most_its_own_session() -> Test {
 }
 
 #[test]
+fn a_self_signal_with_a_trap_runs_the_trap_over_rpc() -> Test {
+    let dir = Scratch::new("rpc-trap-self")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let sent = rpc.exec(&sid, "trap 'echo got' INT; kill -INT $$; echo done", None)?;
+    assert_eq!(stream(&sent, "stdout"), "got\ndone\n", "{sent:?}");
+    let alive = rpc.exec(&sid, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
 fn a_server_whose_stderr_nobody_reads_still_answers_a_refused_birth() -> Test {
     let dir = Scratch::new("rpc-stderr-pipe")?;
     let mut server = KillOnDrop(

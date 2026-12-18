@@ -111,11 +111,7 @@ fn session_close_kills_every_shape_it_started() -> Test {
 #[test]
 fn idle_expiry_kills_every_shape_it_started() -> Test {
     let dir = Scratch::new("session-end-idle")?;
-    let env = [
-        no_cgroups(),
-        ("KOA_SESSION_IDLE_SECS", OsStr::new("1")),
-        ("KOA_SESSION_REAPER_MS", OsStr::new("200")),
-    ];
+    let env = [no_cgroups(), ("KOA_SESSION_IDLE_SECS", OsStr::new("1"))];
     let (mut rpc, sid) = RpcClient::session_with_env(&dir, &env)?;
     let base = unique_base();
     start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
@@ -145,15 +141,53 @@ fn killing_the_worker_kills_every_shape_it_started() -> Test {
 
 #[test]
 fn terminating_the_server_kills_every_shape_of_every_session() -> Test {
-    let dir = Scratch::new("session-end-term")?;
-    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[no_cgroups()])?;
+    for sig in ["TERM", "INT"] {
+        let dir = Scratch::new("session-end-term")?;
+        let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[no_cgroups()])?;
+        let base = unique_base();
+        start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+        signal(rpc.pid(), sig);
+        let status = rpc.exit_status(Duration::from_secs(10))?;
+        assert_eq!(status, 0, "the monitor exited {status} on SIG{sig}");
+        wait_until(
+            "every shape outlived the server",
+            Duration::from_secs(10),
+            || all_gone(base, &[0, 1, 2, 3]),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stopped_supervisor_does_not_hold_its_slot_forever() -> Test {
+    let dir = Scratch::new("session-end-stopped")?;
+    let env = [no_cgroups(), ("KOA_MAX_SESSIONS", OsStr::new("1"))];
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &env)?;
     let base = unique_base();
-    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
-    signal(rpc.pid(), "TERM");
+    start(&mut rpc, &sid, base, &[0])?;
+    let supervisor = newest_supervisor_of(rpc.pid())?;
+    signal(supervisor, "STOP");
+    let closed = rpc.request("session.close", json!({"session_id": sid}))?;
+    assert_eq!(
+        closed.last().map(|reply| &reply["result"]["closed"]),
+        Some(&json!([sid])),
+        "{closed:?}"
+    );
+    let made = rpc.request("session.create", json!({}))?;
+    assert!(
+        made.last()
+            .is_some_and(|reply| reply["result"]["session_id"].is_string()),
+        "the closed session still holds its slot: {made:?}"
+    );
     wait_until(
-        "every shape outlived the server",
+        "the session's processes outlived it",
         Duration::from_secs(10),
-        || all_gone(base, &[0, 1, 2, 3]),
+        || all_gone(base, &[0]),
+    );
+    wait_until(
+        "the stopped supervisor never left",
+        Duration::from_secs(15),
+        || !std::path::Path::new(&format!("/proc/{supervisor}")).exists(),
     );
     Ok(())
 }
