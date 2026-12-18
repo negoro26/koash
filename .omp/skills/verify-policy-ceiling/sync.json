@@ -317,22 +317,6 @@
    "monitor.retire(&watcher);"
   ],
   [
-   "crates/shell-rpc/src/monitor/tests.rs",
-   "assert!(monitor.claim(\"late\"));"
-  ],
-  [
-   "crates/shell-rpc/src/monitor/tests.rs",
-   "assert!(monitor.claim(\"late\"));"
-  ],
-  [
-   "crates/shell-rpc/src/monitor/tests.rs",
-   "monitor.retire(&parent.worker);"
-  ],
-  [
-   "crates/shell-rpc/src/monitor/tests.rs",
-   "monitor.retire(&stranger);"
-  ],
-  [
    "crates/shell-rpc/src/server.rs",
    ".install_policy(sandbox)"
   ],
@@ -485,18 +469,21 @@
    "enum Order": "ca71be1b9a13e405"
   },
   "crates/shell-rpc/src/monitor.rs": {
+   "Conn::close": "34b131893c5329cb",
    "Conn::create": "d57fc7f5360b3cb6",
    "Conn::deliver": "6d2d4665a413bca0",
    "Conn::exec": "23c30a655f59703f",
    "Conn::fork": "075baa7032822e00",
-   "Conn::route": "63cb57113ceb1447",
+   "Conn::route": "2c2f9a70e5276d3d",
    "Conn::snapshot": "45d9bc9fb61ae06d",
    "Monitor::allocate": "2d06c6d36c9c02a9",
    "Monitor::claim": "afb7b2679285937e",
    "Monitor::lookup": "8f960e8e12cc42ed",
-   "Monitor::retire": "460544df81e4d481",
-   "Monitor::settle": "51717defaded5810",
-   "Monitor::start_worker": "29eb45e1516723c4",
+   "Monitor::release": "d1f9647be30ec7b8",
+   "Monitor::retire": "08838555af26288d",
+   "Monitor::settle": "392c186912e4c589",
+   "Monitor::start_worker": "60301e221198a783",
+   "fn isolated_under": "96a204fab964c4d8",
    "fn serve_socket": "3222730a95c63069",
    "fn serve_stdio": "de21bc0a46a13b04",
    "fn start_process": "25feb4e45f4ae967"
@@ -517,7 +504,8 @@
    "RpcServer::handle_request": "329ed109dbcc9d07",
    "RpcServer::reap": "7b7100df2145bdbc",
    "RpcServer::register_as": "5370893340416c1f",
-   "RpcServer::reserve": "73110fc86ea406fe",
+   "RpcServer::reserve": "9447c8c8100c0fc6",
+   "RpcServer::shutdown": "e386b54dddd9bf65",
    "RpcServer::snapshot": "80c642b80b312fd7",
    "RpcServer::with_session": "589ea5409f1a4d9e",
    "const DYNAMIC_COMMANDS": "cf4bf758824c62d4",
@@ -529,8 +517,9 @@
    "fn check_policy": "b71e392af46caee0",
    "fn check_redirections": "ac2a9cb6514291be",
    "fn confine": "660a05c7127312fa",
+   "fn ending": "9de781d00a29e371",
    "fn new_session": "0bdb6fa05eb151aa",
-   "fn take": "17e543df623a0f1a",
+   "fn take": "da72592a86a1e8a1",
    "fn unvouched_command": "69550ea67aa52672",
    "fn vet": "d91b84b89f3f590e"
   },
@@ -541,9 +530,11 @@
    "fn same_user": "b43df01ac702fd6a"
   },
   "crates/shell-rpc/src/worker.rs": {
+   "fn kill_own_children": "8397e8729ca72021",
    "fn reap_when_done": "7d12aeed260f2fd2",
    "fn report_birth": "8c24178f5ea2a24c",
-   "fn run": "dae2fc42605b0703"
+   "fn run": "d604771e261569c4",
+   "fn serve_orders": "cbca65864ff966cb"
   }
  }
 }
