@@ -90,6 +90,7 @@ codes! {
     RpcThread => "E_RPC_THREAD",
     RpcWrite => "E_RPC_WRITE",
     SessionBusy => "E_SESSION_BUSY",
+    SessionLost => "E_SESSION_LOST",
     SessionNotFound => "E_SESSION_NOT_FOUND",
     Shift => "E_SHIFT",
     Signal => "E_SIGNAL",

@@ -26,7 +26,7 @@ pub use exec::{
     ChildGroup, ExternalSpec, SpawnError, close_inherited, find_executable, group_stopped,
     reap_background_jobs, replace_process, resume_group, spawn_external, wait_foreground,
 };
-pub use fs_util::{open_private_append, open_private_read, sweep_orphans};
+pub use fs_util::{open_private_append, open_private_read, receive_with_fd, sweep_orphans};
 pub use history::History;
 pub use io::{ByteSource, Chunk, Endpoint, Fds, Stream, WriteFaults};
 pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
@@ -34,6 +34,6 @@ pub use kill::KillSwitch;
 pub use landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
 pub use ledger::{Ledger, TxRecord};
 pub use pathname::{Kind, Sym};
-pub use scope::SessionSnapshot;
+pub use scope::{ForkImage, SessionSnapshot};
 pub use session::{Flow, Function, Isolation, Job, JobState, Last, Reports, Session};
 pub use vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};

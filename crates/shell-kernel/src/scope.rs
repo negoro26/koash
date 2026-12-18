@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{Command, FunctionName};
-use shell_value::{Code, Status, StructuredDiagnostic};
+use shell_value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 
 use crate::io::Fds;
 use crate::landlock::SandboxPolicy;
@@ -90,6 +90,18 @@ impl SessionSnapshot {
         serde_json::from_str(&text)
             .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkImage {
+    pub(crate) snapshot: SessionSnapshot,
+    pub(crate) ceiling: SandboxPolicy,
+    pub(crate) traps: BTreeMap<String, String>,
+    pub(crate) taint: TaintLevel,
+    pub(crate) seen_secrets: SeenSecrets,
+    pub(crate) origin: std::path::PathBuf,
+    pub(crate) ledger_next_id: usize,
+    pub(crate) isolated: bool,
 }
 
 struct Saved {

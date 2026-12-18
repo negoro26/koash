@@ -21,6 +21,7 @@ use crate::kill::KillSwitch;
 use crate::landlock::SandboxPolicy;
 use crate::ledger::Ledger;
 use crate::options::Options;
+use crate::scope::ForkImage;
 use crate::undo_store::UndoStore;
 use crate::vars::Vars;
 
@@ -509,6 +510,38 @@ impl Session {
         };
         child.ledger.next_id = self.ledger.next_id;
         child.set_state(self.state());
+        child
+    }
+
+    pub fn fork_image(&self, isolated: bool) -> ForkImage {
+        ForkImage {
+            snapshot: self.snapshot(),
+            ceiling: self.ceiling.clone(),
+            traps: self.traps.clone(),
+            taint: self.taint,
+            seen_secrets: (*self.seen_secrets).clone(),
+            origin: self.origin.clone(),
+            ledger_next_id: self.ledger.next_id,
+            isolated,
+        }
+    }
+
+    pub fn from_fork_image(image: ForkImage) -> Self {
+        let mut child = Self::restore(image.snapshot);
+        child.traps = image.traps;
+        child.taint = image.taint;
+        child.seen_secrets = Arc::new(image.seen_secrets);
+        child.origin = image.origin;
+        child.sandbox = image.ceiling.clone();
+        child.ceiling = image.ceiling;
+        child.idle_ttl = Duration::from_secs(300);
+        child.ledger.next_id = image.ledger_next_id;
+        if image.isolated {
+            child.isolation = Some(Isolation {
+                parent_id: String::new(),
+                protected_root: child.cwd.clone(),
+            });
+        }
         child
     }
 
