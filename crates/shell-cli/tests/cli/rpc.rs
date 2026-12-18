@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::common::{
     HEAVY_REPLY_TIMEOUT, KOA, KillOnDrop, REPLY_TIMEOUT, RpcClient, Scratch, Test, completed,
-    error_code, hermetic, koa_args, koa_with, newest_worker_of, server_run, spawn_rpc,
-    spawn_server, stream, workers_of,
+    children_of, error_code, hermetic, koa_args, koa_with, newest_worker_of, server_run, spawn_rpc,
+    spawn_server, stream,
 };
 
 fn processes_with_cmdline(needle: &str) -> Result<usize, std::io::Error> {
@@ -671,13 +671,13 @@ fn an_id_less_fork_alone_answers_with_the_new_session() -> Test {
     Ok(())
 }
 
-fn socket_fds(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
-    let mut sockets = 0;
-    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-        let target = std::fs::read_link(entry?.path())?;
-        sockets += usize::from(target.to_string_lossy().starts_with("socket:"));
-    }
-    Ok(sockets)
+fn fd_table_size(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let size = status
+        .lines()
+        .find_map(|line| line.strip_prefix("FDSize:"))
+        .ok_or("no FDSize")?;
+    Ok(size.trim().parse()?)
 }
 
 #[test]
@@ -690,9 +690,9 @@ fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
     std::os::unix::fs::symlink(&odd, dir.join("lnk"))?;
     rpc.exec(&sid, "cd -P lnk", None)?;
     let worker = newest_worker_of(rpc.pid())?;
-    let before = socket_fds(worker)?;
+    let before = fd_table_size(worker)?;
     let mut wire = String::new();
-    for id in 1..=40 {
+    for id in 1..=300 {
         wire.push_str(&format!(
             r#"{{"id":{id},"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#
         ));
@@ -701,11 +701,11 @@ fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
     rpc.send_raw(&wire)?;
     let lines = rpc.collect(Duration::from_millis(1500));
     let refused = lines.iter().filter(|l| l.contains("E_SNAPSHOT")).count();
-    assert_eq!(refused, 40, "{:.600?}", lines);
+    assert_eq!(refused, 300, "{:.600?}", lines);
     assert_eq!(
-        socket_fds(worker)?,
+        fd_table_size(worker)?,
         before,
-        "refused forks left pipes behind"
+        "refused forks left descriptors behind"
     );
     Ok(())
 }
@@ -736,11 +736,11 @@ fn closing_a_session_ends_its_worker_and_retires_its_id() -> Test {
     let dir = Scratch::new("rpc-close")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;
     let child = forked(&mut rpc, &parent, false)?;
-    let before = workers_of(rpc.pid())?.len();
+    let before = children_of(rpc.pid())?.len();
     let reply = closed(&mut rpc, &child)?;
     assert_eq!(reply["result"]["closed"], json!([child]), "{reply}");
     assert_eq!(
-        workers_of(rpc.pid())?.len(),
+        children_of(rpc.pid())?.len(),
         before - 1,
         "worker still alive"
     );

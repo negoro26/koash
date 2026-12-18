@@ -1,14 +1,18 @@
 #![expect(
     clippy::disallowed_methods,
-    reason = "the fork storm test kills its own cgroup by path"
+    reason = "the fork storm test kills its own cgroup by path; the orphan tests stop their own sleepers"
 )]
 use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::common::{RpcClient, Scratch, Test, completed, error_code, newest_worker_of, stream};
+use crate::common::{
+    RpcClient, Scratch, Test, children_of, completed, error_code, newest_supervisor_of,
+    newest_worker_of, stream,
+};
 
 fn memory() -> (&'static str, &'static OsStr) {
     ("KOA_SESSION_MEMORY_MB", OsStr::new("1024"))
@@ -103,64 +107,245 @@ fn every_new_session_says_what_limits_it_got() -> Test {
     Ok(())
 }
 
+fn cgroup_mode(mode: &str) -> Vec<(&'static str, &'static OsStr)> {
+    let mut env = vec![memory()];
+    if mode == "off" {
+        env.push(("KOA_SESSION_CGROUPS", OsStr::new("off")));
+    }
+    env
+}
+
+fn own_core_limit(pid: u32) -> Result<String, Box<dyn std::error::Error>> {
+    limits_line(pid, "Max core file size")
+}
+
 #[test]
 fn the_rlimit_cap_is_the_fallback_and_a_cgroup_is_the_limit_where_there_is_one() -> Test {
-    for (cgroups, expect_cap) in [("off", true), ("on", false)] {
+    for mode in ["off", "inherit"] {
         let dir = Scratch::new("limits-mechanism")?;
-        let env = [memory(), ("KOA_SESSION_CGROUPS", OsStr::new(cgroups))];
-        let mut rpc = RpcClient::start_with_env(&dir, &env)?;
+        let mut rpc = RpcClient::start_with_env(&dir, &cgroup_mode(mode))?;
         let made = created(&mut rpc)?;
+        let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
         let has_cgroup = made["limits"]["cgroup"] == true;
         let worker = newest_worker_of(rpc.pid())?;
         let data = limits_line(worker, "Max data size")?;
         let capped = data == "1073741824";
-        if cgroups == "off" {
+        if mode == "off" {
             assert!(!has_cgroup, "{made}");
         }
-        assert_eq!(
-            capped,
-            expect_cap && !has_cgroup,
-            "{cgroups}: data {data}, {made}"
-        );
-        assert_eq!(limits_line(worker, "Max core file size")?, "0", "{cgroups}");
+        assert_eq!(capped, !has_cgroup, "{mode}: data {data}, {made}");
+        let server_core = own_core_limit(rpc.pid())?;
+        if matches!(server_core.as_str(), "0" | "unlimited") {
+            let child = rpc.exec(&sid, "ulimit -c", None)?;
+            assert_eq!(stream(&child, "stdout").trim(), server_core, "{mode}");
+        }
+        let root = std::fs::metadata("/proc/self")?.uid() == 0;
+        if !root {
+            assert!(
+                std::fs::read_dir(format!("/proc/{worker}/fd")).is_err(),
+                "{mode}: the worker can be dumped and inspected"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn sleeper_pids(seconds: u64) -> Vec<u32> {
+    let wanted = format!("sleep\0{seconds}\0");
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            String::from_utf8_lossy(&line)
+                .contains(&wanted)
+                .then_some(pid)
+        })
+        .collect()
+}
+
+fn unique_seconds(slot: u64) -> u64 {
+    20_000 + u64::from(std::process::id() % 5000) * 8 + slot
+}
+
+fn wait_until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + patience;
+    while !done() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn stop_sleepers(seconds: u64) {
+    for pid in sleeper_pids(seconds) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+}
+
+#[test]
+fn a_killed_worker_takes_its_background_jobs_with_it() -> Test {
+    for mode in ["off", "inherit"] {
+        let dir = Scratch::new("limits-orphans")?;
+        let mut rpc = RpcClient::start_with_env(&dir, &cgroup_mode(mode))?;
+        let made = created(&mut rpc)?;
+        let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
+        let seconds = |slot| unique_seconds(slot);
+        let scripts = [
+            format!("/usr/bin/sleep {} &", seconds(0)),
+            format!("(/usr/bin/sleep {} &)", seconds(1)),
+            format!("/usr/bin/sleep {} | /usr/bin/cat &", seconds(2)),
+            format!(
+                "( ( /usr/bin/sleep {} </dev/null >/dev/null 2>&1 & ) & )",
+                seconds(3)
+            ),
+            format!(
+                "/usr/bin/setsid /usr/bin/sleep {} </dev/null >/dev/null 2>&1 &",
+                seconds(4)
+            ),
+        ];
+        for script in &scripts {
+            rpc.exec(&sid, script, None)?;
+        }
+        for slot in 0..5 {
+            wait_until(
+                "a background job never started",
+                Duration::from_secs(5),
+                || !sleeper_pids(seconds(slot)).is_empty(),
+            );
+        }
+        let lost = rpc.exec(&sid, "kill -9 $$", None)?;
+        assert_eq!(error_code(&lost), Some("E_SESSION_LOST"), "{lost:?}");
+        for slot in 0..5 {
+            wait_until(
+                &format!("{mode}: job {slot} outlived its worker"),
+                Duration::from_secs(5),
+                || sleeper_pids(seconds(slot)).is_empty(),
+            );
+        }
+        for slot in 0..5 {
+            stop_sleepers(seconds(slot));
+        }
     }
     Ok(())
 }
 
 #[test]
-fn a_killed_worker_takes_its_background_jobs_with_it() -> Test {
-    for cgroups in ["on", "off"] {
-        let dir = Scratch::new("limits-orphans")?;
-        let env = [memory(), ("KOA_SESSION_CGROUPS", OsStr::new(cgroups))];
-        let mut rpc = RpcClient::start_with_env(&dir, &env)?;
-        let made = created(&mut rpc)?;
-        let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
-        if cgroups == "on" && made["limits"]["cgroup"] != true {
-            eprintln!("skipped: this server has no per-session cgroups");
-            continue;
-        }
-        let mut jobs = Vec::new();
-        for script in [
-            "/usr/bin/sleep 300 & echo $!",
-            "(/usr/bin/sleep 301 & echo $!)",
-            "/usr/bin/sleep 302 | /usr/bin/cat & echo $!",
-        ] {
-            let started = rpc.exec(&sid, script, None)?;
-            jobs.push(stream(&started, "stdout").trim().parse::<u32>()?);
-        }
-        let lost = rpc.exec(&sid, "kill -9 $$", None)?;
+fn a_detached_job_of_a_live_session_outlives_the_loss_of_another_session() -> Test {
+    for mode in ["off", "inherit"] {
+        let dir = Scratch::new("limits-neighbours")?;
+        let mut rpc = RpcClient::start_with_env(&dir, &cgroup_mode(mode))?;
+        let mine = new_session(&mut rpc)?;
+        let other = new_session(&mut rpc)?;
+        let seconds = unique_seconds(6);
+        rpc.exec(
+            &mine,
+            &format!("(/usr/bin/sleep {seconds} </dev/null >/dev/null 2>&1 &)"),
+            None,
+        )?;
+        wait_until("the job never started", Duration::from_secs(5), || {
+            !sleeper_pids(seconds).is_empty()
+        });
+        let lost = rpc.exec(&other, "kill -9 $$", None)?;
         assert_eq!(error_code(&lost), Some("E_SESSION_LOST"), "{lost:?}");
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        for job in jobs {
-            while std::path::Path::new(&format!("/proc/{job}")).exists() {
-                assert!(
-                    std::time::Instant::now() < end,
-                    "cgroups {cgroups}: the job {job} outlived its worker"
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+        std::thread::sleep(Duration::from_millis(500));
+        let survived = !sleeper_pids(seconds).is_empty();
+        answers(&mut rpc, &mine)?;
+        stop_sleepers(seconds);
+        assert!(
+            survived,
+            "{mode}: the loss of one session killed another's job"
+        );
     }
+    Ok(())
+}
+
+fn zombies_of(parent: u32) -> Vec<u32> {
+    children_of(parent)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_string))
+                })
+                .as_deref()
+                == Some("Z")
+        })
+        .collect()
+}
+
+#[test]
+fn orphans_of_a_live_session_are_reaped_and_leave_no_zombies() -> Test {
+    for mode in ["off", "inherit"] {
+        let dir = Scratch::new("limits-zombies")?;
+        let (mut rpc, sid) = RpcClient::session_with_env(&dir, &cgroup_mode(mode))?;
+        let supervisor = newest_supervisor_of(rpc.pid())?;
+        rpc.exec(
+            &sid,
+            "for i in 1 2 3 4 5 6 7 8; do (/usr/bin/true &); done; /usr/bin/sleep 0.3",
+            None,
+        )?;
+        wait_until(
+            &format!("{mode}: zombies piled up under the supervisor"),
+            Duration::from_secs(5),
+            || zombies_of(supervisor).is_empty() && zombies_of(rpc.pid()).is_empty(),
+        );
+        answers(&mut rpc, &sid)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_session_id_can_be_used_again_the_moment_its_worker_is_lost() -> Test {
+    for mode in ["off", "inherit"] {
+        let dir = Scratch::new("limits-reuse")?;
+        let mut rpc = RpcClient::start_with_env(&dir, &cgroup_mode(mode))?;
+        let seconds = unique_seconds(5);
+        for round in 0..6 {
+            let born = rpc.request(
+                "exec",
+                json!({"session_id": "again", "command": format!("/usr/bin/sleep {seconds} & echo up"), "auto_create": true}),
+            )?;
+            assert_eq!(
+                stream(&born, "stdout"),
+                "up\n",
+                "{mode} round {round}: {born:?}"
+            );
+            let lost = rpc.exec("again", "kill -9 $$", None)?;
+            assert_eq!(error_code(&lost), Some("E_SESSION_LOST"), "{lost:?}");
+        }
+        stop_sleepers(seconds);
+    }
+    Ok(())
+}
+
+#[test]
+fn client_session_ids_that_look_like_the_servers_own_groups_get_ordinary_sessions() -> Test {
+    let dir = Scratch::new("limits-names")?;
+    let mut rpc = RpcClient::start_with_env(&dir, &[memory()])?;
+    for sid in ["helper", "monitor", "koash-1-2", "x-1"] {
+        let reply = rpc.request(
+            "exec",
+            json!({"session_id": sid, "command": "echo mine", "auto_create": true}),
+        )?;
+        assert_eq!(stream(&reply, "stdout"), "mine\n", "{sid}: {reply:?}");
+    }
+    for sid in ["helper", "monitor", "koash-1-2", "x-1"] {
+        answers(&mut rpc, sid)?;
+    }
+    let fresh = new_session(&mut rpc)?;
+    let fork = rpc.request("session.fork", json!({"session_id": fresh}))?;
+    assert!(
+        fork.last().is_some_and(|f| f["result"].is_object()),
+        "{fork:?}"
+    );
     Ok(())
 }
 
@@ -176,7 +361,7 @@ fn a_session_group_is_ours_lightly_weighted_and_gone_with_its_worker() -> Test {
     };
     assert_eq!(
         group.leaf(),
-        sid,
+        format!("s-{sid}"),
         "the group is not named after its session"
     );
     assert_eq!(group.read("memory.max").trim(), "1073741824");
@@ -223,10 +408,9 @@ impl SessionGroup {
     fn of(worker: u32, server: u32) -> Option<Self> {
         let own = cgroup_dir(worker)?;
         let leaf = own.file_name()?.to_str()?;
-        let koash_group = leaf.starts_with("sess-")
-            && own != cgroup_dir(server)?
-            && own.join("pids.max").exists();
-        koash_group.then_some(Self(own))
+        let koash_group =
+            leaf.starts_with("s-") && own != cgroup_dir(server)? && own.join("pids.max").exists();
+        koash_group.then(|| Self(own))
     }
 
     fn read(&self, file: &str) -> String {
@@ -236,7 +420,9 @@ impl SessionGroup {
 
 impl Drop for SessionGroup {
     fn drop(&mut self) {
-        let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+        if self.leaf().starts_with("s-") {
+            let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+        }
     }
 }
 

@@ -93,6 +93,9 @@ pub fn hermetic(program: impl AsRef<OsStr>, cwd: &Path) -> Command {
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
     }
+    if let Some(cgroups) = std::env::var_os("KOA_SESSION_CGROUPS") {
+        cmd.env("KOA_SESSION_CGROUPS", cgroups);
+    }
     cmd
 }
 
@@ -347,7 +350,7 @@ pub fn error_code(events: &[Value]) -> Option<&str> {
     events.last()?["error"]["code"].as_str()
 }
 
-pub fn workers_of(server: u32) -> Result<Vec<u32>, Box<dyn Error>> {
+pub fn children_of(parent: u32) -> Result<Vec<u32>, Box<dyn Error>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
@@ -361,21 +364,29 @@ pub fn workers_of(server: u32) -> Result<Vec<u32>, Box<dyn Error>> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        let parent = stat
+        let ppid = stat
             .rsplit(')')
             .next()
             .and_then(|rest| rest.split_whitespace().nth(1))
             .and_then(|ppid| ppid.parse::<u32>().ok());
-        if parent == Some(server) {
+        if ppid == Some(parent) {
             found.push(pid);
         }
     }
     Ok(found)
 }
 
-pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
-    workers_of(server)?
+pub fn newest_supervisor_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    children_of(server)?
         .into_iter()
         .max()
         .ok_or_else(|| "the server has no worker".into())
+}
+
+pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    let supervisor = newest_supervisor_of(server)?;
+    children_of(supervisor)?
+        .into_iter()
+        .max()
+        .ok_or_else(|| "the newest supervisor has no worker yet".into())
 }
