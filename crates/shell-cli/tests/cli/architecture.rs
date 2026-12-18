@@ -2,24 +2,217 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use shell_builtins::{REGISTRY, TxPolicy};
+use syn::parse::ParseStream;
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::{Expr, ExprLit, Lit, LitStr, Token, UseTree, token};
 
 use crate::common::Test;
+
+type Failure = Box<dyn std::error::Error>;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn sources(dir: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn std::error::Error>> {
+fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, Failure> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "rs") {
-            let text = std::fs::read_to_string(&path)?;
-            files.push((path, text));
+        if path.is_dir() {
+            files.extend(rust_files(&path)?);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
         }
     }
     files.sort();
     Ok(files)
+}
+
+fn parse(path: &Path) -> Result<syn::File, Failure> {
+    let text = std::fs::read_to_string(path)?;
+    syn::parse_file(&text).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+const SHELL_CRATES: &[&str] = &[
+    "shell_kernel",
+    "shell_builtins",
+    "shell_syntax",
+    "shell_surface",
+    "shell_tui",
+    "shell_cli",
+];
+
+const WORKER_SIDE: &[&str] = &["server", "worker"];
+
+#[derive(Default)]
+struct Reach {
+    found: BTreeSet<String>,
+}
+
+impl Reach {
+    fn check(&mut self, path: &[String]) {
+        let Some(first) = path.first() else {
+            return;
+        };
+        if SHELL_CRATES.contains(&first.as_str()) {
+            self.found.insert(path.join("::"));
+            return;
+        }
+        let rooted = path
+            .iter()
+            .take_while(|s| matches!(s.as_str(), "crate" | "super" | "self"))
+            .count();
+        let climbs = path[..rooted].iter().any(|s| s != "self");
+        if climbs
+            && path
+                .get(rooted)
+                .is_some_and(|s| WORKER_SIDE.contains(&s.as_str()))
+        {
+            self.found.insert(path.join("::"));
+        }
+    }
+
+    fn tree(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
+        match tree {
+            UseTree::Path(path) => {
+                prefix.push(path.ident.to_string());
+                self.tree(&path.tree, prefix);
+                prefix.pop();
+            }
+            UseTree::Name(name) => {
+                let mut full = prefix.clone();
+                if name.ident != "self" {
+                    full.push(name.ident.to_string());
+                }
+                self.check(&full);
+            }
+            UseTree::Rename(rename) => {
+                let mut full = prefix.clone();
+                if rename.ident != "self" {
+                    full.push(rename.ident.to_string());
+                }
+                self.check(&full);
+            }
+            UseTree::Glob(_) => {
+                self.check(prefix);
+                if prefix.as_slice() == ["crate"] {
+                    self.found.insert("crate::*".to_string());
+                }
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.tree(item, prefix);
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Reach {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.tree(&item.tree, &mut Vec::new());
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        self.check(&segments);
+        visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let text: String = mac
+            .tokens
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for root in ["crate", "super"] {
+            for side in WORKER_SIDE {
+                if text.contains(&format!("{root}::{side}")) {
+                    self.found.insert(format!("{root}::{side} in a macro body"));
+                }
+            }
+        }
+        for name in SHELL_CRATES {
+            if text.contains(&format!("{name}::")) {
+                self.found.insert(format!("{name}:: in a macro body"));
+            }
+        }
+        visit::visit_macro(self, mac);
+    }
+}
+
+fn reaches(file: &syn::File) -> BTreeSet<String> {
+    let mut reach = Reach::default();
+    reach.visit_file(file);
+    reach.found
+}
+
+fn monitor_files() -> Result<Vec<PathBuf>, Failure> {
+    let src = repo().join("crates/shell-rpc/src");
+    let mut files = rust_files(&src.join("monitor"))?;
+    files.push(src.join("monitor.rs"));
+    Ok(files)
+}
+
+#[test]
+fn the_monitor_reaches_no_shell_code() -> Test {
+    let mut offences = Vec::new();
+    for path in monitor_files()? {
+        for found in reaches(&parse(&path)?) {
+            offences.push(format!("{}: {found}", file_name(&path)));
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "the monitor reaches shell code through {offences:?}; it only routes lines and spawns workers, so put the logic in a worker (crates/shell-rpc/src/worker.rs or server.rs) and send it an Order over link.rs"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_reach_check_sees_every_way_to_name_shell_code() -> Test {
+    let planted = [
+        ("use crate::{server, worker};", "crate::server"),
+        ("use crate::{frame, worker::run};", "crate::worker::run"),
+        ("use crate::server as s;", "crate::server"),
+        ("use crate::*;", "crate::*"),
+        (
+            "use ::shell_builtins::REGISTRY;",
+            "shell_builtins::REGISTRY",
+        ),
+        ("use shell_kernel as k;", "shell_kernel"),
+        (
+            "use super::super::{server::Reaped};",
+            "super::super::server::Reaped",
+        ),
+        ("fn f() { let _ = crate::server::X; }", "crate::server::X"),
+        ("fn f(_: crate::worker::W) {}", "crate::worker::W"),
+        (
+            "fn f() { assert!(crate::server::X > 0); }",
+            "crate::server in a macro body",
+        ),
+        (
+            "fn f() { shell_syntax::parse(\"\"); }",
+            "shell_syntax::parse",
+        ),
+    ];
+    for (code, expected) in planted {
+        let found = reaches(&syn::parse_file(code)?);
+        assert!(
+            found.contains(expected),
+            "{code:?} should be caught as {expected:?}, found {found:?}"
+        );
+    }
+    let clean = "use crate::{frame, link::Order, protocol::diag};\nuse shell_value::Code;\nuse super::*;\nfn f() { let _ = crate::frame::X; }";
+    assert!(reaches(&syn::parse_file(clean)?).is_empty());
+    Ok(())
 }
 
 const PARSER_KNOWS: &[(&str, &str)] = &[
@@ -27,6 +220,99 @@ const PARSER_KNOWS: &[(&str, &str)] = &[
     ("parser.rs", "where"),
     ("code.rs", "printf"),
 ];
+
+#[derive(Default)]
+struct Strings {
+    found: BTreeSet<String>,
+}
+
+impl Strings {
+    fn tokens(&mut self, input: ParseStream) -> syn::Result<()> {
+        while !input.is_empty() {
+            if input.peek(LitStr) {
+                self.found.insert(input.parse::<LitStr>()?.value());
+            } else if input.peek(token::Paren) {
+                let inner;
+                syn::parenthesized!(inner in input);
+                self.tokens(&inner)?;
+            } else if input.peek(token::Bracket) {
+                let inner;
+                syn::bracketed!(inner in input);
+                self.tokens(&inner)?;
+            } else if input.peek(token::Brace) {
+                let inner;
+                syn::braced!(inner in input);
+                self.tokens(&inner)?;
+            } else {
+                input.step(|cursor| {
+                    Ok(cursor
+                        .token_tree()
+                        .map_or(((), *cursor), |(_, rest)| ((), rest)))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn concat_value(args: &Punctuated<Expr, Token![,]>) -> Option<String> {
+    let mut text = String::new();
+    for arg in args {
+        match arg {
+            Expr::Lit(ExprLit {
+                lit: Lit::Str(s), ..
+            }) => text.push_str(&s.value()),
+            Expr::Lit(ExprLit {
+                lit: Lit::Char(c), ..
+            }) => text.push(c.value()),
+            Expr::Lit(ExprLit {
+                lit: Lit::Int(n), ..
+            }) => text.push_str(n.base10_digits()),
+            Expr::Lit(ExprLit {
+                lit: Lit::Bool(b), ..
+            }) => text.push_str(&b.value.to_string()),
+            Expr::Macro(inner) if inner.mac.path.is_ident("concat") => {
+                let nested = inner
+                    .mac
+                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                    .ok()?;
+                text.push_str(&concat_value(&nested)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(text)
+}
+
+impl<'ast> Visit<'ast> for Strings {
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if item.ident != "DECLARATION_UTILITIES" {
+            visit::visit_item_const(self, item);
+        }
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast LitStr) {
+        self.found.insert(lit.value());
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let args = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated);
+        match args {
+            Ok(args) if mac.path.is_ident("concat") => {
+                if let Some(joined) = concat_value(&args) {
+                    self.found.insert(joined);
+                }
+            }
+            Ok(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
+            Err(_) => {
+                let _ = syn::parse::Parser::parse2(
+                    |input: ParseStream| self.tokens(input),
+                    mac.tokens.clone(),
+                );
+            }
+        }
+    }
+}
 
 fn registered_words() -> BTreeSet<&'static str> {
     REGISTRY
@@ -39,37 +325,29 @@ fn registered_words() -> BTreeSet<&'static str> {
         .collect()
 }
 
-fn names_in(
-    files: &[(PathBuf, String)],
-    names: &BTreeSet<&'static str>,
-) -> BTreeSet<(String, &'static str)> {
+fn names_in(files: &[(String, syn::File)]) -> BTreeSet<(String, String)> {
+    let words = registered_words();
     let mut found = BTreeSet::new();
-    for (path, text) in files {
-        let file = path
-            .file_name()
-            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-        for line in text
-            .lines()
-            .filter(|line| !line.starts_with("const DECLARATION_UTILITIES"))
-        {
-            for name in names {
-                if line.contains(&format!("\"{name}\"")) {
-                    found.insert((file.clone(), *name));
-                }
+    for (name, file) in files {
+        let mut strings = Strings::default();
+        strings.visit_file(file);
+        for literal in strings.found {
+            if words.contains(literal.as_str()) {
+                found.insert((name.clone(), literal));
             }
         }
     }
     found
 }
 
-fn unexplained(files: &[(PathBuf, String)]) -> (Vec<String>, Vec<String>) {
-    let found = names_in(files, &registered_words());
-    let known: BTreeSet<(String, &str)> = PARSER_KNOWS
+fn unexplained(files: &[(String, syn::File)]) -> (Vec<String>, Vec<String>) {
+    let found = names_in(files);
+    let known: BTreeSet<(String, String)> = PARSER_KNOWS
         .iter()
-        .map(|(f, n)| (f.to_string(), *n))
+        .map(|(f, n)| (f.to_string(), n.to_string()))
         .collect();
     let show =
-        |set: BTreeSet<&(String, &str)>| set.iter().map(|(f, n)| format!("{f}: \"{n}\"")).collect();
+        |set: BTreeSet<&(String, String)>| set.iter().map(|(f, n)| format!("{f}: {n:?}")).collect();
     (
         show(found.difference(&known).collect()),
         show(known.difference(&found).collect()),
@@ -78,7 +356,11 @@ fn unexplained(files: &[(PathBuf, String)]) -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn the_parser_names_only_the_builtins_its_grammar_needs() -> Test {
-    let files = sources(&repo().join("crates/shell-syntax/src"))?;
+    let src = repo().join("crates/shell-syntax/src");
+    let mut files = Vec::new();
+    for path in rust_files(&src)? {
+        files.push((file_name(&path), parse(&path)?));
+    }
     let (new, gone) = unexplained(&files);
     assert!(
         new.is_empty() && gone.is_empty(),
@@ -88,12 +370,29 @@ fn the_parser_names_only_the_builtins_its_grammar_needs() -> Test {
 }
 
 #[test]
-fn the_name_check_sees_a_builtin_name_planted_in_the_parser() {
-    let planted = vec![(
-        PathBuf::from("lexer.rs"),
-        "if word == \"echo\" {}\n".to_string(),
-    )];
-    assert_eq!(unexplained(&planted).0, ["lexer.rs: \"echo\""]);
+fn the_name_check_sees_a_builtin_name_however_the_parser_spells_it() -> Test {
+    let planted = [
+        "fn f(w: &str) -> bool { w == \"echo\" }",
+        "fn f(w: &str) -> bool { w == concat!(\"ec\", \"ho\") }",
+        "fn f(w: &str) -> bool { w == concat!(\"e\", concat!(\"c\", 'h'), \"o\") }",
+        "fn f(w: &str) -> bool { w == \"ech\\x6f\" }",
+        "fn f(w: &str) -> bool { w == r#\"echo\"# }",
+        "fn f(w: &str) -> bool { matches!(w, \"echo\" | \"x\") }",
+        "fn f(w: &str) -> bool { assert_eq!(w, \"echo\"); true }",
+        "const NAMES: &[&str] = &[\"cat\", \"echo\"];",
+    ];
+    for code in planted {
+        let files = [("lexer.rs".to_string(), syn::parse_file(code)?)];
+        let (new, _) = unexplained(&files);
+        assert!(
+            new.iter().any(|n| n.starts_with("lexer.rs")),
+            "{code:?} should be caught, found {new:?}"
+        );
+    }
+    let exempt = "const DECLARATION_UTILITIES: &[&str] = &[\"declare\", \"local\"];";
+    let files = [("parser.rs".to_string(), syn::parse_file(exempt)?)];
+    assert!(unexplained(&files).0.is_empty());
+    Ok(())
 }
 
 #[test]

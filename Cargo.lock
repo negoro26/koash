@@ -446,6 +446,7 @@ dependencies = [
  "shell-syntax",
  "shell-tui",
  "shell-value",
+ "syn",
 ]
 
 [[package]]

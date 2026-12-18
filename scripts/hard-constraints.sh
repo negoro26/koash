@@ -93,13 +93,9 @@ workspace=$(jq -r '.packages[].name' <<<"$metadata" | sort)
 for i in "${!layers[@]}"; do
   later=$(printf '%s\n' "${layers[@]:i}")
   while IFS= read -r dep; do
-    fail "${layers[i]} depends on $dep, which is not before it in the layer list; invert the dependency (move the shared type down to the lower crate) instead of reordering the list"
+    fail "${layers[i]} depends on $dep, which is not before it in the layer list (dev-dependencies may point up, only normal dependencies are checked); invert the dependency (move the shared type down to the lower crate) instead of reordering the list"
   done < <(jq -r --arg p "${layers[i]}" '.packages[] | select(.name == $p) | .dependencies[] | select(.kind == null and (.name | startswith("shell-"))) | .name' <<<"$metadata" | grep -Fxf <(printf '%s\n' "${later}") || true)
 done
-
-while IFS= read -r hit; do
-  fail "monitor reaches shell code at $hit; the monitor only routes lines and spawns workers - put the logic in a worker (crates/shell-rpc/src/worker.rs or server.rs) and send it an Order over link.rs"
-done < <(grep -nE 'shell_(kernel|builtins|syntax|surface|tui)|crate::(server|worker)' crates/shell-rpc/src/monitor.rs crates/shell-rpc/src/monitor/*.rs | sed 's/:\s*/: /' || true)
 
 if ((bad)); then
   exit 1

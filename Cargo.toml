@@ -64,6 +64,12 @@ ignore = { version = "0.4", default-features = false }
 grep-searcher = { version = "0.1", default-features = false }
 grep-matcher = { version = "0.1", default-features = false }
 globset = { version = "0.4", default-features = false }
+syn = { version = "3", default-features = false, features = [
+  "full",
+  "visit",
+  "parsing",
+  "proc-macro",
+] }
 regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 rustc-hash = { version = "2", default-features = false, features = ["std"] }
 memchr = { version = "2", default-features = false, features = ["std"] }
