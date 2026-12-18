@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Replay the model's claims against a real `koa` binary.
+
+    python3 replay.py PATH_TO_KOA
+
+Each scenario is one sequence of requests from the model, sent to `koa --rpc` (or
+`koa --socket` for the socket reach). run.py calls `run(koa)`; the result is a list of
+(scenario, ok, what happened).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+class Rpc:
+    def __init__(self, koa, cwd):
+        self.proc = subprocess.Popen([koa, "--rpc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=cwd)
+        self.n = 0
+
+    def call(self, method, params):
+        self.n += 1
+        self.proc.stdin.write(json.dumps({"id": self.n, "method": method, "params": params}) + "\n")
+        self.proc.stdin.flush()
+        out = []
+        while True:
+            line = json.loads(self.proc.stdout.readline())
+            out.append(line)
+            if line.get("event") == "completed" or "result" in line or "error" in line:
+                return out
+
+    def exec(self, sid, command, policy=None, **extra):
+        params = {"session_id": sid, "command": command, **extra}
+        if policy is not None:
+            params["policy"] = policy
+        out = self.call("exec", params)
+        blocked = [o for o in out if o.get("event") == "policy_blocked"]
+        errors = [o["error"]["message"] for o in out if "error" in o]
+        done = [o for o in out if o.get("event") == "completed"]
+        if blocked:
+            return "BLOCKED: " + blocked[0]["reason"]
+        if errors:
+            return "ERROR: " + errors[0]
+        return f"ran exit={done[0]['exit_code']}"
+
+    def create(self, **params):
+        last = self.call("session.create", params)[-1]
+        return last["result"]["session_id"] if "result" in last else "ERROR: " + last["error"]["message"]
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait()
+
+
+def run(koa):
+    base = Path(tempfile.mkdtemp(prefix="ceiling-replay-")).resolve()
+    a, b = base / "a", base / "b"
+    a.mkdir()
+    b.mkdir()
+    results = []
+
+    def check(name, got, want):
+        results.append((name, got.startswith(want) or want in got, got))
+
+    rpc = Rpc(koa, base)
+    try:
+        abi = rpc.call("session.create", {})[-1]["result"]["landlock_abi"] or 0
+        s = rpc.create(policy={"allow_network": False})
+        check("R1 a request for network under a no-network ceiling is blocked", rpc.exec(s, "curl http://127.0.0.1:1/", {"allow_network": True}), "BLOCKED")
+        s = rpc.create(policy={"writable_paths": [str(a)]})
+        check("R2a a write outside the ceiling's path is blocked", rpc.exec(s, f"touch {b}/f"), "BLOCKED")
+        check("R2b a request for a path outside the ceiling is refused", rpc.exec(s, "true", {"writable_paths": [str(b)]}), "outside the session's policy")
+        check("R2c a request inside the ceiling runs", rpc.exec(s, f"touch {a}/f", {"writable_paths": [str(a)]}), "ran exit=0")
+        fork = rpc.call("session.fork", {"session_id": s})[-1]["result"]["session_id"]
+        check("R3 a fork keeps the ceiling", rpc.exec(fork, f"touch {b}/f"), "BLOCKED")
+        snapshot = rpc.call("session.snapshot", {"session_id": s})[-1]["result"]["snapshot"]
+        restored = rpc.call("session.restore", {"snapshot": snapshot})[-1]["result"]["session_id"]
+        check("R4a a restore with no policy has no ceiling (by design: the ceiling binds execs, not clients)", rpc.exec(restored, f"touch {b}/f"), "ran exit=0")
+        restored = rpc.call("session.restore", {"snapshot": snapshot, "policy": {"writable_paths": [str(a)]}})[-1]["result"]["session_id"]
+        check("R4b a restore with a policy takes it as its ceiling", rpc.exec(restored, f"touch {b}/g"), "BLOCKED")
+        check("R5 create with a policy that cannot be resolved makes no session", rpc.create(policy={"writable_paths": [str(base / "gone")]}), "ERROR: writable path")
+        auto = rpc.exec("auto-bad", "true", {"writable_paths": [str(base / "gone")]}, auto_create=True)
+        check("R6a auto_create with a policy that cannot be resolved is refused", auto, "ERROR: writable path")
+        check("R6b and leaves no session behind", rpc.exec("auto-bad", "true"), "ERROR")
+        check("R2d a request that names no path keeps the ceiling's path", rpc.exec(s, f"touch {b}/h", {"allow_network": False}), "BLOCKED")
+        dry = rpc.create(policy={"dry_run": True})
+        check("R7 a request for dry_run false under a dry_run ceiling is still dry", rpc.exec(dry, f"touch {a}/g", {"dry_run": False}), "BLOCKED")
+        free = rpc.create()
+        check("R12a a narrowed exec is blocked", rpc.exec(free, f"touch {a}/k", {"dry_run": True}), "BLOCKED")
+        check("R12b and the next exec has the ceiling back, not the narrowing", rpc.exec(free, f"touch {a}/k"), "ran exit=0")
+        check("R9 a no-network request on a session with no ceiling is checked against the request", rpc.exec(free, "curl http://127.0.0.1:1/", {"allow_network": False}), "BLOCKED")
+        if abi >= 1:
+            wrote = rpc.exec(dry, f"sh -c 'echo x > {a}/h'")
+            check("R8 an opaque program under dry_run cannot write (the kernel confines it)", wrote + (" and wrote" if (a / "h").exists() else ""), "ran exit=1")
+    finally:
+        rpc.close()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KOA_")}
+    env.update(KOA_ALLOW_NETWORK="0", KOA_SOCK=str(base / "no-such-socket"))
+    attach = subprocess.run([koa, "-c", "echo ran"], env=env, capture_output=True, text=True, cwd=base)
+    check("R10 koa attach with a policy variable set and no server refuses to run", f"exit={attach.returncode} out={attach.stdout.strip()!r}", "exit=2 out=''")
+
+    results.append(socket_reach(koa, base, abi))
+    shutil.rmtree(base, ignore_errors=True)
+    return results
+
+
+def socket_reach(koa, base, abi):
+    """I1 live: under a restricted exec, can a command connect to the server's own socket?"""
+    name = "R11 a restricted exec cannot connect to the server socket (I1, needs Landlock ABI 9)"
+    if shutil.which("python3") is None:
+        return (name, True, "skipped: no python3")
+    sockdir = base / "sock"
+    sockdir.mkdir(mode=0o700)
+    sock = sockdir / "koa.sock"
+    server = subprocess.Popen([koa, "--socket", str(sock)], stderr=subprocess.DEVNULL, cwd=base)
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            time.sleep(0.05)
+        import socket
+
+        client = socket.socket(socket.AF_UNIX)
+        client.connect(str(sock))
+        reader = client.makefile("rw")
+        reader.write(json.dumps({"id": 1, "method": "session.create", "params": {"policy": {"dry_run": True}}}) + "\n")
+        reader.flush()
+        sid = json.loads(reader.readline())["result"]["session_id"]
+        probe = f"python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.connect('{sock}')\""
+        reader.write(json.dumps({"id": 2, "method": "exec", "params": {"session_id": sid, "command": probe}}) + "\n")
+        reader.flush()
+        code = None
+        while code is None:
+            line = json.loads(reader.readline())
+            if line.get("event") == "completed":
+                code = line["exit_code"]
+        connected = code == 0
+        if abi >= 9:
+            return (name, not connected, f"ABI {abi}: connect {'succeeded' if connected else 'was denied'}")
+        return (name, True, f"ABI {abi} < 9: connect {'succeeded: I1 is open here' if connected else 'was denied'}")
+    finally:
+        server.kill()
+        server.wait()
+
+
+if __name__ == "__main__":
+    failed = False
+    for scenario, ok, got in run(sys.argv[1]):
+        print(("ok   " if ok else "FAIL ") + scenario + "\n       " + got)
+        failed |= not ok
+    sys.exit(1 if failed else 0)
