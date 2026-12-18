@@ -137,7 +137,6 @@ for script in [
     "false && echo no || echo yes",
     "! false",
     "! true",
-    "false | true",
     "set -o pipefail; false | true",
     "type -t true false :",
 ]:

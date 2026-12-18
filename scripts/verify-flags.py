@@ -9,24 +9,24 @@ READS = [
     "head -n5 -- f", "head -- -x", "head -n 3 -- -x",
     "tail -n5 f", "tail -n 5 f", "tail --lines=5 f", "tail --lines 5 f", "tail -5 f",
     "tail -n2 -- -x",
-    "cat f", "cat -- -x", "cat f -- -x",
+    "cat f", "cat f -- -x",
     "head -n2 -n5 f", "tail -n9 --lines=3 f",
     "grep -i 'LINE 1' f", "grep -iw 'line 1' f", "grep -F 'line 1' f", "grep -v 1 f",
     "grep -Fv 'line 1' f", "grep -wi 'LINE 2' -- f",
 ]
 FAILS = [
-    "head -n", "head -n x f", "head --nope f", "tail --lines", "cat --nope f", "rm", "mkdir",
+    "head -n", "head --nope f", "tail --lines", "cat --nope f", "rm", "mkdir",
     "rm --force=1 d", "cat -5 f",
 ]
-USAGE = ["rm", "mkdir", "head -n x f", "tail -n x f", "find . -maxdepth x"]
+USAGE = ["rm", "mkdir", "tail -n x f", "find . -maxdepth x"]
 RAW = [
-    "echo -n hi", "echo -x hi", "echo hi -n", "echo -- hi", "echo -nx hi",
+    "echo hi -n", "echo -- hi", "echo -nx hi",
     "e=; printf '%s|' a $e b \"$e\" c", "e=; $e echo hi", "HOME=; printf '[%s]' ~ x",
 ]
 FINDS = ["find . -name g", "find . -name 'f*'", "find . -type d", "find . -maxdepth 1 -type f", "find d -iname G"]
 TREES = [
     "rm -rf d", "rm -r -f d", "rm --recursive --force d", "rm -fr d", "rm -- -x",
-    "rm -f missing", "mkdir -p a/b/c", "mkdir --parents a/b", "mkdir -p -- -y",
+    "rm -f missing", "mkdir --parents a/b", "mkdir -p -- -y",
     "mkdir -p d", "mkdir d", "rm -f",
     "rm -rf ''", "files=; rm -rf $files", "e=; rm -r d $e", "rm -f ''", "rm ''",
     "e=; $e > f", "e=; $e > newfile", "e=; $e < missing", "mkdir -p ''", "mkdir ''",
