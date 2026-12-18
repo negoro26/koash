@@ -499,11 +499,9 @@ fn redactor_over<'a>(
     env: &'a BTreeMap<String, String>,
     extra: impl Iterator<Item = &'a [u8]>,
 ) -> Redactor {
-    Redactor::from_values(
-        PROCESS_SECRETS
-            .iter()
-            .map(|secret| &**secret)
-            .chain(Redactor::secrets_in(env))
+    Redactor::from_tiers(
+        PROCESS_SECRETS.iter().map(|secret| &**secret),
+        Redactor::secrets_in(env)
             .chain(seen.iter().rev())
             .chain(extra),
     )
