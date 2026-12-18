@@ -390,3 +390,7 @@ pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
         .max()
         .ok_or_else(|| "the newest supervisor has no worker yet".into())
 }
+
+pub fn kill(pid: u32) {
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::common::{
-    RpcClient, Scratch, Test, children_of, completed, error_code, newest_supervisor_of,
+    RpcClient, Scratch, Test, children_of, completed, error_code, kill, newest_supervisor_of,
     newest_worker_of, stream,
 };
 
@@ -181,9 +181,7 @@ fn wait_until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) {
 
 fn stop_sleepers(seconds: u64) {
     for pid in sleeper_pids(seconds) {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
+        kill(pid);
     }
 }
 
