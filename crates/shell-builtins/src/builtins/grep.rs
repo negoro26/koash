@@ -150,7 +150,7 @@ fn report_binary(session: &mut Session, labels: &[String]) {
 }
 
 fn has_nul(bytes: &[u8]) -> bool {
-    memchr::memchr(0, &bytes[..bytes.len().min(CHUNK)]).is_some()
+    memchr::memchr(0, bytes).is_some()
 }
 
 fn separate_lines(value: Value) -> Vec<u8> {
@@ -167,24 +167,13 @@ fn holds_nul(batch: &RecordBatch) -> bool {
     let Some(col) = batch.schema().text_column() else {
         return false;
     };
-    let mut seen = 0;
-    for row in batch.rows() {
-        let nul = match row.line_bytes(col) {
-            Some(line) => has_nul(&line),
-            None => row
-                .get(col)
-                .as_str()
-                .is_some_and(|text| has_nul(text.as_bytes())),
-        };
-        seen += 1 + row.get(col).as_str().map_or(0, str::len);
-        if nul {
-            return true;
-        }
-        if seen >= CHUNK {
-            return false;
-        }
-    }
-    false
+    batch.rows().any(|row| match row.line_bytes(col) {
+        Some(line) => has_nul(&line),
+        None => row
+            .get(col)
+            .as_str()
+            .is_some_and(|text| has_nul(text.as_bytes())),
+    })
 }
 
 fn zap_nuls(bytes: &mut [u8]) {
@@ -976,15 +965,13 @@ impl Scan<'_> {
     }
 }
 
-const PROBED_FILES: usize = 64;
-
 type Handles = Vec<Option<io::Result<File>>>;
 
 fn probe_heads(session: &Session, files: &[&str]) -> (bool, Handles) {
     let mut room = CHUNK as u64;
     let mut head = Vec::new();
     let mut handles: Handles = Vec::new();
-    for operand in files.iter().take(PROBED_FILES) {
+    for operand in files {
         let path = resolve_path(session, operand);
         if room == 0 || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
             handles.push(None);
