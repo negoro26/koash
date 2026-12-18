@@ -2638,7 +2638,8 @@ fn a_secret_unset_before_the_taint_is_still_redacted_from_the_server_environment
         RpcClient::session_with_env(&dir, &[("API_TOKEN", std::ffi::OsStr::new(SECRET))])?;
     rpc.exec(&sid, "unset API_TOKEN", None)?;
     rpc.exec(&sid, "curl --version >/dev/null 2>&1", None)?;
-    let environ = rpc.exec(&sid, "cat /proc/$$/environ", None)?;
+    let monitor = rpc.pid();
+    let environ = rpc.exec(&sid, &format!("cat /proc/{monitor}/environ"), None)?;
     assert!(mentions(&environ, "API_TOKEN="), "{environ:?}");
     assert!(!mentions(&environ, SECRET), "{environ:?}");
     Ok(())
@@ -2659,9 +2660,10 @@ fn server_environment_secrets_with_odd_names_or_bytes_are_redacted() -> Test {
         ],
     )?;
     rpc.exec(&sid, "curl --version >/dev/null 2>&1", None)?;
+    let monitor = rpc.pid();
     let out = rpc.exec(
         &sid,
-        "cat /proc/$$/environ; /usr/bin/printenv my-svc_TOKEN",
+        &format!("cat /proc/{monitor}/environ; /usr/bin/printenv my-svc_TOKEN"),
         None,
     )?;
     assert!(mentions(&out, "RAW_TOKEN="), "{out:?}");
