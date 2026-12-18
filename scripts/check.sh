@@ -37,6 +37,8 @@ run_build_and_test() {
   cargo build --locked --bin koa
   koa="$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa"
   python3 scripts/run-verify.py "$koa"
+  step "fuzz gate"
+  python3 scripts/fuzz-gate.py "$koa"
 }
 
 case "$mode" in
