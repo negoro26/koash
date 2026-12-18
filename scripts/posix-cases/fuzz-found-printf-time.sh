@@ -40,8 +40,13 @@ printf '%(%H)lT\n' 0; echo rc=$?
 #### printf-time-assigns-to-a-variable
 printf -v v '%(%Y-%m)T' 86400000; echo "v=$v"
 
-#### printf-time-follows-the-session-time-zone
-TZ=Asia/Tokyo; printf '%(%H %Z)T\n' 0
-TZ=America/New_York printf '%(%H %Z)T\n' 0
-export TZ=Europe/Berlin; printf '%(%H %Z)T\n' 3600
-unset TZ
+#### printf-time-session-time-zone-equal-to-the-process-one
+TZ=UTC; printf '%(%H %Z)T\n' 3600
+TZ=UTC printf '%(%H %Z)T\n' 7200
+export TZ=UTC; printf '%(%H %Z)T\n' 10800
+
+#### printf-time-refuses-a-session-time-zone-koa-did-not-start-with
+## koa-divergence: koa cannot change the time zone inside a session and refuses a TZ that differs from its own; bash follows TZ
+TZ=Asia/Tokyo; printf '%(%H %Z)T\n' 0; echo rc=$?
+TZ=America/New_York printf '%(%H %Z)T\n' 0; echo rc=$?
+unset TZ; printf '%(%H)T\n' 0; echo rc=$?

@@ -12,6 +12,7 @@ pub struct Clock<'a> {
 pub struct Printed {
     pub bytes: Vec<u8>,
     pub errors: Vec<String>,
+    pub unsupported: Vec<String>,
     pub warnings: Vec<String>,
     pub stop: bool,
 }
@@ -52,6 +53,7 @@ struct Scanner<'a> {
     clock: Clock<'a>,
     out: Vec<u8>,
     errors: Vec<String>,
+    unsupported: Vec<String>,
     warnings: Vec<String>,
     args: &'a [String],
     cursor: usize,
@@ -77,6 +79,7 @@ pub fn format(fmt: &str, args: &[String], clock: Clock<'_>) -> Printed {
     Printed {
         bytes: sc.out,
         errors: sc.errors,
+        unsupported: sc.unsupported,
         warnings: sc.warnings,
         stop: sc.stop,
     }
@@ -552,6 +555,15 @@ impl<'a> Scanner<'a> {
     }
 
     fn conv_time(&mut self, spec: &Spec, format: &str) {
+        let process_zone = std::env::var("TZ").ok();
+        if self.clock.zone != process_zone.as_deref() {
+            let shown = self.clock.zone.unwrap_or("(unset)");
+            self.unsupported.push(format!(
+                "printf: %(...)T: TZ={shown} differs from the time zone koa started with"
+            ));
+            self.stop = true;
+            return;
+        }
         let at = match self.args.get(self.cursor) {
             None => -1,
             Some(_) => {
@@ -564,7 +576,7 @@ impl<'a> Scanner<'a> {
             -2 => self.clock.shell_start,
             at => at,
         };
-        let mut bytes = format_time(format, epoch, self.clock.zone);
+        let mut bytes = format_time(format, epoch);
         bytes.truncate(spec.prec.unwrap_or(usize::MAX));
         self.emit(spec, "", &bytes, false);
     }

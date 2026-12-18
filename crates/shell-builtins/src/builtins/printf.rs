@@ -50,6 +50,15 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
         let message = error.strip_prefix("printf: ").unwrap_or(error);
         session.report(StructuredDiagnostic::new(Code::Printf, message, None, None));
     }
+    for message in &printed.unsupported {
+        let message = message.strip_prefix("printf: ").unwrap_or(message);
+        session.report(StructuredDiagnostic::new(
+            Code::Unsupported,
+            message,
+            None,
+            Some("run it with TZ unchanged, or use date".to_string()),
+        ));
+    }
     for warning in &printed.warnings {
         let message = warning.strip_prefix("printf: ").unwrap_or(warning);
         session.report(StructuredDiagnostic::new(
