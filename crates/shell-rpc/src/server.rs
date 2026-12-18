@@ -666,10 +666,11 @@ impl RpcServer {
         &self,
         sid: &str,
         line: &str,
+        idle_secs: u64,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
         let request: RpcRequest =
             serde_json::from_str(line).map_err(|e| diag(Code::RpcParse, e.to_string()))?;
-        let session = match request.method.as_str() {
+        let mut session = match request.method.as_str() {
             "session.create" => {
                 let params: CreateParams = parse_params(request.params)?;
                 new_session(None, params.policy.as_ref())?
@@ -688,6 +689,7 @@ impl RpcServer {
                 return Err(diag(Code::RpcMethod, format!("unknown method `{other}`")));
             }
         };
+        session.idle_ttl = Duration::from_secs(idle_secs);
         Ok(self.register_as(sid, session))
     }
 
@@ -695,9 +697,12 @@ impl RpcServer {
         &self,
         sid: &str,
         pipe: impl Read,
+        idle_secs: u64,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
         let image = handoff::receive(pipe, MAX_FORK_IMAGE)?;
-        Ok(self.register_as(sid, Session::from_fork_image(image)))
+        let mut session = Session::from_fork_image(image);
+        session.idle_ttl = Duration::from_secs(idle_secs);
+        Ok(self.register_as(sid, session))
     }
 
     pub(crate) fn hand_off(&self, token: String, pipe: UnixStream) {

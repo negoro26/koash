@@ -90,10 +90,14 @@ fn every_new_session_says_what_limits_it_got() -> Test {
     let made = created(&mut rpc)?;
     let limits = &made["limits"];
     assert_eq!(limits["memory_mb"], 1024, "{made}");
+    assert_eq!(limits["idle_secs"], 900, "{made}");
     assert!(limits["cgroup"].is_boolean(), "{made}");
     let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
     let forked = rpc.request("session.fork", json!({"session_id": sid}))?;
-    assert_eq!(forked.last().ok_or("fork")?["result"]["limits"], *limits);
+    let fork_limits = &forked.last().ok_or("fork")?["result"]["limits"];
+    assert_eq!(fork_limits["memory_mb"], 1024, "{forked:?}");
+    assert_eq!(fork_limits["idle_secs"], 300, "{forked:?}");
+    assert_eq!(fork_limits["cgroup"], limits["cgroup"], "{forked:?}");
     let snapshot = rpc.request("session.snapshot", json!({"session_id": sid}))?;
     let snapshot = snapshot.last().ok_or("snapshot")?["result"]["snapshot"]
         .as_str()

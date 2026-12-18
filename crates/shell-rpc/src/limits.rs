@@ -108,7 +108,9 @@ fn asked(
         )));
     }
     if requested < floor {
-        return Err(refused(format!("{name} {requested} is below the {floor} minimum")));
+        return Err(refused(format!(
+            "{name} {requested} is below the {floor} minimum"
+        )));
     }
     Ok(requested)
 }
@@ -120,9 +122,21 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    #[cfg(test)]
+    pub(crate) fn plain(memory_mb: u64) -> Self {
+        Self {
+            memory_mb,
+            memory_source: MemorySource::Variable,
+            idle_secs: DEFAULT_IDLE_SECS,
+        }
+    }
+
     pub(crate) fn from_environment() -> Result<Self, StructuredDiagnostic> {
         let raw = std::env::var_os(MEMORY_VARIABLE);
-        let budget = raw.is_none().then(crate::cgroup::memory_budget_mb).flatten();
+        let budget = raw
+            .is_none()
+            .then(crate::cgroup::memory_budget_mb)
+            .flatten();
         let (memory_mb, memory_source) = parse_memory(raw.as_deref(), budget)?;
         let idle_secs = parse_idle(std::env::var_os(IDLE_VARIABLE).as_deref())?;
         Ok(Self {
@@ -144,7 +158,13 @@ impl Server {
         memory_mb: Option<u64>,
         idle_secs: Option<u64>,
     ) -> Result<Granted, StructuredDiagnostic> {
-        self.grant(memory_mb, idle_secs, self.memory_mb, self.idle_secs, "the server")
+        self.grant(
+            memory_mb,
+            idle_secs,
+            self.memory_mb,
+            self.idle_secs,
+            "the server",
+        )
     }
 
     pub(crate) fn grant_fork(
@@ -162,7 +182,7 @@ impl Server {
             parent.memory_mb,
             "the parent session",
         )?;
-        let idle = asked("idle_secs", idle_secs, fork_idle, 1, self.idle_secs, "the server")?;
+        let idle = asked("idle_secs", idle_secs, fork_idle, 1, fork_idle, "the fork")?;
         Ok(Granted {
             memory_mb: memory,
             idle_secs: idle,
@@ -301,7 +321,13 @@ mod tests {
         let more = server.grant_new(Some(4097), None).unwrap_err();
         assert_eq!(more.code, Code::Param);
         assert!(more.message.contains("4096"), "{}", more.message);
-        assert!(server.grant_new(Some(10), None).unwrap_err().message.contains("1024"));
+        assert!(
+            server
+                .grant_new(Some(10), None)
+                .unwrap_err()
+                .message
+                .contains("1024")
+        );
     }
 
     #[test]
@@ -311,8 +337,17 @@ mod tests {
             memory_mb: 2048,
             idle_secs: 60,
         };
-        assert_eq!(server.grant_fork(parent, None, None).unwrap().memory_mb, 2048);
-        assert_eq!(server.grant_fork(parent, Some(1024), None).unwrap().memory_mb, 1024);
+        assert_eq!(
+            server.grant_fork(parent, None, None).unwrap().memory_mb,
+            2048
+        );
+        assert_eq!(
+            server
+                .grant_fork(parent, Some(1024), None)
+                .unwrap()
+                .memory_mb,
+            1024
+        );
         let more = server.grant_fork(parent, Some(4096), None).unwrap_err();
         assert!(more.message.contains("2048") && more.message.contains("parent"));
     }
@@ -329,11 +364,26 @@ mod tests {
         let parent = long.defaults();
         assert_eq!(long.grant_new(None, None).unwrap().idle_secs, 900);
         assert_eq!(long.grant_new(None, Some(30)).unwrap().idle_secs, 30);
-        assert!(long.grant_new(None, Some(901)).unwrap_err().message.contains("900"));
+        assert!(
+            long.grant_new(None, Some(901))
+                .unwrap_err()
+                .message
+                .contains("900")
+        );
         assert_eq!(long.grant_fork(parent, None, None).unwrap().idle_secs, 300);
-        assert_eq!(long.grant_fork(parent, None, Some(900)).unwrap().idle_secs, 900);
+        assert_eq!(
+            long.grant_fork(parent, None, Some(300)).unwrap().idle_secs,
+            300
+        );
+        assert!(long.grant_fork(parent, None, Some(301)).is_err());
         let short = server(4096, 120);
-        assert_eq!(short.grant_fork(short.defaults(), None, None).unwrap().idle_secs, 120);
+        assert_eq!(
+            short
+                .grant_fork(short.defaults(), None, None)
+                .unwrap()
+                .idle_secs,
+            120
+        );
         assert!(short.grant_fork(short.defaults(), None, Some(121)).is_err());
     }
 

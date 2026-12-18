@@ -200,15 +200,23 @@ fn serve_orders(
                 }
                 answer(replies, None, started);
             }
-            Order::Birth { sid, line } => {
+            Order::Birth {
+                sid,
+                line,
+                idle_secs,
+            } => {
                 let id = request_id(&line);
-                let born = server.birth(&sid, &line);
+                let born = server.birth(&sid, &line, idle_secs);
                 report_birth(server, control, replies, &mut reaping, id.as_ref(), born)?;
             }
-            Order::Adopt { sid, line } => {
+            Order::Adopt {
+                sid,
+                line,
+                idle_secs,
+            } => {
                 let id = request_id(&line);
                 let born = match descriptor {
-                    Some(pipe) => server.adopt(&sid, UnixStream::from(pipe)),
+                    Some(pipe) => server.adopt(&sid, UnixStream::from(pipe), idle_secs),
                     None => Err(diag(Code::Restore, "the copy's source never arrived")),
                 };
                 report_birth(server, control, replies, &mut reaping, id.as_ref(), born)?;

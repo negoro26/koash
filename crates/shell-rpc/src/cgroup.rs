@@ -36,8 +36,15 @@ fn own_path() -> Option<PathBuf> {
 }
 
 fn meminfo_mb(text: &str) -> Option<u64> {
-    let line = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
-    let kib = line.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib = line
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()?;
     Some(kib / 1024)
 }
 
@@ -321,7 +328,10 @@ mod tests {
 
     #[test]
     fn the_memory_budget_is_the_smaller_of_ram_and_the_tightest_cgroup_above_us() {
-        assert_eq!(meminfo_mb("MemFree: 1 kB\nMemTotal:       16384000 kB\n"), Some(16000));
+        assert_eq!(
+            meminfo_mb("MemFree: 1 kB\nMemTotal:       16384000 kB\n"),
+            Some(16000)
+        );
         assert_eq!(meminfo_mb("nothing"), None);
         let root = scratch();
         let leaf = root.join("a").join("b");

@@ -112,7 +112,11 @@ fn fake_with_control(
     channel: impl Fn(UnixStream) + Send + Sync + 'static,
 ) -> Fake {
     let (worker, control) = monitor
-        .worker(sid.to_string(), parent.map(str::to_string))
+        .worker(
+            sid.to_string(),
+            parent.map(str::to_string),
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     let (watched, owner) = (Arc::clone(&worker), monitor.clone());
     let (seen, orders): (Sender<String>, Receiver<String>) = mpsc::channel();
@@ -423,7 +427,9 @@ fn a_channel_the_worker_reopens_serves_the_next_request() {
 #[test]
 fn a_worker_that_is_already_gone_is_never_registered_live() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
-    let (worker, _control) = monitor.worker("late".to_string(), None).unwrap();
+    let (worker, _control) = monitor
+        .worker("late".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
     assert!(monitor.claim("late").unwrap());
     worker.exit.mark_dead();
     assert!(!monitor.settle("late", Some(&worker)));
@@ -436,7 +442,9 @@ fn retiring_a_worker_that_does_not_hold_the_entry_orphans_nobody() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let parent = fake_worker(&monitor, "p", None, drop);
     let child = fake_worker(&monitor, "c", Some("p"), drop);
-    let (stranger, _control) = monitor.worker("p".to_string(), None).unwrap();
+    let (stranger, _control) = monitor
+        .worker("p".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
     monitor.retire(&stranger);
     assert!(
         child
@@ -971,15 +979,21 @@ fn the_session_limit_refuses_create_auto_create_and_fork_by_name() {
 #[test]
 fn a_birth_result_carries_the_limits_the_session_got() {
     let monitor = Monitor::with(2048, MAX_CONTROL_REPLY, None);
-    let line =
-        monitor.with_limits(r#"{"id":1,"result":{"session_id":"sess-1"}}"#.to_string() + "\n");
+    let granted = monitor.0.limits.defaults();
+    let line = monitor.with_limits(
+        r#"{"id":1,"result":{"session_id":"sess-1"}}"#.to_string() + "\n",
+        granted,
+    );
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(
         reply["result"]["limits"],
-        serde_json::json!({"memory_mb": 2048, "cgroup": false})
+        serde_json::json!({"memory_mb": 2048, "idle_secs": 900, "cgroup": false})
     );
     assert_eq!(reply["result"]["session_id"], "sess-1");
-    assert_eq!(monitor.with_limits("not json\n".to_string()), "not json\n");
+    assert_eq!(
+        monitor.with_limits("not json\n".to_string(), granted),
+        "not json\n"
+    );
 }
 
 #[test]
@@ -987,7 +1001,7 @@ fn a_session_whose_cgroup_cannot_be_made_does_not_start_unbounded() {
     let base = std::env::temp_dir().join(format!("koa-no-such-base-{}", std::process::id()));
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base)));
     let error = monitor
-        .spawn("s".to_string(), None)
+        .spawn("s".to_string(), None, monitor.0.limits.defaults())
         .err()
         .expect("the worker started without its group");
     assert!(error.to_string().contains("cgroup"), "{error}");

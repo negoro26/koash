@@ -27,8 +27,8 @@ use crate::handoff::MAX_OUTSTANDING;
 use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{
-    Envelope, ExecParams, ForkOrder, ForkParams, RpcResponse, SessionIdParams, answer_id, diag,
-    io_err, not_found,
+    Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, RpcResponse, SessionIdParams,
+    answer_id, diag, io_err, not_found,
 };
 use crate::socket;
 use crate::supervisor;
@@ -162,6 +162,7 @@ impl Exit {
 struct Worker {
     sid: String,
     parent: Option<String>,
+    granted: limits::Granted,
     line_cap: usize,
     orders: Mutex<UnixStream>,
     replies: Mutex<BufReader<UnixStream>>,
@@ -253,7 +254,7 @@ enum Entry {
 }
 
 struct Shared {
-    memory_mb: u64,
+    limits: limits::Server,
     line_cap: usize,
     mid_line_ms: AtomicU64,
     max_sessions: AtomicUsize,
@@ -292,9 +293,14 @@ impl Monitor {
         if let Ok(fd) = fcntl(0, FcntlArg::F_DUPFD_CLOEXEC(DESCRIPTOR_TABLE)) {
             let _ = nix::unistd::close(fd);
         }
-        let memory_mb = limits::memory_mb()?;
+        let limits = limits::Server::from_environment()?;
         let max_sessions = limits::max_sessions()?;
         let wanted = limits::cgroups_wanted()?;
+        eprintln!(
+            "koa: session limits: {} MiB of memory per session, {}",
+            limits.memory_mb,
+            limits.memory_source.describe()
+        );
         let cgroups = if wanted {
             match Cgroups::detect() {
                 Ok(cgroups) => {
@@ -315,7 +321,7 @@ impl Monitor {
             eprintln!("koa: session limits: cgroups turned off; workers use rlimits only");
             None
         };
-        let monitor = Self::with(memory_mb, MAX_CONTROL_REPLY, cgroups);
+        let monitor = Self::with_server(limits, MAX_CONTROL_REPLY, cgroups);
         monitor
             .0
             .max_sessions
@@ -331,9 +337,14 @@ impl Monitor {
         Ok(monitor)
     }
 
+    #[cfg(test)]
     fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
+        Self::with_server(limits::Server::plain(memory_mb), line_cap, cgroups)
+    }
+
+    fn with_server(limits: limits::Server, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
         Self(Arc::new(Shared {
-            memory_mb,
+            limits,
             line_cap,
             mid_line_ms: AtomicU64::new(MID_LINE.as_millis() as u64),
             max_sessions: AtomicUsize::new(DEFAULT_MAX_SESSIONS),
@@ -352,7 +363,10 @@ impl Monitor {
         if let Some(worker) = slot.as_ref().filter(|worker| !worker.exit.gone()) {
             return Ok(Arc::clone(worker));
         }
-        let worker = self.spawn(String::new(), None).map_err(spawn_failure)?;
+        let defaults = self.0.limits.defaults();
+        let worker = self
+            .spawn(String::new(), None, defaults)
+            .map_err(spawn_failure)?;
         let started = worker.ask(&Order::Janitor, None)?;
         if !matches!(verdict(started.as_bytes()), Verdict::Succeeded) {
             worker.dismiss();
@@ -369,11 +383,13 @@ impl Monitor {
         &self,
         sid: String,
         parent: Option<String>,
+        granted: limits::Granted,
     ) -> std::io::Result<(Arc<Worker>, UnixStream)> {
         let (mine, theirs) = UnixStream::pair()?;
         let worker = Arc::new(Worker {
             sid,
             parent,
+            granted,
             line_cap: self.0.line_cap,
             replies: Mutex::new(BufReader::new(mine.try_clone()?)),
             orders: Mutex::new(mine),
@@ -387,9 +403,14 @@ impl Monitor {
         Ok((worker, theirs))
     }
 
-    fn spawn(&self, sid: String, parent: Option<String>) -> std::io::Result<Arc<Worker>> {
-        let (worker, theirs) = self.worker(sid.clone(), parent)?;
-        let self_cap = self.0.cgroups.is_none().then_some(self.0.memory_mb);
+    fn spawn(
+        &self,
+        sid: String,
+        parent: Option<String>,
+        granted: limits::Granted,
+    ) -> std::io::Result<Arc<Worker>> {
+        let (worker, theirs) = self.worker(sid.clone(), parent, granted)?;
+        let self_cap = self.0.cgroups.is_none().then_some(granted.memory_mb);
         let (handoff, arrival) = mpsc::channel::<(Child, Option<Group>)>();
         let watcher = Arc::clone(&worker);
         let monitor = self.clone();
@@ -398,7 +419,7 @@ impl Monitor {
                 let status = child.wait();
                 watcher.exit.mark_dead();
                 let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
-                let how = describe(status, monitor.0.memory_mb, at_limit, self_cap.is_some());
+                let how = describe(status, granted.memory_mb, at_limit, self_cap.is_some());
                 if let Some(group) = &group {
                     group.kill_and_remove();
                 }
@@ -409,7 +430,7 @@ impl Monitor {
         let (mut child, mut gate) = start_process(theirs, self_cap)?;
         let group = match self.0.cgroups.as_ref() {
             None => None,
-            Some(cgroups) => match self.group_for(cgroups, &sid, &child) {
+            Some(cgroups) => match self.group_for(cgroups, &sid, &child, granted.memory_mb) {
                 Ok(group) => Some(group),
                 Err(e) => {
                     eprintln!(
@@ -430,9 +451,15 @@ impl Monitor {
         Ok(worker)
     }
 
-    fn group_for(&self, cgroups: &Cgroups, sid: &str, child: &Child) -> std::io::Result<Group> {
+    fn group_for(
+        &self,
+        cgroups: &Cgroups,
+        sid: &str,
+        child: &Child,
+        memory_mb: u64,
+    ) -> std::io::Result<Group> {
         let name = group_name(sid, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
-        let group = cgroups.create(&name, self.0.memory_mb)?;
+        let group = cgroups.create(&name, memory_mb)?;
         if let Err(e) = group.admit(child.id()) {
             group.kill_and_remove();
             return Err(e);
@@ -572,6 +599,7 @@ impl Monitor {
         &self,
         sid: String,
         parent: Option<String>,
+        granted: limits::Granted,
         order: &Order,
         descriptor: Option<BorrowedFd<'_>>,
         id: Option<&Value>,
@@ -581,7 +609,7 @@ impl Monitor {
             response_line(id, Err(error))
         };
         let worker = self
-            .spawn(sid.clone(), parent)
+            .spawn(sid.clone(), parent, granted)
             .map_err(|e| refuse(spawn_failure(e)))?;
         let line = worker.ask(order, descriptor).map_err(|e| {
             worker.dismiss();
@@ -610,15 +638,16 @@ impl Monitor {
             worker.dismiss();
             return Err(response_line(id, Err(error)));
         }
-        Ok((worker, self.with_limits(line)))
+        Ok((worker, self.with_limits(line, granted)))
     }
 
-    fn with_limits(&self, line: String) -> String {
+    fn with_limits(&self, line: String, granted: limits::Granted) -> String {
         let Ok(mut reply) = serde_json::from_str::<Value>(&line) else {
             return line;
         };
         let limits = serde_json::json!({
-            "memory_mb": self.0.memory_mb,
+            "memory_mb": granted.memory_mb,
+            "idle_secs": granted.idle_secs,
             "cgroup": self.0.cgroups.is_some(),
         });
         match reply.get_mut("result").and_then(Value::as_object_mut) {
@@ -1068,7 +1097,7 @@ impl Conn {
         match envelope.method.as_str() {
             "exec" => self.exec(&envelope, id, line, raw),
             "session.snapshot" => self.snapshot(&envelope, id, raw),
-            "session.create" | "session.restore" => self.create(id, line),
+            "session.create" | "session.restore" => self.create(&envelope, id, line),
             "session.fork" => self.fork(&envelope, id, line),
             "session.close" => self.close(&envelope, id),
             "session.schemas" => self.schemas(id, raw),
@@ -1151,13 +1180,15 @@ impl Conn {
             Err(refusal) => return self.client.respond(id.as_ref(), Err(refusal)),
         };
         if claimed {
+            let granted = self.monitor.0.limits.defaults();
             let order = Order::Birth {
                 sid: sid.clone(),
                 line: line.to_string(),
+                idle_secs: granted.idle_secs,
             };
             if let Err(refusal) =
                 self.monitor
-                    .start_worker(sid.clone(), None, &order, None, id.as_ref())
+                    .start_worker(sid.clone(), None, granted, &order, None, id.as_ref())
             {
                 self.client.line(&refusal, true);
                 return;
@@ -1189,7 +1220,20 @@ impl Conn {
         }
     }
 
-    fn create(&mut self, id: Option<Value>, line: &str) {
+    fn create(&mut self, envelope: &Envelope, id: Option<Value>, line: &str) {
+        let request: LimitRequest = match envelope.params() {
+            Ok(request) => request,
+            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        };
+        let granted = match self
+            .monitor
+            .0
+            .limits
+            .grant_new(request.memory_mb, request.idle_secs)
+        {
+            Ok(granted) => granted,
+            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        };
         let sid = match self.monitor.allocate() {
             Ok(sid) => sid,
             Err(refusal) => return self.client.respond(id.as_ref(), Err(refusal)),
@@ -1197,10 +1241,11 @@ impl Conn {
         let order = Order::Birth {
             sid: sid.clone(),
             line: line.to_string(),
+            idle_secs: granted.idle_secs,
         };
         let reply = match self
             .monitor
-            .start_worker(sid, None, &order, None, id.as_ref())
+            .start_worker(sid, None, granted, &order, None, id.as_ref())
         {
             Ok((_, reply)) => reply.into_bytes(),
             Err(refusal) => refusal,
@@ -1223,6 +1268,14 @@ impl Conn {
         if let Some(refusal) = self.monitor.full(&lock(&self.monitor.0.table)) {
             return self.client.respond(id.as_ref(), Err(refusal));
         }
+        let granted = match self.monitor.0.limits.grant_fork(
+            parent.granted,
+            params.memory_mb,
+            params.idle_secs,
+        ) {
+            Ok(granted) => granted,
+            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        };
         let Some(ticket) = parent.admit_fork() else {
             let error = diag(
                 Code::SessionBusy,
@@ -1295,10 +1348,16 @@ impl Conn {
         let adopt = Order::Adopt {
             sid: sid.clone(),
             line: line.to_string(),
+            idle_secs: granted.idle_secs,
         };
-        let adopted =
-            self.monitor
-                .start_worker(sid, isolated, &adopt, Some(child_end.as_fd()), id.as_ref());
+        let adopted = self.monitor.start_worker(
+            sid,
+            isolated,
+            granted,
+            &adopt,
+            Some(child_end.as_fd()),
+            id.as_ref(),
+        );
         drop(child_end);
         let reply = match adopted {
             Ok((_, reply)) => {
