@@ -20,8 +20,8 @@ BREAKS = {
     "lit-case-fold": (
         "glob",
         "crates/shell-kernel/src/pattern.rs",
-        "Token::Lit(letter) => letter == c,",
-        "Token::Lit(letter) => letter.eq_ignore_ascii_case(&c),",
+        "letter == c || (self.fold",
+        "letter.eq_ignore_ascii_case(&c) || (self.fold",
     ),
     "tag-last-wins": (
         "glob",
@@ -142,8 +142,21 @@ def run_break(name: str) -> bool:
     return caught
 
 
+def verify() -> int:
+    stale = 0
+    for name, (_, path, old, _) in BREAKS.items():
+        with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+            count = fh.read().count(old)
+        if count != 1:
+            print(f"FAIL: break {name}: its text appears {count} times in {path}; the code moved, rewrite BREAKS[{name!r}] from the new code", file=sys.stderr)
+            stale += 1
+    return 1 if stale else 0
+
+
 def main() -> int:
     names = sys.argv[1:]
+    if names == ["verify"]:
+        return verify()
     if not names or names == ["list"]:
         for name, (check, path, _, _) in BREAKS.items():
             print(f"{name}\t{check}\t{path}")
