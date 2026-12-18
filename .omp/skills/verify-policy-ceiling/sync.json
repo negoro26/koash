@@ -395,7 +395,7 @@
   },
   "crates/shell-builtins/src/builtins/mod.rs": {
    "fn runs_system_program_on_text": "f57794e0b0cfc378",
-   "fn would_defer": "1cec5c5585aab686"
+   "fn would_defer": "e0d64ea78e8c23be"
   },
   "crates/shell-builtins/src/pipeline.rs": {
    "const NETWORK_COMMANDS": "393327d4d6eb14a2"
