@@ -473,7 +473,7 @@ fn closed_ids(line: &str) -> Vec<String> {
 
 #[test]
 fn closing_a_session_ends_its_worker_and_forgets_its_id() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = mortal_worker(&monitor, "gone", None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &close_line(1, "gone"));
@@ -506,7 +506,7 @@ fn closing_a_session_ends_its_worker_and_forgets_its_id() {
 
 #[test]
 fn closing_a_session_that_does_not_exist_is_not_found() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &close_line(7, "nowhere"));
     send(
@@ -528,7 +528,7 @@ fn closing_a_session_that_does_not_exist_is_not_found() {
 
 #[test]
 fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let parent = mortal_worker(&monitor, "p", None);
     let isolated = mortal_worker(&monitor, "i", Some("p"));
     let grandchild = mortal_worker(&monitor, "g", Some("i"));
@@ -550,7 +550,7 @@ fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
 
 #[test]
 fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (seen, arrived) = mpsc::channel();
     let seen = Mutex::new(seen);
     let fake = fake_with_control(&monitor, "busy", None, None, true, move |stream| {
@@ -579,7 +579,7 @@ fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
 
 #[test]
 fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let stuck = fake_worker(&monitor, "stuck", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &close_line(1, "stuck"));
@@ -601,7 +601,7 @@ fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
 
 #[test]
 fn closing_a_session_whose_parent_chain_loops_still_returns() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let old = mortal_worker(&monitor, "b", None);
     mortal_worker(&monitor, "a", Some("b"));
     monitor.retire(&old.worker);
@@ -621,18 +621,26 @@ fn closing_a_session_whose_parent_chain_loops_still_returns() {
 
 #[test]
 fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
-    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (child, _control) = monitor
-        .worker("c".to_string(), Some("p".to_string()))
+        .worker(
+            "c".to_string(),
+            Some("p".to_string()),
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
-    assert!(monitor.claim("c"));
+    assert!(monitor.claim("c").unwrap());
     assert!(!monitor.settle("c", Some(&child)));
     assert!(monitor.lookup("c").is_none());
     let _parent = mortal_worker(&monitor, "p", None);
     let (child, _control) = monitor
-        .worker("c".to_string(), Some("p".to_string()))
+        .worker(
+            "c".to_string(),
+            Some("p".to_string()),
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
-    assert!(monitor.claim("c"));
+    assert!(monitor.claim("c").unwrap());
     assert!(monitor.settle("c", Some(&child)));
     assert!(monitor.lookup("c").is_some());
 }
