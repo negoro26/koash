@@ -23,6 +23,7 @@ fn enable_controllers(dir: &Path) -> io::Result<()> {
 
 pub(crate) struct Cgroups {
     base: PathBuf,
+    adopted: bool,
 }
 
 pub(crate) struct Group {
@@ -117,6 +118,31 @@ fn sibling_of(own: &Path) -> io::Result<PathBuf> {
     Ok(base)
 }
 
+fn is_session_group(name: &str) -> bool {
+    name.starts_with("s-") || name.starts_with("x-")
+}
+
+fn in_a_session_group(own: &Path) -> bool {
+    let named = own
+        .file_name()
+        .is_some_and(|name| is_session_group(&name.to_string_lossy()));
+    let under_koash = own.parent().is_some_and(|parent| {
+        parent
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("koash-"))
+    });
+    named && under_koash
+}
+
+fn session_groups_remain(base: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.path().is_dir() && is_session_group(&entry.file_name().to_string_lossy())
+    })
+}
+
 fn sweep_dead_siblings(parent: &Path, namespace: u64) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
@@ -147,10 +173,32 @@ fn sweep_dead_siblings(parent: &Path, namespace: u64) {
     }
 }
 
+fn choose_base(own: &Path) -> io::Result<(PathBuf, bool)> {
+    if in_a_session_group(own) {
+        return Err(io::Error::other(
+            "this process already runs inside a koash session group",
+        ));
+    }
+    if alone(own) {
+        return match adopt_own(own) {
+            Ok(base) => Ok((base, true)),
+            Err(adopted) => sibling_of(own)
+                .map(|base| (base, false))
+                .map_err(|sibling| {
+                    io::Error::other(format!("own scope: {adopted}; sibling group: {sibling}"))
+                }),
+        };
+    }
+    sibling_of(own).map(|base| (base, false))
+}
+
 impl Cgroups {
     #[cfg(test)]
     pub(crate) fn at(base: PathBuf) -> Self {
-        Self { base }
+        Self {
+            base,
+            adopted: false,
+        }
     }
 
     pub(crate) fn detect() -> Result<Self, String> {
@@ -158,20 +206,22 @@ impl Cgroups {
         if let Some(parent) = own.parent() {
             sweep_dead_siblings(parent, pid_namespace());
         }
-        let base = if alone(&own) {
-            adopt_own(&own).or_else(|adopted| {
-                sibling_of(&own).map_err(|sibling| {
-                    io::Error::other(format!("own scope: {adopted}; sibling group: {sibling}"))
-                })
-            })
-        } else {
-            sibling_of(&own)
-        };
-        base.map(|base| Self { base }).map_err(|e| e.to_string())
+        choose_base(&own)
+            .map(|(base, adopted)| Self { base, adopted })
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn base(&self) -> &Path {
         &self.base
+    }
+
+    pub(crate) fn release(&self) {
+        if !self.adopted || session_groups_remain(&self.base) {
+            return;
+        }
+        let me = std::process::id().to_string();
+        let _ = fs::write(self.base.join("cgroup.procs"), &me);
+        let _ = fs::remove_dir(self.base.join("monitor"));
     }
 
     pub(crate) fn create(&self, name: &str, memory_mb: u64) -> io::Result<Group> {
@@ -348,5 +398,71 @@ mod tests {
     #[test]
     fn the_pid_namespace_is_a_number_on_linux() {
         assert_ne!(pid_namespace(), 0);
+    }
+
+    #[test]
+    fn a_monitor_inside_a_session_group_is_refused_a_base() {
+        let base = scratch();
+        let koash = base.join("koash-4026531836-4242");
+        fs::create_dir_all(&koash).unwrap();
+        for name in ["s-one", "x-two"] {
+            let own = koash.join(name);
+            fs::create_dir(&own).unwrap();
+            let error = choose_base(&own).unwrap_err().to_string();
+            assert!(error.contains("session group"), "{name}: {error}");
+            fs::remove_dir(&own).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_monitor_outside_any_session_group_takes_a_sibling_base() {
+        let base = scratch();
+        let parent = base.join("user-1000.scope");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(
+            parent.join("cgroup.subtree_control"),
+            "+memory +pids +cpu\n",
+        )
+        .unwrap();
+        let own = parent.join("koa.scope");
+        fs::create_dir(&own).unwrap();
+        let (chosen, adopted) = choose_base(&own).unwrap();
+        assert!(!adopted);
+        assert!(chosen.starts_with(&parent), "{}", chosen.display());
+        assert!(chosen.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_clean_exit_removes_the_monitor_group_only_when_no_session_groups_remain() {
+        let own = scratch();
+        fs::create_dir(own.join("monitor")).unwrap();
+        let cgroups = Cgroups {
+            base: own.clone(),
+            adopted: true,
+        };
+        fs::create_dir(own.join("s-one")).unwrap();
+        cgroups.release();
+        assert!(
+            own.join("monitor").exists(),
+            "the monitor group went while a session group remained"
+        );
+        fs::remove_dir(own.join("s-one")).unwrap();
+        cgroups.release();
+        assert!(!own.join("monitor").exists());
+        let sibling = scratch();
+        fs::create_dir(sibling.join("monitor")).unwrap();
+        Cgroups {
+            base: sibling.clone(),
+            adopted: false,
+        }
+        .release();
+        assert!(
+            sibling.join("monitor").exists(),
+            "a sibling base keeps its tree"
+        );
+        fs::remove_dir_all(&own).unwrap();
+        fs::remove_dir_all(&sibling).unwrap();
     }
 }

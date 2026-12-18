@@ -16,7 +16,6 @@ const FORK_IDLE_SECS: u64 = 300;
 const MAX_IDLE_SECS: u64 = 7 * 24 * 3600;
 const MAX_MEMORY_MB: u64 = 16 * 1024 * 1024;
 const DEFAULT_SESSIONS: usize = 256;
-const ADDRESS_SPACE_SLACK: u64 = 512 << 20;
 
 pub(crate) const PIDS_MAX: u64 = 1024;
 
@@ -255,13 +254,7 @@ pub(crate) fn cap_worker(memory_mb: u64) -> Result<(), StructuredDiagnostic> {
             None,
         )
     })?;
-    shell_kernel::cap_process(&[
-        (Resource::RLIMIT_DATA, data),
-        (
-            Resource::RLIMIT_AS,
-            data.saturating_add(ADDRESS_SPACE_SLACK),
-        ),
-    ])
+    shell_kernel::cap_process(&[(Resource::RLIMIT_DATA, data)])
 }
 
 #[cfg(test)]
@@ -385,12 +378,6 @@ mod tests {
             120
         );
         assert!(short.grant_fork(short.defaults(), None, Some(121)).is_err());
-    }
-
-    #[test]
-    fn every_accepted_memory_limit_fits_in_bytes_with_the_address_space_slack() {
-        let most = MAX_MEMORY_MB.checked_mul(1 << 20).unwrap();
-        assert!(most.checked_add(ADDRESS_SPACE_SLACK).is_some());
     }
 
     #[test]

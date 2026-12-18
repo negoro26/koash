@@ -173,11 +173,13 @@ pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
         if gate_ready {
             let mut byte = [0u8; 1];
             match gate.read(&mut byte) {
-                Ok(1) if byte[0] == KILL => deadline = Some(Instant::now() + GRACE),
+                Ok(1) if byte[0] == KILL => {
+                    deadline.get_or_insert_with(|| Instant::now() + GRACE);
+                }
                 Ok(1) => {}
                 _ => {
                     watching_gate = false;
-                    deadline = Some(Instant::now() + GRACE);
+                    deadline.get_or_insert_with(|| Instant::now() + GRACE);
                 }
             }
         }

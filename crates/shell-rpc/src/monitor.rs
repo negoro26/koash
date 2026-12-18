@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
-use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signal::{SigSet, Signal, kill, killpg};
+use nix::unistd::Pid;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -49,6 +50,9 @@ pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
 const MID_LINE: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_SESSIONS: usize = 256;
+const SUPERVISOR_WAIT: Duration = Duration::from_secs(5);
+const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(2);
+const SUPERVISOR_POLL: Duration = Duration::from_millis(50);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -169,6 +173,7 @@ struct Worker {
     replies: Mutex<BufReader<UnixStream>>,
     overran: AtomicBool,
     stalled: AtomicBool,
+    dismissed: AtomicBool,
     mid_line: Duration,
     gate: Mutex<Option<File>>,
     forks: AtomicUsize,
@@ -242,7 +247,12 @@ impl Worker {
     }
 
     fn dismiss(&self) {
+        self.dismissed.store(true, Ordering::SeqCst);
         let _ = lock(&self.orders).shutdown(Shutdown::Both);
+        self.pulse();
+    }
+
+    fn pulse(&self) {
         if let Some(gate) = lock(&self.gate).as_mut() {
             let _ = gate.write_all(&[supervisor::KILL]);
         }
@@ -405,6 +415,7 @@ impl Monitor {
             orders: Mutex::new(mine),
             overran: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
+            dismissed: AtomicBool::new(false),
             mid_line: Duration::from_millis(self.0.mid_line_ms.load(Ordering::Relaxed)),
             gate: Mutex::new(None),
             forks: AtomicUsize::new(0),
@@ -426,7 +437,7 @@ impl Monitor {
         let monitor = self.clone();
         thread::Builder::new().spawn(move || {
             if let Ok((mut child, group)) = arrival.recv() {
-                let status = child.wait();
+                let status = await_supervisor(&mut child, &watcher);
                 watcher.exit.mark_dead();
                 let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
                 let how = describe(status, granted.memory_mb, at_limit, self_cap.is_some());
@@ -728,6 +739,32 @@ fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<
 
 fn spawn_failure(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::Spawn, &e, None)
+}
+
+fn await_supervisor(child: &mut Child, worker: &Worker) -> std::io::Result<ExitStatus> {
+    let mut dismissed_at: Option<Instant> = None;
+    let mut woken_at: Option<Instant> = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let pid = Pid::from_raw(child.id() as i32);
+        match (woken_at, dismissed_at) {
+            (None, None) if worker.dismissed.load(Ordering::SeqCst) => {
+                dismissed_at = Some(Instant::now());
+            }
+            (None, Some(at)) if at.elapsed() >= SUPERVISOR_WAIT => {
+                let _ = kill(pid, Signal::SIGCONT);
+                worker.pulse();
+                woken_at = Some(Instant::now());
+            }
+            (Some(at), _) if at.elapsed() >= SUPERVISOR_STOP_GRACE => {
+                let _ = killpg(pid, Signal::SIGKILL);
+            }
+            _ => {}
+        }
+        thread::sleep(SUPERVISOR_POLL);
+    }
 }
 
 struct Client {
@@ -1481,6 +1518,13 @@ fn transient_accept(error: &std::io::Error) -> bool {
     )
 }
 
+fn block_termination() {
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGTERM);
+    mask.add(Signal::SIGINT);
+    let _ = mask.thread_block();
+}
+
 fn watch_termination(monitor: Monitor) {
     let mut mask = SigSet::empty();
     mask.add(Signal::SIGTERM);
@@ -1491,6 +1535,9 @@ fn watch_termination(monitor: Monitor) {
     let spawned = thread::Builder::new().spawn(move || {
         while mask.wait().is_err() {}
         monitor.kill_sessions();
+        if let Some(cgroups) = &monitor.0.cgroups {
+            cgroups.release();
+        }
         std::process::exit(0);
     });
     if spawned.is_err() {
@@ -1499,14 +1546,19 @@ fn watch_termination(monitor: Monitor) {
 }
 
 pub fn serve_stdio() -> Result<(), StructuredDiagnostic> {
+    block_termination();
     let monitor = Monitor::start()?;
     watch_termination(monitor.clone());
     let outcome = monitor.serve(std::io::stdin(), std::io::stdout());
     monitor.kill_sessions();
+    if let Some(cgroups) = &monitor.0.cgroups {
+        cgroups.release();
+    }
     outcome
 }
 
 pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
+    block_termination();
     let monitor = Monitor::start()?;
     watch_termination(monitor.clone());
     let bound = socket::bind_private(socket_path)?;
@@ -1521,6 +1573,9 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
             }
             Err(e) => {
                 monitor.kill_sessions();
+                if let Some(cgroups) = &monitor.0.cgroups {
+                    cgroups.release();
+                }
                 return Err(io_err(Code::SocketAccept)(e));
             }
         };
