@@ -77,7 +77,7 @@ grep -c alpha g h
 grep -c zzz g h
 grep -cH alpha g
 grep -c alpha - < g
-grep -rc alpha dd
+grep -rc alpha dd | sort
 grep -c alpha g missing 2>/dev/null
 cat g | grep -c alpha
 
@@ -87,9 +87,9 @@ printf 'gamma\n' > h
 mkdir -p dd/sub; printf 'alpha\n' > dd/a; printf 'alpha\n' > dd/sub/b; printf 'alpha\n' > dd/.hid
 grep -l alpha g h
 grep -l zzz g h
-grep -rl alpha dd
-grep -rl alpha dd/
-grep -rl alpha ./dd
+grep -rl alpha dd | sort
+grep -rl alpha dd/ | sort
+grep -rl alpha ./dd | sort
 grep -rl zzz dd; echo rc=$?
-cd dd; grep -rl alpha; cd ..
+cd dd; grep -rl alpha | sort; cd ..
 printf 'alpha\n' | grep -l alpha
