@@ -76,6 +76,21 @@ grep a bin text; echo $?; grep -c a bin; cat bin | grep c; echo $?; grep -q a bi
 0
 1
 
+#### grep keeps a match printed before the NUL and messages only a match after it
+## setup: printf 'secret\n' > deep; awk 'BEGIN { for (i = 0; i < 100000; i++) printf "x\n" }' >> deep; printf '\000y\n' >> deep
+## setup: printf 'secret\n' > pre; awk 'BEGIN { for (i = 0; i < 50000; i++) printf "x\n" }' > post; printf '\000zzz\n' >> post
+## stderr: !binary file matches
+grep secret deep; echo d:$?
+grep secret < deep; echo s:$?
+cat pre post | grep secret; echo f:$?
+---
+secret
+d:0
+secret
+s:0
+secret
+f:0
+
 #### a line ending is not part of the text column or the hash
 ## setup: printf 'a\r\nb\r\n' > crlf; printf 'a\nb\n' > lf
 cat crlf | to compact; cat lf | to compact
@@ -151,6 +166,81 @@ hello
 ## stderr: binary file matches
 cat f* | grep secret
 ---
+secret in 01
+secret in 02
+secret in 03
+secret in 04
+secret in 05
+secret in 06
+secret in 07
+secret in 08
+secret in 09
+secret in 10
+secret in 11
+secret in 12
+secret in 13
+secret in 14
+secret in 15
+secret in 16
+secret in 17
+secret in 18
+secret in 19
+secret in 20
+secret in 21
+secret in 22
+secret in 23
+secret in 24
+secret in 25
+secret in 26
+secret in 27
+secret in 28
+secret in 29
+secret in 30
+secret in 31
+secret in 32
+secret in 33
+secret in 34
+secret in 35
+secret in 36
+secret in 37
+secret in 38
+secret in 39
+secret in 40
+secret in 41
+secret in 42
+secret in 43
+secret in 44
+secret in 45
+secret in 46
+secret in 47
+secret in 48
+secret in 49
+secret in 50
+secret in 51
+secret in 52
+secret in 53
+secret in 54
+secret in 55
+secret in 56
+secret in 57
+secret in 58
+secret in 59
+secret in 60
+secret in 61
+secret in 62
+secret in 63
+secret in 64
+
+#### fused grep streams operands one at a time under a low fd limit
+## setup: awk 'BEGIN { for (i = 0; i < 2000; i++) printf "hello world\n" > sprintf("h%04d", i) }' </dev/null
+sh -c 'ulimit -n 256; exec "$KOA" -c "cat h* | grep hello"' > many 2> manyerr
+echo rc:$?
+wc -l < many
+grep -c E_CAT manyerr
+---
+rc:0
+2000
+0
 
 #### lines that differ only in invalid bytes get different tags and anchors
 ## setup: printf 'a\377\nb\n' > f; printf 'a\376\nb\n' > g; printf 'a\376\nb\n' > keep; printf 'X\nb\n' > want

@@ -303,9 +303,36 @@ def drive_fused(cmd):
     elif g.stdout != k.stdout:
         bad.append(f"[fused] {cmd!r} stdout: gnu {show(g.stdout)}, koa {show(k.stdout)}")
 
+
+def drive_fd_limit():
+    gnu_root, koa_root = fixture(), fixture()
+    try:
+        for root in (gnu_root, koa_root):
+            for i in range(2000):
+                with open(os.path.join(root, f"h{i:04d}"), "wb") as fh:
+                    fh.write(b"hello world\n")
+        gnu = run_with_case_id(
+            ["bash", "-c", "ulimit -n 256; " + gnu_form("cat h* | grep hello")],
+            gnu_root, ENV, timeout=60, capture_output=True, stdin=subprocess.DEVNULL)
+        k = run_with_case_id(
+            ["bash", "-c", 'ulimit -n 256; exec "$0" -c "$1"', koa, "cat h* | grep hello"],
+            koa_root, ENV, timeout=60, capture_output=True, stdin=subprocess.DEVNULL)
+        hung = False
+    except subprocess.TimeoutExpired:
+        hung = True
+    dispose(gnu_root, koa_root)
+    if hung:
+        bad.append("[fd] fused grep under ulimit -n 256 hung")
+    elif gnu.stdout != k.stdout:
+        bad.append(f"[fd] fused grep under ulimit -n 256: gnu {len(gnu.stdout.splitlines())} lines, koa {len(k.stdout.splitlines())} lines")
+    elif gnu.returncode != k.returncode:
+        bad.append(f"[fd] fused grep under ulimit -n 256: status gnu {gnu.returncode}, koa {k.returncode}")
+
 # The fused 65-operand case lives in bytes.txt: GNU's own output there depends on
-# pipe-read timing (0, partial and full pre-NUL output all occur), so there is no
-# stable reference to compare against. The long-line shape is deterministic.
+# pipe-read timing (0, partial and full pre-NUL output all occur); bytes.txt pins the
+# full pre-NUL output, one of GNU's outputs. The long-line shape is deterministic.
 total += 1
 drive_fused("cat longline | grep zz")
+total += 1
+drive_fd_limit()
 finish(f"checked {total} commands on {len(INPUTS)} inputs through stdout, a redirect, a pipe and $( ) against the system programs", limit=None, width=330)
