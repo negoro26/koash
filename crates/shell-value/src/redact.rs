@@ -7,6 +7,7 @@ const MIN_SECRET_LEN: usize = 8;
 const MASK: &str = "[REDACTED]";
 const MAX_LINE_NEEDLES: usize = 512;
 const MAX_LINE_BYTES: usize = SeenSecrets::MAX_BYTES;
+const MAX_LINE_MISSES: usize = 64;
 
 const FORMS: [fn(&str) -> String; 12] = [
     str::to_string,
@@ -168,8 +169,9 @@ impl Redactor {
         let mut needles = Vec::new();
         let mut raw = Vec::new();
         let mut rows = Vec::new();
-        let mut lines = LineBudget::default();
+        let mut cursors = Vec::new();
         for value in values {
+            let value = trim_row_ends(value);
             if value.len() < MIN_SECRET_LEN || !distinct.insert(value) {
                 continue;
             }
@@ -181,9 +183,24 @@ impl Redactor {
                 }
             };
             needles.extend(FORMS.iter().map(|form| form(&text)));
-            lines.add_text(&text, &mut needles);
-            lines.add_raw(value, &mut raw);
-            rows.extend(row_needles(&text));
+            cursors.push(LineCursor::new(value, text));
+        }
+        let mut budget = LineBudget::default();
+        'rounds: loop {
+            let mut active = false;
+            for cursor in cursors.iter_mut().filter(|cursor| !cursor.done) {
+                if !budget.room() {
+                    break 'rounds;
+                }
+                cursor.step(&mut budget, &mut needles, &mut raw);
+                active |= !cursor.done;
+            }
+            if !active {
+                break;
+            }
+        }
+        for cursor in &cursors {
+            rows.extend(cursor.rows());
         }
         needles.retain(|needle| needle.len() >= MIN_SECRET_LEN);
         Self { needles, raw, rows }.ordered()
@@ -319,7 +336,7 @@ impl SeenSecrets {
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
         self.values.iter().map(|value| &**value)
     }
 }
@@ -332,69 +349,153 @@ struct LineBudget {
 }
 
 impl LineBudget {
-    fn admit(&mut self, line: &[u8], needles: usize, bytes: usize) -> bool {
-        let fits = self.count + needles <= MAX_LINE_NEEDLES && self.bytes + bytes <= MAX_LINE_BYTES;
-        if fits && self.seen.insert(Box::from(line)) {
-            self.count += needles;
-            self.bytes += bytes;
-            return true;
-        }
-        false
+    fn room(&self) -> bool {
+        self.count < MAX_LINE_NEEDLES && self.bytes < MAX_LINE_BYTES
     }
 
-    fn full(&self) -> bool {
-        self.count >= MAX_LINE_NEEDLES || self.bytes >= MAX_LINE_BYTES
+    fn wants(&self, key: &[u8]) -> bool {
+        key.len() >= MIN_SECRET_LEN
+            && key.len() <= MAX_LINE_BYTES - self.bytes
+            && varied(key)
+            && !self.seen.contains(key)
     }
 
-    fn add_text(&mut self, text: &str, needles: &mut Vec<String>) {
-        let multi = text.contains(['\n', '\r']);
-        for line in text.split(['\n', '\r']).map(str::trim) {
-            if self.full() {
-                return;
-            }
-            if line.len() < MIN_SECRET_LEN || (!multi && line.len() == text.len()) {
-                continue;
-            }
-            let mut forms: Vec<String> = FORMS.iter().map(|form| form(line)).collect();
-            forms.retain(|form| form.len() >= MIN_SECRET_LEN);
-            forms.sort_unstable();
-            forms.dedup();
-            let bytes = forms.iter().map(String::len).sum();
-            if self.admit(line.as_bytes(), forms.len(), bytes) {
-                needles.extend(forms);
-            }
+    fn take(&mut self, key: &[u8], count: usize, bytes: usize) -> bool {
+        if self.count + count > MAX_LINE_NEEDLES || self.bytes + bytes > MAX_LINE_BYTES {
+            return false;
         }
-    }
-
-    fn add_raw(&mut self, value: &[u8], raw: &mut Vec<Box<[u8]>>) {
-        if std::str::from_utf8(value).is_ok() {
-            return;
-        }
-        for line in value.split(|b| matches!(b, b'\n' | b'\r')) {
-            if self.full() {
-                return;
-            }
-            let line = line.trim_ascii();
-            if line.len() >= MIN_SECRET_LEN
-                && std::str::from_utf8(line).is_err()
-                && self.admit(line, 1, line.len())
-            {
-                raw.push(Box::from(line));
-            }
-        }
+        self.seen.insert(Box::from(key));
+        self.count += count;
+        self.bytes += bytes;
+        true
     }
 }
 
-fn row_needles(text: &str) -> Vec<String> {
-    let whole = text.trim_end_matches(['\n', '\r']);
-    if !whole.contains('\n') || whole.len() < MIN_SECRET_LEN {
-        return Vec::new();
+struct LineCursor<'a> {
+    value: &'a [u8],
+    text: Cow<'a, str>,
+    multi: bool,
+    pos: usize,
+    misses: usize,
+    done: bool,
+    admitted: Vec<String>,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(value: &'a [u8], text: Cow<'a, str>) -> Self {
+        Self {
+            value,
+            multi: value.iter().any(|b| matches!(b, b'\n' | b'\r')),
+            text,
+            pos: 0,
+            misses: 0,
+            done: false,
+            admitted: Vec::new(),
+        }
     }
-    let mut rows = vec![whole.to_string()];
-    if whole.contains("\r\n") {
-        rows.push(whole.replace("\r\n", "\n"));
+
+    fn next_line(&mut self) -> Option<&'a [u8]> {
+        if self.pos > self.value.len() {
+            return None;
+        }
+        let rest = &self.value[self.pos..];
+        match rest.iter().position(|b| matches!(b, b'\n' | b'\r')) {
+            Some(end) => {
+                self.pos += end + 1;
+                Some(&rest[..end])
+            }
+            None => {
+                self.pos = self.value.len() + 1;
+                Some(rest)
+            }
+        }
     }
-    rows
+
+    fn step(
+        &mut self,
+        budget: &mut LineBudget,
+        needles: &mut Vec<String>,
+        raw: &mut Vec<Box<[u8]>>,
+    ) {
+        while let Some(line) = self.next_line() {
+            let (key, text, lossy) = match std::str::from_utf8(line) {
+                Ok(text) => (text.trim().as_bytes(), Cow::Borrowed(text.trim()), false),
+                Err(_) => {
+                    let bytes = line.trim_ascii();
+                    (bytes, String::from_utf8_lossy(bytes), true)
+                }
+            };
+            if (!self.multi && key.len() == self.value.len()) || !budget.wants(key) {
+                continue;
+            }
+            let mut forms: Vec<String> = FORMS.iter().map(|form| form(&text)).collect();
+            forms.retain(|form| form.len() >= MIN_SECRET_LEN);
+            forms.sort_unstable();
+            forms.dedup();
+            let raw_cost = if lossy { key.len() } else { 0 };
+            let bytes = forms.iter().map(String::len).sum::<usize>() + raw_cost;
+            if !budget.take(key, forms.len() + usize::from(lossy), bytes) {
+                self.misses += 1;
+                if self.misses >= MAX_LINE_MISSES {
+                    break;
+                }
+                continue;
+            }
+            needles.extend(forms);
+            if lossy {
+                raw.push(Box::from(key));
+            }
+            self.admitted.push(text.into_owned());
+            return;
+        }
+        self.done = true;
+    }
+
+    fn rows(&self) -> Vec<String> {
+        let whole: &str = &self.text;
+        if !whole.contains('\n') {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        with_lf_variant(&mut rows, whole.to_string());
+        let mut lines: Vec<&String> = self.admitted.iter().collect();
+        lines.sort_by_key(|line| std::cmp::Reverse(line.len()));
+        let mut mixed = whole.to_string();
+        for line in lines {
+            mixed = mixed.replace(line.as_str(), MASK);
+        }
+        if mixed != whole && !mixed.replace(MASK, "").trim().is_empty() {
+            with_lf_variant(&mut rows, mixed);
+        }
+        rows
+    }
+}
+
+fn with_lf_variant(rows: &mut Vec<String>, text: String) {
+    if text.contains("\r\n") {
+        rows.push(text.replace("\r\n", "\n"));
+    }
+    rows.push(text);
+}
+
+fn trim_row_ends(bytes: &[u8]) -> &[u8] {
+    let is_end = |b: &u8| matches!(b, b'\n' | b'\r');
+    let start = bytes.iter().position(|b| !is_end(b)).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !is_end(b))
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
+fn varied(line: &[u8]) -> bool {
+    let Some((&first, rest)) = line.split_first() else {
+        return false;
+    };
+    let Some(&second) = rest.iter().find(|b| **b != first) else {
+        return false;
+    };
+    rest.iter().any(|b| *b != first && *b != second)
 }
 
 fn replace_bytes(hay: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
@@ -497,7 +598,7 @@ mod tests {
         let r = Redactor::from_env(&BTreeMap::from([("BIG_KEY".into(), secret.clone())]));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(r.needles.len() < 1024, "{} needles", r.needles.len());
-        assert!(r.needles.iter().any(|needle| needle == &secret));
+        assert!(r.needles.iter().any(|needle| needle == secret.trim_end()));
         assert_eq!(r.text("x line-00000000 y"), "x [REDACTED] y");
     }
 
@@ -527,6 +628,59 @@ mod tests {
             r.joined_rows("line\nzqx\nwvu\ncte\nvrk\nafter\n".to_string()),
             "line\n[REDACTED]\nafter\n"
         );
+    }
+
+    #[test]
+    fn a_large_junk_secret_does_not_starve_the_line_needles_of_a_real_one() {
+        let junk: String = (0..600).map(|n| format!("junk-line-{n:06}\n")).collect();
+        let real = "-----BEGIN-----\nrealline-aaaa1\nrealline-bbbb2\n-----END-----\n";
+        let r = Redactor::from_values([junk.as_bytes(), real.as_bytes()]);
+        assert_eq!(
+            r.text("a realline-aaaa1 b realline-bbbb2 c"),
+            "a [REDACTED] b [REDACTED] c"
+        );
+    }
+
+    #[test]
+    fn scanning_a_value_of_one_repeated_line_is_bounded() {
+        let secret = "repeated-line-0\n".repeat(2_000_000);
+        let (mut budget, mut needles, mut raw) = (LineBudget::default(), Vec::new(), Vec::new());
+        let mut cursor = LineCursor::new(secret.as_bytes(), Cow::Borrowed(&secret));
+        let started = std::time::Instant::now();
+        while !cursor.done {
+            cursor.step(&mut budget, &mut needles, &mut raw);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(needles, ["repeated-line-0"]);
+    }
+
+    #[test]
+    fn a_mask_never_eats_the_row_end_around_a_secret() {
+        let r = Redactor::from_values([b"\nzqx\nwvu\ncte\nvrk\n".as_slice()]);
+        assert_eq!(
+            r.bytes(b"before\nzqx\nwvu\ncte\nvrk\nafter".to_vec()),
+            b"before\n[REDACTED]\nafter"
+        );
+        assert_eq!(
+            r.joined_rows("-----\nzqx\nwvu\ncte\nvrk\nafter\n".to_string()),
+            "-----\n[REDACTED]\nafter\n"
+        );
+    }
+
+    #[test]
+    fn the_short_lines_of_a_mixed_secret_are_masked_once_its_long_lines_are() {
+        let r = Redactor::from_values([b"user\nLongPassword123\nok".as_slice()]);
+        let cells = r.text("user\nLongPassword123\nok");
+        assert_eq!(cells, "[REDACTED]");
+        let rows = ["user", &r.text("LongPassword123"), "ok", "next"].join("\n");
+        assert_eq!(r.joined_rows(rows), "[REDACTED]\nnext");
+    }
+
+    #[test]
+    fn a_line_of_fewer_than_three_distinct_bytes_is_not_a_needle() {
+        let r = Redactor::from_values([b"--------\n========\nrealline-aaaa1\n".as_slice()]);
+        assert_eq!(r.text("--------=========="), "--------==========");
+        assert_eq!(r.text("x realline-aaaa1"), "x [REDACTED]");
     }
 
     #[test]

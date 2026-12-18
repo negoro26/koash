@@ -503,8 +503,8 @@ fn redactor_over<'a>(
         PROCESS_SECRETS
             .iter()
             .map(|secret| &**secret)
-            .chain(seen.iter())
             .chain(Redactor::secrets_in(env))
+            .chain(seen.iter().rev())
             .chain(extra),
     )
 }
