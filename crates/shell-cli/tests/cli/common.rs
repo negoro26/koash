@@ -242,6 +242,25 @@ impl RpcClient {
         Ok(out)
     }
 
+    pub fn send_raw(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
+        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
+        stdin.write_all(text.as_bytes())?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn collect(&mut self, quiet: Duration) -> Vec<String> {
+        let end = Instant::now() + self.reply_timeout;
+        let mut lines = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left.min(quiet)) {
+                Ok(line) => lines.push(line),
+                Err(_) => break,
+            }
+        }
+        lines
+    }
+
     pub fn pipeline(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Vec<Value>>, Box<dyn Error>> {
         let first = self.next_id;
         let mut wire = String::new();

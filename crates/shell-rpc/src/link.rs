@@ -12,15 +12,9 @@ const MAX_ORDER: usize = 512 * 1024 * 1024;
 pub(crate) enum Order {
     Channel,
     Janitor,
-    Birth {
-        sid: String,
-        line: String,
-    },
-    Adopt {
-        sid: String,
-        line: String,
-        reply: String,
-    },
+    Birth { sid: String, line: String },
+    Adopt { sid: String, line: String },
+    Handoff { token: String },
     Orphaned,
 }
 

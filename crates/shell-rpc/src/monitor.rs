@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::ops::ControlFlow;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -23,8 +23,8 @@ use shell_value::{Code, StructuredDiagnostic};
 use crate::frame::{self, Arrival};
 use crate::link::{self, Order};
 use crate::protocol::{
-    Envelope, ExecParams, ForkParams, RpcResponse, SessionIdParams, answer_id, diag, io_err,
-    not_found,
+    Envelope, ExecParams, ForkOrder, ForkParams, RpcResponse, SessionIdParams, answer_id, diag,
+    io_err, not_found,
 };
 use crate::socket;
 
@@ -33,6 +33,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 const DESCRIPTOR_TABLE: i32 = 4096;
+const MAX_SESSION_ID: usize = 256;
 pub(crate) const MAX_WORKER_LINE: usize = 128 * 1024 * 1024;
 const LINE_START: u64 = 64 * 1024;
 
@@ -159,9 +160,14 @@ impl Worker {
         self.dismiss();
     }
 
-    fn ask(&self, order: &Order) -> Result<String, StructuredDiagnostic> {
+    fn ask(
+        &self,
+        order: &Order,
+        descriptor: Option<BorrowedFd<'_>>,
+    ) -> Result<String, StructuredDiagnostic> {
         let mut replies = lock(&self.replies);
-        link::send(&lock(&self.orders), order, None).map_err(|_| lost(&self.sid, self.why()))?;
+        link::send(&lock(&self.orders), order, descriptor)
+            .map_err(|_| lost(&self.sid, self.why()))?;
         match read_capped(&mut *replies, self.line_cap) {
             Ok(Some(line)) => String::from_utf8(line).map_err(|_| lost(&self.sid, None)),
             Ok(None) => Err(lost(&self.sid, self.why())),
@@ -177,8 +183,12 @@ impl Worker {
             .map_err(|_| lost(&self.sid, self.why()))
     }
 
-    fn tell(&self, order: &Order) {
-        let _ = link::send(&lock(&self.orders), order, None);
+    fn tell(
+        &self,
+        order: &Order,
+        descriptor: Option<BorrowedFd<'_>>,
+    ) -> Result<(), StructuredDiagnostic> {
+        link::send(&lock(&self.orders), order, descriptor).map_err(|_| lost(&self.sid, self.why()))
     }
 
     fn dismiss(&self) {
@@ -193,6 +203,7 @@ enum Entry {
 
 struct Shared {
     line_cap: usize,
+    next_token: AtomicU64,
     table: Mutex<BTreeMap<String, Entry>>,
     settled: Condvar,
     next_id: AtomicU64,
@@ -215,6 +226,7 @@ impl Monitor {
     fn with(line_cap: usize) -> Self {
         Self(Arc::new(Shared {
             line_cap,
+            next_token: AtomicU64::new(1),
             table: Mutex::new(BTreeMap::new()),
             settled: Condvar::new(),
             next_id: AtomicU64::new(1),
@@ -228,7 +240,7 @@ impl Monitor {
             return Ok(Arc::clone(worker));
         }
         let worker = self.spawn(String::new(), None).map_err(spawn_failure)?;
-        worker.ask(&Order::Janitor)?;
+        worker.ask(&Order::Janitor, None)?;
         *slot = Some(Arc::clone(&worker));
         Ok(worker)
     }
@@ -295,7 +307,7 @@ impl Monitor {
             orphans
         };
         for child in orphans {
-            child.tell(&Order::Orphaned);
+            let _ = child.tell(&Order::Orphaned, None);
         }
     }
 
@@ -336,6 +348,10 @@ impl Monitor {
         }
     }
 
+    fn token(&self) -> String {
+        format!("copy-{}", self.0.next_token.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn allocate(&self) -> String {
         let mut table = lock(&self.0.table);
         loop {
@@ -363,6 +379,7 @@ impl Monitor {
         sid: String,
         parent: Option<String>,
         order: &Order,
+        descriptor: Option<BorrowedFd<'_>>,
         id: Option<&Value>,
     ) -> Result<(Arc<Worker>, String), Vec<u8>> {
         let refuse = |error: StructuredDiagnostic| {
@@ -372,7 +389,7 @@ impl Monitor {
         let worker = self
             .spawn(sid.clone(), parent)
             .map_err(|e| refuse(spawn_failure(e)))?;
-        let line = worker.ask(order).map_err(|e| {
+        let line = worker.ask(order, descriptor).map_err(|e| {
             worker.dismiss();
             refuse(e)
         })?;
@@ -441,11 +458,10 @@ struct Client {
 }
 
 impl Client {
-    fn line(&self, bytes: &[u8], flush: bool) -> bool {
+    fn put(&self, out: &mut BufWriter<Box<dyn Write + Send>>, bytes: &[u8], flush: bool) -> bool {
         if self.broken.load(Ordering::Relaxed) {
             return false;
         }
-        let mut out = lock(&self.out);
         let written = out
             .write_all(bytes)
             .and_then(|()| if flush { out.flush() } else { Ok(()) });
@@ -453,6 +469,10 @@ impl Client {
             self.broken.store(true, Ordering::Relaxed);
         }
         written.is_ok()
+    }
+
+    fn line(&self, bytes: &[u8], flush: bool) -> bool {
+        self.put(&mut lock(&self.out), bytes, flush)
     }
 
     fn respond(&self, id: Option<&Value>, result: Result<Value, StructuredDiagnostic>) {
@@ -488,11 +508,19 @@ struct Queue {
 #[derive(Default)]
 struct Pending(Mutex<Queue>);
 
+enum Refused {
+    Closed(Slot),
+    Duplicate(Slot),
+}
+
 impl Pending {
-    fn push(&self, slot: Slot) -> Result<(), Slot> {
+    fn push(&self, slot: Slot) -> Result<(), Refused> {
         let mut queue = lock(&self.0);
         if queue.closed {
-            return Err(slot);
+            return Err(Refused::Closed(slot));
+        }
+        if queue.slots.iter().any(|held| held.id == slot.id) {
+            return Err(Refused::Duplicate(slot));
         }
         queue.slots.push_back(slot);
         Ok(())
@@ -509,10 +537,17 @@ impl Pending {
         queue.closed = true;
         std::mem::take(&mut queue.slots)
     }
+
+    fn is_closed(&self) -> bool {
+        lock(&self.0).closed
+    }
 }
 
-fn relay(client: &Client, chunk: &[u8], last: bool, drained: bool) -> bool {
-    client.line(chunk, last && drained)
+fn read_window(reader: &mut impl BufRead, chunk: &mut Vec<u8>) -> bool {
+    matches!(
+        reader.by_ref().take(LINE_START).read_until(b'\n', chunk),
+        Ok(1..)
+    )
 }
 
 fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pending) {
@@ -520,63 +555,43 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
     let mut chunk = Vec::new();
     'lines: loop {
         chunk.clear();
-        match reader
-            .by_ref()
-            .take(LINE_START)
-            .read_until(b'\n', &mut chunk)
-        {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if !read_window(&mut reader, &mut chunk) {
+            break;
         }
         let mut complete = chunk.last() == Some(&b'\n');
-        let captured = answer_id(&chunk).and_then(|id| pending.answered(&id));
+        let slot = answer_id(&chunk).and_then(|id| pending.answered(&id));
         if let Some(Slot {
             capture: Some(sender),
             ..
-        }) = captured
+        }) = slot
         {
-            let mut whole = std::mem::take(&mut chunk);
-            let mut over = false;
-            let mut ended = false;
-            while !complete && !over && !ended {
-                over = whole.len() > worker.line_cap;
-                match reader
-                    .by_ref()
-                    .take(LINE_START)
-                    .read_until(b'\n', &mut whole)
-                {
-                    _ if over => {}
-                    Ok(0) | Err(_) => ended = true,
-                    Ok(_) => complete = whole.last() == Some(&b'\n'),
+            let head = std::mem::take(&mut chunk);
+            while !complete {
+                chunk.clear();
+                if !read_window(&mut reader, &mut chunk) {
+                    let _ = sender.send(Err(lost(&worker.sid, worker.why())));
+                    break 'lines;
                 }
+                complete = chunk.last() == Some(&b'\n');
             }
-            if over {
-                worker.overrun();
-            }
-            if over || ended {
-                let _ = sender.send(Err(lost(&worker.sid, worker.why())));
-                break 'lines;
-            }
-            let _ = sender.send(Ok(whole));
+            let _ = sender.send(Ok(head));
             continue;
         }
+        let mut out = lock(&client.out);
         loop {
             let drained = reader.buffer().is_empty();
-            if !relay(client, &chunk, complete, drained) {
+            if !client.put(&mut out, &chunk, complete && drained) {
                 let _ = reader.get_ref().shutdown(Shutdown::Both);
             }
             if complete {
                 break;
             }
             chunk.clear();
-            match reader
-                .by_ref()
-                .take(LINE_START)
-                .read_until(b'\n', &mut chunk)
-            {
-                Ok(0) | Err(_) => break 'lines,
-                Ok(_) => complete = chunk.last() == Some(&b'\n'),
+            if !read_window(&mut reader, &mut chunk) {
+                client.put(&mut out, b"\n", true);
+                break 'lines;
             }
+            complete = chunk.last() == Some(&b'\n');
         }
     }
     let unanswered = pending.close();
@@ -591,6 +606,30 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
             None => client.respond(slot.id.as_ref(), Err(error)),
         }
     }
+}
+
+enum Sent {
+    Queued,
+    Back(Slot),
+    Duplicate(Slot),
+}
+
+enum Refusal {
+    Missing(Slot),
+    Answer(StructuredDiagnostic),
+}
+
+fn duplicate(slot: &Slot) -> StructuredDiagnostic {
+    let which = slot.id.as_ref().map_or_else(
+        || "an id-less request".to_string(),
+        |id| format!("request id {id}"),
+    );
+    diag(
+        Code::RpcParams,
+        format!(
+            "{which} is already in flight on this session; wait for its answer or use another id"
+        ),
+    )
 }
 
 struct Link {
@@ -627,11 +666,15 @@ impl Link {
         })
     }
 
-    fn send(&mut self, slot: Slot, raw: &[u8]) -> Result<(), Slot> {
+    fn send(&mut self, slot: Slot, raw: &[u8]) -> Sent {
         if self.worker.exit.gone() {
-            return Err(slot);
+            return Sent::Back(slot);
         }
-        self.pending.push(slot)?;
+        match self.pending.push(slot) {
+            Err(Refused::Closed(slot)) => return Sent::Back(slot),
+            Err(Refused::Duplicate(slot)) => return Sent::Duplicate(slot),
+            Ok(()) => {}
+        }
         self.dirty = true;
         let sent = self
             .writer
@@ -640,7 +683,11 @@ impl Link {
         if sent.is_err() {
             let _ = self.writer.get_ref().shutdown(Shutdown::Both);
         }
-        Ok(())
+        Sent::Queued
+    }
+
+    fn is_dead(&self) -> bool {
+        self.pending.is_closed()
     }
 
     fn flush(&mut self) {
@@ -685,6 +732,7 @@ impl Conn {
             .values_mut()
             .chain(self.helper.as_mut())
             .for_each(Link::flush);
+        self.sessions.retain(|_, link| !link.is_dead());
     }
 
     fn finish(&mut self) {
@@ -710,7 +758,7 @@ impl Conn {
             "exec" => self.exec(&envelope, id, line, raw),
             "session.snapshot" => self.snapshot(&envelope, id, raw),
             "session.create" | "session.restore" => self.create(id, line),
-            "session.fork" => self.fork(&envelope, id, line, raw),
+            "session.fork" => self.fork(&envelope, id, line),
             "session.schemas" => self.schemas(id, raw),
             other => self.client.respond(
                 id.as_ref(),
@@ -719,36 +767,27 @@ impl Conn {
         }
     }
 
-    fn refuse(&self, slot: &Slot, error: StructuredDiagnostic) {
-        if slot.capture.is_none() {
-            self.client.respond(slot.id.as_ref(), Err(error));
-        }
-    }
-
-    fn deliver(&mut self, sid: &str, mut slot: Slot, raw: &[u8]) -> Result<(), Slot> {
+    fn deliver(&mut self, sid: &str, mut slot: Slot, raw: &[u8]) -> Result<(), Refusal> {
         for _ in 0..2 {
             if let Some(link) = self.sessions.get_mut(sid) {
                 match link.send(slot, raw) {
-                    Ok(()) => return Ok(()),
-                    Err(back) => slot = back,
+                    Sent::Queued => return Ok(()),
+                    Sent::Duplicate(held) => return Err(Refusal::Answer(duplicate(&held))),
+                    Sent::Back(back) => slot = back,
                 }
             }
             self.sessions.remove(sid);
             let Some(worker) = self.monitor.lookup(sid) else {
-                return Err(slot);
+                return Err(Refusal::Missing(slot));
             };
             match Link::open(worker, &self.client) {
                 Ok(link) => {
                     self.sessions.insert(sid.to_string(), link);
                 }
-                Err(error) => {
-                    self.refuse(&slot, error);
-                    return Ok(());
-                }
+                Err(error) => return Err(Refusal::Answer(error)),
             }
         }
-        self.refuse(&slot, lost(sid, None));
-        Ok(())
+        Err(Refusal::Answer(lost(sid, None)))
     }
 
     fn refuse_unaddressed<T: serde::de::DeserializeOwned>(
@@ -777,12 +816,17 @@ impl Conn {
     }
 
     fn exec(&mut self, envelope: &Envelope, id: Option<Value>, line: &str, raw: &[u8]) {
-        let route = envelope.route();
+        let route = match envelope.route() {
+            Ok(route) => route,
+            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        };
         let Some(sid) = route.session_id else {
             return self.refuse_unaddressed::<ExecParams>(envelope, id.as_ref());
         };
-        let Err(slot) = self.deliver(&sid, Slot::relay(id.clone()), raw) else {
-            return;
+        let slot = match self.deliver(&sid, Slot::relay(id.clone()), raw) {
+            Ok(()) => return,
+            Err(Refusal::Answer(error)) => return self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Missing(slot)) => slot,
         };
         if !route.auto_create {
             return self.refuse_missing::<ExecParams>(envelope, id.as_ref(), &sid);
@@ -792,25 +836,35 @@ impl Conn {
                 sid: sid.clone(),
                 line: line.to_string(),
             };
-            if let Err(refusal) = self
-                .monitor
-                .start_worker(sid.clone(), None, &order, id.as_ref())
+            if let Err(refusal) =
+                self.monitor
+                    .start_worker(sid.clone(), None, &order, None, id.as_ref())
             {
                 self.client.line(&refusal, true);
                 return;
             }
         }
-        if self.deliver(&sid, slot, raw).is_err() {
-            self.client.respond(id.as_ref(), Err(not_found(&sid)));
+        match self.deliver(&sid, slot, raw) {
+            Ok(()) => {}
+            Err(Refusal::Answer(error)) => self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Missing(_)) => self.client.respond(id.as_ref(), Err(not_found(&sid))),
         }
     }
 
     fn snapshot(&mut self, envelope: &Envelope, id: Option<Value>, raw: &[u8]) {
-        let Some(sid) = envelope.route().session_id else {
+        let route = match envelope.route() {
+            Ok(route) => route,
+            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        };
+        let Some(sid) = route.session_id else {
             return self.refuse_unaddressed::<SessionIdParams>(envelope, id.as_ref());
         };
-        if self.deliver(&sid, Slot::relay(id.clone()), raw).is_err() {
-            self.refuse_missing::<SessionIdParams>(envelope, id.as_ref(), &sid);
+        match self.deliver(&sid, Slot::relay(id.clone()), raw) {
+            Ok(()) => {}
+            Err(Refusal::Answer(error)) => self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Missing(_)) => {
+                self.refuse_missing::<SessionIdParams>(envelope, id.as_ref(), &sid);
+            }
         }
     }
 
@@ -820,77 +874,96 @@ impl Conn {
             sid: sid.clone(),
             line: line.to_string(),
         };
-        let reply = match self.monitor.start_worker(sid, None, &order, id.as_ref()) {
+        let reply = match self
+            .monitor
+            .start_worker(sid, None, &order, None, id.as_ref())
+        {
             Ok((_, reply)) => reply.into_bytes(),
             Err(refusal) => refusal,
         };
         self.client.line(&reply, true);
     }
 
-    fn fork(&mut self, envelope: &Envelope, id: Option<Value>, line: &str, raw: &[u8]) {
+    fn fork(&mut self, envelope: &Envelope, id: Option<Value>, line: &str) {
         let params = match envelope.params::<ForkParams>() {
             Ok(params) => params,
             Err(error) => return self.client.respond(id.as_ref(), Err(error)),
         };
+        if params.session_id.len() > MAX_SESSION_ID {
+            let error = diag(Code::RpcParams, "session_id is too long");
+            return self.client.respond(id.as_ref(), Err(error));
+        }
+        let Some(parent) = self.monitor.lookup(&params.session_id) else {
+            let error = not_found(&params.session_id);
+            return self.client.respond(id.as_ref(), Err(error));
+        };
+        let Ok((parent_end, child_end)) = UnixStream::pair() else {
+            let error = diag(Code::Snapshot, "cannot open a pipe for the copy");
+            return self.client.respond(id.as_ref(), Err(error));
+        };
+        let token = self.monitor.token();
+        let handoff = Order::Handoff {
+            token: token.clone(),
+        };
+        if let Err(error) = parent.tell(&handoff, Some(parent_end.as_fd())) {
+            return self.client.respond(id.as_ref(), Err(error));
+        }
+        drop(parent_end);
+        let order = ForkOrder {
+            session_id: params.session_id.clone(),
+            isolated: params.isolated,
+            token,
+        };
+        let request = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "method": "worker.fork",
+            "params": order,
+        }))
+        .unwrap_or_default();
         let (sender, receiver) = mpsc::channel();
         let slot = Slot {
             id: id.clone(),
             capture: Some(sender),
         };
-        if self.deliver(&params.session_id, slot, raw).is_err() {
-            let error = not_found(&params.session_id);
-            return self.client.respond(id.as_ref(), Err(error));
+        match self.deliver(&params.session_id, slot, &request) {
+            Ok(()) => {}
+            Err(Refusal::Answer(error)) => return self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Missing(_)) => {
+                let error = not_found(&params.session_id);
+                return self.client.respond(id.as_ref(), Err(error));
+            }
         }
         if let Some(link) = self.sessions.get_mut(&params.session_id) {
             link.flush();
         }
-        let captured = match receiver.recv() {
-            Ok(Ok(captured)) => captured,
-            Ok(Err(error)) => return self.client.respond(id.as_ref(), Err(error)),
-            Err(_) => {
-                let error = lost(&params.session_id, None);
-                return self.client.respond(id.as_ref(), Err(error));
-            }
-        };
-        let reply = match verdict(&captured) {
-            Verdict::Failed => {
-                self.client.line(&captured, true);
-                return;
-            }
-            Verdict::Unreadable => {
-                let error = diag(Code::Snapshot, "the worker's fork reply was unreadable");
-                return self.client.respond(id.as_ref(), Err(error));
-            }
-            Verdict::Succeeded => String::from_utf8(captured),
-        };
-        let Ok(reply) = reply else {
-            let error = diag(Code::Snapshot, "the worker's fork reply was unreadable");
-            return self.client.respond(id.as_ref(), Err(error));
-        };
         let sid = self.monitor.allocate();
         let isolated = params.isolated.then_some(params.session_id);
-        let order = Order::Adopt {
+        let adopt = Order::Adopt {
             sid: sid.clone(),
             line: line.to_string(),
-            reply,
         };
-        let adopted = match self
-            .monitor
-            .start_worker(sid, isolated, &order, id.as_ref())
-        {
-            Ok((_, adopted)) => adopted.into_bytes(),
+        let adopted =
+            self.monitor
+                .start_worker(sid, isolated, &adopt, Some(child_end.as_fd()), id.as_ref());
+        drop(child_end);
+        let _ = receiver.recv();
+        let reply = match adopted {
+            Ok((_, reply)) => reply.into_bytes(),
             Err(refusal) => refusal,
         };
-        self.client.line(&adopted, true);
+        self.client.line(&reply, true);
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {
-        let mut slot = Slot::relay(id);
+        let mut slot = Slot::relay(id.clone());
         for _ in 0..2 {
             if let Some(link) = self.helper.as_mut() {
                 match link.send(slot, raw) {
-                    Ok(()) => return,
-                    Err(back) => slot = back,
+                    Sent::Queued => return,
+                    Sent::Duplicate(held) => {
+                        return self.client.respond(id.as_ref(), Err(duplicate(&held)));
+                    }
+                    Sent::Back(back) => slot = back,
                 }
             }
             self.helper = None;
@@ -900,10 +973,10 @@ impl Conn {
                 .and_then(|worker| Link::open(worker, &self.client));
             match opened {
                 Ok(link) => self.helper = Some(link),
-                Err(error) => return self.refuse(&slot, error),
+                Err(error) => return self.client.respond(id.as_ref(), Err(error)),
             }
         }
-        self.refuse(&slot, lost("", None));
+        self.client.respond(id.as_ref(), Err(lost("", None)));
     }
 }
 

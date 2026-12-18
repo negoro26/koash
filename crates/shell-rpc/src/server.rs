@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet, btree_map};
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -16,9 +17,7 @@ use shell_builtins::{
     expand_words_without_effects, flag_spellings, lookup, run_program, runs_system_program_on_text,
     would_defer, writes_file,
 };
-use shell_kernel::{
-    ForkImage, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi,
-};
+use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
 use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
@@ -27,9 +26,10 @@ use shell_value::{
 };
 
 use crate::frame;
+use crate::handoff::{self, Handoffs, MAX_FORK_IMAGE};
 use crate::protocol::{
-    CreateParams, ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
-    RpcResponse, SessionIdParams, StreamRule, diag, io_err, not_found, parse_params,
+    CreateParams, ExecParams, ForkOrder, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
+    RpcResponse, SessionIdParams, StreamRule, diag, io_err, not_found, parse_params, salvage_id,
 };
 
 pub(crate) const STACK: usize = 256 * 1024 * 1024;
@@ -186,7 +186,7 @@ enum Payload<'a> {
     Stderr(String),
 }
 
-type Parsed = Result<Incoming, StructuredDiagnostic>;
+type Parsed = Result<Incoming, Rejected>;
 
 fn busy(id: &str) -> StructuredDiagnostic {
     diag(
@@ -518,6 +518,7 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
 pub(crate) struct RpcServer {
     sessions: Sessions,
     orphaned: Arc<AtomicBool>,
+    handoffs: Arc<Handoffs>,
 }
 
 impl RpcServer {
@@ -529,6 +530,7 @@ impl RpcServer {
                 freed: Condvar::new(),
             }),
             orphaned: Arc::new(AtomicBool::new(false)),
+            handoffs: Arc::new(Handoffs::default()),
         }
     }
 
@@ -556,7 +558,12 @@ impl RpcServer {
             .spawn(move || server.dispatch(rx, &writer))
             .map_err(io_err(Code::RpcThread))?;
         let read = frame::requests(source, |arrival| {
-            let parsed = frame::parse_request::<RpcRequest>(arrival.line).map(classify);
+            let parsed = match arrival.line {
+                Ok(text) => frame::parse_request::<RpcRequest>(Ok(text))
+                    .map(classify)
+                    .map_err(|error| (salvage_id(text), error)),
+                Err(error) => Err((None, error)),
+            };
             match tx.send(parsed) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(_) => ControlFlow::Break(()),
@@ -598,7 +605,7 @@ impl RpcServer {
                     Ok(Incoming::Exec(Ok(job))) => self.handle_exec(*job, writer, &tx),
                     Ok(Incoming::Exec(Err((id, diag)))) => respond(writer, id.as_ref(), Err(diag)),
                     Ok(Incoming::Other(req)) => self.handle_request(req, writer),
-                    Err(diag) => respond(writer, None, Err(diag)),
+                    Err((id, diag)) => respond(writer, id.as_ref(), Err(diag)),
                 });
         drop(tx);
         let _ = worker.join();
@@ -610,7 +617,7 @@ impl RpcServer {
     fn handle_request(&self, req: RpcRequest, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
-            "session.fork" => self.params_call(req, writer, Self::fork),
+            "worker.fork" => self.params_call(req, writer, Self::deliver_copy),
             "session.schemas" => {
                 let schemas = catalog().map(schema_json).collect::<Vec<_>>();
                 respond(
@@ -680,28 +687,23 @@ impl RpcServer {
     pub(crate) fn adopt(
         &self,
         sid: &str,
-        reply: &str,
+        pipe: impl Read,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
-        #[derive(serde::Deserialize)]
-        struct Offered {
-            result: Image,
-        }
-        #[derive(serde::Deserialize)]
-        struct Image {
-            image: ForkImage,
-        }
-        let offered: Offered =
-            serde_json::from_str(reply).map_err(|e| diag(Code::Restore, e.to_string()))?;
-        Ok(self.register_as(sid, Session::from_fork_image(offered.result.image)))
+        let image = handoff::receive(pipe, MAX_FORK_IMAGE)?;
+        Ok(self.register_as(sid, Session::from_fork_image(image)))
     }
 
-    fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let image = self.with_session(&params.session_id, |session| {
-            Ok(session.fork_image(params.isolated))
-        })?;
-        let image = serde_json::to_value(image)
-            .map_err(|e| diag(Code::Snapshot, format!("the session cannot be copied: {e}")))?;
-        Ok(serde_json::json!({ "image": image }))
+    pub(crate) fn hand_off(&self, token: String, pipe: UnixStream) {
+        self.handoffs.put(token, pipe);
+    }
+
+    fn deliver_copy(&self, order: ForkOrder) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let pipe = self.handoffs.take(&order.token)?;
+        let copy = self.with_session(&order.session_id, |session| {
+            Ok(session.fork_image(order.isolated))
+        });
+        handoff::send(pipe, copy, MAX_FORK_IMAGE)?;
+        Ok(serde_json::json!({}))
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {

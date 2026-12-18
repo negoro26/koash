@@ -90,6 +90,16 @@ fn fake_worker(
     parent: Option<&str>,
     channel: impl Fn(UnixStream) + Send + Sync + 'static,
 ) -> Fake {
+    fake_with_control(monitor, sid, parent, None, channel)
+}
+
+fn fake_with_control(
+    monitor: &Monitor,
+    sid: &str,
+    parent: Option<&str>,
+    answer: Option<String>,
+    channel: impl Fn(UnixStream) + Send + Sync + 'static,
+) -> Fake {
     let (worker, control) = monitor
         .worker(sid.to_string(), parent.map(str::to_string))
         .unwrap();
@@ -104,6 +114,9 @@ fn fake_worker(
                 }
                 Ok(Some((order, _))) => {
                     let _ = seen.send(format!("{order:?}"));
+                    if let Some(answer) = &answer {
+                        let _ = link::reply(&control, answer.as_bytes());
+                    }
                 }
                 _ => {
                     let _ = seen.send("control closed".to_string());
@@ -127,80 +140,170 @@ fn requests(stream: UnixStream, mut answer: impl FnMut(Value, &mut UnixStream)) 
 }
 
 #[test]
-fn a_fork_reply_that_is_not_a_result_is_an_error_and_never_reaches_the_client_raw() {
-    let monitor = Monitor::with(MAX_WORKER_LINE);
-    for (n, reply) in [r#"{"id":ID}"#, r#"{"id":ID,"result":null}"#]
-        .into_iter()
-        .enumerate()
-    {
-        let sid = format!("parent-{n}");
-        fake_worker(&monitor, &sid, None, move |stream| {
-            requests(stream, |id, out| {
-                let line = reply.replace("ID", &id.to_string());
-                writeln!(out, "{line}").unwrap();
-            });
-        });
-        let (mut conn, wire) = conn(&monitor);
-        send(&mut conn, &fork_line(7, &sid));
-        let lines = wire.until("an error for the fork", |l| !l.is_empty());
-        assert_eq!(id_of(&lines[0]), 7, "{lines:?}");
-        assert_eq!(
-            code_of(&lines[0]).as_deref(),
-            Some("E_SNAPSHOT"),
-            "{lines:?}"
-        );
-        assert!(
-            !lines[0].contains(reply.split(',').next().unwrap_or("")),
-            "{lines:?}"
-        );
-        conn.finish();
-    }
+fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
+    let monitor = Monitor::with(4096);
+    let huge = format!("{}\n", "x".repeat(64 * 1024));
+    let fake = fake_with_control(&monitor, "big", None, Some(huge), drop);
+    let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
+    assert_eq!(error.code, Code::SessionLost);
+    assert!(error.message.contains("byte limit"), "{error:?}");
+    assert_eq!(fake.orders.recv_timeout(PATIENCE).unwrap(), "Janitor");
+    assert_eq!(
+        fake.orders.recv_timeout(PATIENCE).unwrap(),
+        "control closed"
+    );
 }
 
 #[test]
-fn a_fork_that_fails_in_the_parent_relays_the_parents_error() {
+fn a_second_request_with_an_id_already_in_flight_is_refused_not_misread() {
     let monitor = Monitor::with(MAX_WORKER_LINE);
-    fake_worker(&monitor, "parent", None, |stream| {
-        requests(stream, |id, out| {
-            writeln!(
-                out,
-                r#"{{"id":{id},"error":{{"code":"E_SNAPSHOT","message":"no"}}}}"#
-            )
-            .unwrap();
-        });
-    });
+    fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
     let (mut conn, wire) = conn(&monitor);
-    send(&mut conn, &fork_line(3, "parent"));
-    let lines = wire.until("the parent's error", |l| !l.is_empty());
+    send(&mut conn, &exec_line(1, "slow"));
+    send(&mut conn, &exec_line(1, "slow"));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
     assert_eq!(
         code_of(&lines[0]).as_deref(),
-        Some("E_SNAPSHOT"),
+        Some("E_RPC_PARAMS"),
         "{lines:?}"
     );
-    conn.finish();
+    assert!(lines[0].contains("already in flight"), "{lines:?}");
+    send(&mut conn, &exec_line(2, "slow"));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(wire.lines().len(), 1);
 }
 
 #[test]
-fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_client() {
-    let monitor = Monitor::with(4096);
-    let fake = fake_worker(&monitor, "big", None, |stream| {
-        requests(stream, |id, out| {
-            let image = "x".repeat(64 * 1024);
-            writeln!(out, r#"{{"id":{id},"result":{{"image":"{image}"}}}}"#).unwrap();
-        });
-    });
+fn two_id_less_requests_in_flight_are_refused_alike() {
+    let monitor = Monitor::with(MAX_WORKER_LINE);
+    fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
     let (mut conn, wire) = conn(&monitor);
-    send(&mut conn, &fork_line(1, "big"));
-    let lines = wire.until("a loss for the fork", |l| !l.is_empty());
+    let line = r#"{"method":"exec","params":{"session_id":"slow","command":"true"}}"#;
+    send(&mut conn, line);
+    send(&mut conn, line);
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert!(
+        lines[0].contains("id-less") && lines[0].contains("in flight"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started() {
+    let monitor = Monitor::with(MAX_WORKER_LINE);
+    let fake = fake_worker(&monitor, "gone", None, drop);
+    fake.worker.dismiss();
+    fake.worker.exit.mark_dead();
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(4, "gone"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 4, "{lines:?}");
     assert_eq!(
         code_of(&lines[0]).as_deref(),
         Some("E_SESSION_LOST"),
         "{lines:?}"
     );
-    assert!(lines[0].contains("byte limit"), "{lines:?}");
-    let seen = fake.orders.recv_timeout(PATIENCE).unwrap();
-    assert_eq!(seen, "control closed");
     conn.finish();
+}
+
+#[test]
+fn a_fork_of_a_session_that_does_not_exist_is_not_found() {
+    let monitor = Monitor::with(MAX_WORKER_LINE);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(4, "nowhere"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_NOT_FOUND"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_session_id_over_the_limit_is_refused_before_any_lookup() {
+    let monitor = Monitor::with(MAX_WORKER_LINE);
+    let (mut conn, wire) = conn(&monitor);
+    let sid = "s".repeat(300);
+    send(&mut conn, &exec_line(1, &sid));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_RPC_PARAMS"),
+        "{lines:?}"
+    );
+    assert!(lines[0].len() < 300, "{}", lines[0].len());
+}
+
+#[test]
+fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_into_it() {
+    let monitor = Monitor::with(4096);
+    let body = "a".repeat(200 * 1024);
+    let sent = body.clone();
+    fake_worker(&monitor, "slowline", None, move |stream| {
+        let sent = sent.clone();
+        requests(stream, move |id, out| {
+            let line = format!(r#"{{"event":"stream_chunk","id":{id},"stdout":"{sent}"}}"#);
+            let (first, rest) = line.split_at(100 * 1024);
+            out.write_all(first.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            writeln!(out, "{rest}").unwrap();
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "slowline"));
+    thread::sleep(Duration::from_millis(100));
+    send(&mut conn, r#"{"id":2,"method":"no.such.method"}"#);
+    let lines = wire.until("every line", |l| l.len() == 3);
+    let parsed: Vec<Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("torn line: {e}")))
+        .collect();
+    assert_eq!(parsed[0]["stdout"].as_str().map(str::len), Some(body.len()));
+    assert!(parsed[1..].iter().any(|l| l["event"] == "completed"));
+    assert!(
+        parsed[1..]
+            .iter()
+            .any(|l| l["error"]["code"] == "E_RPC_METHOD")
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
+    let monitor = Monitor::with(4096);
+    fake_worker(&monitor, "dies", None, |stream| {
+        requests(stream, |_, out| {
+            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+            out.shutdown(Shutdown::Both).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(9, "dies"));
+    let lines = wire.until("the loss", |l| l.len() == 2);
+    assert!(lines[0].chars().all(|c| c == 'a'), "{:.50}", lines[0]);
+    assert_eq!(id_of(&lines[1]), 9);
+    assert_eq!(
+        code_of(&lines[1]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_link_whose_worker_dropped_it_leaves_the_connections_table() {
+    let monitor = Monitor::with(MAX_WORKER_LINE);
+    fake_worker(&monitor, "flaky", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "flaky"));
+    wire.until("the loss", |l| l.len() == 1);
+    let end = Instant::now() + PATIENCE;
+    while !conn.sessions.is_empty() {
+        conn.flush_links();
+        assert!(Instant::now() < end, "the dead link is still held");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

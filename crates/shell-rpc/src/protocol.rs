@@ -26,6 +26,7 @@ pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(
 }
 
 const MAX_ID: usize = 4096;
+const MAX_SESSION_ID: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,19 +123,26 @@ impl Envelope {
         serde_json::from_str(raw.get()).map_err(|e| diag(Code::RpcParse, e.to_string()))
     }
 
-    pub(crate) fn route(&self) -> Route {
+    pub(crate) fn route(&self) -> Result<Route, StructuredDiagnostic> {
         let routing: Routing = self
             .params
             .as_ref()
             .and_then(|raw| serde_json::from_str(raw.get()).ok())
             .unwrap_or_default();
-        Route {
-            session_id: match routing.session_id {
-                Scalar::Text(sid) => Some(sid),
-                _ => None,
-            },
+        let session_id = match routing.session_id {
+            Scalar::Text(sid) if sid.len() > MAX_SESSION_ID => {
+                return Err(diag(
+                    Code::RpcParams,
+                    format!("session_id is longer than {MAX_SESSION_ID} bytes"),
+                ));
+            }
+            Scalar::Text(sid) => Some(sid),
+            _ => None,
+        };
+        Ok(Route {
+            session_id,
             auto_create: matches!(routing.auto_create, Scalar::Flag(true)),
-        }
+        })
     }
 
     pub(crate) fn params<T: serde::de::DeserializeOwned>(&self) -> Result<T, StructuredDiagnostic> {
@@ -142,6 +150,18 @@ impl Envelope {
         let text = if text == "null" { "{}" } else { text };
         serde_json::from_str(text).map_err(|e| diag(Code::RpcParams, without_position(&e)))
     }
+}
+
+pub(crate) fn salvage_id(line: &str) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Addressed {
+        id: Option<Box<serde_json::value::RawValue>>,
+    }
+    let raw = serde_json::from_str::<Addressed>(line).ok()?.id?;
+    if raw.get().len() > MAX_ID {
+        return None;
+    }
+    serde_json::from_str(raw.get()).ok()
 }
 
 fn without_position(error: &serde_json::Error) -> String {
@@ -234,6 +254,14 @@ pub struct ForkParams {
     pub session_id: String,
     #[serde(default)]
     pub isolated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkOrder {
+    pub session_id: String,
+    pub isolated: bool,
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

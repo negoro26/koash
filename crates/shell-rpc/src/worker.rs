@@ -9,7 +9,7 @@ use std::time::Duration;
 use shell_value::{Code, StructuredDiagnostic};
 
 use crate::link::{self, Order};
-use crate::protocol::{RpcRequest, RpcResponse, io_err};
+use crate::protocol::{RpcResponse, diag, io_err, salvage_id};
 use crate::server::{RpcServer, STACK};
 
 const REAPER_INTERVAL: Duration = if cfg!(test) {
@@ -86,7 +86,7 @@ fn reap_when_done(server: RpcServer, control: UnixStream) {
 }
 
 fn request_id(line: &str) -> Option<serde_json::Value> {
-    serde_json::from_str::<RpcRequest>(line).ok()?.id
+    salvage_id(line)
 }
 
 fn report_birth(
@@ -130,10 +130,18 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
                 let born = server.birth(&sid, &line);
                 report_birth(&server, &control, &replies, &mut reaping, id.as_ref(), born)?;
             }
-            Order::Adopt { sid, line, reply } => {
+            Order::Adopt { sid, line } => {
                 let id = request_id(&line);
-                let born = server.adopt(&sid, &reply);
+                let born = match descriptor {
+                    Some(pipe) => server.adopt(&sid, UnixStream::from(pipe)),
+                    None => Err(diag(Code::Restore, "the copy's source never arrived")),
+                };
                 report_birth(&server, &control, &replies, &mut reaping, id.as_ref(), born)?;
+            }
+            Order::Handoff { token } => {
+                if let Some(pipe) = descriptor {
+                    server.hand_off(token, UnixStream::from(pipe));
+                }
             }
             Order::Orphaned => server.orphan(),
         }
