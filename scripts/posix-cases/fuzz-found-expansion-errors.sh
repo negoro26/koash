@@ -84,3 +84,12 @@ echo not-reached
 set -e
 (z[-1]=q; echo in-sub); echo "after-sub rc=$?"
 echo not-reached
+
+#### expansion-error-bad-substitution-aborts-the-line
+echo ${w:}; echo same-line
+echo next-line
+
+#### expansion-error-bad-substitution-exits-under-errexit
+set -e
+echo ${w:}
+echo not-reached

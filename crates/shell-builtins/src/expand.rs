@@ -315,6 +315,7 @@ fn param_name(param: &Param) -> String {
     match param {
         Param::Named(n) | Param::Element { name: n, .. } => n.to_string(),
         Param::Positional(n) => n.to_string(),
+        Param::Special(Special::LastBackground) => "!".to_string(),
         Param::Special(_) => String::new(),
         Param::Indirect(inner) => param_name(inner),
     }
@@ -887,7 +888,7 @@ impl<'a> Expander<'a> {
                         Some(p.span),
                         None,
                     ),
-                    failure: Failure::Line,
+                    failure: Failure::Errexit,
                 });
             }
             (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
