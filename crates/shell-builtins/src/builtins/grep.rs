@@ -240,18 +240,10 @@ fn probe(source: Source<'_>) -> io::Result<Probed<'_>> {
             inner: bytes,
             binary: Rc::clone(&binary),
         })),
-        Source::Path(path) => {
-            let mut file = File::open(path)?;
-            let mut head = Vec::new();
-            if file.metadata()?.is_file() {
-                io::Read::read_to_end(&mut io::Read::take(&mut file, CHUNK as u64), &mut head)?;
-                binary.set(has_nul(&head));
-            }
-            Input::Reader(Box::new(NulMap {
-                inner: io::Read::chain(io::Cursor::new(head), file),
-                binary: Rc::clone(&binary),
-            }))
-        }
+        Source::Path(path) => Input::Reader(Box::new(NulMap {
+            inner: File::open(path)?,
+            binary: Rc::clone(&binary),
+        })),
     };
     Ok(Probed { input, binary })
 }
@@ -301,15 +293,17 @@ fn search_target_file(
         }
         Collect::Lines(rows) => {
             let mut hit = false;
+            let mut binary_hit = false;
             let result = probed.search(searcher, matcher, |line_number, raw| {
                 hit = true;
                 if binary.get() {
+                    binary_hit = true;
                     return Ok(false);
                 }
                 push_hashline_line(rows, label, line_number, Line::new(raw).terminated());
                 Ok(true)
             });
-            if hit && binary.get() {
+            if binary_hit {
                 found.binary.push(label.to_string());
             }
             found.selected |= hit;
@@ -321,9 +315,11 @@ fn search_target_file(
             numbered,
         } => {
             let mut hit = false;
+            let mut binary_hit = false;
             let result = probed.search(searcher, matcher, |line_number, raw| {
                 hit = true;
                 if binary.get() {
+                    binary_hit = true;
                     return Ok(false);
                 }
                 if *labeled {
@@ -340,7 +336,7 @@ fn search_target_file(
                 }
                 Ok(true)
             });
-            if hit && binary.get() {
+            if binary_hit {
                 found.binary.push(label.to_string());
             }
             found.selected |= hit;
@@ -965,44 +961,8 @@ impl Scan<'_> {
     }
 }
 
-type Handles = Vec<Option<io::Result<File>>>;
-
-fn probe_heads(session: &Session, files: &[&str]) -> (bool, Handles) {
-    let mut room = CHUNK as u64;
-    let mut head = Vec::new();
-    let mut handles: Handles = Vec::new();
-    for operand in files {
-        let path = resolve_path(session, operand);
-        if room == 0 || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-            handles.push(None);
-            continue;
-        }
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) => {
-                handles.push(Some(Err(e)));
-                continue;
-            }
-        };
-        head.clear();
-        let ready = io::Read::read_to_end(&mut io::Read::take(&mut file, room), &mut head)
-            .and_then(|_| io::Seek::seek(&mut file, io::SeekFrom::Start(0)));
-        if let Err(e) = ready {
-            handles.push(Some(Err(e)));
-            continue;
-        }
-        handles.push(Some(Ok(file)));
-        if has_nul(&head) {
-            return (true, handles);
-        }
-        room = room.saturating_sub(head.len() as u64);
-    }
-    (false, handles)
-}
-
 pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan) -> Run {
     let matcher = plan.pattern.matcher()?;
-    let (binary, mut probed) = probe_heads(session, files);
     let mut scan = Scan {
         matcher: &matcher,
         searcher: SearcherBuilder::new()
@@ -1011,7 +971,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
             .bom_sniffing(false)
             .build(),
         numbered: !plan.count,
-        binary,
+        binary: false,
         buf: vec![0; CHUNK],
     };
     let mut keep = Keep {
@@ -1026,10 +986,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
     let mut total = 0u64;
     for (index, &operand) in files.iter().enumerate() {
         let path = resolve_path(session, operand);
-        let opened = probed
-            .get_mut(index)
-            .and_then(Option::take)
-            .unwrap_or_else(|| File::open(&path));
+        let opened = File::open(&path);
         if opened.is_ok() {
             session.record_read(&path);
         }
