@@ -13,7 +13,7 @@ use crate::link::{self, Order};
 use crate::protocol::{RpcResponse, diag, io_err, salvage_id};
 use crate::server::{FRONT_STACK, RpcServer};
 
-const REAPER_INTERVAL: Duration = if cfg!(test) {
+const SPILL_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
     Duration::from_secs(30)
@@ -71,7 +71,7 @@ fn janitor() -> Result<(), StructuredDiagnostic> {
     thread::Builder::new()
         .spawn(|| {
             loop {
-                thread::sleep(REAPER_INTERVAL);
+                thread::sleep(SPILL_INTERVAL);
                 let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
             }
         })
@@ -79,11 +79,25 @@ fn janitor() -> Result<(), StructuredDiagnostic> {
         .map_err(io_err(Code::RpcThread))
 }
 
+fn session_reaper() -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(50);
+    }
+    const DEFAULT: Duration = Duration::from_secs(30);
+    std::env::var("KOA_SESSION_REAPER_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(DEFAULT, |ms| {
+            Duration::from_millis(ms).max(Duration::from_millis(50))
+        })
+}
+
 fn reap_when_done(server: RpcServer, control: UnixStream) -> Result<(), StructuredDiagnostic> {
+    let interval = session_reaper();
     thread::Builder::new()
         .spawn(move || {
             loop {
-                thread::sleep(REAPER_INTERVAL);
+                thread::sleep(interval);
                 if server.reap() {
                     let _ = control.shutdown(Shutdown::Both);
                     return;
