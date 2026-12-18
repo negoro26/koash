@@ -948,3 +948,12 @@ z=$(printf '%070000d' 0)
 eval "echo {${z}1..2}" | md5sum
 eval "echo {-${z}1..1}" | md5sum
 eval "echo {${z}3..1}" | wc -c
+
+#### command-substitution-drops-nul-bytes
+exec 2>/dev/null
+a=$(printf 'a\0b\n')
+b=$(printf '\0\0\n')
+c=$(printf 'x\0\ny\0\n\n')
+printf '[%s] [%s] [%s]\n' "$a" "$b" "$c"
+printf '%s' "${#a} ${#b} ${#c}"
+echo
