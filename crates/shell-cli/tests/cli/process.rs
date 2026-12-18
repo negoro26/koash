@@ -395,7 +395,11 @@ fn every_builtin_output_path_ends_the_shell_with_141_when_its_reader_closes() ->
         (&[], "while true; do printf 'x\\n'; done".into(), false),
         (&[], format!("while true; do {rows}; done"), false),
         (&[], format!("while true; do {rows} | to json; done"), false),
-        (&[], format!("while true; do {rows} | to compact; done"), false),
+        (
+            &[],
+            format!("while true; do {rows} | to compact; done"),
+            false,
+        ),
         (&["--tsp"], format!("while true; do {rows}; done"), false),
         (&[], "while true; do echo x >&2; done".into(), true),
     ];

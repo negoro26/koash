@@ -28,7 +28,7 @@ pub use exec::{
 };
 pub use fs_util::{open_private_append, open_private_read, sweep_orphans};
 pub use history::History;
-pub use io::{ByteSource, Chunk, Endpoint, Fds, Stream};
+pub use io::{ByteSource, Chunk, Endpoint, Fds, SigPipe, Stream};
 pub use job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
 pub use kill::KillSwitch;
 pub use landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};

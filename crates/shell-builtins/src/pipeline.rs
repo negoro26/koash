@@ -159,6 +159,7 @@ impl Outcome {
 
 pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> Status {
     session.fds.install_base(sink.base());
+    session.fds.sigpipe().take();
     for notice in reap_background_jobs(session) {
         sink.stderr_line(&notice);
     }
@@ -270,6 +271,10 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
         }
         session.last_status = end.status;
         traps::fire_pending(session, ctx.mode);
+        if session.fds.sigpipe().take() {
+            session.last_status = Status::BROKEN_PIPE;
+            return stop(session, Status::BROKEN_PIPE);
+        }
         if end.flow != Flow::Next {
             return end.flow;
         }

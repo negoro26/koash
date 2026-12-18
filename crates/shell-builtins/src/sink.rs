@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc::Sender;
 
-use shell_kernel::{Chunk, Endpoint, Fds, Stream};
+use shell_kernel::{Chunk, Endpoint, Fds, SigPipe, Stream};
 use shell_surface::{SurfaceMode, render_surface, terminal_width};
 use shell_value::{StructuredDiagnostic, Value};
 
@@ -10,6 +10,39 @@ use shell_value::{StructuredDiagnostic, Value};
 pub struct Sink {
     fds: [Endpoint; 3],
     mode: SurfaceMode,
+    sigpipe: SigPipe,
+}
+
+struct Watched<'a, W> {
+    inner: W,
+    sigpipe: &'a SigPipe,
+}
+
+impl<W: Write> Watched<'_, W> {
+    fn watch<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &result {
+            raise_on_broken_pipe(self.sigpipe, e);
+        }
+        result
+    }
+}
+
+impl<W: Write> Write for Watched<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.watch(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.watch(result)
+    }
+}
+
+fn raise_on_broken_pipe(sigpipe: &SigPipe, e: &io::Error) {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        sigpipe.raise();
+    }
 }
 
 fn bad_fd() -> io::Error {
@@ -63,6 +96,7 @@ impl Sink {
                 Endpoint::Tty(Stream::Err),
             ],
             mode,
+            sigpipe: SigPipe::default(),
         }
     }
 
@@ -74,6 +108,7 @@ impl Sink {
                 Endpoint::rpc(Stream::Err, tx),
             ],
             mode: SurfaceMode::Plain,
+            sigpipe: SigPipe::default(),
         }
     }
 
@@ -82,6 +117,7 @@ impl Sink {
         Self {
             fds: [get(0), get(1), get(2)],
             mode,
+            sigpipe: fds.sigpipe().clone(),
         }
     }
 
@@ -101,24 +137,33 @@ impl Sink {
             (Endpoint::Tty(Stream::Out), value)
                 if self.mode == SurfaceMode::TernSurfaceProtocol || io::stdout().is_terminal() =>
             {
-                let mut stdout = io::stdout().lock();
+                let mut stdout = Watched {
+                    inner: io::stdout().lock(),
+                    sigpipe: &self.sigpipe,
+                };
                 render_surface(value, &mut stdout, self.mode, terminal_width(columns));
             }
             (out, value) => {
                 let bytes = value.into_text_bytes();
                 if !bytes.is_empty() {
-                    let _ = write_endpoint(out, bytes);
+                    self.put(out, bytes);
                 }
             }
         }
     }
 
+    fn put(&self, endpoint: &Endpoint, bytes: Vec<u8>) {
+        if let Err(e) = write_endpoint(endpoint, bytes) {
+            raise_on_broken_pipe(&self.sigpipe, &e);
+        }
+    }
+
     pub fn stdout(&self, bytes: Vec<u8>) {
-        let _ = write_endpoint(&self.fds[1], bytes);
+        self.put(&self.fds[1], bytes);
     }
 
     pub fn stderr(&self, bytes: Vec<u8>) {
-        let _ = write_endpoint(&self.fds[2], bytes);
+        self.put(&self.fds[2], bytes);
     }
 
     pub fn stderr_line(&self, line: &str) {

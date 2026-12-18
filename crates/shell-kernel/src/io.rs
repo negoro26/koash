@@ -1,4 +1,5 @@
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -121,9 +122,30 @@ impl Endpoint {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Fds(Vec<(u32, Endpoint)>);
+pub struct SigPipe(Arc<AtomicBool>);
+
+impl SigPipe {
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Fds(Vec<(u32, Endpoint)>, SigPipe);
 
 impl Fds {
+    pub fn sigpipe(&self) -> &SigPipe {
+        &self.1
+    }
+
     pub fn get(&self, fd: u32) -> Option<&Endpoint> {
         self.0.iter().find(|(n, _)| *n == fd).map(|(_, e)| e)
     }

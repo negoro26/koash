@@ -8,13 +8,14 @@ use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
+use shell_surface::SurfaceMode;
 use shell_syntax::ast::Name;
 use shell_value::{Code, Status, Value};
 
 use super::fs_ops::fail;
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
-use crate::sink::write_endpoint;
+use crate::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "read",
@@ -488,8 +489,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     if let Some(prompt) = args.value("prompt")
         && tty_in
     {
-        let err_fd = session.fds.get(2).cloned().unwrap_or(Endpoint::Closed);
-        let _ = write_endpoint(&err_fd, prompt.as_bytes().to_vec());
+        Sink::from_fds(&session.fds, SurfaceMode::Plain).stderr(prompt.as_bytes().to_vec());
     }
 
     let stdin = std::io::stdin();
