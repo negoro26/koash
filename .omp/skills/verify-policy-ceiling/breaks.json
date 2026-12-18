@@ -391,22 +391,64 @@
    "SocketsClosed": "TRUE"
   }
  },
- {
-  "name": "ruleset_drops_unix_scope",
-  "says": "a restricted exec can connect to the server socket although the kernel could stop it",
-  "catch": "probe",
-  "expect": [
-   "sock_scoped"
-  ],
-  "edits": [
-   {
-    "file": "crates/shell-kernel/src/landlock.rs",
-    "old": "        if abi >= ABI_RESOLVE_UNIX {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
-    "new": ""
-   }
-  ],
-  "replay": [
-   "R11"
-  ]
- }
-]
+  {
+   "name": "ruleset_drops_unix_scope",
+   "says": "a restricted exec can connect to the server socket although the kernel could stop it",
+   "catch": "probe",
+   "expect": [
+    "sock_scoped"
+   ],
+   "edits": [
+    {
+     "file": "crates/shell-kernel/src/landlock.rs",
+     "old": "        if abi >= ABI_RESOLVE_UNIX {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
+     "new": ""
+    }
+   ],
+   "replay": [
+    "R11"
+   ]
+  },
+  {
+   "name": "close_keeps_isolated",
+   "says": "release leaves an isolated child in the table, so a closed session keeps a live worker",
+   "catch": "variant",
+   "expect": [
+    "CloseReleasesIsolated"
+   ],
+   "variant": "close_keeps_isolated",
+   "edits": [
+    {
+     "file": "crates/shell-rpc/src/monitor.rs",
+     "old": "        table.remove(&worker.sid);\n        let mut released = vec![Arc::clone(worker)];\n        released.extend(isolated_under(&table, &worker.sid));\n        for gone in &released[1..] {\n            table.remove(&gone.sid);\n        }\n",
+     "new": "        table.remove(&worker.sid);\n        let released = vec![Arc::clone(worker)];\n"
+    }
+   ],
+   "replay": [
+    "R16a",
+    "R16b",
+    "R16c"
+   ]
+  },
+  {
+   "name": "ending_admits_work",
+   "says": "a worker whose control stream closed admits work although its session is ending",
+   "catch": "variant",
+   "expect": [
+    "EndingRefusesWork"
+   ],
+   "variant": "ending_admits_work",
+   "edits": [
+    {
+     "file": "crates/shell-rpc/src/server.rs",
+     "old": "        let mut table = lock(&self.sessions);\n        if table.closing {\n            return Err(ending(key));\n        }\n        let entry = match table.entries.entry(key.clone()) {",
+     "new": "        let mut table = lock(&self.sessions);\n        let entry = match table.entries.entry(key.clone()) {"
+    },
+    {
+     "file": "crates/shell-rpc/src/server.rs",
+     "old": "    let mut table = lock(sessions);\n    if table.closing {\n        return Err(ending(key));\n    }\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;",
+     "new": "    let mut table = lock(sessions);\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;"
+    }
+   ]
+  }
+ ]
