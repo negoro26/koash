@@ -24,6 +24,6 @@ Lean proves each law for a model. The Rust is only compared with the model by di
 ## Not covered
 
 - Pathname expansion's directory walk and `**`; `globset` (`ls --filter`, `grep --include`).
-- `Pattern::folded` (nocasematch): the Lean model has no case folding.
+- `Pattern::folded` (nocasematch): Lean sees a folded pattern only as the character sets koa's own predicate accepts, so the predicate itself is checked by the table in `equiv.rs` against bash. Known bug, `#[ignore]`d there: koa also folds `[[:upper:]]` and `[[:lower:]]`, bash does not.
 - Bounded pipe reads for `cmd | first N` and `head` (`read_bounded`): `FirstCut` describes them, no differential runs them.
 - `cat -r -L -`, non-regular files, `grep -q -l -r`, and the `ls` flags that stop fusion.

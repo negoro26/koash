@@ -23,6 +23,18 @@ BREAKS = {
         "letter == c || (self.fold",
         "letter.eq_ignore_ascii_case(&c) || (self.fold",
     ),
+    "fold-dropped": (
+        "glob",
+        "crates/shell-kernel/src/pattern.rs",
+        "self.fold = fold;",
+        "self.fold = false;",
+    ),
+    "fold-lit": (
+        "glob",
+        "crates/shell-kernel/src/pattern.rs",
+        "letter.to_lowercase().eq(c.to_lowercase())",
+        "letter.to_lowercase().eq(c.to_uppercase())",
+    ),
     "tag-last-wins": (
         "glob",
         "crates/shell-kernel/src/pattern.rs",
