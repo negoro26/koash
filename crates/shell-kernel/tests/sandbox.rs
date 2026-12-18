@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nix::fcntl::OFlag;
 use shell_kernel::{ChildGroup, ExternalSpec, SandboxPolicy, Session, spawn_external};
+use shell_syntax::ast::Name;
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("koa-sandbox-{tag}-{}", std::process::id()));
@@ -190,6 +191,57 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
     assert!(!restored.sandbox.restricted());
     std::fs::remove_dir_all(&root).unwrap();
 }
+#[test]
+fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
+    let root = scratch("fork-image");
+    let mut parent = Session::new(false).unwrap();
+    parent.pin_ceiling(&confined(&root, false)).unwrap();
+    parent.taint = shell_value::TaintLevel::UntrustedExternal;
+    parent
+        .vars
+        .set_scalar(&Name::parse("KEPT").unwrap(), "value".to_string())
+        .unwrap();
+    std::sync::Arc::make_mut(&mut parent.seen_secrets).remember([b"a-departed-secret".as_slice()]);
+
+    let wire = serde_json::to_vec(&parent.fork_image(true)).unwrap();
+    let child = Session::from_fork_image(serde_json::from_slice(&wire).unwrap());
+
+    assert_eq!(child.sandbox.writable_paths, parent.sandbox.writable_paths);
+    assert!(!child.sandbox.allow_network);
+    assert_eq!(child.taint, shell_value::TaintLevel::UntrustedExternal);
+    assert_eq!(child.vars.get_scalar("KEPT"), Some("value"));
+    assert!(child.isolation.is_some());
+    assert_eq!(
+        child.seen_secrets.iter().collect::<Vec<_>>(),
+        vec![b"a-departed-secret".as_slice()]
+    );
+    assert!(
+        Session::from_fork_image(parent.fork_image(false))
+            .isolation
+            .is_none()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_lowered_soft_limit_survives_a_snapshot_and_a_fork_image() {
+    let mut parent = Session::new(false).unwrap();
+    parent.set_soft_limit(nix::sys::resource::Resource::RLIMIT_NOFILE, 256);
+    let mut wire = Vec::new();
+    parent.snapshot().write_to(&mut wire).unwrap();
+    let restored =
+        Session::restore(shell_kernel::SessionSnapshot::read_from(wire.as_slice()).unwrap());
+    let forked = Session::from_fork_image(
+        serde_json::from_slice(&serde_json::to_vec(&parent.fork_image(false)).unwrap()).unwrap(),
+    );
+    for session in [restored, forked] {
+        assert_eq!(
+            session.soft_limit(nix::sys::resource::Resource::RLIMIT_NOFILE),
+            Some(256)
+        );
+    }
+}
+
 #[test]
 fn a_handoff_without_a_sandbox_policy_is_an_error() {
     let mut wire = Vec::new();

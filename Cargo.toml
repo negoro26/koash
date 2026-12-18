@@ -43,13 +43,17 @@ nix = { version = "0.29", default-features = false, features = [
   "poll",
   "resource",
   "socket",
+  "uio",
   "user",
 ] }
 serde = { version = "1", default-features = false, features = [
   "std",
   "derive",
 ] }
-serde_json = { version = "1", default-features = false, features = ["std"] }
+serde_json = { version = "1", default-features = false, features = [
+  "std",
+  "raw_value",
+] }
 crossterm = { version = "0.28", default-features = false, features = [
   "events",
 ] }

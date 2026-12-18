@@ -1,0 +1,661 @@
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use super::*;
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Default)]
+struct Wire(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Wire {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Wire {
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&lock(&self.0))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let lines = self.lines();
+            if done(&lines) {
+                return lines;
+            }
+            assert!(Instant::now() < end, "{what}: only {lines:.3?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn conn(monitor: &Monitor) -> (Conn, Wire) {
+    let wire = Wire::default();
+    let client = Arc::new(Client {
+        out: Mutex::new(BufWriter::new(Box::new(wire.clone()))),
+        broken: AtomicBool::new(false),
+    });
+    let conn = Conn {
+        monitor: monitor.clone(),
+        client,
+        sessions: HashMap::new(),
+        helper: None,
+    };
+    (conn, wire)
+}
+
+fn send(conn: &mut Conn, line: &str) {
+    conn.route(line, line.as_bytes());
+    conn.flush_links();
+}
+
+fn exec_line(id: u64, sid: &str) -> String {
+    exec_line_with(&id.to_string(), sid)
+}
+
+fn exec_line_with(id: &str, sid: &str) -> String {
+    format!(r#"{{"id":{id},"method":"exec","params":{{"session_id":"{sid}","command":"true"}}}}"#)
+}
+
+fn fork_line(id: u64, sid: &str) -> String {
+    format!(r#"{{"id":{id},"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#)
+}
+
+fn id_of(line: &str) -> Value {
+    serde_json::from_str::<Value>(line).unwrap()["id"].clone()
+}
+
+fn code_of(line: &str) -> Option<String> {
+    serde_json::from_str::<Value>(line).ok()?["error"]["code"]
+        .as_str()
+        .map(str::to_string)
+}
+
+struct Fake {
+    worker: Arc<Worker>,
+    orders: Receiver<String>,
+}
+
+fn fake_worker(
+    monitor: &Monitor,
+    sid: &str,
+    parent: Option<&str>,
+    channel: impl Fn(UnixStream) + Send + Sync + 'static,
+) -> Fake {
+    fake_with_control(monitor, sid, parent, None, channel)
+}
+
+fn fake_with_control(
+    monitor: &Monitor,
+    sid: &str,
+    parent: Option<&str>,
+    answer: Option<String>,
+    channel: impl Fn(UnixStream) + Send + Sync + 'static,
+) -> Fake {
+    let (worker, control) = monitor
+        .worker(sid.to_string(), parent.map(str::to_string))
+        .unwrap();
+    let (seen, orders): (Sender<String>, Receiver<String>) = mpsc::channel();
+    let channel = Arc::new(channel);
+    thread::spawn(move || {
+        loop {
+            match link::receive(&control) {
+                Ok(Some((Order::Channel, Some(fd)))) => {
+                    let (channel, stream) = (Arc::clone(&channel), UnixStream::from(fd));
+                    thread::spawn(move || channel(stream));
+                }
+                Ok(Some((order, _))) => {
+                    let _ = seen.send(format!("{order:?}"));
+                    if let Some(answer) = &answer {
+                        let _ = link::reply(&control, answer.as_bytes());
+                    }
+                }
+                _ => {
+                    let _ = seen.send("control closed".to_string());
+                    return;
+                }
+            }
+        }
+    });
+    assert!(monitor.settle(sid, Some(&worker)));
+    Fake { worker, orders }
+}
+
+fn requests(stream: UnixStream, mut answer: impl FnMut(Value, &mut UnixStream)) {
+    let mut reply = stream.try_clone().unwrap();
+    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        answer(
+            serde_json::from_str::<Value>(&line).unwrap()["id"].clone(),
+            &mut reply,
+        );
+    }
+}
+
+#[test]
+fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
+    let monitor = Monitor::with(4096);
+    let huge = format!("{}\n", "x".repeat(64 * 1024));
+    let fake = fake_with_control(&monitor, "big", None, Some(huge), drop);
+    let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
+    assert_eq!(error.code, Code::SessionLost);
+    assert!(error.message.contains("byte limit"), "{error:?}");
+    assert_eq!(fake.orders.recv_timeout(PATIENCE).unwrap(), "Janitor");
+    assert_eq!(
+        fake.orders.recv_timeout(PATIENCE).unwrap(),
+        "control closed"
+    );
+}
+
+#[test]
+fn a_second_request_with_an_id_already_in_flight_is_refused_not_misread() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "slow"));
+    send(&mut conn, &exec_line(1, "slow"));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_RPC_PARAMS"),
+        "{lines:?}"
+    );
+    assert!(lines[0].contains("already in flight"), "{lines:?}");
+    send(&mut conn, &exec_line(2, "slow"));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(wire.lines().len(), 1);
+}
+
+#[test]
+fn two_id_less_requests_in_flight_are_refused_alike() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "slow", None, |stream| requests(stream, |_, _| {}));
+    let (mut conn, wire) = conn(&monitor);
+    let line = r#"{"method":"exec","params":{"session_id":"slow","command":"true"}}"#;
+    send(&mut conn, line);
+    send(&mut conn, line);
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert!(
+        lines[0].contains("id-less") && lines[0].contains("in flight"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "gone", None, drop);
+    fake.worker.dismiss();
+    fake.worker.exit.mark_dead();
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(4, "gone"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 4, "{lines:?}");
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_fork_of_a_session_that_does_not_exist_is_not_found() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(4, "nowhere"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_NOT_FOUND"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn the_workers_private_fork_method_is_not_a_client_method() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (mut conn, wire) = conn(&monitor);
+    send(
+        &mut conn,
+        r#"{"id":3,"method":"worker.fork","params":{"session_id":"s","isolated":false,"token":"copy-1"}}"#,
+    );
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_RPC_METHOD"),
+        "{lines:?}"
+    );
+    assert_eq!(id_of(&lines[0]), 3);
+}
+
+#[test]
+fn a_session_id_over_the_limit_is_refused_before_any_lookup() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (mut conn, wire) = conn(&monitor);
+    let sid = "s".repeat(300);
+    send(&mut conn, &exec_line(1, &sid));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_RPC_PARAMS"),
+        "{lines:?}"
+    );
+    assert!(lines[0].len() < 300, "{}", lines[0].len());
+}
+
+#[test]
+fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_into_it() {
+    let monitor = Monitor::with(4096);
+    let body = "a".repeat(200 * 1024);
+    let sent = body.clone();
+    fake_worker(&monitor, "slowline", None, move |stream| {
+        let sent = sent.clone();
+        requests(stream, move |id, out| {
+            let line = format!(r#"{{"event":"stream_chunk","id":{id},"stdout":"{sent}"}}"#);
+            let (first, rest) = line.split_at(100 * 1024);
+            out.write_all(first.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            writeln!(out, "{rest}").unwrap();
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "slowline"));
+    thread::sleep(Duration::from_millis(100));
+    send(&mut conn, r#"{"id":2,"method":"no.such.method"}"#);
+    let lines = wire.until("every line", |l| l.len() == 3);
+    let parsed: Vec<Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("torn line: {e}")))
+        .collect();
+    assert_eq!(parsed[0]["stdout"].as_str().map(str::len), Some(body.len()));
+    assert!(parsed[1..].iter().any(|l| l["event"] == "completed"));
+    assert!(
+        parsed[1..]
+            .iter()
+            .any(|l| l["error"]["code"] == "E_RPC_METHOD")
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
+    let monitor = Monitor::with(4096);
+    fake_worker(&monitor, "dies", None, |stream| {
+        requests(stream, |_, out| {
+            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+            out.shutdown(Shutdown::Both).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(9, "dies"));
+    let lines = wire.until("the loss", |l| l.len() == 2);
+    assert!(lines[0].chars().all(|c| c == 'a'), "{:.50}", lines[0]);
+    assert_eq!(id_of(&lines[1]), 9);
+    assert_eq!(
+        code_of(&lines[1]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_link_whose_worker_dropped_it_leaves_the_connections_table() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "flaky", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "flaky"));
+    wire.until("the loss", |l| l.len() == 1);
+    let end = Instant::now() + PATIENCE;
+    while !conn.sessions.is_empty() {
+        conn.flush_links();
+        assert!(Instant::now() < end, "the dead link is still held");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_long_stream_chunk_passes_through_whole_whatever_the_line_limit() {
+    let monitor = Monitor::with(4096);
+    let body = "a".repeat(3 * 1024 * 1024);
+    let sent = body.clone();
+    fake_worker(&monitor, "stream", None, move |stream| {
+        let sent = sent.clone();
+        requests(stream, move |id, out| {
+            writeln!(
+                out,
+                r#"{{"event":"stream_chunk","id":{id},"stdout":"{sent}"}}"#
+            )
+            .unwrap();
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "stream"));
+    let lines = wire.until("the chunk and the completion", |l| l.len() == 2);
+    let chunk: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(chunk["stdout"].as_str().map(str::len), Some(body.len()));
+    assert_eq!(lines[1], r#"{"event":"completed","id":1,"exit_code":0}"#);
+    conn.finish();
+}
+
+#[test]
+fn a_request_sent_after_the_worker_dropped_its_channel_is_answered() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "flaky", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "flaky"));
+    wire.until("the first loss", |l| l.len() == 1);
+    send(&mut conn, &exec_line(2, "flaky"));
+    let lines = wire.until("the second loss", |l| l.len() == 2);
+    for (line, id) in lines.iter().zip([1, 2]) {
+        assert_eq!(id_of(line), id, "{lines:?}");
+        assert_eq!(
+            code_of(line).as_deref(),
+            Some("E_SESSION_LOST"),
+            "{lines:?}"
+        );
+    }
+    conn.finish();
+}
+
+#[test]
+fn a_channel_the_worker_reopens_serves_the_next_request() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let opened = Arc::new(AtomicUsize::new(0));
+    fake_worker(&monitor, "reopen", None, move |stream| {
+        if opened.fetch_add(1, Ordering::SeqCst) == 0 {
+            return;
+        }
+        requests(stream, |id, out| {
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "reopen"));
+    wire.until("the dropped channel's loss", |l| l.len() == 1);
+    send(&mut conn, &exec_line(2, "reopen"));
+    let lines = wire.until("an answer", |l| l.len() == 2);
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains(r#""event":"completed""#), "{lines:?}");
+    conn.finish();
+}
+
+#[test]
+fn a_worker_that_is_already_gone_is_never_registered_live() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (worker, _control) = monitor.worker("late".to_string(), None).unwrap();
+    assert!(monitor.claim("late"));
+    worker.exit.mark_dead();
+    assert!(!monitor.settle("late", Some(&worker)));
+    assert!(monitor.lookup("late").is_none());
+    assert!(monitor.claim("late"));
+}
+
+#[test]
+fn retiring_a_worker_that_does_not_hold_the_entry_orphans_nobody() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let parent = fake_worker(&monitor, "p", None, drop);
+    let child = fake_worker(&monitor, "c", Some("p"), drop);
+    let (stranger, _control) = monitor.worker("p".to_string(), None).unwrap();
+    monitor.retire(&stranger);
+    assert!(
+        child
+            .orders
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+    );
+    assert!(monitor.lookup("p").is_some());
+    monitor.retire(&parent.worker);
+    assert_eq!(child.orders.recv_timeout(PATIENCE).unwrap(), "Orphaned");
+    assert!(monitor.lookup("p").is_none());
+}
+
+#[test]
+fn the_envelope_refuses_what_the_request_parser_refuses_with_the_same_words() {
+    for line in [
+        r#"{"id":1}"#,
+        r#"{"method":5}"#,
+        r#"{"method":"x","bogus":1}"#,
+        r#"[]"#,
+        r#"{"method":"x","params":"#,
+        r#"{"method":"x","params":{]}"#,
+        r#"{"id":1,"id":2,"method":"x"}"#,
+    ] {
+        let old = serde_json::from_str::<crate::protocol::RpcRequest>(line)
+            .map(drop)
+            .map_err(|e| e.to_string());
+        let new = serde_json::from_str::<Envelope>(line)
+            .map(drop)
+            .map_err(|e| {
+                e.to_string()
+                    .replace("struct Envelope", "struct RpcRequest")
+            });
+        assert_eq!(new, old, "{line}");
+    }
+}
+
+#[test]
+fn a_request_id_longer_than_the_limit_is_refused_before_any_work() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (mut conn, wire) = conn(&monitor);
+    let id = "x".repeat(5000);
+    send(
+        &mut conn,
+        &format!(r#"{{"id":"{id}","method":"session.schemas"}}"#),
+    );
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_RPC_PARSE"),
+        "{lines:?}"
+    );
+    assert!(lines[0].len() < 400, "{}", lines[0].len());
+    conn.finish();
+}
+
+#[test]
+fn a_complete_line_reaches_the_client_even_while_the_next_one_is_half_written() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "half", None, |stream| {
+        requests(stream, |id, out| {
+            let whole = format!(r#"{{"event":"completed","id":{id},"exit_code":0}}"#);
+            write!(out, "{whole}\n{{\"event\":\"strea").unwrap();
+            thread::sleep(Duration::from_millis(900));
+            writeln!(out, r#"m_chunk"}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "half"));
+    thread::sleep(Duration::from_millis(300));
+    let lines = wire.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(r#""event":"completed""#), "{lines:?}");
+    conn.finish();
+}
+
+#[test]
+fn a_fork_ticket_is_taken_per_outstanding_copy_and_given_back() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "p", None, drop);
+    let held: Vec<_> = (0..MAX_OUTSTANDING)
+        .map(|_| fake.worker.admit_fork().unwrap())
+        .collect();
+    assert!(fake.worker.admit_fork().is_none());
+    drop(held);
+    assert!(fake.worker.admit_fork().is_some());
+}
+
+#[test]
+fn a_fork_over_the_outstanding_limit_is_refused_as_busy_before_anything_starts() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "busy", None, drop);
+    fake.worker.forks.store(MAX_OUTSTANDING, Ordering::SeqCst);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(2, "busy"));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_BUSY"),
+        "{lines:?}"
+    );
+    assert_eq!(id_of(&lines[0]), 2);
+}
+
+#[test]
+fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "p", None, drop);
+    let capture = |worker: &Arc<Worker>| {
+        let (sender, _receiver) = mpsc::channel();
+        Capture {
+            sender,
+            revoke: Some((Arc::clone(worker), "t".to_string())),
+            _ticket: None,
+        }
+    };
+    capture(&fake.worker).finish(Ok(br#"{"id":"t","result":{}}"#.to_vec()));
+    assert!(
+        fake.orders
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    capture(&fake.worker).finish(Ok(br#"{"id":"t","error":{"code":"E_SNAPSHOT"}}"#.to_vec()));
+    assert!(
+        fake.orders
+            .recv_timeout(PATIENCE)
+            .unwrap()
+            .contains("Revoke")
+    );
+    capture(&fake.worker).finish(Err(lost("p", None)));
+    assert!(
+        fake.orders
+            .recv_timeout(PATIENCE)
+            .unwrap()
+            .contains("Revoke")
+    );
+}
+
+#[test]
+fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (seen, requests_seen) = mpsc::channel::<String>();
+    let seen = Mutex::new(seen);
+    fake_worker(&monitor, "parent", None, move |stream| {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let _ = lock(&seen).send(line);
+        }
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(7, "parent"));
+    let lines = wire.until("the failed fork's answer", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 7, "{lines:?}");
+    let sent: Value = serde_json::from_str(&requests_seen.recv_timeout(PATIENCE).unwrap()).unwrap();
+    assert_eq!(sent["method"], "worker.fork");
+    assert!(
+        sent["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("copy-")),
+        "{sent}"
+    );
+    send(&mut conn, &exec_line(7, "parent"));
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(wire.lines().len(), 1, "{:?}", wire.lines());
+}
+
+#[test]
+fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "batch", None, |stream| {
+        let mut reply = stream.try_clone().unwrap();
+        let mut asked = Vec::new();
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            asked.push(serde_json::from_str::<Value>(&line).unwrap()["id"].clone());
+            if asked.len() == 2 {
+                let done = format!(r#"{{"event":"completed","id":{},"exit_code":0}}"#, asked[0]);
+                let ack = format!(r#"{{"id":{},"result":{{}}}}"#, asked[1]);
+                reply
+                    .write_all(format!("{done}\n{ack}\n").as_bytes())
+                    .unwrap();
+            }
+        }
+    });
+    let (mut conn, wire) = conn(&monitor);
+    let (sender, _receiver) = mpsc::channel();
+    let capture = Slot {
+        id: Some(Value::String("copy-9".into())),
+        capture: Some(Capture {
+            sender,
+            revoke: None,
+            _ticket: None,
+        }),
+    };
+    send(&mut conn, &exec_line(1, "batch"));
+    conn.deliver(
+        "batch",
+        capture,
+        br#"{"id":"copy-9","method":"worker.fork"}"#,
+    )
+    .ok()
+    .unwrap();
+    conn.flush_links();
+    thread::sleep(Duration::from_millis(400));
+    let lines = wire.lines();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the completed line is still in the buffer: {lines:?}"
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_fork_whose_token_equals_a_clients_request_id_takes_the_next_token() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (seen, requests_seen) = mpsc::channel::<String>();
+    let seen = Mutex::new(seen);
+    fake_worker(&monitor, "parent", None, move |stream| {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let _ = lock(&seen).send(line);
+        }
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line_with(r#""copy-1""#, "parent"));
+    let first: Value =
+        serde_json::from_str(&requests_seen.recv_timeout(PATIENCE).unwrap()).unwrap();
+    assert_eq!(first["id"], "copy-1");
+    send(&mut conn, &fork_line(50, "parent"));
+    let lines = wire.until("the fork's answer", |l| !l.is_empty());
+    assert!(!lines[0].contains("already in flight"), "{lines:?}");
+    assert_eq!(id_of(&lines[0]), 50, "{lines:?}");
+    let sent: Value = serde_json::from_str(&requests_seen.recv_timeout(PATIENCE).unwrap()).unwrap();
+    assert_eq!(sent["id"], "copy-2");
+}
+
+#[test]
+fn the_workers_token_table_holds_twice_what_the_monitor_admits() {
+    let handoffs = crate::handoff::Handoffs::default();
+    for n in 0..MAX_OUTSTANDING * 2 {
+        handoffs.put(format!("t{n}"), UnixStream::pair().unwrap().0);
+    }
+    for n in 0..MAX_OUTSTANDING * 2 {
+        assert!(handoffs.take(&format!("t{n}")).is_ok(), "t{n} was dropped");
+    }
+}

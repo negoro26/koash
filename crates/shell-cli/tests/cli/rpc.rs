@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use crate::common::{
     HEAVY_REPLY_TIMEOUT, KOA, KillOnDrop, REPLY_TIMEOUT, RpcClient, Scratch, Test, completed,
-    hermetic, koa_args, koa_with, server_run, spawn_rpc, spawn_server, stream,
+    error_code, hermetic, koa_args, koa_with, newest_worker_of, server_run, spawn_rpc,
+    spawn_server, stream,
 };
 
 fn processes_with_cmdline(needle: &str) -> Result<usize, std::io::Error> {
@@ -521,6 +522,308 @@ fn new_session(rpc: &mut RpcClient) -> Result<String, Box<dyn std::error::Error>
         .and_then(|v| v["result"]["session_id"].as_str())
         .ok_or("session.create reply")?
         .to_string())
+}
+
+#[test]
+fn a_worker_that_dies_answers_its_pending_request_and_leaves_other_sessions_alone() -> Test {
+    let dir = Scratch::new("rpc-worker-lost")?;
+    let (mut rpc, doomed) = RpcClient::session(&dir)?;
+    let other = new_session(&mut rpc)?;
+    let lost = rpc.exec(&doomed, "kill -9 $$", None)?;
+    assert_eq!(error_code(&lost), Some("E_SESSION_LOST"), "{lost:?}");
+    let gone = rpc.exec(&doomed, "true", None)?;
+    assert_eq!(error_code(&gone), Some("E_SESSION_NOT_FOUND"), "{gone:?}");
+    let alive = rpc.exec(&other, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn a_fork_pipelined_behind_an_exec_sees_what_the_exec_did() -> Test {
+    let dir = Scratch::new("rpc-fork-pipelined")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    let setup = format!("export API_TOKEN={SECRET}; curl --version >/dev/null 2>&1; kept=yes");
+    let replies = rpc.pipeline(&[
+        ("exec", json!({"session_id": parent, "command": setup})),
+        ("session.fork", json!({"session_id": parent})),
+    ])?;
+    let child = replies[1]
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or_else(|| format!("session.fork reply: {replies:?}"))?
+        .to_string();
+    let seen = rpc.exec(&child, "echo $kept $API_TOKEN", None)?;
+    assert!(
+        !mentions(&seen, SECRET),
+        "the fork missed the taint: {seen:?}"
+    );
+    assert_eq!(stream(&seen, "stdout"), "yes [REDACTED]\n", "{seen:?}");
+    Ok(())
+}
+
+const QUIET: Duration = Duration::from_millis(700);
+
+fn leaks_a_copy(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|l| l.contains(SECRET) || l.contains("seen_secrets") || l.contains("\"image\""))
+}
+
+fn secret_session() -> Result<(RpcClient, String, Scratch), Box<dyn std::error::Error>> {
+    let dir = Scratch::new("rpc-copy-leak")?;
+    let (mut rpc, sid) = tainted_session(&dir)?;
+    rpc.exec(&sid, "kept=yes", None)?;
+    Ok((rpc, sid, dir))
+}
+
+#[test]
+fn a_fork_never_puts_the_session_copy_on_the_clients_stream() -> Test {
+    let (mut rpc, sid, _dir) = secret_session()?;
+    let big = format!(
+        r#"{{"id":1,"method":"exec","params":{{"session_id":"{sid}","command":"seq 1 40000"}}}}"#
+    );
+    let fork = format!(r#"{{"id":1,"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#);
+    rpc.send_raw(&format!("{big}\n{fork}\n"))?;
+    let lines = rpc.collect(QUIET);
+    assert!(!leaks_a_copy(&lines), "{:.600?}", lines);
+    assert!(
+        lines.iter().any(|l| l.contains(r#""event":"completed""#)),
+        "the exec lost its completion: {:.600?}",
+        lines
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("sess-") && l.contains(r#""result""#)),
+        "the fork was not answered: {:.600?}",
+        lines
+    );
+    Ok(())
+}
+
+#[test]
+fn a_request_the_monitor_skips_but_the_worker_rejects_cannot_make_a_fork_leak() -> Test {
+    let (mut rpc, sid, _dir) = secret_session()?;
+    let poisoned = format!(
+        r#"{{"id":5,"method":"exec","params":{{"session_id":"{sid}","command":"true","timeout_ms":1e999}}}}"#
+    );
+    let fork = format!(r#"{{"id":5,"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#);
+    rpc.send_raw(&format!("{poisoned}\n{fork}\n"))?;
+    let lines = rpc.collect(QUIET);
+    assert!(!leaks_a_copy(&lines), "{:.600?}", lines);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(r#""id":5"#) && l.contains("E_RPC_PARSE")),
+        "the rejected request was not answered with its id: {:.600?}",
+        lines
+    );
+    Ok(())
+}
+
+#[test]
+fn an_id_less_fork_behind_a_rejected_request_cannot_leak() -> Test {
+    let (mut rpc, sid, _dir) = secret_session()?;
+    let poisoned = format!(
+        r#"{{"id":5,"method":"exec","params":{{"session_id":"{sid}","command":"true","timeout_ms":1e999}}}}"#
+    );
+    let fork = format!(r#"{{"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#);
+    rpc.send_raw(&format!("{poisoned}\n{fork}\n"))?;
+    let lines = rpc.collect(QUIET);
+    assert!(!leaks_a_copy(&lines), "{:.600?}", lines);
+    Ok(())
+}
+
+#[test]
+fn an_id_less_fork_alone_answers_with_the_new_session() -> Test {
+    let (mut rpc, sid, _dir) = secret_session()?;
+    rpc.send_raw(&format!(
+        r#"{{"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#
+    ))?;
+    rpc.send_raw("\n")?;
+    let lines = rpc.collect(QUIET);
+    assert!(!leaks_a_copy(&lines), "{:.600?}", lines);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("sess-") && l.contains("result")),
+        "{:.600?}",
+        lines
+    );
+    Ok(())
+}
+
+fn socket_fds(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut sockets = 0;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let target = std::fs::read_link(entry?.path())?;
+        sockets += usize::from(target.to_string_lossy().starts_with("socket:"));
+    }
+    Ok(sockets)
+}
+
+#[test]
+fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Scratch::new("rpc-fork-refused-fds")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    std::fs::create_dir(&odd)?;
+    std::os::unix::fs::symlink(&odd, dir.join("lnk"))?;
+    rpc.exec(&sid, "cd -P lnk", None)?;
+    let worker = newest_worker_of(rpc.pid())?;
+    let before = socket_fds(worker)?;
+    let mut wire = String::new();
+    for id in 1..=40 {
+        wire.push_str(&format!(
+            r#"{{"id":{id},"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#
+        ));
+        wire.push('\n');
+    }
+    rpc.send_raw(&wire)?;
+    let lines = rpc.collect(Duration::from_millis(1500));
+    let refused = lines.iter().filter(|l| l.contains("E_SNAPSHOT")).count();
+    assert_eq!(refused, 40, "{:.600?}", lines);
+    assert_eq!(
+        socket_fds(worker)?,
+        before,
+        "refused forks left pipes behind"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_client_cannot_send_the_workers_private_fork_method() -> Test {
+    let dir = Scratch::new("rpc-private-method")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let reply = rpc.request(
+        "worker.fork",
+        json!({"session_id": sid, "isolated": false, "token": "copy-1"}),
+    )?;
+    assert_eq!(error_code(&reply), Some("E_RPC_METHOD"), "{reply:?}");
+    let alive = rpc.exec(&sid, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn a_pending_copy_pipe_is_not_inherited_by_the_sessions_children() -> Test {
+    let dir = Scratch::new("rpc-handoff-cloexec")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let replies = rpc.pipeline(&[
+        (
+            "exec",
+            json!({"session_id": sid, "command": "sleep 1; /usr/bin/ls -l /proc/self/fd"}),
+        ),
+        ("session.fork", json!({"session_id": sid})),
+    ])?;
+    let listing = stream(&replies[0], "stdout");
+    assert!(listing.contains("0 ->"), "{listing}");
+    assert!(
+        !listing.contains("socket:"),
+        "a child holds a socket: {listing}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_request_followed_by_blank_lines_runs_at_once() -> Test {
+    let dir = Scratch::new("rpc-blank-lines")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    rpc.send_raw(&format!(
+        r#"{{"id":9,"method":"exec","params":{{"session_id":"{sid}","command":"echo now"}}}}"#
+    ))?;
+    rpc.send_raw("\n\n")?;
+    let lines = rpc.collect(Duration::from_millis(1000));
+    assert!(lines.iter().any(|l| l.contains("now")), "{lines:?}");
+    Ok(())
+}
+
+#[test]
+fn a_policy_error_that_echoes_a_huge_path_is_still_the_policy_error() -> Test {
+    let dir = Scratch::new("rpc-huge-path")?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let path = format!("/nonexistent/{}", "a".repeat(100 * 1024));
+    let reply = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [path]}}),
+    )?;
+    assert_eq!(error_code(&reply), Some("E_POLICY"), "{:.300?}", reply);
+    let message = reply.last().ok_or("no reply")?["error"]["message"]
+        .as_str()
+        .ok_or("no message")?
+        .len();
+    assert!(message < 4096, "{message}");
+    Ok(())
+}
+
+#[test]
+fn a_session_that_lowered_a_limit_still_forks() -> Test {
+    let dir = Scratch::new("rpc-fork-ulimit")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    rpc.exec(&parent, "ulimit -n 256", None)?;
+    let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
+    let child = forked
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or_else(|| format!("session.fork reply: {forked:?}"))?
+        .to_string();
+    let seen = rpc.exec(&child, "ulimit -n", None)?;
+    assert_eq!(stream(&seen, "stdout"), "256\n", "{seen:?}");
+    Ok(())
+}
+
+#[test]
+fn a_session_in_a_directory_that_is_not_utf8_refuses_a_fork_and_keeps_running() -> Test {
+    let dir = Scratch::new("rpc-fork-bytes")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    use std::os::unix::ffi::OsStrExt;
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    std::fs::create_dir(&odd)?;
+    std::os::unix::fs::symlink(&odd, dir.join("lnk"))?;
+    let entered = rpc.exec(&parent, "cd -P lnk", None)?;
+    assert_eq!(completed(&entered)?["exit_code"], 0, "{entered:?}");
+    let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
+    let reply = forked.last().ok_or("no reply")?;
+    assert_eq!(reply["error"]["code"], "E_SNAPSHOT", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("UTF-8")),
+        "{reply}"
+    );
+    let alive = rpc.exec(&parent, "echo alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn a_fork_starts_from_the_parents_state_and_never_shares_it_afterwards() -> Test {
+    let dir = Scratch::new("rpc-fork-state")?;
+    let (mut rpc, parent) = RpcClient::session(&dir)?;
+    std::fs::create_dir(dir.join("sub"))?;
+    rpc.exec(&parent, "x=before; cd sub; f() { echo from-f; }", None)?;
+    let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
+    let child = forked
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("session.fork reply")?
+        .to_string();
+    let seen = rpc.exec(&child, "echo $x $PWD; f", None)?;
+    assert_eq!(
+        stream(&seen, "stdout"),
+        format!("before {}\nfrom-f\n", dir.join("sub").display()),
+        "{seen:?}"
+    );
+    rpc.exec(&child, "x=child", None)?;
+    rpc.exec(&parent, "x=parent", None)?;
+    let (child_x, parent_x) = (
+        rpc.exec(&child, "echo $x", None)?,
+        rpc.exec(&parent, "echo $x", None)?,
+    );
+    assert_eq!(stream(&child_x, "stdout"), "child\n", "{child_x:?}");
+    assert_eq!(stream(&parent_x, "stdout"), "parent\n", "{parent_x:?}");
+    Ok(())
 }
 
 fn mode_of(dir: &std::path::Path, name: &str) -> Result<u32, Box<dyn std::error::Error>> {
@@ -2194,9 +2497,10 @@ mod heavy {
         let (server, sock) = serve(dir)?;
         let mut peer = Peer::connect_patient(&sock)?;
         let sid = peer.session(1)?;
-        let before = rss_kib(server.0.id(), "VmHWM")?;
+        let worker = newest_worker_of(server.0.id())?;
+        let before = rss_kib(worker, "VmHWM")?;
         let events = peer.call(2, exec_request(2, &sid, command))?;
-        let after = rss_kib(server.0.id(), "VmHWM")?;
+        let after = rss_kib(worker, "VmHWM")?;
         let again = peer.call(3, exec_request(3, &sid, "echo still-here"))?;
         assert!(again.iter().any(|l| l.contains("still-here")), "{again:?}");
         Ok((events, after.saturating_sub(before)))
@@ -2206,7 +2510,7 @@ mod heavy {
         let (events, grew) = growth_while(command, dir)?;
         let text = events.concat();
         assert!(text.contains("E_EXPANSION"), "{:.300}", text);
-        assert!(grew < limit_kib, "server grew {grew} KiB before refusing");
+        assert!(grew < limit_kib, "worker grew {grew} KiB before refusing");
         Ok(())
     }
 

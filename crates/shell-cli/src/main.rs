@@ -2,8 +2,6 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
-use shell_rpc::RpcServer;
-
 mod attach;
 mod invocation;
 mod rc;
@@ -95,8 +93,9 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
-        Invocation::Rpc => serve(RpcServer::new().serve_stdio()),
-        Invocation::Socket(path) => serve(RpcServer::new().serve_socket(Path::new(&path))),
+        Invocation::Rpc => serve(shell_rpc::serve_stdio()),
+        Invocation::Socket(path) => serve(shell_rpc::serve_socket(Path::new(&path))),
+        Invocation::Worker => serve(shell_rpc::run_worker()),
         Invocation::Interactive { tsp, read_rc } => {
             on_big_stack(move || repl::run_interactive(tsp, read_rc))
         }

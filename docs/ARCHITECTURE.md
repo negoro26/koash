@@ -11,7 +11,7 @@ A crate depends only on crates listed before it.
 - `shell-kernel`: `Session` and everything it owns: variables, scopes, file descriptors, jobs, the kill switch and the tx ledger. It also holds the engines that need no executor: pattern matching, brace and pathname expansion, `printf`, `test`, and process spawning.
 - `shell-surface` renders a `Value` for a terminal, for Tern Surface Protocol frames and in the compact format.
 - `shell-builtins`: the executor and every builtin command.
-- `shell-rpc`: NDJSON-RPC over stdio or a socket. It runs the same executor with a capturing `Sink`.
+- `shell-rpc`: NDJSON-RPC over stdio or a socket. A monitor routes by session id and runs no shell code. Each session lives in its own worker process, `koa --worker`, which runs the same executor with a capturing `Sink`.
 - `shell-tui`: line editor, highlighter, completer. `shell-cli`: the `koa` binary, which picks a mode.
 
 ## Parse, then run
@@ -38,7 +38,7 @@ A compound command or function in a multi-stage pipeline, a background compound 
 
 ## IO frames
 
-File descriptors belong to the session, never to the process, because RPC runs many sessions in one process. `Fds` maps a descriptor number to an `Endpoint`. Each stage clones `Fds`, and `redirect::apply` edits the clone. `Sink` is the view of descriptors 0 to 2 that output goes through. On a terminal it renders tables. On an RPC channel it sends the batch itself. Elsewhere it writes the text form.
+File descriptors belong to the session, never to the process, because a library user can run many sessions in one process. `Fds` maps a descriptor number to an `Endpoint`. Each stage clones `Fds`, and `redirect::apply` edits the clone. `Sink` is the view of descriptors 0 to 2 that output goes through. On a terminal it renders tables. On an RPC channel it sends the batch itself. Elsewhere it writes the text form.
 
 A background child never gets the terminal's stdin, and its RPC output is dropped.
 

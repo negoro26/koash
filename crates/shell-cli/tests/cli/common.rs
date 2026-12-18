@@ -212,6 +212,10 @@ impl RpcClient {
         Ok((rpc, id))
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.0.id()
+    }
+
     pub fn patient(&mut self) {
         self.reply_timeout = HEAVY_REPLY_TIMEOUT;
     }
@@ -240,6 +244,62 @@ impl RpcClient {
             }
         }
         Ok(out)
+    }
+
+    pub fn send_raw(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
+        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
+        stdin.write_all(text.as_bytes())?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn collect(&mut self, quiet: Duration) -> Vec<String> {
+        let end = Instant::now() + self.reply_timeout;
+        let mut lines = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left.min(quiet)) {
+                Ok(line) => lines.push(line),
+                Err(_) => break,
+            }
+        }
+        lines
+    }
+
+    pub fn pipeline(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Vec<Value>>, Box<dyn Error>> {
+        let first = self.next_id;
+        let mut wire = String::new();
+        for (method, params) in calls {
+            let id = self.next_id;
+            self.next_id += 1;
+            wire.push_str(&json!({"id": id, "method": method, "params": params}).to_string());
+            wire.push('\n');
+        }
+        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
+        stdin.write_all(wire.as_bytes())?;
+        stdin.flush()?;
+        let mut replies = vec![Vec::new(); calls.len()];
+        let mut open = calls.len();
+        let end = Instant::now() + self.reply_timeout;
+        while open > 0 {
+            let left = end
+                .checked_duration_since(Instant::now())
+                .ok_or("pipeline timed out")?;
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .map_err(|_| "pipeline timed out")?;
+            let event: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
+            let slot = event["id"]
+                .as_u64()
+                .and_then(|id| id.checked_sub(first))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n < calls.len())
+                .ok_or_else(|| format!("reply for no request: {line}"))?;
+            let done = is_final(&event, first + slot as u64);
+            replies[slot].push(event);
+            open -= usize::from(done);
+        }
+        Ok(replies)
     }
 
     pub fn exec(
@@ -281,4 +341,34 @@ pub fn rerun_with_env(test: &str, env: &[(&str, &str)]) -> Result<Run, Box<dyn E
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Ok(cmd.output()?.into())
+}
+
+pub fn error_code(events: &[Value]) -> Option<&str> {
+    events.last()?["error"]["code"].as_str()
+}
+
+pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
+    let mut found = None;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let parent = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|ppid| ppid.parse::<u32>().ok());
+        if parent == Some(server) {
+            found = found.max(Some(pid));
+        }
+    }
+    found.ok_or_else(|| "the server has no worker".into())
 }

@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::{self, Write};
 
+use serde::{Deserialize, Serialize};
+
 const SECRET_SUFFIXES: [&str; 4] = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"];
 const MIN_SECRET_LEN: usize = 8;
 const MASK: &str = "[REDACTED]";
@@ -38,7 +40,7 @@ impl fmt::Debug for Redactor {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SeenSecrets {
     values: VecDeque<Box<[u8]>>,
 }

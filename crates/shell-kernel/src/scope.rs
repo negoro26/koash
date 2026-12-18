@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{Command, FunctionName};
-use shell_value::{Code, Status, StructuredDiagnostic};
+use shell_value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 
 use crate::io::Fds;
 use crate::landlock::SandboxPolicy;
@@ -53,6 +53,37 @@ mod function_text {
     }
 }
 
+mod limit_keys {
+    use super::*;
+    use serde::de::Error;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        limits: &BTreeMap<i32, u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            limits
+                .iter()
+                .map(|(resource, soft)| (resource.to_string(), soft)),
+        )
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<i32, u64>, D::Error> {
+        BTreeMap::<String, u64>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(resource, soft)| {
+                resource
+                    .parse::<i32>()
+                    .map(|resource| (resource, soft))
+                    .map_err(D::Error::custom)
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SessionState {
@@ -62,6 +93,7 @@ pub(crate) struct SessionState {
     options: Options,
     last_status: Status,
     umask: Option<u32>,
+    #[serde(with = "limit_keys")]
     soft_limits: BTreeMap<i32, u64>,
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<FunctionName, Function>>,
@@ -90,6 +122,18 @@ impl SessionSnapshot {
         serde_json::from_str(&text)
             .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForkImage {
+    pub(crate) snapshot: SessionSnapshot,
+    pub(crate) ceiling: SandboxPolicy,
+    pub(crate) traps: BTreeMap<String, String>,
+    pub(crate) taint: TaintLevel,
+    pub(crate) seen_secrets: SeenSecrets,
+    pub(crate) origin: std::path::PathBuf,
+    pub(crate) ledger_next_id: usize,
+    pub(crate) isolated: bool,
 }
 
 struct Saved {

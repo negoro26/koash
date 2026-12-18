@@ -1,16 +1,11 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
-)]
 use std::collections::BTreeMap;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime};
 
 use shell_builtins::Chunk;
 use shell_kernel::spill::MAX_BYTES;
 use shell_value::{RecordBatch, Records, Redactor};
 
-use super::{Budget, CAPTURE_MAX, RpcServer, collect_chunks};
+use super::{Budget, CAPTURE_MAX, collect_chunks};
 
 fn collected(chunks: Vec<Chunk>) -> super::RunOutput {
     let (tx, rx) = mpsc::channel();
@@ -77,20 +72,4 @@ fn the_ndjson_spill_buffer_stops_at_the_spill_cap() {
         panic!("the budget never spilled");
     };
     assert!(buf.len() <= MAX_BYTES, "{} bytes buffered", buf.len());
-}
-
-#[test]
-fn the_reaper_sweeps_spills_that_went_stale_after_startup() {
-    let server = RpcServer::new();
-    server.sweep();
-    let path = shell_kernel::spill::write(b"old", "log").unwrap();
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
-        .unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while path.exists() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!path.exists(), "{} survived the reaper", path.display());
-    let _ = std::fs::remove_file(&path);
 }
