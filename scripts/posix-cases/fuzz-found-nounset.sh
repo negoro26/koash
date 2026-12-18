@@ -39,3 +39,14 @@ set -u
 v=val
 echo "${v//$et/x}"
 echo after
+
+#### nounset-last-background-pid-is-unbound-without-a-job
+set -u
+echo $!
+echo not-reached
+
+#### nounset-last-background-pid-defaults-are-allowed
+set -u
+echo "${!-d}" "${!:-d}" "${!+x}" end
+tr -d $?$!
+echo not-reached

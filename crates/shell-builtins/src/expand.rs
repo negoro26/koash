@@ -908,7 +908,6 @@ impl<'a> Expander<'a> {
         if matches!(val, Val::Unset)
             && self.session.options.nounset
             && !matches!(p.op, ParamOp::Default { .. })
-            && !matches!(p.param, Param::Special(_))
         {
             return Err(unbound(param_name(&p.param)));
         }
