@@ -115,13 +115,14 @@ class RpcClient:
     """One `koa --rpc` on stdio: call() returns every message up to and including the reply."""
 
     def __init__(self, koa, cwd, env=None):
+        self.stderr = tempfile.TemporaryFile(mode="w+")
         self.proc = subprocess.Popen(
             [koa, "--rpc"],
             cwd=cwd,
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self.stderr,
             text=True,
             bufsize=1,
         )
@@ -135,7 +136,8 @@ class RpcClient:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                raise RuntimeError(f"RPC EOF: {self.proc.stderr.read()}")
+                self.stderr.seek(0)
+                raise RuntimeError(f"RPC EOF: {self.stderr.read()}")
             msg = json.loads(line)
             events.append(msg)
             if "result" in msg or "error" in msg or msg.get("event") == "completed":
@@ -144,6 +146,7 @@ class RpcClient:
     def close(self):
         self.proc.stdin.close()
         self.proc.wait(timeout=5)
+        self.stderr.close()
 
 
 def set_winsize(fd, cols, rows=50):
