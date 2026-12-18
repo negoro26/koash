@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
+use nix::sys::signal::{SigSet, Signal};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -335,6 +336,15 @@ impl Monitor {
             return Err(e);
         }
         Ok(monitor)
+    }
+
+    fn kill_sessions(&self) {
+        let table = lock(&self.0.table);
+        for entry in table.values() {
+            if let Entry::Live(worker) = entry {
+                worker.dismiss();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1471,13 +1481,34 @@ fn transient_accept(error: &std::io::Error) -> bool {
     )
 }
 
+fn watch_termination(monitor: Monitor) {
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGTERM);
+    mask.add(Signal::SIGINT);
+    if mask.thread_block().is_err() {
+        return;
+    }
+    let spawned = thread::Builder::new().spawn(move || {
+        while mask.wait().is_err() {}
+        monitor.kill_sessions();
+        std::process::exit(0);
+    });
+    if spawned.is_err() {
+        let _ = mask.thread_unblock();
+    }
+}
+
 pub fn serve_stdio() -> Result<(), StructuredDiagnostic> {
     let monitor = Monitor::start()?;
-    monitor.serve(std::io::stdin(), std::io::stdout())
+    watch_termination(monitor.clone());
+    let outcome = monitor.serve(std::io::stdin(), std::io::stdout());
+    monitor.kill_sessions();
+    outcome
 }
 
 pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
     let monitor = Monitor::start()?;
+    watch_termination(monitor.clone());
     let bound = socket::bind_private(socket_path)?;
     let open = Arc::new(AtomicUsize::new(0));
     for stream in bound.listener.incoming() {
@@ -1488,7 +1519,10 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
                 thread::sleep(ACCEPT_BACKOFF);
                 continue;
             }
-            Err(e) => return Err(io_err(Code::SocketAccept)(e)),
+            Err(e) => {
+                monitor.kill_sessions();
+                return Err(io_err(Code::SocketAccept)(e));
+            }
         };
         if !socket::same_user(&stream) {
             continue;
