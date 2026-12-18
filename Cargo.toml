@@ -17,6 +17,13 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[workspace.metadata.typos.default.extend-words]
+ot = "ot"
+abd = "abd"
+ba = "ba"
+hel = "hel"
+fo = "fo"
+
 [workspace.dependencies]
 shell-syntax = { path = "crates/shell-syntax" }
 shell-value = { path = "crates/shell-value" }

@@ -9,8 +9,8 @@ usage:
   scripts/profile.sh flamegraph [-- <koa args>]
   scripts/profile.sh heaptrack|cachegrind|strace -- <koa args>
 
-Without `-- <koa args>`, samply and flamegraph profile the workloads of
-scripts/bench-speed.py and a tight arithmetic loop with a table pipeline.
+Without `-- <koa args>`, samply and flamegraph profile a tight arithmetic
+loop with a table pipeline.
 Release builds with PGO come from scripts/pgo.sh.
 USAGE
   exit 2
@@ -43,11 +43,8 @@ case $tool in
     echo "wrote $out/flamegraph.svg"
     ;;
   samply)
-    if [[ $has_args -eq 0 ]]; then
-      samply record --save-only -o "$out/samply.json.gz" -- python3 scripts/bench-speed.py "$bin"
-    else
-      samply record --save-only -o "$out/samply.json.gz" -- "$bin" "$@"
-    fi
+    if [[ $has_args -eq 0 ]]; then set -- -c "$default_script"; fi
+    samply record --save-only -o "$out/samply.json.gz" -- "$bin" "$@"
     echo "wrote $out/samply.json.gz; view with: samply load $out/samply.json.gz"
     ;;
   heaptrack)
