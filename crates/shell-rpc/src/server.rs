@@ -58,6 +58,7 @@ struct Run {
 
 struct Entry {
     slot: Slot,
+    kill: KillSwitch,
     pending: u32,
     runs: u64,
 }
@@ -65,6 +66,7 @@ struct Entry {
 impl Entry {
     fn ready(session: Session) -> Self {
         Self {
+            kill: session.kill.clone(),
             slot: Slot::Ready(Box::new(session)),
             pending: 0,
             runs: 0,
@@ -769,6 +771,37 @@ impl RpcServer {
             sessions: Arc::clone(&self.sessions),
             key: key.clone(),
         })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let mut table = lock(&self.sessions);
+        for entry in table.entries.values() {
+            if matches!(entry.slot, Slot::Running(_)) {
+                entry.kill.kill();
+            }
+        }
+        shell_kernel::kill_children();
+        let end = Instant::now() + KILL_GRACE;
+        while table
+            .entries
+            .values()
+            .any(|entry| matches!(entry.slot, Slot::Running(_)))
+        {
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            table.waiting += 1;
+            table = self
+                .sessions
+                .freed
+                .wait_timeout(table, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            table.waiting -= 1;
+        }
+        let sessions = std::mem::take(&mut table.entries);
+        drop(table);
+        drop(sessions);
     }
 
     pub(crate) fn orphan(&self) {

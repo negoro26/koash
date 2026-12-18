@@ -54,6 +54,45 @@ impl KillSwitch {
     }
 }
 
+pub fn kill_children() {
+    let me = Pid::this();
+    let own_group = nix::unistd::getpgrp();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in procs.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let mut fields = stat
+            .rsplit(')')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .skip(1);
+        let parent = fields.next().and_then(|f| f.parse::<i32>().ok());
+        let group = fields.next().and_then(|f| f.parse::<i32>().ok());
+        if parent != Some(me.as_raw()) {
+            continue;
+        }
+        match group.map(Pid::from_raw) {
+            Some(group) if group != own_group => {
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            _ => {
+                let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+        }
+    }
+}
+
 pub fn wait_group(pgid: Pid, block: bool) -> nix::Result<Option<WaitStatus>> {
     let mut flags = WaitPidFlag::WUNTRACED;
     if !block {

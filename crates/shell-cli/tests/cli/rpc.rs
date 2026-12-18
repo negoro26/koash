@@ -781,6 +781,81 @@ fn closing_a_parent_closes_its_isolated_forks_and_leaves_plain_forks_running() -
     Ok(())
 }
 
+fn eventually(what: &str, mut done: impl FnMut() -> bool) -> Test {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn start_exec(rpc: &mut RpcClient, sid: &str, command: &str) -> Test {
+    let request =
+        json!({"id": 9001, "method": "exec", "params": {"session_id": sid, "command": command}});
+    rpc.send_raw(&format!("{request}\n"))
+}
+
+fn unique_sleep() -> (u32, String) {
+    let seconds = 1000 + std::process::id() % 5000;
+    (seconds, format!("sleep {seconds}"))
+}
+
+#[test]
+fn closing_a_busy_session_ends_the_processes_it_started() -> Test {
+    let dir = Scratch::new("rpc-close-busy")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let (seconds, needle) = unique_sleep();
+    start_exec(
+        &mut rpc,
+        &sid,
+        &format!("sleep {seconds} & sleep {seconds}"),
+    )?;
+    eventually("both sleeps start", || {
+        processes_with_cmdline(&needle).is_ok_and(|n| n == 2)
+    })?;
+    let reply = closed(&mut rpc, &sid)?;
+    assert_eq!(reply["result"]["closed"], json!([sid]), "{reply}");
+    eventually("the sleeps outlived their session", || {
+        processes_with_cmdline(&needle).is_ok_and(|n| n == 0)
+    })
+}
+
+#[test]
+fn a_request_running_when_its_session_closes_is_answered() -> Test {
+    let dir = Scratch::new("rpc-close-inflight")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let (_, needle) = unique_sleep();
+    start_exec(&mut rpc, &sid, &needle)?;
+    eventually("the sleep starts", || {
+        processes_with_cmdline(&needle).is_ok_and(|n| n == 1)
+    })?;
+    let mut events = rpc.request("session.close", json!({"session_id": sid}))?;
+    events.extend(
+        rpc.collect(Duration::from_millis(500))
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line))
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let answered = events.iter().any(|e| {
+        e["id"] == 9001 && (e["event"] == "completed" || e["error"]["code"] == "E_SESSION_LOST")
+    });
+    assert!(answered, "{events:?}");
+    Ok(())
+}
+
+#[test]
+fn closing_a_session_removes_its_undo_store() -> Test {
+    let dir = Scratch::new("rpc-close-undo")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    rpc.exec(&sid, "echo a > f; rm f", None)?;
+    let undo = dir.join(".koa").join("undo");
+    let stores = || std::fs::read_dir(&undo).map_or(0, Iterator::count);
+    assert!(stores() > 0, "the exec left no undo store to clean");
+    closed(&mut rpc, &sid)?;
+    eventually("the undo store outlived its session", || stores() == 0)
+}
+
 #[test]
 fn a_client_cannot_send_the_workers_private_fork_method() -> Test {
     let dir = Scratch::new("rpc-private-method")?;

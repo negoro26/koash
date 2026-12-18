@@ -123,12 +123,22 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
         control.try_clone().map_err(io_err(Code::Stdin))?,
     ));
     let server = RpcServer::new();
+    let served = serve_orders(&server, &control, &replies);
+    server.shutdown();
+    served
+}
+
+fn serve_orders(
+    server: &RpcServer,
+    control: &UnixStream,
+    replies: &Replies,
+) -> Result<(), StructuredDiagnostic> {
     let mut reaping = false;
-    while let Some((order, descriptor)) = link::receive(&control).map_err(io_err(Code::RpcRead))? {
+    while let Some((order, descriptor)) = link::receive(control).map_err(io_err(Code::RpcRead))? {
         match order {
             Order::Channel => {
                 if let Some(descriptor) = descriptor {
-                    serve_channel(&server, UnixStream::from(descriptor));
+                    serve_channel(server, UnixStream::from(descriptor));
                 }
             }
             Order::Janitor => {
@@ -136,12 +146,12 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
                 if let Err(error) = &started {
                     eprintln!("koa: the janitor did not start: {error}");
                 }
-                answer(&replies, None, started);
+                answer(replies, None, started);
             }
             Order::Birth { sid, line } => {
                 let id = request_id(&line);
                 let born = server.birth(&sid, &line);
-                report_birth(&server, &control, &replies, &mut reaping, id.as_ref(), born)?;
+                report_birth(server, control, replies, &mut reaping, id.as_ref(), born)?;
             }
             Order::Adopt { sid, line } => {
                 let id = request_id(&line);
@@ -149,7 +159,7 @@ pub fn run() -> Result<(), StructuredDiagnostic> {
                     Some(pipe) => server.adopt(&sid, UnixStream::from(pipe)),
                     None => Err(diag(Code::Restore, "the copy's source never arrived")),
                 };
-                report_birth(&server, &control, &replies, &mut reaping, id.as_ref(), born)?;
+                report_birth(server, control, replies, &mut reaping, id.as_ref(), born)?;
             }
             Order::Handoff { token } => {
                 if let Some(pipe) = descriptor {

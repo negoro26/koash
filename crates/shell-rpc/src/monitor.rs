@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::ops::ControlFlow;
@@ -34,7 +34,11 @@ const MAX_TOKEN_SKIPS: usize = 8;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
+const CLOSE_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
 const DESCRIPTOR_TABLE: i32 = 4096;
 pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
@@ -223,11 +227,13 @@ struct Shared {
 
 fn isolated_under(table: &BTreeMap<String, Entry>, root: &str) -> Vec<Arc<Worker>> {
     let mut found = Vec::new();
+    let mut seen = HashSet::from([root.to_string()]);
     let mut parents = vec![root.to_string()];
     while let Some(parent) = parents.pop() {
         for (sid, entry) in table {
             if let Entry::Live(child) = entry
                 && child.parent.as_deref() == Some(parent.as_str())
+                && seen.insert(sid.clone())
             {
                 found.push(Arc::clone(child));
                 parents.push(sid.clone());
@@ -345,9 +351,10 @@ impl Monitor {
         if !held {
             return None;
         }
+        table.remove(&worker.sid);
         let mut released = vec![Arc::clone(worker)];
         released.extend(isolated_under(&table, &worker.sid));
-        for gone in &released {
+        for gone in &released[1..] {
             table.remove(&gone.sid);
         }
         self.0.settled.notify_all();
@@ -408,7 +415,14 @@ impl Monitor {
 
     fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) -> bool {
         let mut table = lock(&self.0.table);
-        let alive = worker.filter(|worker| !worker.exit.gone());
+        let alive = worker
+            .filter(|worker| !worker.exit.gone())
+            .filter(|worker| {
+                worker
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| matches!(table.get(parent), Some(Entry::Live(_))))
+            });
         match alive {
             Some(worker) => table.insert(sid.to_string(), Entry::Live(Arc::clone(worker))),
             None => table.remove(sid),
@@ -452,7 +466,12 @@ impl Monitor {
             }
         }
         if !self.settle(&sid, Some(&worker)) {
-            return Err(response_line(id, Err(lost(&sid, worker.why()))));
+            let error = match &worker.parent {
+                Some(parent) if !worker.exit.gone() => not_found(parent),
+                _ => lost(&sid, worker.why()),
+            };
+            worker.dismiss();
+            return Err(response_line(id, Err(error)));
         }
         Ok((worker, line))
     }
@@ -1087,20 +1106,26 @@ impl Conn {
             let error = not_found(&params.session_id);
             return self.client.respond(id.as_ref(), Err(error));
         };
-        let links: Vec<Link> = released
+        let mut links: Vec<Link> = released
             .iter()
             .filter_map(|worker| self.sessions.remove(&worker.sid))
             .collect();
+        links.iter_mut().for_each(Link::flush);
         for worker in &released {
             worker.dismiss();
         }
-        for worker in &released {
-            worker.exit.describe(CLOSE_GRACE);
-        }
-        drop(links);
         let closed: Vec<&str> = released.iter().map(|worker| worker.sid.as_str()).collect();
-        self.client
-            .respond(id.as_ref(), Ok(serde_json::json!({ "closed": closed })));
+        let still_running: Vec<&str> = released
+            .iter()
+            .filter(|worker| worker.exit.describe(CLOSE_GRACE).is_none())
+            .map(|worker| worker.sid.as_str())
+            .collect();
+        drop(links);
+        let mut result = serde_json::json!({ "closed": closed });
+        if !still_running.is_empty() {
+            result["still_running"] = serde_json::json!(still_running);
+        }
+        self.client.respond(id.as_ref(), Ok(result));
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {

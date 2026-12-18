@@ -116,10 +116,14 @@ fn fake_with_control(
     let (seen, orders): (Sender<String>, Receiver<String>) = mpsc::channel();
     let channel = Arc::new(channel);
     thread::spawn(move || {
+        let mut channels = Vec::new();
         loop {
             match link::receive(&control) {
                 Ok(Some((Order::Channel, Some(fd)))) => {
                     let (channel, stream) = (Arc::clone(&channel), UnixStream::from(fd));
+                    if mortal {
+                        channels.extend(stream.try_clone());
+                    }
                     thread::spawn(move || channel(stream));
                 }
                 Ok(Some((order, _))) => {
@@ -131,6 +135,9 @@ fn fake_with_control(
                 _ => {
                     let _ = seen.send("control closed".to_string());
                     if mortal {
+                        for channel in &channels {
+                            let _ = channel.shutdown(Shutdown::Both);
+                        }
                         watched.exit.mark_dead();
                         owner.retire(&watched);
                         watched.exit.finish("exited with status 0".to_string());
@@ -532,9 +539,18 @@ fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
 #[test]
 fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
     let monitor = Monitor::with(MAX_CONTROL_REPLY);
-    let fake = mortal_worker(&monitor, "busy", None);
+    let (seen, arrived) = mpsc::channel();
+    let seen = Mutex::new(seen);
+    let fake = fake_with_control(&monitor, "busy", None, None, true, move |stream| {
+        let seen = lock(&seen).clone();
+        requests(stream, move |id, _| {
+            let _ = seen.send(id);
+        });
+    });
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "busy"));
+    assert_eq!(arrived.recv_timeout(PATIENCE).unwrap(), 1);
+    assert!(wire.lines().is_empty(), "{:?}", wire.lines());
     send(&mut conn, &close_line(2, "busy"));
     let lines = wire.until("both answers", |l| l.len() == 2);
     let exec = lines.iter().find(|l| id_of(l) == 1).unwrap();
@@ -547,6 +563,66 @@ fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
     assert_eq!(closed_ids(close), ["busy"], "{lines:?}");
     assert!(fake.worker.exit.gone());
     conn.finish();
+}
+
+#[test]
+fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let stuck = fake_worker(&monitor, "stuck", None, drop);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &close_line(1, "stuck"));
+    let lines = wire.until("an answer", |l| !l.is_empty());
+    let reply: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(
+        reply["result"]["closed"],
+        serde_json::json!(["stuck"]),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["result"]["still_running"],
+        serde_json::json!(["stuck"]),
+        "{reply}"
+    );
+    assert!(!stuck.worker.exit.gone());
+    conn.finish();
+}
+
+#[test]
+fn closing_a_session_whose_parent_chain_loops_still_returns() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let old = mortal_worker(&monitor, "b", None);
+    mortal_worker(&monitor, "a", Some("b"));
+    monitor.retire(&old.worker);
+    mortal_worker(&monitor, "b", Some("a"));
+    let (done, finished) = mpsc::channel();
+    let closing = monitor.clone();
+    thread::spawn(move || {
+        let worker = closing.lookup("a").unwrap();
+        let released = closing.release(&worker).map(|workers| workers.len());
+        let _ = done.send(released);
+    });
+    let released = finished
+        .recv_timeout(Duration::from_secs(1))
+        .expect("release never returned");
+    assert_eq!(released, Some(2));
+}
+
+#[test]
+fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (child, _control) = monitor
+        .worker("c".to_string(), Some("p".to_string()))
+        .unwrap();
+    assert!(monitor.claim("c"));
+    assert!(!monitor.settle("c", Some(&child)));
+    assert!(monitor.lookup("c").is_none());
+    let _parent = mortal_worker(&monitor, "p", None);
+    let (child, _control) = monitor
+        .worker("c".to_string(), Some("p".to_string()))
+        .unwrap();
+    assert!(monitor.claim("c"));
+    assert!(monitor.settle("c", Some(&child)));
+    assert!(monitor.lookup("c").is_some());
 }
 
 #[test]
