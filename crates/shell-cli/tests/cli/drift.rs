@@ -1,3 +1,7 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built in private temp dirs"
+)]
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;

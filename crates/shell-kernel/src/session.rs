@@ -54,6 +54,10 @@ struct Masks {
 
 static MASKS: Mutex<Option<Masks>> = Mutex::new(None);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "class F debt: the process umask is lowered from session scope; a per-session worker removes it"
+)]
 fn with_masks<R>(f: impl FnOnce(&mut Masks) -> R) -> R {
     let mut slot = MASKS.lock().unwrap_or_else(PoisonError::into_inner);
     f(slot.get_or_insert_with(|| {
@@ -366,6 +370,10 @@ impl Session {
         self.terminal.is_some()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "class F debt: the process umask is lowered from session scope; a per-session worker removes it"
+    )]
     pub fn set_umask(&mut self, mask: u32) {
         self.umask = mask & 0o777;
         with_masks(|masks| {

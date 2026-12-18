@@ -171,6 +171,10 @@ fn lift_above_targets(fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Lifted> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs in the child between fork and exec, so the umask and limits apply to the child only"
+)]
 fn install_child_steps(
     command: &mut Command,
     umask: Option<u32>,
@@ -218,6 +222,10 @@ fn install_child_steps(
 static PROCESS_CWD: LazyLock<PathBuf> =
     LazyLock::new(|| std::env::current_dir().unwrap_or_default());
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one spawn funnel: every external command is built here"
+)]
 fn prepare(
     session: &mut Session,
     spec: ExternalSpec,

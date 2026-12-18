@@ -292,6 +292,10 @@ fn compile(segment: &[Sym], dotglob: bool) -> Option<Compiled> {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
+    )]
     use super::*;
 
     fn raw(text: &str) -> Vec<Sym> {

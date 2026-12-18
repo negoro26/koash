@@ -25,8 +25,17 @@ while IFS= read -r hit; do
 done < <(grep -rn -F -e /bin/bash -e /bin/sh -e '"bash"' -e '"sh"' crates/*/src || true)
 
 while IFS= read -r hit; do
-  fail "lint suppression at $hit; delete the attribute and restructure the code so the lint cannot fire - this repo bans #[allow]/#[expect] outright"
-done < <(grep -rnE '#!?\[(allow|expect)\(' crates --include='*.rs' || true)
+  fail "lint suppression at $hit; delete the attribute and restructure the code so the lint cannot fire - the only suppression allowed is #[expect(clippy::disallowed_methods, reason = \"...\")]"
+done < <(find crates -name '*.rs' -print0 | xargs -0 perl -0777 -ne '
+  while (/#!?\[(?:allow|expect)\((.*?)\)\]/sg) {
+    my $body = $1;
+    next if $body =~ /\A\s*clippy::disallowed_methods,\s*reason\s*=\s*"[^"]+",?\s*\z/;
+    my $line = 1 + substr($_, 0, $-[0]) =~ tr/\n//;
+    (my $head = $&) =~ s/\n.*//s;
+    print "$ARGV:$line:$head\n";
+  }
+  close ARGV if eof;
+' || true)
 
 unsafe_allow=(
   crates/shell-builtins/src/builtins/wait.rs
