@@ -26,6 +26,18 @@ run_lint() {
   cargo deny --locked check
   step "cargo-machete"
   cargo machete
+  step "proof and model drift"
+  if ! report=$(bash .omp/skills/verify-proofs/run.sh drift 2>&1); then
+    printf '%s\n' "$report" | grep -E '^(CHANGED|NEW|GONE|DRIFT)' >&2
+    echo "covered code changed since the proofs were last confirmed: follow .omp/skills/verify-proofs/SKILL.md (run.sh all, break.py all, run.sh sync)" >&2
+    exit 1
+  fi
+  if ! report=$(python3 .omp/skills/verify-policy-ceiling/run.py --drift 2>&1); then
+    printf '%s\n' "$report" >&2
+    echo "covered code changed since the ceiling model was last confirmed: follow .omp/skills/verify-policy-ceiling/SKILL.md (run.py --all, run.py --sync)" >&2
+    exit 1
+  fi
+  echo "proofs and the ceiling model match the covered code"
 }
 
 run_build_and_test() {

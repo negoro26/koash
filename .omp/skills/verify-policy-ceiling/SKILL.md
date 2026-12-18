@@ -20,7 +20,7 @@ python3 .omp/skills/verify-policy-ceiling/run.py
 
 If a replay scenario fails, the real server does not do what the model says, and the scenario id names the request. If the model fails and the replay passes, replay the model's steps by hand against `koa --rpc` or `koa --socket`. If the real server does not do it, the model is wrong.
 
-The record of what was confirmed is `sync.json`. `run.py` lists every covered item and policy call site whose hash differs from it. `run.py --sync` rewrites it, and is refused unless `run.py --all` passed on this exact content.
+The record of what was confirmed is `sync.json`. `run.py` lists every covered item and policy call site whose hash differs from it, and `run.py --drift` does only that. `scripts/check.sh` runs it and fails on any drift. `run.py --sync` rewrites it, and is refused unless `run.py --all` passed on this exact content.
 
 ## Findings at the last sync
 
