@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check koash's session policy ceiling.
 
-    python3 .omp/skills/verify-policy-ceiling/run.py [--deep] [--mutants] [--known] [--breaks] [--all] [--sync] [--no-extract] [--no-replay]
+    python3 .omp/skills/verify-policy-ceiling/run.py [--drift] [--deep] [--mutants] [--known] [--breaks] [--all] [--sync] [--no-extract] [--no-replay]
 
 Default run: report covered code that changed since sync.json, rebuild the
 kernel tables from the real shell-kernel, probe what Landlock does on this machine,
@@ -543,11 +543,14 @@ def main():
     ap.add_argument("--sync", action="store_true", help="rewrite sync.json; refused unless --all passed on this exact content")
     ap.add_argument("--no-replay", action="store_true", help="skip building koa and replaying scenarios against it")
     ap.add_argument("--no-extract", action="store_true", help="skip cargo; use the committed RealKernel.tla")
+    ap.add_argument("--drift", action="store_true", help="only report covered code that changed since sync.json (exit 3 if any)")
     args = ap.parse_args()
     if args.all:
         args.mutants = args.known = args.breaks = True
 
     rows = read_skill()
+    if args.drift:
+        return 3 if report_drift(rows) else 0
     if args.sync:
         return write_sync(rows)
     status = 0

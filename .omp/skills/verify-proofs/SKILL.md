@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Verify the glob and fusion proofs
 
-Lean proves each law for a model. The Rust is only compared with the model by differential tests. `scripts/check.sh` runs the Rust-only halves, never the Lean builds or `differential.py`, so code can drift from a proof while everything stays green.
+Lean proves each law for a model. The Rust is only compared with the model by differential tests. `scripts/check.sh` runs the Rust-only halves, never the Lean builds or `differential.py`, and fails while any covered file differs from `sync.tsv`. A change to covered code therefore needs the steps below before it can merge.
 
 1. `bash .omp/skills/verify-proofs/run.sh drift` exits 1 and names the covered files whose content differs from `sync.tsv` (paths in `coverage.tsv`). Read `git diff` for them. A step now split in two, a new branch, a moved check or a new path to the guarded state means the model or harness changes. Formatting and comments do not.
 2. `run.sh all` (about 45 s). Never weaken a property or a test to get green. Change a property only for a promise that changed on purpose, citing the doc comment, test or commit.
