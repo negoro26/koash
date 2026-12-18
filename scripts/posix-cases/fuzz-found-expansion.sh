@@ -139,3 +139,16 @@ echo "rc=$?"
 a=(1 2)
 printf '<%s>' "${emp[-2]}" "${a[-3]}" $((a[-3])) "${a[-1]}"
 echo "rc=$?"
+
+#### expansion-single-quotes-quote-the-pattern-and-replacement-in-double-quotes
+v=a-b
+echo "${v/-/'*'}" "${v/'-'/x}" "${v#'a'}" "${v%'b'}" "${v^^'a'}"
+echo "${v//-/$'\t'}" | od -c | head -1
+l='a:b::c:'
+printf '%s\n' "${l/[[:alpha:]]/'s q'}"
+v='a*b'
+echo "${v/'*'/X}" "${v#'a*'}"
+
+#### expansion-single-quotes-stay-literal-in-default-operands-in-double-quotes
+v=a-b
+echo "${v:-'q'}" "${u:-'q'}" "${v:+'q'}" "${u:='q'}" "${u-'z'}"

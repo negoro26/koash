@@ -78,6 +78,7 @@ const NEW: usize = usize::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Slash {
     No,
+    Trim,
     Pattern,
     Replacement,
 }
@@ -95,6 +96,17 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    fn quotes_single(self) -> bool {
+        !matches!(
+            self,
+            Mode::Operand {
+                dq: true,
+                slash: Slash::No
+            } | Mode::Dq
+                | Mode::Heredoc
+        )
+    }
+
     fn in_dq(self) -> bool {
         matches!(
             self,
@@ -138,7 +150,10 @@ impl Mode {
             Mode::Dq | Mode::Heredoc => const { mask(b"\\$`") },
             Mode::Regex => const { mask(b"\\$`\"()'") },
             Mode::AssignSubscript => const { mask(b"\\$`\"()'[]") },
-            Mode::Operand { dq: true, .. } => const { mask(b"\\$`\"(") },
+            Mode::Operand {
+                dq: true,
+                slash: Slash::No,
+            } => const { mask(b"\\$`\"(") },
             _ => const { mask(b"\\$`\"('") },
         };
         let colon = if colon { const { mask(b":") } } else { 0 };
@@ -419,6 +434,13 @@ impl<'a> Parser<'a> {
                 b'\'' => parts.push(self.lex_single_quoted()?),
                 b'"' if mode == Mode::Dq => break,
                 b'"' => parts.push(self.double_quoted(at)?),
+                b'$' if mode.in_dq()
+                    && mode.quotes_single()
+                    && self.byte_at(at + 1) == Some(b'\'') =>
+                {
+                    let part = self.lex_ansi_c(at)?;
+                    push_part(&mut parts, floor, part);
+                }
                 b'$' => {
                     let part = self.lex_dollar(mode.in_dq())?;
                     push_part(&mut parts, floor, part);
@@ -869,7 +891,7 @@ impl<'a> Parser<'a> {
             }
             (b'#' | b'%', _) => {
                 let longest = self.eat(&[b]);
-                let pattern = self.operand(start, in_dq, Slash::No, true)?;
+                let pattern = self.operand(start, in_dq, Slash::Trim, true)?;
                 if b == b'#' {
                     ParamOp::TrimPrefix { longest, pattern }
                 } else {
@@ -906,7 +928,7 @@ impl<'a> Parser<'a> {
                 let pattern = if self.eat(b"}") {
                     None
                 } else {
-                    Some(self.operand(start, in_dq, Slash::No, true)?)
+                    Some(self.operand(start, in_dq, Slash::Trim, true)?)
                 };
                 ParamOp::Case {
                     upper: b == b'^',
