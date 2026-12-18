@@ -1,0 +1,174 @@
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::common::{RpcClient, Scratch, Test, children_of, kill, newest_supervisor_of, signal};
+
+fn no_cgroups() -> (&'static str, &'static OsStr) {
+    ("KOA_SESSION_CGROUPS", OsStr::new("off"))
+}
+
+fn shapes(base: u64) -> [String; 4] {
+    [
+        format!("/usr/bin/sleep {base} &"),
+        format!("(/usr/bin/sleep {} </dev/null >/dev/null 2>&1 &)", base + 1),
+        format!(
+            "/usr/bin/setsid /usr/bin/sleep {} </dev/null >/dev/null 2>&1 &",
+            base + 2
+        ),
+        format!(
+            "( ( /usr/bin/sleep {} </dev/null >/dev/null 2>&1 & ) & )",
+            base + 3
+        ),
+    ]
+}
+
+fn unique_base() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let slot = NEXT.fetch_add(4, Ordering::Relaxed);
+    62_000 + u64::from(std::process::id() % 300) * 100 + slot
+}
+
+fn sleeper_pids(seconds: u64) -> Vec<u32> {
+    let wanted = format!("sleep\0{seconds}\0");
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            String::from_utf8_lossy(&line)
+                .contains(&wanted)
+                .then_some(pid)
+        })
+        .collect()
+}
+
+fn wait_until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + patience;
+    while !done() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn start(rpc: &mut RpcClient, sid: &str, base: u64, offsets: &[usize]) -> Test {
+    let all = shapes(base);
+    for &offset in offsets {
+        rpc.exec(sid, &all[offset], None)?;
+    }
+    for &offset in offsets {
+        wait_until("every shape is running", Duration::from_secs(10), || {
+            sleeper_pids(base + offset as u64).len() == 1
+        });
+    }
+    Ok(())
+}
+
+fn all_gone(base: u64, offsets: &[usize]) -> bool {
+    offsets
+        .iter()
+        .all(|&offset| sleeper_pids(base + offset as u64).is_empty())
+}
+
+fn ended_by_close(rpc: &mut RpcClient, sid: &str) -> Test {
+    let reply = rpc.request("session.close", json!({"session_id": sid}))?;
+    let reply = reply.last().ok_or("session.close reply")?;
+    assert_eq!(reply["result"]["closed"], json!([sid]), "{reply}");
+    Ok(())
+}
+
+fn worker_body_of(server: u32) -> Result<u32, Box<dyn std::error::Error>> {
+    let supervisor = newest_supervisor_of(server)?;
+    for pid in children_of(supervisor)? {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))?;
+        if String::from_utf8_lossy(&cmdline).contains("worker-body") {
+            return Ok(pid);
+        }
+    }
+    Err("the supervisor has no worker body".into())
+}
+
+#[test]
+fn session_close_kills_every_shape_it_started() -> Test {
+    let dir = Scratch::new("session-end-close")?;
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[no_cgroups()])?;
+    let base = unique_base();
+    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+    ended_by_close(&mut rpc, &sid)?;
+    wait_until(
+        "every shape outlived its session",
+        Duration::from_secs(10),
+        || all_gone(base, &[0, 1, 2, 3]),
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_expiry_kills_every_shape_it_started() -> Test {
+    let dir = Scratch::new("session-end-idle")?;
+    let env = [
+        no_cgroups(),
+        ("KOA_SESSION_IDLE_SECS", OsStr::new("1")),
+        ("KOA_SESSION_REAPER_MS", OsStr::new("200")),
+    ];
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &env)?;
+    let base = unique_base();
+    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+    rpc.exec(&sid, "true", None)?;
+    wait_until(
+        "every shape outlived the idle session",
+        Duration::from_secs(15),
+        || all_gone(base, &[0, 1, 2, 3]),
+    );
+    Ok(())
+}
+
+#[test]
+fn killing_the_worker_kills_every_shape_it_started() -> Test {
+    let dir = Scratch::new("session-end-worker")?;
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[no_cgroups()])?;
+    let base = unique_base();
+    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+    kill(worker_body_of(rpc.pid())?);
+    wait_until(
+        "every shape outlived its worker",
+        Duration::from_secs(10),
+        || all_gone(base, &[0, 1, 2, 3]),
+    );
+    Ok(())
+}
+
+#[test]
+fn terminating_the_server_kills_every_shape_of_every_session() -> Test {
+    let dir = Scratch::new("session-end-term")?;
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[no_cgroups()])?;
+    let base = unique_base();
+    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+    signal(rpc.pid(), "TERM");
+    wait_until(
+        "every shape outlived the server",
+        Duration::from_secs(10),
+        || all_gone(base, &[0, 1, 2, 3]),
+    );
+    Ok(())
+}
+
+#[test]
+fn stdin_eof_kills_every_shape_before_the_monitor_leaves() -> Test {
+    let dir = Scratch::new("session-end-eof")?;
+    let (mut rpc, sid) = RpcClient::session_with_env(&dir, &[no_cgroups()])?;
+    let base = unique_base();
+    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+    rpc.close_stdin();
+    wait_until(
+        "every shape outlived the closed stdin",
+        Duration::from_secs(10),
+        || all_gone(base, &[0, 1, 2, 3]),
+    );
+    Ok(())
+}

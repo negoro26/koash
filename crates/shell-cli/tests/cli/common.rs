@@ -219,6 +219,10 @@ impl RpcClient {
         self.child.0.id()
     }
 
+    pub fn close_stdin(&mut self) {
+        self.child.0.stdin.take();
+    }
+
     pub fn patient(&mut self) {
         self.reply_timeout = HEAVY_REPLY_TIMEOUT;
     }
@@ -393,4 +397,8 @@ pub fn newest_worker_of(server: u32) -> Result<u32, Box<dyn Error>> {
 
 pub fn kill(pid: u32) {
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+
+pub fn signal(pid: u32, name: &str) {
+    let _ = Command::new("kill").args([name, &pid.to_string()]).status();
 }
