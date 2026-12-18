@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use shell_builtins::{Sink, run_program};
+use shell_builtins::{Base, run_program};
 use shell_kernel::{Session, reap_background_jobs};
 use shell_surface::SurfaceMode;
 use shell_tui::{LineEditor, ReadLineResult};
@@ -12,7 +12,7 @@ fn report_finished_jobs(session: &mut Session) {
     }
 }
 
-fn exec_line(session: &mut Session, sink: &Sink, line: &str) -> Status {
+fn exec_line(session: &mut Session, sink: &Base, line: &str) -> Status {
     match session.parse(line) {
         Ok(program) => run_program(session, &program, sink),
         Err(err) => {
@@ -36,7 +36,7 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
         .set_last_arg(&crate::run::invoked_path(&session));
 
     let mut editor = LineEditor::new();
-    let sink = Sink::tty(SurfaceMode::detect(force_tsp));
+    let sink = Base::tty(SurfaceMode::detect(force_tsp));
     if read_rc && let Some(code) = crate::rc::run_startup_file(&mut session, &sink) {
         return ExitCode::from(code);
     }

@@ -121,28 +121,60 @@ impl Endpoint {
     }
 }
 
+#[derive(Debug, Default)]
+struct FaultState {
+    broken_pipe: AtomicBool,
+    failure: Mutex<Option<String>>,
+}
+
 #[derive(Debug, Clone, Default)]
-pub struct SigPipe(Arc<AtomicBool>);
+pub struct WriteFaults(Arc<FaultState>);
 
-impl SigPipe {
-    pub fn raise(&self) {
-        self.0.store(true, Ordering::Release);
+impl WriteFaults {
+    pub fn raise_broken_pipe(&self) {
+        self.0.broken_pipe.store(true, Ordering::Release);
     }
 
-    pub fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+    pub fn record(&self, err: &std::io::Error) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            self.raise_broken_pipe();
+            return;
+        }
+        let text = err.to_string();
+        let why = text
+            .rsplit_once(" (os error ")
+            .map_or(text.as_str(), |(head, _)| head)
+            .to_string();
+        self.0
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert(why);
     }
 
-    pub fn take(&self) -> bool {
-        self.0.swap(false, Ordering::AcqRel)
+    pub fn take_broken_pipe(&self) -> bool {
+        self.0.broken_pipe.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_failure(&self) -> Option<String> {
+        self.0
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub fn clear(&self) {
+        self.take_broken_pipe();
+        self.take_failure();
     }
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Fds(Vec<(u32, Endpoint)>, SigPipe);
+pub struct Fds(Vec<(u32, Endpoint)>, WriteFaults);
 
 impl Fds {
-    pub fn sigpipe(&self) -> &SigPipe {
+    pub fn faults(&self) -> &WriteFaults {
         &self.1
     }
 

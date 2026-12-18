@@ -2,26 +2,32 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc::Sender;
 
-use shell_kernel::{Chunk, Endpoint, Fds, SigPipe, Stream};
+use shell_kernel::{Chunk, Endpoint, Fds, Stream, WriteFaults};
 use shell_surface::{SurfaceMode, render_surface, terminal_width};
-use shell_value::{StructuredDiagnostic, Value};
+use shell_value::{Code, Status, StructuredDiagnostic, Value};
+
+#[derive(Clone)]
+pub struct Base {
+    fds: [Endpoint; 3],
+    mode: SurfaceMode,
+}
 
 #[derive(Clone)]
 pub struct Sink {
     fds: [Endpoint; 3],
     mode: SurfaceMode,
-    sigpipe: SigPipe,
+    faults: WriteFaults,
 }
 
 struct Watched<'a, W> {
     inner: W,
-    sigpipe: &'a SigPipe,
+    faults: &'a WriteFaults,
 }
 
 impl<W: Write> Watched<'_, W> {
     fn watch<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(e) = &result {
-            raise_on_broken_pipe(self.sigpipe, e);
+            self.faults.record(e);
         }
         result
     }
@@ -36,12 +42,6 @@ impl<W: Write> Write for Watched<'_, W> {
     fn flush(&mut self) -> io::Result<()> {
         let result = self.inner.flush();
         self.watch(result)
-    }
-}
-
-fn raise_on_broken_pipe(sigpipe: &SigPipe, e: &io::Error) {
-    if e.kind() == io::ErrorKind::BrokenPipe {
-        sigpipe.raise();
     }
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn write_endpoint(endpoint: &Endpoint, bytes: Vec<u8>) -> io::Result<
     }
 }
 
-impl Sink {
+impl Base {
     pub fn tty(mode: SurfaceMode) -> Self {
         Self {
             fds: [
@@ -96,7 +96,6 @@ impl Sink {
                 Endpoint::Tty(Stream::Err),
             ],
             mode,
-            sigpipe: SigPipe::default(),
         }
     }
 
@@ -108,16 +107,6 @@ impl Sink {
                 Endpoint::rpc(Stream::Err, tx),
             ],
             mode: SurfaceMode::Plain,
-            sigpipe: SigPipe::default(),
-        }
-    }
-
-    pub(crate) fn from_fds(fds: &Fds, mode: SurfaceMode) -> Self {
-        let get = |fd| fds.get(fd).cloned().unwrap_or(Endpoint::Closed);
-        Self {
-            fds: [get(0), get(1), get(2)],
-            mode,
-            sigpipe: fds.sigpipe().clone(),
         }
     }
 
@@ -125,8 +114,23 @@ impl Sink {
         self.mode
     }
 
-    pub fn base(&self) -> [Endpoint; 3] {
+    pub(crate) fn endpoints(&self) -> [Endpoint; 3] {
         self.fds.clone()
+    }
+}
+
+impl Sink {
+    pub(crate) fn from_fds(fds: &Fds, mode: SurfaceMode) -> Self {
+        let get = |fd| fds.get(fd).cloned().unwrap_or(Endpoint::Closed);
+        Self {
+            fds: [get(0), get(1), get(2)],
+            mode,
+            faults: fds.faults().clone(),
+        }
+    }
+
+    pub fn mode(&self) -> SurfaceMode {
+        self.mode
     }
 
     pub fn emit(&self, value: Value, columns: Option<&str>) {
@@ -139,31 +143,52 @@ impl Sink {
             {
                 let mut stdout = Watched {
                     inner: io::stdout().lock(),
-                    sigpipe: &self.sigpipe,
+                    faults: &self.faults,
                 };
                 render_surface(value, &mut stdout, self.mode, terminal_width(columns));
             }
             (out, value) => {
                 let bytes = value.into_text_bytes();
                 if !bytes.is_empty() {
-                    self.put(out, bytes);
+                    self.put_out(out, bytes);
                 }
             }
         }
     }
 
-    fn put(&self, endpoint: &Endpoint, bytes: Vec<u8>) {
+    fn put_out(&self, endpoint: &Endpoint, bytes: Vec<u8>) {
         if let Err(e) = write_endpoint(endpoint, bytes) {
-            raise_on_broken_pipe(&self.sigpipe, &e);
+            self.faults.record(&e);
         }
     }
 
     pub fn stdout(&self, bytes: Vec<u8>) {
-        self.put(&self.fds[1], bytes);
+        self.put_out(&self.fds[1], bytes);
     }
 
     pub fn stderr(&self, bytes: Vec<u8>) {
-        self.put(&self.fds[2], bytes);
+        if let Err(e) = write_endpoint(&self.fds[2], bytes)
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            self.faults.raise_broken_pipe();
+        }
+    }
+
+    pub(crate) fn settle(&self, name: &str, status: Status) -> Status {
+        let Some(why) = self.faults.take_failure() else {
+            return status;
+        };
+        self.diag(&StructuredDiagnostic::new(
+            Code::Stdout,
+            format!("{name}: write error: {why}"),
+            None,
+            None,
+        ));
+        if status.is_ok() {
+            Status::FAILURE
+        } else {
+            status
+        }
     }
 
     pub fn stderr_line(&self, line: &str) {

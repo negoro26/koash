@@ -101,6 +101,7 @@ codes! {
     Stat => "E_STAT",
     State => "E_STATE",
     Stdin => "E_STDIN",
+    Stdout => "E_STDOUT",
     Subscript => "E_SUBSCRIPT",
     Tee => "E_TEE",
     TermEvent => "E_TERM_EVENT",

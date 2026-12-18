@@ -27,7 +27,7 @@ pub use expand::expand_words_without_effects;
 pub use pipeline::{Ctx, Flow, NETWORK_COMMANDS, run_program};
 pub use redirect::writes_file;
 pub use shell_kernel::Chunk;
-pub use sink::Sink;
+pub use sink::{Base, Sink};
 pub use traps::finish;
 
 pub const INTERPRETER_BUILTINS: [&str; 1] = ["exec"];
