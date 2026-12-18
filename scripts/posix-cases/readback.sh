@@ -69,3 +69,27 @@ declare -p | grep '^declare -- a' | wc -l
 declare a1=1 b_2+=x c; echo "$a1 $b_2 ${c-unset}"
 export e1=1 e2; echo "$e1 ${e2-unset}"
 readonly r1=1; echo "$r1"
+
+#### readback trap -p SIGNAL prints only that trap
+trap 'echo usr1' USR1
+trap 'echo int' INT
+count() { trap -p "$@" > t.out; echo "rc=$? lines=$(wc -l < t.out)"; }
+count USR1
+count INT
+count TERM
+count BOGUS 2>/dev/null
+count USR1 INT
+count -- USR1
+count
+trap - USR1 INT
+
+#### readback trap -p SIGNAL does not set a trap
+trap -p USR1
+trap -p INT
+trap > t.out; wc -l < t.out
+
+#### readback trap -- -p installs a trap whose action is -p
+trap -- -p USR1
+trap -p USR1 > t.out
+grep -e '-p' t.out | wc -l
+trap - USR1

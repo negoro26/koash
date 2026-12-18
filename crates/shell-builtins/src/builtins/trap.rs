@@ -45,16 +45,47 @@ fn listing(session: &Session) -> String {
 }
 
 fn run_trap(session: &mut Session, args: &[String], sink: &Sink) -> Status {
-    let args = match args.first().map(String::as_str) {
-        Some("--") => &args[1..],
-        _ => args,
-    };
-    if args.is_empty() || args == ["-p"] {
+    match args {
+        [dashes, rest @ ..] if dashes == "--" => set_traps(session, rest, sink),
+        [flag, specs @ ..] if flag == "-p" => {
+            let specs = match specs {
+                [dashes, rest @ ..] if dashes == "--" => rest,
+                _ => specs,
+            };
+            print_traps(session, specs, sink)
+        }
+        [flag] if flag == "-l" => {
+            sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
+            Status::OK
+        }
+        _ => set_traps(session, args, sink),
+    }
+}
+
+fn print_traps(session: &Session, specs: &[String], sink: &Sink) -> Status {
+    if specs.is_empty() {
         sink.stdout(listing(session).into_bytes());
         return Status::OK;
     }
-    if args == ["-l"] {
-        sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
+    let mut out = String::new();
+    let mut status = Status::OK;
+    for spec in specs {
+        let Some(name) = canonical(spec) else {
+            sink.stderr_line(&format!("koa: trap: {spec}: invalid signal specification"));
+            status = Status::FAILURE;
+            continue;
+        };
+        if let Some(command) = session.traps.get(&name) {
+            let _ = writeln!(out, "trap -- {} {name}", quote(command, Quote::Single));
+        }
+    }
+    sink.stdout(out.into_bytes());
+    status
+}
+
+fn set_traps(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+    if args.is_empty() {
+        sink.stdout(listing(session).into_bytes());
         return Status::OK;
     }
     let (action, specs) = match args {
