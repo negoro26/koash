@@ -68,26 +68,33 @@ impl Drop for KillOnDrop {
     }
 }
 
-pub fn piped(program: impl AsRef<OsStr>, cwd: &Path) -> Command {
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HEAVY_REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub const PATH: &str = "/usr/bin:/bin";
+
+pub fn hermetic(program: impl AsRef<OsStr>, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", PATH)
+        .env("HOME", cwd)
+        .env("PWD", cwd)
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .env("KOA", KOA)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     cmd
 }
 
 pub fn koa_cmd(cwd: &Path, script: &str) -> Command {
-    let mut cmd = Command::new("timeout");
-    cmd.args(["30", KOA, "-c", script])
-        .current_dir(cwd)
-        .env("KOA", KOA)
-        .env("HOME", cwd)
-        .env("PWD", cwd)
-        .env_remove("CDPATH")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = hermetic("timeout", cwd);
+    cmd.args(["30", KOA, "-c", script]);
     cmd
 }
 
@@ -95,10 +102,68 @@ pub fn koa(cwd: &Path, script: &str) -> Result<Run, Box<dyn Error>> {
     Ok(koa_cmd(cwd, script).output()?.into())
 }
 
+pub fn koa_with(cwd: &Path, script: &str, env: &[(&str, &OsStr)]) -> Result<Run, Box<dyn Error>> {
+    Ok(koa_cmd(cwd, script)
+        .envs(env.iter().copied())
+        .output()?
+        .into())
+}
+
+pub fn koa_args(
+    cwd: &Path,
+    args: &[&str],
+    stdin: &str,
+    env: &[(&str, &OsStr)],
+) -> Result<Run, Box<dyn Error>> {
+    let mut child = hermetic("timeout", cwd)
+        .args(["20", KOA])
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(stdin.as_bytes())?;
+    Ok(child.wait_with_output()?.into())
+}
+
+pub fn spawn_rpc(cwd: &Path, env: &[(&str, &OsStr)]) -> Result<KillOnDrop, Box<dyn Error>> {
+    Ok(KillOnDrop(
+        hermetic(KOA, cwd)
+            .arg("--rpc")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    ))
+}
+
+pub fn spawn_server(cwd: &Path, sock: &Path) -> Result<KillOnDrop, Box<dyn Error>> {
+    Ok(KillOnDrop(
+        hermetic(KOA, cwd)
+            .arg("--socket")
+            .arg(sock)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    ))
+}
+
+pub fn server_run(cwd: &Path, sock: &Path) -> Result<Run, Box<dyn Error>> {
+    Ok(hermetic("timeout", cwd)
+        .args(["3", KOA, "--socket"])
+        .arg(sock)
+        .output()?
+        .into())
+}
+
 pub struct RpcClient {
     child: KillOnDrop,
     lines: mpsc::Receiver<String>,
     next_id: u64,
+    reply_timeout: Duration,
 }
 
 impl RpcClient {
@@ -107,15 +172,8 @@ impl RpcClient {
     }
 
     pub fn start_with_env(cwd: &Path, env: &[(&str, &OsStr)]) -> Result<Self, Box<dyn Error>> {
-        let mut child = Command::new(KOA)
-            .arg("--rpc")
-            .current_dir(cwd)
-            .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdout = child.stdout.take().ok_or("rpc stdout")?;
+        let mut child = spawn_rpc(cwd, env)?;
+        let stdout = child.0.stdout.take().ok_or("rpc stdout")?;
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -125,9 +183,10 @@ impl RpcClient {
             }
         });
         Ok(Self {
-            child: KillOnDrop(child),
+            child,
             lines,
             next_id: 1,
+            reply_timeout: REPLY_TIMEOUT,
         })
     }
 
@@ -149,6 +208,10 @@ impl RpcClient {
         Ok((rpc, id))
     }
 
+    pub fn patient(&mut self) {
+        self.reply_timeout = HEAVY_REPLY_TIMEOUT;
+    }
+
     pub fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
         let id = self.next_id;
         self.next_id += 1;
@@ -159,7 +222,7 @@ impl RpcClient {
             json!({"id": id, "method": method, "params": params})
         )?;
         stdin.flush()?;
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + self.reply_timeout;
         let mut out = Vec::new();
         while let Some(left) = end.checked_duration_since(Instant::now()) {
             let Ok(line) = self.lines.recv_timeout(left) else {
@@ -204,4 +267,14 @@ pub fn completed(events: &[Value]) -> Result<&Value, Box<dyn Error>> {
         .iter()
         .find(|e| e["event"] == "completed")
         .ok_or_else(|| format!("no completed event: {events:?}"))?)
+}
+
+pub fn rerun_with_env(test: &str, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--exact", test, "--nocapture"])
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd.output()?.into())
 }

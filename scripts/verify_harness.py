@@ -60,7 +60,7 @@ def spawn(argv, cwd, env_extra=None, cols=None, stdout_fd=None):
         os.chdir(cwd)
         if stdout_fd is not None:
             os.dup2(stdout_fd, 1)
-        env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "TERM_PROGRAM")}
+        env = {k: v for k, v in scrubbed_environ().items() if k not in ("COLUMNS", "TERM_PROGRAM")}
         env.update({"TERM": "xterm-256color", "HOME": cwd, **(env_extra or {})})
         os.execve(argv[0], argv, env)
     return pid, fd

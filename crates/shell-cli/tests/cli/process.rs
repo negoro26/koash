@@ -2,10 +2,10 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::common::{KOA, Run, Scratch, Test, koa, koa_cmd, piped};
+use crate::common::{KOA, Run, Scratch, Test, hermetic, koa, koa_cmd};
 
 fn feed(cwd: &Path, script: &str, input: &[u8], hold_open: bool) -> Result<Run, std::io::Error> {
     let mut child = koa_cmd(cwd, script).stdin(Stdio::piped()).spawn()?;
@@ -55,7 +55,7 @@ fn dash_c_children_stay_in_the_shells_process_group() -> Test {
     )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     for command in ["./pgrp.sh", "echo hi | ./pgrp.sh"] {
-        let child = piped(KOA, &dir)
+        let child = hermetic(KOA, &dir)
             .args(["-c", command])
             .process_group(0)
             .spawn()?;
@@ -80,7 +80,7 @@ fn undo_snapshots_vanish_with_the_process_and_the_next_koa_sweeps_a_killed_ones(
     std::fs::write(dir.join("f"), "original\n")?;
     koa(&dir, "echo changed > f")?;
     assert_eq!(undo_stores(&dir), 0);
-    let mut doomed = piped(KOA, &dir)
+    let mut doomed = hermetic(KOA, &dir)
         .args(["-c", "echo killed > f; sleep 5"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -135,7 +135,7 @@ fn a_file_over_the_copy_budget_is_undoable_exactly_when_the_filesystem_can_refli
     std::fs::create_dir_all(&dir)?;
     let _cleanup = Scratch(dir.clone());
     let fs_type = std::fs::metadata(&dir)?.dev();
-    let stat = Command::new("stat")
+    let stat = hermetic("stat", &dir)
         .args(["-f", "-c", "%t"])
         .arg(&dir)
         .output()?;
@@ -145,12 +145,11 @@ fn a_file_over_the_copy_budget_is_undoable_exactly_when_the_filesystem_can_refli
         can_reflink || std::env::var_os("KOA_TEST_REFLINK_DIR").is_none(),
         "KOA_TEST_REFLINK_DIR must be btrfs or XFS, found {f_type:#x} on dev {fs_type}"
     );
-    let sum = Command::new("sh")
+    let sum = hermetic("sh", &dir)
         .args([
             "-c",
             "head -c 83886080 /dev/urandom > big; sha256sum big > sum",
         ])
-        .current_dir(&dir)
         .status()?;
     assert!(sum.success());
     let out = koa(
@@ -182,8 +181,8 @@ fn run(
     args: &[&str],
     stdin: Option<&str>,
 ) -> Result<Run, std::io::Error> {
-    let mut cmd = piped(program, dir);
-    cmd.args(args).env("PATH", "/usr/bin:/bin");
+    let mut cmd = hermetic(program, dir);
+    cmd.args(args);
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -273,10 +272,10 @@ fn non_utf8_argv_is_a_diagnostic_not_an_abort() -> Test {
     let dir = Scratch::new("argv")?;
     let script = dir.join("s.sh");
     std::fs::write(&script, "echo \"$1\"\n")?;
-    let flag: Run = piped(KOA, &dir).arg(non_utf8()).output()?.into();
+    let flag: Run = hermetic(KOA, &dir).arg(non_utf8()).output()?.into();
     assert_eq!(flag.code, 127, "{}", flag.stderr);
     assert!(flag.stderr.starts_with("koa: "), "{}", flag.stderr);
-    let option: Run = piped(KOA, &dir)
+    let option: Run = hermetic(KOA, &dir)
         .args(["-o"])
         .arg(non_utf8())
         .output()?
@@ -287,9 +286,13 @@ fn non_utf8_argv_is_a_diagnostic_not_an_abort() -> Test {
         "{}",
         option.stderr
     );
-    let command: Run = piped(KOA, &dir).arg("-c").arg(non_utf8()).output()?.into();
+    let command: Run = hermetic(KOA, &dir)
+        .arg("-c")
+        .arg(non_utf8())
+        .output()?
+        .into();
     assert_eq!(command.code, 2, "{}", command.stderr);
-    let param: Run = piped(KOA, &dir)
+    let param: Run = hermetic(KOA, &dir)
         .arg(&script)
         .arg(non_utf8())
         .output()?
@@ -297,7 +300,7 @@ fn non_utf8_argv_is_a_diagnostic_not_an_abort() -> Test {
     assert_eq!(param.code, 2, "{}", param.stderr);
     assert!(param.stderr.contains("argument 1"), "{}", param.stderr);
     assert!(param.stderr.contains("not valid UTF-8"), "{}", param.stderr);
-    let ok: Run = piped(KOA, &dir).arg(&script).arg("é").output()?.into();
+    let ok: Run = hermetic(KOA, &dir).arg(&script).arg("é").output()?.into();
     assert_eq!(ok.stdout, "é\n");
     Ok(())
 }
@@ -315,14 +318,12 @@ fn a_state_handoff_without_a_sandbox_policy_is_refused_not_read_as_unrestricted(
     let dir = Scratch::new("handoff-nosandbox")?;
     let session = shell_kernel::Session::new(false)?;
     let run_with = |file: &str| -> Result<Run, std::io::Error> {
-        Ok(Command::new("bash")
+        Ok(hermetic("bash", &dir)
             .args([
                 "-c",
                 &format!("exec 63<{file}; exec \"$0\" --state-fd 63 -c 'echo reached'"),
                 KOA,
             ])
-            .current_dir(&dir)
-            .stdin(Stdio::null())
             .output()?
             .into())
     };
