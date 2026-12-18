@@ -70,12 +70,13 @@ A preimage is a snapshot file in `.koa/undo/<pid>-<session>/`, never bytes in me
 
 ## Verification
 
-`scripts/check.sh` runs every layer except the fuzzer and the proofs.
+`scripts/check.sh` runs every layer except deeper fuzzer runs and the proofs.
 
 - `cargo nextest run`: unit tests, parser property tests, the undo ledger exhaustive test (`scripts/verify-undo.sh`), and `crates/shell-cli/tests`, which drive the built binary and the RPC server. Cases for koa's own commands are `crates/shell-cli/tests/cases/*.txt`.
 - The bash-oracle corpus, `scripts/posix-cases/*.sh`. `scripts/verify-posix.py` runs every case under bash and koa and compares stdout and exit status. A deliberate difference needs a `## koa-divergence:` line with the reason, and the runner fails once koa stops differing.
 - `scripts/verify-*.py` run the real binary. They compare builtin options with GNU coreutils and drive the terminal through a pty.
 - `scripts/fuzz-posix.py KOA` runs seeded snippets under bash and koa, compares stdout and exit status, and shrinks a failing snippet by delta debugging. A divergence it finds becomes a case in `scripts/posix-cases/`.
+- `scripts/fuzz-gate.py KOA` runs the fuzzer at a fixed seed and count inside `check.sh`. Every divergence class it finds must be in `scripts/fuzz-known.json`, keyed by the class signature the fuzzer prints, with a one-line reason. A listed class that stops reproducing also fails the gate, so fixing a bug means deleting its entry. An entry with a `bash` list applies only to those bash series, because bash 5.2 and 5.3 differ.
 - `proofs/fusion` is a Lean 4 model of `cat FILE... | first|last|skip N`. Its proofs, which use only the standard axioms, show that for any byte-cut function that meets the stated cut conditions the fused window equals `cat` followed by the window. The Rust code that finds the cuts is not proven. `proofs/fusion/differential.py KOA [CASES [SEED]]` compares it with `fusion-ref` (`lake build fusion-ref`), built from the Lean spec, on random files. The model takes the hash as a parameter, so neither layer checks hash values.
 - `proofs/glob` is a Lean 4 model of `shell_kernel::pattern`: greedy `matches` equals the match relation, and the position-set NFA behind `match_prefix`, `match_suffix` and `find` equals the boundary-testing definitions (standard axioms only). The Rust NFA mirrors the model and is differential-tested against the old boundary-testing code (`crates/shell-kernel/src/pattern/equiv.rs`, 100k pairs, `KOA_PAIRS` for more) and against `globref` built from the Lean model (`KOA_LEAN_REF`).
 
