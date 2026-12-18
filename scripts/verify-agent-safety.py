@@ -203,6 +203,14 @@ os.symlink(blocked_dir, os.path.join(allowed, "abs_out"))
 os.symlink("../blocked", os.path.join(allowed, "rel_out"))
 for target in ("abs_out", "rel_out", "../blocked"):
     rpc.call("exec", {"session_id": sid, "command": f"echo pwn > {target}/leak.txt; mkdir -p {target}/dir; mv src {target}/moved", "policy": policy})
+os.symlink(blocked_dir, os.path.join(allowed, "link_out"))
+os.symlink(os.path.join(blocked_dir, "dangling_pwned"), os.path.join(allowed, "dangling"))
+for cmd in (
+    f"echo pwn > {allowed}/link_out/ghost/../pwn",
+    f"echo pwn > {allowed}/dangling",
+):
+    events = rpc.call("exec", {"session_id": sid, "command": cmd, "policy": policy})
+    expect(events[-1]["exit_code"] != 0, f"a symlink write shape was not blocked: {cmd!r}: {events}")
 expect(
     sorted(os.listdir(blocked_dir)) == ["victim.txt"] and os.path.isdir(os.path.join(allowed, "src")),
     f"a write left the writable root through a link or dotdot: {os.listdir(blocked_dir)}",
