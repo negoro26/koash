@@ -159,8 +159,14 @@ fn kill_own_children() {
 }
 
 pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
-    let _ = nix::unistd::setsid();
-    shell_kernel::forbid_core_dumps()?;
+    nix::sys::prctl::set_dumpable(false).map_err(|e| {
+        StructuredDiagnostic::new(
+            Code::Param,
+            format!("cannot disable core dumps: {e}"),
+            None,
+            None,
+        )
+    })?;
     if let Some(memory_mb) = self_cap {
         limits::cap_worker(memory_mb)?;
     }

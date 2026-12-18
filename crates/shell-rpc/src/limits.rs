@@ -5,6 +5,7 @@ use shell_value::{Code, StructuredDiagnostic};
 
 const MEMORY_VARIABLE: &str = "KOA_SESSION_MEMORY_MB";
 const SESSIONS_VARIABLE: &str = "KOA_MAX_SESSIONS";
+const CGROUPS_VARIABLE: &str = "KOA_SESSION_CGROUPS";
 const DEFAULT_MEMORY_MB: u64 = 4096;
 const MIN_MEMORY_MB: u64 = 1024;
 const MAX_MEMORY_MB: u64 = 16 * 1024 * 1024;
@@ -61,11 +62,19 @@ pub(crate) fn max_sessions() -> Result<usize, StructuredDiagnostic> {
     parse_sessions(std::env::var_os(SESSIONS_VARIABLE).as_deref())
 }
 
-pub(crate) fn cgroups_wanted() -> bool {
-    !matches!(
-        std::env::var("KOA_SESSION_CGROUPS").as_deref(),
-        Ok("off" | "0" | "no")
-    )
+fn parse_cgroups(raw: Option<&OsStr>) -> Result<bool, StructuredDiagnostic> {
+    let Some(raw) = raw else {
+        return Ok(true);
+    };
+    match raw.to_str() {
+        Some("on" | "1" | "yes") => Ok(true),
+        Some("off" | "0" | "no") => Ok(false),
+        _ => Err(refuse(CGROUPS_VARIABLE, raw, "is not on or off")),
+    }
+}
+
+pub(crate) fn cgroups_wanted() -> Result<bool, StructuredDiagnostic> {
+    parse_cgroups(std::env::var_os(CGROUPS_VARIABLE).as_deref())
 }
 
 pub(crate) const SESSIONS_NAME: &str = SESSIONS_VARIABLE;
@@ -120,6 +129,21 @@ mod tests {
         for bad in ["0", "-1", "many", ""] {
             let error = parse_sessions(Some(OsStr::new(bad))).unwrap_err();
             assert!(error.message.contains("KOA_MAX_SESSIONS"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cgroups_are_on_unless_said_off_and_a_typo_is_refused() {
+        assert!(parse_cgroups(None).unwrap());
+        for on in ["on", "1", "yes"] {
+            assert!(parse_cgroups(Some(OsStr::new(on))).unwrap(), "{on}");
+        }
+        for off in ["off", "0", "no"] {
+            assert!(!parse_cgroups(Some(OsStr::new(off))).unwrap(), "{off}");
+        }
+        for bad in ["OFF", "false", ""] {
+            let error = parse_cgroups(Some(OsStr::new(bad))).unwrap_err();
+            assert!(error.message.contains("KOA_SESSION_CGROUPS"), "{bad}");
         }
     }
 }

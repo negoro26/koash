@@ -47,6 +47,7 @@ pub enum Invocation {
     Rpc,
     Socket(PathBuf),
     Worker { self_cap: Option<u64> },
+    WorkerBody { self_cap: Option<u64> },
     Interactive { tsp: bool, read_rc: bool },
     Run(Run),
 }
@@ -80,7 +81,7 @@ impl Invocation {
                 "--version" | "-V" => return Ok(Self::Version),
                 "--help" | "-h" => return Ok(Self::Help),
                 "--rpc" => return Ok(Self::Rpc),
-                "--worker" => {
+                "--worker" | "--worker-body" => {
                     let self_cap = match args.next().as_deref().and_then(|flag| flag.to_str()) {
                         Some("--self-cap") => {
                             let mb =
@@ -92,7 +93,11 @@ impl Invocation {
                         }
                         _ => None,
                     };
-                    return Ok(Self::Worker { self_cap });
+                    return Ok(if arg == "--worker" {
+                        Self::Worker { self_cap }
+                    } else {
+                        Self::WorkerBody { self_cap }
+                    });
                 }
                 "--socket" => {
                     let path = args.next().ok_or("--socket requires a path")?;

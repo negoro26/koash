@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::ops::ControlFlow;
@@ -15,9 +16,6 @@ use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
-use nix::sys::signal::Signal;
-use nix::sys::wait::{Id, WaitPidFlag, waitid};
-use nix::unistd::Pid;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -33,6 +31,7 @@ use crate::protocol::{
     io_err, not_found,
 };
 use crate::socket;
+use crate::supervisor;
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_TOKEN_SKIPS: usize = 8;
@@ -169,6 +168,7 @@ struct Worker {
     overran: AtomicBool,
     stalled: AtomicBool,
     mid_line: Duration,
+    gate: Mutex<Option<File>>,
     forks: AtomicUsize,
     exit: Exit,
 }
@@ -241,6 +241,9 @@ impl Worker {
 
     fn dismiss(&self) {
         let _ = lock(&self.orders).shutdown(Shutdown::Both);
+        if let Some(gate) = lock(&self.gate).as_mut() {
+            let _ = gate.write_all(&[supervisor::KILL]);
+        }
     }
 }
 
@@ -289,7 +292,10 @@ impl Monitor {
         if let Ok(fd) = fcntl(0, FcntlArg::F_DUPFD_CLOEXEC(DESCRIPTOR_TABLE)) {
             let _ = nix::unistd::close(fd);
         }
-        let cgroups = if limits::cgroups_wanted() {
+        let memory_mb = limits::memory_mb()?;
+        let max_sessions = limits::max_sessions()?;
+        let wanted = limits::cgroups_wanted()?;
+        let cgroups = if wanted {
             match Cgroups::detect() {
                 Ok(cgroups) => {
                     eprintln!(
@@ -309,12 +315,19 @@ impl Monitor {
             eprintln!("koa: session limits: cgroups turned off; workers use rlimits only");
             None
         };
-        let monitor = Self::with(limits::memory_mb()?, MAX_CONTROL_REPLY, cgroups);
+        let monitor = Self::with(memory_mb, MAX_CONTROL_REPLY, cgroups);
         monitor
             .0
             .max_sessions
-            .store(limits::max_sessions()?, Ordering::Relaxed);
-        monitor.helper()?;
+            .store(max_sessions, Ordering::Relaxed);
+        if let Err(e) = monitor.helper() {
+            if monitor.0.cgroups.is_some() {
+                eprintln!(
+                    "koa: the helper worker could not start under the cgroup; KOA_SESSION_CGROUPS=off runs without cgroups"
+                );
+            }
+            return Err(e);
+        }
         Ok(monitor)
     }
 
@@ -367,6 +380,7 @@ impl Monitor {
             overran: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             mid_line: Duration::from_millis(self.0.mid_line_ms.load(Ordering::Relaxed)),
+            gate: Mutex::new(None),
             forks: AtomicUsize::new(0),
             exit: Exit::default(),
         });
@@ -381,45 +395,43 @@ impl Monitor {
         let monitor = self.clone();
         thread::Builder::new().spawn(move || {
             if let Ok((mut child, group)) = arrival.recv() {
-                let status = reap(&mut child, group.is_none());
+                let status = child.wait();
                 watcher.exit.mark_dead();
                 let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
                 let how = describe(status, monitor.0.memory_mb, at_limit, self_cap.is_some());
-                monitor.retire(&watcher);
-                watcher.exit.finish(how);
                 if let Some(group) = &group {
                     group.kill_and_remove();
                 }
+                monitor.retire(&watcher);
+                watcher.exit.finish(how);
             }
         })?;
-        let mut child = start_process(theirs, self_cap)?;
+        let (mut child, mut gate) = start_process(theirs, self_cap)?;
         let group = match self.0.cgroups.as_ref() {
             None => None,
             Some(cgroups) => match self.group_for(cgroups, &sid, &child) {
                 Ok(group) => Some(group),
                 Err(e) => {
+                    eprintln!(
+                        "koa: session `{sid}`: cgroup under {} refused: {e}",
+                        cgroups.base().display()
+                    );
                     let _ = child.kill();
                     let _ = handoff.send((child, None));
                     return Err(std::io::Error::other(format!(
-                        "the session's cgroup could not be set up under {}: {e}",
-                        cgroups.base().display()
+                        "the session's cgroup could not be set up: {e}"
                     )));
                 }
             },
         };
+        let _ = gate.write_all(&[supervisor::GO]);
+        *lock(&worker.gate) = Some(gate);
         let _ = handoff.send((child, group));
         Ok(worker)
     }
 
     fn group_for(&self, cgroups: &Cgroups, sid: &str, child: &Child) -> std::io::Result<Group> {
-        let name = if sid.is_empty() {
-            "helper".to_string()
-        } else if group_name_is_safe(sid) {
-            sid.to_string()
-        } else {
-            let number = self.0.next_group.fetch_add(1, Ordering::Relaxed);
-            format!("session-{number}")
-        };
+        let name = group_name(sid, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
         let group = cgroups.create(&name, self.0.memory_mb)?;
         if let Err(e) = group.admit(child.id()) {
             group.kill_and_remove();
@@ -639,6 +651,16 @@ impl Monitor {
     }
 }
 
+fn group_name(sid: &str, unnamed: impl FnOnce() -> u64) -> String {
+    if sid.is_empty() {
+        "helper".to_string()
+    } else if group_name_is_safe(sid) {
+        format!("s-{sid}")
+    } else {
+        format!("x-{}", unnamed())
+    }
+}
+
 fn group_name_is_safe(sid: &str) -> bool {
     sid.len() <= 64
         && sid.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -647,57 +669,22 @@ fn group_name_is_safe(sid: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn session_of(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()
-}
-
-fn kill_session(leader: u32) {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if session_of(pid) == Some(leader) {
-            let _ = nix::sys::signal::kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
-        }
-    }
-}
-
-fn reap(child: &mut Child, kill_session_members: bool) -> std::io::Result<ExitStatus> {
-    if kill_session_members {
-        let worker = Pid::from_raw(child.id() as i32);
-        let _ = waitid(Id::Pid(worker), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT);
-        kill_session(child.id());
-    }
-    child.wait()
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "the monitor starts its own binary as a session worker; there is no session, policy or user command to funnel"
 )]
-fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<Child> {
+fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<(Child, File)> {
+    let (gate_read, gate_write) = std::io::pipe()?;
     let mut command = Command::new("/proc/self/exe");
     command.arg0("koa").arg("--worker");
     if let Some(memory_mb) = self_cap {
         command.arg("--self-cap").arg(memory_mb.to_string());
     }
-    command
+    let child = command
         .stdin(Stdio::from(OwnedFd::from(control)))
-        .stdout(Stdio::null())
-        .spawn()
+        .stdout(Stdio::from(OwnedFd::from(gate_read)))
+        .spawn()?;
+    Ok((child, File::from(OwnedFd::from(gate_write))))
 }
 
 fn spawn_failure(e: std::io::Error) -> StructuredDiagnostic {

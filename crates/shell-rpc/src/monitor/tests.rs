@@ -1,4 +1,6 @@
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -166,6 +168,7 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
     let monitor = Monitor::with(1024, 4096, None);
     let huge = format!("{}\n", "x".repeat(64 * 1024));
     let fake = fake_with_control(&monitor, "big", None, Some(huge), false, drop);
+    let mut gate = gate_pair(&fake.worker);
     let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
     assert_eq!(error.code, Code::SessionLost);
     assert!(error.message.contains("byte limit"), "{error:?}");
@@ -174,6 +177,7 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
         fake.orders.recv_timeout(PATIENCE).unwrap(),
         "control closed"
     );
+    assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
 }
 
 #[test]
@@ -887,6 +891,34 @@ fn a_worker_that_stops_in_the_middle_of_a_line_is_ended_and_the_client_told() {
     );
 }
 
+fn gate_pair(worker: &Worker) -> File {
+    let (read, write) = std::io::pipe().unwrap();
+    *lock(&worker.gate) = Some(File::from(OwnedFd::from(write)));
+    File::from(OwnedFd::from(read))
+}
+
+fn kill_order(gate: &mut File) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    (gate.read(&mut byte).unwrap_or(0) == 1).then_some(byte[0])
+}
+
+#[test]
+fn a_worker_ended_for_stalling_is_told_to_die_not_only_disconnected() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    monitor.0.mid_line_ms.store(200, Ordering::Relaxed);
+    let fake = fake_worker(&monitor, "frozen", None, |stream| {
+        requests(stream, |_, out| {
+            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        });
+    });
+    let mut gate = gate_pair(&fake.worker);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(4, "frozen"));
+    wire.until("the loss", |l| l.len() == 2);
+    assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
+}
+
 #[test]
 fn a_quiet_worker_between_lines_is_left_alone() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
@@ -976,6 +1008,24 @@ fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
     assert!(!plain.contains("limit"), "{plain}");
     let at_limit = describe(Ok(ExitStatus::from_raw(9)), 1024, true, false);
     assert!(at_limit.contains("1024 MiB memory limit"), "{at_limit}");
+}
+
+#[test]
+fn client_session_ids_never_name_the_servers_own_groups() {
+    let mut next = 0;
+    let mut number = || {
+        next += 1;
+        next
+    };
+    assert_eq!(group_name("", &mut number), "helper");
+    assert_eq!(group_name("sess-3", &mut number), "s-sess-3");
+    for reserved in ["helper", "monitor", "koash-1-2", "x-1"] {
+        let name = group_name(reserved, &mut number);
+        assert_eq!(name, format!("s-{reserved}"));
+        assert_ne!(name, reserved);
+    }
+    assert_eq!(group_name("../up", &mut number), "x-1");
+    assert_eq!(group_name("a/b", &mut number), "x-2");
 }
 
 #[test]

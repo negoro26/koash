@@ -35,6 +35,19 @@ fn own_path() -> Option<PathBuf> {
     Some(Path::new(ROOT).join(line.trim_start_matches('/')))
 }
 
+fn pid_namespace() -> u64 {
+    fs::read_link("/proc/self/ns/pid")
+        .ok()
+        .and_then(|link| {
+            link.to_str()?
+                .strip_prefix("pid:[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
 fn alone(cgroup: &Path) -> bool {
     let me = std::process::id().to_string();
     fs::read_to_string(cgroup.join("cgroup.procs"))
@@ -64,7 +77,7 @@ fn sibling_of(own: &Path) -> io::Result<PathBuf> {
             "the parent does not delegate memory and pids",
         ));
     }
-    let base = parent.join(format!("koash-{}", std::process::id()));
+    let base = parent.join(format!("koash-{}-{}", pid_namespace(), std::process::id()));
     fs::create_dir(&base)?;
     if let Err(e) = enable_controllers(&base) {
         let _ = fs::remove_dir(&base);
@@ -74,7 +87,7 @@ fn sibling_of(own: &Path) -> io::Result<PathBuf> {
     Ok(base)
 }
 
-fn sweep_dead_siblings(parent: &Path) {
+fn sweep_dead_siblings(parent: &Path, namespace: u64) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
@@ -83,7 +96,9 @@ fn sweep_dead_siblings(parent: &Path) {
         let Some(pid) = name
             .to_str()
             .and_then(|name| name.strip_prefix("koash-"))
-            .and_then(|pid| pid.parse::<u32>().ok())
+            .and_then(|rest| rest.split_once('-'))
+            .filter(|(owner, _)| owner.parse() == Ok(namespace))
+            .and_then(|(_, pid)| pid.parse::<u32>().ok())
         else {
             continue;
         };
@@ -111,7 +126,7 @@ impl Cgroups {
     pub(crate) fn detect() -> Result<Self, String> {
         let own = own_path().ok_or("this process has no cgroup v2 path")?;
         if let Some(parent) = own.parent() {
-            sweep_dead_siblings(parent);
+            sweep_dead_siblings(parent, pid_namespace());
         }
         let base = if alone(&own) {
             adopt_own(&own).or_else(|adopted| {
@@ -131,6 +146,9 @@ impl Cgroups {
 
     pub(crate) fn create(&self, name: &str, memory_mb: u64) -> io::Result<Group> {
         let dir = self.base.join(name);
+        if dir.exists() {
+            Group { dir: dir.clone() }.kill_and_remove();
+        }
         fs::create_dir(&dir)?;
         let group = Group { dir };
         let configured = (|| {
@@ -181,7 +199,8 @@ impl Group {
     }
 
     fn kill_members(&self) {
-        if fs::write(self.file("cgroup.kill"), "1").is_ok() {
+        let kill = self.file("cgroup.kill");
+        if kill.exists() && fs::write(kill, "1").is_ok() {
             return;
         }
         let members = fs::read_to_string(self.file("cgroup.procs")).unwrap_or_default();
@@ -204,5 +223,81 @@ impl Group {
             }
             thread::sleep(REMOVE_PAUSE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "koa-cgroup-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dead_pid() -> u32 {
+        (1..u32::MAX)
+            .rev()
+            .find(|pid| !Path::new("/proc").join(pid.to_string()).exists())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_sweep_removes_only_dead_monitors_of_its_own_pid_namespace() {
+        let parent = scratch();
+        let namespace = 4_026_531_836;
+        let mine_dead = format!("koash-{namespace}-{}", dead_pid());
+        let mine_live = format!("koash-{namespace}-{}", std::process::id());
+        let foreign = format!("koash-{}-{}", namespace + 1, dead_pid());
+        let legacy = format!("koash-{}", dead_pid());
+        let unrelated = "keep-me".to_string();
+        for name in [&mine_dead, &mine_live, &foreign, &legacy, &unrelated] {
+            fs::create_dir_all(parent.join(name)).unwrap();
+        }
+        fs::create_dir_all(parent.join(&mine_dead).join("s-one")).unwrap();
+        sweep_dead_siblings(&parent, namespace);
+        assert!(!parent.join(&mine_dead).exists());
+        for kept in [&mine_live, &foreign, &legacy, &unrelated] {
+            assert!(parent.join(kept).exists(), "{kept}");
+        }
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_stale_group_of_the_same_name_is_removed_before_the_new_one_is_made() {
+        let base = scratch();
+        fs::create_dir(base.join("s-again")).unwrap();
+        let cgroups = Cgroups::at(base.clone());
+        let group = cgroups.create("s-again", 2048).unwrap();
+        let limit = fs::read_to_string(base.join("s-again").join("memory.max")).unwrap();
+        assert_eq!(limit, (2048u64 << 20).to_string());
+        drop(group);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn kill_and_remove_deletes_an_empty_group_and_tolerates_a_missing_one() {
+        let base = scratch();
+        fs::create_dir(base.join("s-gone")).unwrap();
+        let group = Group {
+            dir: base.join("s-gone"),
+        };
+        group.kill_and_remove();
+        assert!(!base.join("s-gone").exists());
+        group.kill_and_remove();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_pid_namespace_is_a_number_on_linux() {
+        assert_ne!(pid_namespace(), 0);
     }
 }
