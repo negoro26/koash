@@ -82,8 +82,12 @@ impl SessionSnapshot {
             .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))
     }
 
-    pub fn read_from(reader: impl std::io::Read) -> Result<Self, StructuredDiagnostic> {
-        serde_json::from_reader(std::io::BufReader::new(reader))
+    pub fn read_from(mut reader: impl std::io::Read) -> Result<Self, StructuredDiagnostic> {
+        let mut text = String::new();
+        reader
+            .read_to_string(&mut text)
+            .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))?;
+        serde_json::from_str(&text)
             .map_err(|e| StructuredDiagnostic::new(Code::State, e.to_string(), None, None))
     }
 }
