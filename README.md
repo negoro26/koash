@@ -94,11 +94,11 @@ Off a terminal, a table becomes text. That covers a pipe into a program, a file 
 
 ### Builtins and the system programs
 
-A builtin that shares its name with a coreutils, grep, findutils or procps program exits with the status of that program, for success, no match and failure alike. `grep` exits 0 when it selects a line, 1 when it selects none and 2 on an error, except that `-q` with a selected line exits 0 whatever else went wrong. The status belongs to the `grep` stage of a pipeline: `PIPESTATUS` shows it, a `where` or `first` after it does not change it, and `cat f | grep x` fuses without moving it to the `cat` stage.
+A builtin that shares its name with a coreutils, grep, findutils or procps program exits with the status of that program, or with bash's own for a name bash implements itself, such as `test`, `printf`, `echo`, `pwd` and `kill`, for success, no match and failure alike. `grep` exits 0 when it selects a line, 1 when it selects none and 2 on an error, except that `-q` with a selected line exits 0 whatever else went wrong. The status belongs to the `grep` stage of a pipeline: `PIPESTATUS` shows it, a `where` or `first` after it does not change it, and `cat f | grep x` fuses without moving it to the `cat` stage.
 
 `grep -c` returns one `file`, `count` row per operand, zero counts included, and prints the count the way GNU does: bare for one operand, `file:count` for several, with `-H` or with a directory under `-r`. `-l` names each file as you typed it, and `(standard input)` for input. `-` reads standard input. `-r` searches hidden files and ignores `.gitignore`, as GNU grep does, in name order, and `-R` follows symbolic links. An invalid pattern exits 2.
 
-`scripts/verify-gnu-status.py` runs a matrix of cases under koa and under the system programs and compares exit status, `PIPESTATUS`, the files left behind and, where koa promises text, stdout. It also fails when a builtin gains a system twin that the matrix does not cover. These differences are deliberate and the script lists each one:
+`scripts/verify-gnu-status.py` runs a matrix of cases under koa and under the reference program and compares exit status, `PIPESTATUS`, the files left behind and, where koa promises text, stdout. The script asks `/usr/bin/bash` which names are its builtins and uses bash as their reference, and the system program for the rest. It also fails when a builtin gains a system twin that the matrix does not cover. These differences are deliberate and the script lists each one:
 
 | Area | koa | System program |
 | --- | --- | --- |
@@ -109,9 +109,7 @@ A builtin that shares its name with a coreutils, grep, findutils or procps progr
 | `cat -n`, `cat -r`, `cat -L` | The line number is in the `line` column. `-r` and `-L` are koa options. | `-n` numbers the text. `-r` and `-L` are errors. |
 | `ls -a`, `ls d/*` | No `.` and `..` rows, and one table for all operands. | Lists `.` and `..` and prints a header per directory. |
 | `find` | Skips hidden entries and honours ignore files unless `--hidden` is given. | Lists everything. |
-| `kill` with a bad pid among good ones | Exit 1, as bash does. | The procps program exits 64. |
 | `cp -r d d/sub` | Refuses before copying. | Copies part of the tree, then fails with the same status. |
-| `test -v NAME`, `pwd` | `test -v` tests a variable and `pwd` prints the logical path, as bash does. | `test -v` is an error and `pwd` prints the physical path. |
 | `dir` | Alias of `ls`. | Coreutils `dir` is `ls -C -b`. |
 
 ### Safe edits with hashline

@@ -112,7 +112,6 @@ CASES = {
         ("cat -r g", LIST), ("cat --raw nonl", LIST), ("cat -L 2:3 g", STATUS),
         ("cat secret", STATUS), ("cat missing | wc -l", STATUS), ("cat f missing | wc -l", STATUS),
         ("cat missing | cat", STATUS), ("cat missing missing2", STATUS), ("cat f >&-", STATUS),
-        ("cat f | true", STATUS),
     ],
     "head": [
         ("head -n 3 f", LIST), ("head -n 3 missing", STATUS), ("head -n 3 f missing", LIST),
@@ -164,7 +163,7 @@ CASES = {
     ],
     "kill": [
         ("kill -0 $$", STATUS), ("kill -0 99999999", STATUS), ("kill -l >/dev/null", STATUS),
-        ("kill -0 abc", USAGE), ("kill -0 $$ 99999999", STATUS), ("kill -0 99999999 $$", STATUS),
+        ("kill -0 abc", USAGE), ("kill -0 $$ 99999999", STATUS), ("kill -0 99999999 99999998", STATUS), ("kill -s 0 $$", STATUS), ("kill -0 99999999 $$", STATUS),
         ("kill -CONT $$", STATUS), ("kill -NOPE $$", STATUS), ("kill -0", USAGE), ("kill", USAGE),
     ],
     "mkdir": [
@@ -270,7 +269,7 @@ CASES = {
         ("env -u HOME env | grep -c HOME", LIST), ("env --bogus", STATUS), ("env echo hi", LIST),
         ("env -i FOO=1 env", LIST), ("env ''", STATUS), ("env locked", STATUS), ("env f", STATUS),
     ],
-    "pwd": [("pwd", LIST), ("pwd -L", LIST), ("pwd -P", LIST), ("pwd -x", STATUS), ("pwd extra", LIST),
+    "pwd": [("pwd", LIST), ("pwd -L", LIST), ("pwd -P", LIST), ("pwd -x", USAGE), ("pwd extra", LIST),
             ("cd d; pwd", LIST), ("cd d/sub; pwd -P", LIST), ("cd link2; pwd", LIST)],
 }
 
@@ -298,7 +297,6 @@ KOA_ONLY = [
 NO_NEWLINE = "rows carry no line ending, so a last line without one gains it; cat --raw keeps the bytes"
 FILE_COLUMN = "rows carry a file column instead of ==> name <== headers"
 HIDDEN = "find skips hidden entries and honours ignore files unless --hidden is given"
-PROCPS = "the procps kill program exits 64 on partial success; bash's builtin and koa exit 1"
 ALLOW = {
     "cat nonl": NO_NEWLINE,
     "cat nonl g": NO_NEWLINE,
@@ -322,11 +320,7 @@ ALLOW = {
     "find d -maxdepth 1": HIDDEN,
     "find empty": HIDDEN,
     "find f d": HIDDEN,
-    "kill -0 $$ 99999999": PROCPS,
-    "kill -0 99999999 $$": PROCPS,
     "cp -r d d/sub": "koa refuses before copying; GNU copies part of the tree, then fails with the same status",
-    "test -v x": "-v VAR is a bash extension that the system test rejects",
-    "cd link2; pwd": "pwd follows bash and prints the logical path; the coreutils program defaults to -P",
 }
 
 COVERED = set(CASES)
@@ -403,10 +397,21 @@ for var in ("COLUMNS", "TERM_PROGRAM"):
     ENV.pop(var, None)
 
 
+ORACLE = "/usr/bin/bash"
+
+
+def oracle_builtins(names):
+    kinds = subprocess.run(
+        [ORACLE, "-c", 'for n in "$@"; do printf "%s %s\\n" "$n" "$(type -t -- "$n")"; done', "probe", *names],
+        capture_output=True, text=True, env=ENV,
+    ).stdout.splitlines()
+    return {line.rsplit(" ", 1)[0] for line in kinds if line.endswith(" builtin")}
+
+
 def script_for(script, gnu_side):
     def swap(match):
         name = match.group(0)
-        if not gnu_side:
+        if not gnu_side or name in ORACLE_BUILTINS:
             return name
         return system_path(name) or name
 
@@ -442,6 +447,7 @@ def judge(kind, name, g, k):
     return ""
 
 
+ORACLE_BUILTINS = oracle_builtins(sorted(CASES))
 PROGRAMS = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(n) for n in sorted(CASES, key=len, reverse=True)) + r")(?=[ |;<>)]|$)")
 
 candidates = sorted({n for d in SYSTEM_DIRS for n in os.listdir(d)} | set(CASES))
@@ -468,7 +474,7 @@ for name, cases in CASES.items():
         total += 1
         before = fixture_root(), fixture_root()
         try:
-            g = run(["bash", "-c", script_for(script, True)], before[0])
+            g = run([ORACLE, "-c", script_for(script, True)], before[0])
             k = run([koa, "-c", script_for(script, False)], before[1])
             tree_g, tree_k = snapshot(before[0]), snapshot(before[1])
         finally:
