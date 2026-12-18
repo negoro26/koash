@@ -170,7 +170,6 @@ struct Pinned {
 }
 
 pub struct Isolation {
-    pub parent_id: String,
     pub protected_root: PathBuf,
 }
 
@@ -496,23 +495,6 @@ impl Session {
         self.fallback_noticed.insert(command.to_string())
     }
 
-    pub fn fork_detached(&self) -> Self {
-        let mut child = Self {
-            traps: self.traps.clone(),
-            shell_pgid: self.shell_pgid,
-            taint: self.taint,
-            seen_secrets: Arc::clone(&self.seen_secrets),
-            sandbox: self.ceiling.clone(),
-            ceiling: self.ceiling.clone(),
-            origin: self.origin.clone(),
-            idle_ttl: Duration::from_secs(300),
-            ..Self::blank(self.cwd.clone(), self.vars.clone())
-        };
-        child.ledger.next_id = self.ledger.next_id;
-        child.set_state(self.state());
-        child
-    }
-
     pub fn fork_image(&self, isolated: bool) -> ForkImage {
         ForkImage {
             snapshot: self.snapshot(),
@@ -538,7 +520,6 @@ impl Session {
         child.ledger.next_id = image.ledger_next_id;
         if image.isolated {
             child.isolation = Some(Isolation {
-                parent_id: String::new(),
                 protected_root: child.cwd.clone(),
             });
         }
@@ -594,16 +575,6 @@ impl Session {
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         let gate = self.gate()?;
         self.ledger.redo_last(&gate)
-    }
-
-    pub fn fork_isolated(&self, parent_id: String) -> Self {
-        Self {
-            isolation: Some(Isolation {
-                parent_id,
-                protected_root: self.cwd.clone(),
-            }),
-            ..self.fork_detached()
-        }
     }
 
     fn rooted(&self, policy: &SandboxPolicy) -> Result<SandboxPolicy, StructuredDiagnostic> {

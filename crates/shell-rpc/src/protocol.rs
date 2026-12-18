@@ -1,8 +1,31 @@
 use serde::{Deserialize, Serialize};
 use shell_kernel::{LandlockStatus, SandboxPolicy};
-use shell_value::{Records, Status, StructuredDiagnostic};
+use shell_value::{Code, Records, Status, StructuredDiagnostic};
 
-#[derive(Debug, Clone, Deserialize)]
+pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(code, message, None, None)
+}
+
+pub(crate) fn not_found(id: &str) -> StructuredDiagnostic {
+    diag(Code::SessionNotFound, format!("session `{id}` not found"))
+}
+
+pub(crate) fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
+    move |e| StructuredDiagnostic::from_io(code, &e, None)
+}
+
+pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(
+    params: serde_json::Value,
+) -> Result<T, StructuredDiagnostic> {
+    let params = if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params
+    };
+    serde_json::from_value(params).map_err(|e| diag(Code::RpcParams, e.to_string()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpcRequest {
     pub id: Option<serde_json::Value>,
@@ -156,4 +179,86 @@ pub enum RpcEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         spill_uri: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+struct Addressed {
+    id: Option<serde_json::Value>,
+}
+
+const EVENT_PREFIX: &[u8] = b"{\"event\":\"";
+
+pub(crate) fn answers(line: &[u8]) -> Option<Option<serde_json::Value>> {
+    let ends = match line.strip_prefix(EVENT_PREFIX) {
+        Some(event) => event.starts_with(b"completed\""),
+        None => true,
+    };
+    ends.then(|| {
+        serde_json::from_slice::<Addressed>(line)
+            .ok()
+            .and_then(|addressed| addressed.id)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(event: &RpcEvent) -> Vec<u8> {
+        serde_json::to_vec(event).unwrap()
+    }
+
+    #[test]
+    fn only_a_response_or_a_completed_event_answers_a_request() {
+        let id = serde_json::json!(7);
+        let completed = line(&RpcEvent::Completed {
+            id: Some(&id),
+            exit_code: Status::OK,
+            duration_ms: 1,
+            mutated_files_manifest: Vec::new(),
+            read_files_manifest: Vec::new(),
+            landlock_status: LandlockStatus::default(),
+            truncated: false,
+            spill_uri: None,
+        });
+        assert_eq!(answers(&completed), Some(Some(id.clone())));
+        let chunk = line(&RpcEvent::StreamChunk {
+            id: Some(&id),
+            records: None,
+            compact: None,
+            stdout: Some("completed".into()),
+            stderr: None,
+        });
+        let spawned = line(&RpcEvent::ProcessSpawned {
+            id: Some(&id),
+            pid: 1,
+            argv: Vec::new(),
+            cwd: String::new(),
+        });
+        let blocked = line(&RpcEvent::PolicyBlocked {
+            id: Some(&id),
+            reason: "no".into(),
+            command: "x".into(),
+        });
+        let matched = line(&RpcEvent::RuleTriggered {
+            id: Some(&id),
+            rule: "r".into(),
+            matched_line: "m".into(),
+        });
+        for event in [chunk, spawned, blocked, matched] {
+            assert_eq!(answers(&event), None, "{}", String::from_utf8_lossy(&event));
+        }
+        let ok = serde_json::to_vec(&RpcResponse::Ok {
+            id: Some(&id),
+            result: serde_json::json!({}),
+        })
+        .unwrap();
+        let failed = serde_json::to_vec(&RpcResponse::Err {
+            id: None,
+            error: diag(Code::RpcParse, "bad"),
+        })
+        .unwrap();
+        assert_eq!(answers(&ok), Some(Some(id)));
+        assert_eq!(answers(&failed), Some(None));
+    }
 }

@@ -46,6 +46,7 @@ pub enum Invocation {
     Help,
     Rpc,
     Socket(PathBuf),
+    Worker,
     Interactive { tsp: bool, read_rc: bool },
     Run(Run),
 }
@@ -79,6 +80,7 @@ impl Invocation {
                 "--version" | "-V" => return Ok(Self::Version),
                 "--help" | "-h" => return Ok(Self::Help),
                 "--rpc" => return Ok(Self::Rpc),
+                "--worker" => return Ok(Self::Worker),
                 "--socket" => {
                     let path = args.next().ok_or("--socket requires a path")?;
                     return Ok(Self::Socket(PathBuf::from(path)));

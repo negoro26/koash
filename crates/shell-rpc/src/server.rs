@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, btree_map};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -16,7 +16,9 @@ use shell_builtins::{
     expand_words_without_effects, flag_spellings, lookup, run_program, runs_system_program_on_text,
     would_defer, writes_file,
 };
-use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
+use shell_kernel::{
+    ForkImage, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi,
+};
 use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
 use shell_syntax::{Program, SyntaxError};
 use shell_value::{
@@ -24,26 +26,16 @@ use shell_value::{
     Value, batch_to_compact_sigil,
 };
 
+use crate::frame;
 use crate::protocol::{
-    CreateParams, ExecParams, ForkParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
-    RpcResponse, SessionIdParams, StreamRule,
+    CreateParams, ExecParams, OutputFormat, RestoreParams, RpcEvent, RpcRequest, RpcResponse,
+    SessionIdParams, StreamRule, diag, io_err, not_found, parse_params,
 };
-use crate::socket;
 
-const MAX_FRAME: usize = 16 * 1024 * 1024;
-const RETAINED_FRAME: usize = 1024 * 1024;
-const STACK: usize = 256 * 1024 * 1024;
+pub(crate) const STACK: usize = 256 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
-const REAPER_INTERVAL: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_secs(30)
-};
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-const MAX_CONNECTIONS: usize = 64;
-const SPILL_MAX_AGE: Duration = Duration::from_secs(3600);
 const CAPTURE_MAX: usize = shell_kernel::spill::MAX_BYTES - shell_kernel::spill::TRUNCATED.len();
 
 enum Slot {
@@ -196,19 +188,11 @@ enum Payload<'a> {
 
 type Parsed = Result<Incoming, StructuredDiagnostic>;
 
-fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
-    StructuredDiagnostic::new(code, message, None, None)
-}
-
 fn busy(id: &str) -> StructuredDiagnostic {
     diag(
         Code::SessionBusy,
         format!("session `{id}` is still running a previous command"),
     )
-}
-
-fn not_found(id: &str) -> StructuredDiagnostic {
-    diag(Code::SessionNotFound, format!("session `{id}` not found"))
 }
 
 fn ready<'a>(table: &'a mut Table, id: &str) -> Result<&'a mut Session, StructuredDiagnostic> {
@@ -243,21 +227,6 @@ fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, Table> {
         table.waiting -= 1;
     }
     table
-}
-
-fn io_err(code: Code) -> impl FnOnce(std::io::Error) -> StructuredDiagnostic {
-    move |e| StructuredDiagnostic::from_io(code, &e, None)
-}
-
-fn parse_params<T: serde::de::DeserializeOwned>(
-    params: serde_json::Value,
-) -> Result<T, StructuredDiagnostic> {
-    let params = if params.is_null() {
-        serde_json::json!({})
-    } else {
-        params
-    };
-    serde_json::from_value(params).map_err(|e| diag(Code::RpcParams, e.to_string()))
 }
 
 fn schema_json(sig: &Signature) -> serde_json::Value {
@@ -545,108 +514,31 @@ fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
     Some(format!("spill://{}", path.display()))
 }
 
-struct Seat(Arc<AtomicUsize>);
-
-impl Seat {
-    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
-        open.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_CONNECTIONS).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| Self(Arc::clone(open)))
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn transient_accept(error: &std::io::Error) -> bool {
-    use nix::errno::Errno;
-    matches!(
-        error.raw_os_error().map(Errno::from_raw),
-        Some(
-            Errno::EMFILE
-                | Errno::ENFILE
-                | Errno::ENOMEM
-                | Errno::ENOBUFS
-                | Errno::ECONNABORTED
-                | Errno::EINTR
-                | Errno::EPROTO
-        )
-    )
-}
-
 #[derive(Clone)]
-pub struct RpcServer {
+pub(crate) struct RpcServer {
     sessions: Sessions,
-    next_id: Arc<AtomicU64>,
-}
-
-impl Default for RpcServer {
-    fn default() -> Self {
-        Self::new()
-    }
+    orphaned: Arc<AtomicBool>,
 }
 
 impl RpcServer {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         LazyLock::force(&PROCESS_SECRETS);
         Self {
             sessions: Arc::new(Registry {
                 slots: Mutex::new(Table::default()),
                 freed: Condvar::new(),
             }),
-            next_id: Arc::new(AtomicU64::new(1)),
+            orphaned: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn serve_stdio(&self) -> Result<(), StructuredDiagnostic> {
-        self.sweep();
-        let stdin = std::io::stdin();
-        self.serve_stream(stdin.lock(), std::io::stdout())
-    }
-
-    pub fn serve_socket(&self, socket_path: &Path) -> Result<(), StructuredDiagnostic> {
-        self.sweep();
-        let bound = socket::bind_private(socket_path)?;
-        let open = Arc::new(AtomicUsize::new(0));
-        for stream in bound.listener.incoming() {
-            let stream = match stream {
-                Ok(stream) => stream,
-                Err(e) if transient_accept(&e) => {
-                    eprintln!("koa: accept failed, continuing: {e}");
-                    thread::sleep(ACCEPT_BACKOFF);
-                    continue;
-                }
-                Err(e) => return Err(io_err(Code::SocketAccept)(e)),
-            };
-            if !socket::same_user(&stream) {
-                continue;
-            }
-            let Some(seat) = Seat::take(&open) else {
-                continue;
-            };
-            let server = self.clone();
-            let spawned = thread::Builder::new().stack_size(STACK).spawn(move || {
-                let _seat = seat;
-                if let Ok(peer) = stream.try_clone() {
-                    let _ = server.serve_stream(BufReader::new(peer), stream);
-                }
-            });
-            if let Err(e) = spawned {
-                eprintln!("koa: cannot start a connection thread, dropping the connection: {e}");
-                thread::sleep(ACCEPT_BACKOFF);
-            }
-        }
-        Ok(())
-    }
-
-    fn serve_stream<R, W>(&self, reader: R, writer: W) -> Result<(), StructuredDiagnostic>
+    pub(crate) fn serve_stream<R, W>(
+        &self,
+        source: R,
+        writer: W,
+    ) -> Result<(), StructuredDiagnostic>
     where
-        R: BufRead,
+        R: Read,
         W: Write + Send + 'static,
     {
         let writer: Writer = Arc::new(Port {
@@ -663,7 +555,13 @@ impl RpcServer {
             .stack_size(STACK)
             .spawn(move || server.dispatch(rx, &writer))
             .map_err(io_err(Code::RpcThread))?;
-        let read = read_requests(reader, &tx);
+        let read = frame::requests(source, |arrival| {
+            let parsed = arrival.request.map(classify);
+            match tx.send(parsed) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(_) => ControlFlow::Break(()),
+            }
+        });
         drop(tx);
         let served = dispatcher
             .join()
@@ -711,10 +609,7 @@ impl RpcServer {
 
     fn handle_request(&self, req: RpcRequest, writer: &Writer) -> Result<(), StructuredDiagnostic> {
         match req.method.as_str() {
-            "session.create" => self.params_call(req, writer, Self::create),
-            "session.fork" => self.params_call(req, writer, Self::fork),
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
-            "session.restore" => self.params_call(req, writer, Self::restore),
             "session.schemas" => {
                 let schemas = catalog().map(schema_json).collect::<Vec<_>>();
                 respond(
@@ -745,32 +640,57 @@ impl RpcServer {
         respond(writer, req.id.as_ref(), result)
     }
 
-    fn register(&self, session: Session) -> serde_json::Value {
-        let mut table = lock(&self.sessions);
-        let sid = loop {
-            let sid = format!("sess-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-            if let btree_map::Entry::Vacant(vacant) = table.entries.entry(sid.clone()) {
-                vacant.insert(Entry::ready(session));
-                break sid;
-            }
-        };
-        drop(table);
+    pub(crate) fn register_as(&self, sid: &str, session: Session) -> serde_json::Value {
+        lock(&self.sessions)
+            .entries
+            .insert(sid.to_string(), Entry::ready(session));
         serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
     }
 
-    fn create(&self, params: CreateParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        Ok(self.register(new_session(None, params.policy.as_ref())?))
+    pub(crate) fn birth(
+        &self,
+        sid: &str,
+        request: RpcRequest,
+    ) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let session = match request.method.as_str() {
+            "session.create" => {
+                let params: CreateParams = parse_params(request.params)?;
+                new_session(None, params.policy.as_ref())?
+            }
+            "session.restore" => {
+                let params: RestoreParams = parse_params(request.params)?;
+                let snapshot = serde_json::from_str(&params.snapshot)
+                    .map_err(|e| diag(Code::Restore, e.to_string()))?;
+                confine(Session::restore(snapshot), params.policy.as_ref())?
+            }
+            "exec" => {
+                let params: ExecParams = parse_params(request.params)?;
+                new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?
+            }
+            other => {
+                return Err(diag(Code::RpcMethod, format!("unknown method `{other}`")));
+            }
+        };
+        Ok(self.register_as(sid, session))
     }
 
-    fn fork(&self, params: ForkParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let forked = self.with_session(&params.session_id, |session| {
-            Ok(if params.isolated {
-                session.fork_isolated(params.session_id.clone())
-            } else {
-                session.fork_detached()
-            })
-        })?;
-        Ok(self.register(forked))
+    pub(crate) fn adopt(
+        &self,
+        sid: &str,
+        image: serde_json::Value,
+    ) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let image: ForkImage =
+            serde_json::from_value(image).map_err(|e| diag(Code::Restore, e.to_string()))?;
+        Ok(self.register_as(sid, Session::from_fork_image(image)))
+    }
+
+    pub(crate) fn image(
+        &self,
+        sid: &str,
+        isolated: bool,
+    ) -> Result<serde_json::Value, StructuredDiagnostic> {
+        let image = self.with_session(sid, |session| Ok(session.fork_image(isolated)))?;
+        serde_json::to_value(image).map_err(|e| diag(Code::Snapshot, e.to_string()))
     }
 
     fn snapshot(&self, params: SessionIdParams) -> Result<serde_json::Value, StructuredDiagnostic> {
@@ -783,13 +703,6 @@ impl RpcServer {
             held.redactor().json(&mut value);
         }
         Ok(serde_json::json!({ "snapshot": value.to_string() }))
-    }
-
-    fn restore(&self, params: RestoreParams) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let snapshot = serde_json::from_str(&params.snapshot)
-            .map_err(|e| diag(Code::Restore, e.to_string()))?;
-        let session = confine(Session::restore(snapshot), params.policy.as_ref())?;
-        Ok(self.register(session))
     }
 
     fn with_session<T>(
@@ -838,35 +751,19 @@ impl RpcServer {
         })
     }
 
-    fn sweep(&self) {
-        if let Ok(cwd) = std::env::current_dir() {
-            let _ = shell_kernel::sweep_orphans(&cwd);
-        }
-        let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
-        let sessions = Arc::clone(&self.sessions);
-        let _ = thread::Builder::new().spawn(move || {
-            loop {
-                thread::sleep(REAPER_INTERVAL);
-                let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
-                let mut table = lock(&sessions);
-                table.entries.retain(|_, entry| {
-                    entry.pending > 0
-                        || !matches!(&entry.slot, Slot::Ready(session) if session.is_expired())
-                });
-                loop {
-                    let before = table.entries.len();
-                    let active: HashSet<String> = table.entries.keys().cloned().collect();
-                    table.entries.retain(|_, entry| {
-                        entry.pending > 0
-                            || !matches!(&entry.slot, Slot::Ready(session)
-                                if session.isolation.as_ref().is_some_and(|i| !active.contains(&i.parent_id)))
-                    });
-                    if table.entries.len() == before {
-                        break;
-                    }
-                }
-            }
+    pub(crate) fn orphan(&self) {
+        self.orphaned.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reap(&self) -> bool {
+        let orphaned = self.orphaned.load(Ordering::Relaxed);
+        let mut table = lock(&self.sessions);
+        table.entries.retain(|_, entry| {
+            entry.pending > 0
+                || !matches!(&entry.slot, Slot::Ready(session)
+                    if session.is_expired() || (orphaned && session.isolation.is_some()))
         });
+        table.entries.is_empty()
     }
 }
 
@@ -881,6 +778,13 @@ enum Admission {
     Blocked(String, Option<HeldSecrets>),
 }
 
+fn classify(req: RpcRequest) -> Incoming {
+    match req.method.as_str() {
+        "exec" => Incoming::Exec(exec_request(req)),
+        _ => Incoming::Other(req),
+    }
+}
+
 fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
     match parse_params::<ExecParams>(req.params) {
         Ok(params) => {
@@ -892,99 +796,6 @@ fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
             }))
         }
         Err(diag) => Err((req.id, diag)),
-    }
-}
-
-enum Frame {
-    Request,
-    Oversize,
-    End,
-}
-
-fn read_frame<R: BufRead>(reader: &mut R, frame: &mut Vec<u8>) -> std::io::Result<Frame> {
-    frame.clear();
-    let mut oversize = false;
-    let mut seen = false;
-    loop {
-        let chunk = match reader.fill_buf() {
-            Ok(chunk) => chunk,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if chunk.is_empty() {
-            return Ok(match (seen, oversize) {
-                (false, _) => Frame::End,
-                (true, true) => Frame::Oversize,
-                (true, false) => Frame::Request,
-            });
-        }
-        seen = true;
-        let end = chunk.iter().position(|&b| b == b'\n');
-        let take = end.unwrap_or(chunk.len());
-        if !oversize {
-            if frame.len() + take > MAX_FRAME {
-                oversize = true;
-                *frame = Vec::new();
-            } else {
-                frame.extend_from_slice(&chunk[..take]);
-            }
-        }
-        reader.consume(end.map_or(take, |at| at + 1));
-        if end.is_some() {
-            return Ok(if oversize {
-                Frame::Oversize
-            } else {
-                Frame::Request
-            });
-        }
-    }
-}
-
-fn parse_frame(frame: &[u8]) -> Option<Parsed> {
-    let parsed = match std::str::from_utf8(frame) {
-        Ok(text) => text.trim(),
-        Err(e) => {
-            return Some(Err(diag(
-                Code::RpcParse,
-                format!("request is not valid UTF-8: {e}"),
-            )));
-        }
-    };
-    if parsed.is_empty() {
-        return None;
-    }
-    Some(
-        serde_json::from_str::<RpcRequest>(parsed)
-            .map(|req| match req.method.as_str() {
-                "exec" => Incoming::Exec(exec_request(req)),
-                _ => Incoming::Other(req),
-            })
-            .map_err(|e| diag(Code::RpcParse, e.to_string())),
-    )
-}
-
-fn read_requests<R: BufRead>(
-    mut reader: R,
-    tx: &Sender<Parsed>,
-) -> Result<(), StructuredDiagnostic> {
-    let mut frame = Vec::new();
-    loop {
-        let parsed = match read_frame(&mut reader, &mut frame).map_err(io_err(Code::RpcRead))? {
-            Frame::End => return Ok(()),
-            Frame::Oversize => Some(Err(diag(
-                Code::RpcFrame,
-                format!("request frame exceeds {MAX_FRAME} bytes"),
-            ))),
-            Frame::Request => parse_frame(&frame),
-        };
-        if frame.capacity() > RETAINED_FRAME {
-            frame = Vec::new();
-        }
-        if let Some(parsed) = parsed
-            && tx.send(parsed).is_err()
-        {
-            return Ok(());
-        }
     }
 }
 
@@ -1738,8 +1549,10 @@ mod tests {
     }
 
     fn session_in(server: &RpcServer) -> String {
-        let registered = server.register(new_session(None, None).unwrap());
-        registered["session_id"].as_str().unwrap().to_string()
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sid = format!("sess-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        server.register_as(&sid, new_session(None, None).unwrap());
+        sid
     }
 
     fn reaches_ready_within(server: &RpcServer, sid: &str, wait: Duration) -> bool {
