@@ -6,7 +6,6 @@ use crate::budget::{Budget, Overrun};
 #[derive(Debug, Clone, Copy)]
 enum Item<'a> {
     Raw(char),
-    Quoted(char),
     Part(&'a WordPart),
 }
 
@@ -110,13 +109,20 @@ fn expand_group<'a>(
 fn rebuild(items: &[Item], span: Span) -> Vec<WordPart> {
     let mut parts = Vec::new();
     let mut text = String::new();
-    for item in items {
-        match *item {
-            Item::Raw(ch) => text.push(ch),
-            Item::Quoted(ch) => {
+    let mut items = items.iter().copied().peekable();
+    while let Some(item) = items.next() {
+        match item {
+            Item::Raw('\\') => {
                 flush(&mut parts, &mut text, span);
-                parts.push(WordPart::Escaped { ch, span });
+                match items.next_if(|next| matches!(next, Item::Raw(_))) {
+                    Some(Item::Raw(ch)) => parts.push(WordPart::Escaped { ch, span }),
+                    _ => parts.push(WordPart::SingleQuoted {
+                        text: String::new(),
+                        span,
+                    }),
+                }
             }
+            Item::Raw(ch) => text.push(ch),
             Item::Part(part) => {
                 flush(&mut parts, &mut text, span);
                 parts.push(part.clone());
@@ -256,15 +262,7 @@ fn sequence<'a>(
     };
     let mut out = Vec::with_capacity(strings.len());
     for string in strings {
-        out.push(
-            string
-                .chars()
-                .map(|ch| match ch.is_ascii_alphanumeric() {
-                    true => Item::Raw(ch),
-                    false => Item::Quoted(ch),
-                })
-                .collect(),
-        );
+        out.push(string.chars().map(Item::Raw).collect());
     }
     Ok(Some(out))
 }
@@ -277,7 +275,7 @@ fn is_int(s: &str) -> bool {
 fn single_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
     let ch = chars.next()?;
-    (chars.next().is_none() && ch.is_ascii() && !ch.is_ascii_digit()).then_some(ch)
+    (chars.next().is_none() && ch.is_ascii_alphabetic()).then_some(ch)
 }
 
 fn zero_padded(s: &str) -> bool {

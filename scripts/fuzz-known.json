@@ -35,9 +35,6 @@
   "68bfcea09fdd": {
     "reason": "type reports ls as a shell builtin; bash reports /usr/bin/ls"
   },
-  "3221f7776526": {
-    "reason": "brace range {z..Z..5} leaves a backslash before the last element in koa"
-  },
   "3b0e12778cf2": {
     "reason": "echo $(<missing) under set -e: koa warns and continues, bash 5.2 aborts with exit 1",
     "bash": [
