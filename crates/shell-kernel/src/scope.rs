@@ -53,6 +53,37 @@ mod function_text {
     }
 }
 
+mod limit_keys {
+    use super::*;
+    use serde::de::Error;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        limits: &BTreeMap<i32, u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            limits
+                .iter()
+                .map(|(resource, soft)| (resource.to_string(), soft)),
+        )
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<i32, u64>, D::Error> {
+        BTreeMap::<String, u64>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(resource, soft)| {
+                resource
+                    .parse::<i32>()
+                    .map(|resource| (resource, soft))
+                    .map_err(D::Error::custom)
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SessionState {
@@ -62,6 +93,7 @@ pub(crate) struct SessionState {
     options: Options,
     last_status: Status,
     umask: Option<u32>,
+    #[serde(with = "limit_keys")]
     soft_limits: BTreeMap<i32, u64>,
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<FunctionName, Function>>,

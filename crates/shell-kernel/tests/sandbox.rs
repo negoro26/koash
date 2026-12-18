@@ -224,6 +224,25 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
 }
 
 #[test]
+fn a_lowered_soft_limit_survives_a_snapshot_and_a_fork_image() {
+    let mut parent = Session::new(false).unwrap();
+    parent.set_soft_limit(nix::sys::resource::Resource::RLIMIT_NOFILE, 256);
+    let mut wire = Vec::new();
+    parent.snapshot().write_to(&mut wire).unwrap();
+    let restored =
+        Session::restore(shell_kernel::SessionSnapshot::read_from(wire.as_slice()).unwrap());
+    let forked = Session::from_fork_image(
+        serde_json::from_slice(&serde_json::to_vec(&parent.fork_image(false)).unwrap()).unwrap(),
+    );
+    for session in [restored, forked] {
+        assert_eq!(
+            session.soft_limit(nix::sys::resource::Resource::RLIMIT_NOFILE),
+            Some(256)
+        );
+    }
+}
+
+#[test]
 fn a_handoff_without_a_sandbox_policy_is_an_error() {
     let mut wire = Vec::new();
     Session::new(false)
