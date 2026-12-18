@@ -86,6 +86,21 @@ dep_check shell-syntax serde
 dep_check shell-kernel nix rustc-hash serde serde_json shell-syntax shell-value
 dep_check shell-value serde serde_json shell-syntax unicode-width
 
+layers=(shell-syntax shell-value shell-kernel shell-surface shell-builtins shell-rpc shell-tui shell-cli)
+workspace=$(jq -r '.packages[].name' <<<"$metadata" | sort)
+[[ "$workspace" == "$(printf '%s\n' "${layers[@]}" | sort)" ]] ||
+  fail "workspace crates [${workspace//$'\n'/ }] differ from the layer list in scripts/hard-constraints.sh; add the new crate to layers at the position of the crates it may depend on"
+for i in "${!layers[@]}"; do
+  later=$(printf '%s\n' "${layers[@]:i}")
+  while IFS= read -r dep; do
+    fail "${layers[i]} depends on $dep, which is not before it in the layer list; invert the dependency (move the shared type down to the lower crate) instead of reordering the list"
+  done < <(jq -r --arg p "${layers[i]}" '.packages[] | select(.name == $p) | .dependencies[] | select(.kind == null and (.name | startswith("shell-"))) | .name' <<<"$metadata" | grep -Fxf <(printf '%s\n' "${later}") || true)
+done
+
+while IFS= read -r hit; do
+  fail "monitor reaches shell code at $hit; the monitor only routes lines and spawns workers - put the logic in a worker (crates/shell-rpc/src/worker.rs or server.rs) and send it an Order over link.rs"
+done < <(grep -nE 'shell_(kernel|builtins|syntax|surface|tui)|crate::(server|worker)' crates/shell-rpc/src/monitor.rs crates/shell-rpc/src/monitor/*.rs | sed 's/:\s*/: /' || true)
+
 if ((bad)); then
   exit 1
 fi

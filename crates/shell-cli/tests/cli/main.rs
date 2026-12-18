@@ -1,3 +1,4 @@
+mod architecture;
 mod canary;
 mod cases;
 mod common;
