@@ -1,7 +1,8 @@
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use shell_kernel::{SandboxPolicy, Session};
+use nix::fcntl::OFlag;
+use shell_kernel::{ChildGroup, ExternalSpec, SandboxPolicy, Session, spawn_external};
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("koa-sandbox-{tag}-{}", std::process::id()));
@@ -18,6 +19,13 @@ fn confined(root: &Path, dry_run: bool) -> SandboxPolicy {
     }
 }
 
+fn create(session: &mut Session, path: &Path) -> bool {
+    session
+        .gate()
+        .and_then(|gate| gate.at(path))
+        .is_ok_and(|place| place.open(OFlag::O_WRONLY | OFlag::O_CREAT, 0o644).is_ok())
+}
+
 #[test]
 fn writes_cannot_escape_the_writable_root_through_links_or_dotdot() {
     let root = scratch("escape");
@@ -29,38 +37,86 @@ fn writes_cannot_escape_the_writable_root_through_links_or_dotdot() {
     symlink(&outside, inside.join("link_out")).unwrap();
     symlink(outside.join("newfile"), inside.join("dangling")).unwrap();
     symlink("../../outside/rel_new", sub.join("rel_dangling")).unwrap();
-    symlink(&sub, inside.join("link_in")).unwrap();
+    symlink("sub", inside.join("link_in")).unwrap();
+    symlink(&sub, inside.join("abs_in")).unwrap();
     symlink(inside.join("loop_b"), inside.join("loop_a")).unwrap();
     symlink(inside.join("loop_a"), inside.join("loop_b")).unwrap();
-    let policy = confined(&inside, false);
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&inside, false);
 
-    assert!(
-        policy
-            .check_write(&inside.join("link_out/ghost/../pwned"))
-            .is_err()
-    );
-    assert!(policy.check_write(&inside.join("dangling")).is_err());
-    assert!(policy.check_write(&sub.join("rel_dangling")).is_err());
-    assert!(
-        policy
-            .check_write(&inside.join("ghost/../dangling"))
-            .is_err()
-    );
-    assert!(policy.check_write(&inside.join("../outside/x")).is_err());
-    assert!(policy.check_write(&inside.join("loop_a")).is_err());
+    assert!(!create(&mut session, &inside.join("link_out/pwned")));
+    assert!(!create(&mut session, &inside.join("dangling")));
+    assert!(!create(&mut session, &sub.join("rel_dangling")));
+    assert!(!create(&mut session, &inside.join("../outside/x")));
+    assert!(!create(&mut session, &inside.join("abs_in/refused.txt")));
+    assert!(!create(&mut session, &inside.join("loop_a")));
+    assert!(!create(&mut session, &outside.join("direct")));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
-    assert!(
-        policy
-            .check_write(&inside.join("link_in/ghost/../ok.txt"))
-            .is_ok()
-    );
-    assert!(policy.check_write(&sub.join("new.txt")).is_ok());
-    assert!(
-        confined(&inside, true)
-            .check_write(&sub.join("new.txt"))
-            .is_err()
-    );
+    assert!(create(&mut session, &inside.join("link_in/ok.txt")));
+    assert!(create(&mut session, &sub.join("new.txt")));
+    assert!(create(&mut session, &inside.join("sub/../fresh.txt")));
+    assert!(sub.join("ok.txt").exists() && inside.join("fresh.txt").exists());
+
+    session.sandbox = confined(&inside, true);
+    assert!(!create(&mut session, &sub.join("again.txt")));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_root_held_open_for_the_exec_keeps_pointing_at_the_same_directory() {
+    let root = scratch("pinned");
+    let (first, other) = (root.join("first"), root.join("other"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&first, false);
+    let gate = session.gate().unwrap();
+    std::fs::rename(&first, root.join("moved")).unwrap();
+    symlink(&other, &first).unwrap();
+    let place = gate.at(&first.join("f")).unwrap();
+    assert!(place.open(OFlag::O_WRONLY | OFlag::O_CREAT, 0o644).is_ok());
+    assert!(root.join("moved/f").exists());
+    assert!(!other.join("f").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_missing_writable_root_refuses_the_exec_instead_of_being_ignored() {
+    let root = scratch("missing");
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&root.join("nope"), false);
+    assert!(session.gate().is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn only_confinement_the_kernel_cannot_give_is_refused() {
+    let writes = SandboxPolicy {
+        writable_paths: vec![PathBuf::from("/tmp")],
+        ..SandboxPolicy::default()
+    };
+    let network = SandboxPolicy {
+        allow_network: false,
+        ..SandboxPolicy::default()
+    };
+    let unrestricted = SandboxPolicy::default();
+    assert!(unrestricted.enforceable_at(None).is_ok());
+    assert!(writes.enforceable_at(None).is_err());
+    assert!(
+        writes
+            .enforceable_at(Some(2))
+            .unwrap_err()
+            .contains("truncate")
+    );
+    assert!(writes.enforceable_at(Some(3)).is_ok());
+    assert!(
+        network
+            .enforceable_at(Some(3))
+            .unwrap_err()
+            .contains("allow_network")
+    );
+    assert!(network.enforceable_at(Some(4)).is_ok());
 }
 
 #[test]
@@ -98,5 +154,132 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
     session.sandbox = confined(&root, false);
     assert!(session.redo_last().is_ok());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1\n");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
+    let root = scratch("handoff");
+    let mut parent = Session::new(false).unwrap();
+    parent.sandbox = confined(&root, true);
+
+    let mut wire = Vec::new();
+    parent.handoff().write_to(&mut wire).unwrap();
+    let mut child = Session::new(false).unwrap();
+    child
+        .adopt_handoff(shell_kernel::SessionSnapshot::read_from(wire.as_slice()).unwrap())
+        .unwrap();
+    assert!(child.sandbox.dry_run && !child.sandbox.allow_network);
+    assert_eq!(child.sandbox.writable_paths, vec![root.clone()]);
+
+    let mut offered = Vec::new();
+    parent.snapshot().write_to(&mut offered).unwrap();
+    assert!(
+        !String::from_utf8(offered)
+            .unwrap()
+            .contains("writable_paths")
+    );
+    let mut forged = Vec::new();
+    parent.handoff().write_to(&mut forged).unwrap();
+    let restored =
+        Session::restore(shell_kernel::SessionSnapshot::read_from(forged.as_slice()).unwrap());
+    assert!(!restored.sandbox.restricted());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+#[test]
+fn a_handoff_without_a_sandbox_policy_is_an_error() {
+    let mut wire = Vec::new();
+    Session::new(false)
+        .unwrap()
+        .snapshot()
+        .write_to(&mut wire)
+        .unwrap();
+    let mut child = Session::new(false).unwrap();
+    let snapshot = shell_kernel::SessionSnapshot::read_from(wire.as_slice()).unwrap();
+    assert!(child.adopt_handoff(snapshot).is_err());
+}
+
+fn touch_through_external(
+    session: &mut Session,
+    target: &Path,
+    koa_child: bool,
+) -> Result<(), shell_kernel::SpawnError> {
+    use std::process::Stdio;
+    let argv = ["/usr/bin/touch".to_string(), target.display().to_string()];
+    let spec = ExternalSpec {
+        argv: &argv,
+        env: &[],
+        stdin: Stdio::null(),
+        stdout: Stdio::null(),
+        stderr: Stdio::null(),
+        extra_fds: Vec::new(),
+        group: ChildGroup::Shared,
+        claim_terminal: false,
+        koa_child,
+    };
+    let _ = spawn_external(session, spec)?.wait();
+    Ok(())
+}
+
+#[test]
+fn dry_run_refuses_every_external_where_it_would_be_spawned() {
+    let root = scratch("dry-spawn");
+    let mut session = Session::new(false).unwrap();
+    for policy in [
+        confined(&root, true),
+        SandboxPolicy {
+            dry_run: true,
+            ..SandboxPolicy::default()
+        },
+    ] {
+        session.sandbox = policy;
+        let refused = touch_through_external(&mut session, &root.join("made"), false);
+        assert_eq!(refused.unwrap_err().diag.code, shell_value::Code::Policy);
+        assert!(!root.join("made").exists());
+    }
+    session.sandbox = confined(&root, false);
+    touch_through_external(&mut session, &root.join("made"), false).unwrap();
+    assert!(root.join("made").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dry_run_never_grants_the_writable_roots_to_the_koa_child_it_still_spawns() {
+    let root = scratch("dry-root");
+    let mut session = Session::new(false).unwrap();
+    session.sandbox = confined(&root, true);
+    touch_through_external(&mut session, &root.join("made"), true).unwrap();
+    assert!(!root.join("made").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn roots_are_opened_when_the_policy_is_installed_and_dropped_when_it_is_cleared() {
+    let root = scratch("install");
+    let (first, other) = (root.join("first"), root.join("other"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut session = Session::new(false).unwrap();
+    session.install_policy(confined(&first, false)).unwrap();
+    std::fs::rename(&first, root.join("moved")).unwrap();
+    symlink(&other, &first).unwrap();
+    assert!(create(&mut session, &first.join("f")));
+    assert!(root.join("moved/f").exists() && !other.join("f").exists());
+
+    session.release_sandbox();
+    std::fs::remove_file(&first).unwrap();
+    std::fs::create_dir(&first).unwrap();
+    session.install_policy(confined(&first, false)).unwrap();
+    assert!(create(&mut session, &first.join("g")));
+    assert!(first.join("g").exists());
+
+    session.release_sandbox();
+    assert!(!session.sandbox.restricted());
+    assert!(
+        session
+            .install_policy(confined(&root.join("nope"), false))
+            .is_err()
+    );
+    assert!(!session.sandbox.restricted());
     std::fs::remove_dir_all(&root).unwrap();
 }

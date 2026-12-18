@@ -1,11 +1,14 @@
 use std::collections::HashMap;
+use std::fs::Permissions;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use nix::fcntl::OFlag;
+
 use shell_value::{Code, StructuredDiagnostic};
 
+use crate::confine::Gate;
 use crate::fs_util::restore_file;
-use crate::landlock::SandboxPolicy;
 use crate::postimage::Postimages;
 use crate::undo_store::{Snapshot, SnapshotError, UndoStore};
 
@@ -60,34 +63,37 @@ fn save_state(
     }
 }
 
-fn restore_state(path: &Path, state: &Preimage) -> Result<(), StructuredDiagnostic> {
-    let mode = match state {
+fn restore_state(gate: &Gate, path: &Path, state: &Preimage) -> Result<(), StructuredDiagnostic> {
+    let place = gate.at(path)?;
+    match state {
         Preimage::File { snapshot, mode } => {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Some(parent) = place.parent() {
+                let _ = parent.mkdir_all(0o777);
             }
-            snapshot
-                .open()
-                .and_then(|from| restore_file(from, path, *mode))
-                .map_err(rollback_error)?;
-            *mode
+            let from = snapshot.open().map_err(rollback_error)?;
+            let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
+            let mut file = place.open(flags, *mode).map_err(rollback_error)?;
+            restore_file(from, &mut file).map_err(rollback_error)?;
+            file.set_permissions(Permissions::from_mode(*mode))
+                .map_err(rollback_error)
         }
         Preimage::Dir { mode } => {
-            std::fs::create_dir_all(path).map_err(rollback_error)?;
-            *mode
+            place.mkdir_all(*mode).map_err(rollback_error)?;
+            place.chmod(*mode).map_err(rollback_error)
         }
         Preimage::Absent => {
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                let _ = if meta.is_dir() {
-                    std::fs::remove_dir_all(path)
-                } else {
-                    std::fs::remove_file(path)
-                };
+            match place.metadata(false) {
+                Ok(meta) if meta.is_dir() => {
+                    place.remove_tree(path, &mut |_| {});
+                }
+                Ok(_) => {
+                    let _ = place.unlink();
+                }
+                Err(_) => {}
             }
-            return Ok(());
+            Ok(())
         }
-    };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(rollback_error)
+    }
 }
 
 #[derive(Debug)]
@@ -365,7 +371,7 @@ impl Ledger {
 
     pub(crate) fn rollback(
         &mut self,
-        sandbox: &SandboxPolicy,
+        gate: &Gate,
         tx_id: &str,
     ) -> Result<usize, StructuredDiagnostic> {
         let pos = self.log.iter().position(|t| t.id == tx_id).ok_or_else(|| {
@@ -376,14 +382,14 @@ impl Ledger {
             .rev()
             .flat_map(|t| t.preimages.iter().rev())
         {
-            sandbox.check_write(path)?;
+            gate.at(path)?;
         }
         let drained: Vec<TxRecord> = self.log.drain(pos..).collect();
         self.keep_opaque_guard(&drained);
         let replaced = self.save_replaced(&drained);
         let restored = drained.iter().map(|t| t.preimages.len()).sum();
         for (path, pre) in drained.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
-            restore_state(path, pre)?;
+            restore_state(gate, path, pre)?;
         }
         if let Some(replaced) = replaced {
             let record = RedoRecord {
@@ -416,20 +422,20 @@ impl Ledger {
 
     pub(crate) fn redo_last(
         &mut self,
-        sandbox: &SandboxPolicy,
+        gate: &Gate,
     ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.close();
         let Some(record) = self.redo.last() else {
             return Ok(None);
         };
         for (path, _) in record.replaced.iter().rev() {
-            sandbox.check_write(path)?;
+            gate.at(path)?;
         }
         let Some(record) = self.redo.pop() else {
             return Ok(None);
         };
         for (path, state) in record.replaced.iter().rev() {
-            restore_state(path, state)?;
+            restore_state(gate, path, state)?;
         }
         let restored = record.replaced.len();
         let first = record.txs.first().map(|t| t.id.clone()).unwrap_or_default();
@@ -442,7 +448,7 @@ impl Ledger {
 
     pub(crate) fn undo_last(
         &mut self,
-        sandbox: &SandboxPolicy,
+        gate: &Gate,
         force: bool,
     ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.close();
@@ -478,7 +484,7 @@ impl Ledger {
             }
         }
         let last = last.id.clone();
-        let count = self.rollback(sandbox, &last)?;
+        let count = self.rollback(gate, &last)?;
         Ok(Some((last, count)))
     }
 }

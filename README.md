@@ -80,7 +80,7 @@ koa -c 'patch main.rs 12:4c7 "let x = 2;"'
 
 ## Jobs
 
-End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash. `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state. Its variable and directory changes do not come back, `undo` refuses afterwards, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline also runs in a child `koa`.
+End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash. `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state and the sandbox policy. Its variable and directory changes do not come back, `undo` refuses afterwards, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline also runs in a child `koa`.
 
 ## For agents
 
@@ -92,17 +92,40 @@ Each session keeps its own directory, variables, functions, aliases and undo led
 
 - `timeout_ms` stops the command, including its child processes, and completes with exit code 124.
 - `max_output_bytes` cuts the output. `completed` then has `truncated: true` and a `spill_uri` that points at a 0600 file with the output (redacted, capped at 64 MiB) in `$XDG_RUNTIME_DIR/koa`, or in `koa-<uid>` under the temp directory when that variable is unset; the directory is 0700 and owned by you. The server removes spill files older than an hour, sweeping every 30 seconds. Without `max_output_bytes`, stdout and stderr are still captured only up to 64 MiB each; the rest is dropped and the output ends in a truncation marker.
-- `policy` takes `allow_network`, `writable_paths` and `dry_run`; unknown fields are an error. A session's first policy, from `session.create`, `session.restore` or the `exec` that creates it, is its ceiling, and forks keep it. A writable path that does not exist is an error. Later execs can only narrow it: an exec without a policy gets the ceiling, and a writable path outside it blocks the exec. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. A confined child does not get `KOA_SOCK`.
+- `policy` takes `allow_network`, `writable_paths` (directories) and `dry_run`; unknown fields are an error. A session's first policy, from `session.create`, `session.restore` or the `exec` that creates it, is its ceiling, and forks keep it. A writable path that does not exist is an error. Later execs can only narrow it: an exec without a policy gets the ceiling, and a writable path outside it blocks the exec. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. A confined child does not get `KOA_SOCK`. [What a policy guarantees](#what-a-policy-guarantees) lists what the kernel enforces and what it cannot.
 - `stream_rules` take a `name`, a `pattern` and `abort_on_match`. A line that contains the pattern sends `rule_triggered` and can end the run with exit code 1.
 - `completed` lists the files builtins changed in `mutated_files_manifest`.
 - After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs (by name or path), the session stays tainted: from then on, values of 8 bytes or more of exported variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in every output path (records, text, stderr, spill files, rule matches and `session.snapshot`), before `max_output_bytes` cuts the output. The values in koa's own startup environment count too. The session remembers the values that leave its environment, so a value stays redacted after you unset the variable or copy it into another one.
 
 `koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, koa never runs a command itself: an unreachable or busy server, a server run by another user, an unparsable or empty value, `KOA_WRITABLE_PATHS` without a directory, or any invocation that cannot attach (`-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name or stdin) ends with exit code 2 and nothing runs. Two runs are exempt: the interactive prompt, where a person is typing, and koa's own background children, which carry the policy of the session that started them. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
 
+### What a policy guarantees
+
+A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: false`) needs Landlock. If the kernel cannot enforce what the policy asks for, the exec is refused with `policy_blocked` and the reason, and nothing runs. An exec with no policy runs on any kernel. Write confinement needs Landlock ABI 3 (Linux 6.2), because `truncate(2)` is a write. `allow_network: false` needs ABI 4 (Linux 6.7).
+
+What the kernel enforces on every child process of a confined exec, including background children:
+
+- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. A file descriptor that `exec 3>file` left open in the session is closed when a later exec has a different `dry_run` or `writable_paths`, so it cannot carry a write across policies. Reads are not confined.
+- `allow_network: false` denies TCP bind and connect.
+- Pathname Unix sockets cannot be connected to (ABI 9). Abstract Unix sockets and signals to processes outside the exec are denied from ABI 6.
+- `ioctl` commands specific to a device file that the child opens are denied from ABI 5, except on `/dev/null` and under the `writable_paths` directories. Descriptors the child inherits from koa keep working. Below ABI 5 device `ioctl`s are not restricted.
+
+Under `dry_run` koa starts no external program. The executor refuses each one at the point it would be spawned, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy. `tee` and `uniq` run the real program on text input, so `dry_run` refuses them, and any builtin given an option koa leaves to the real program, with `policy_blocked` before anything runs. `cat` reads regular files, `/dev/null` and process substitutions, up to 16 MiB from a substitution, and refuses any other device, FIFO, `/dev/stdin` or `/dev/fd/N` path with `policy_blocked` before anything runs.
+
+What builtins enforce in-process: each writable root is opened when the exec is admitted and held until it ends, and `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused, and `cp -r` and `rm -r` never follow a link inside the tree.
+
+What Landlock cannot enforce, so a policy does not stop it:
+
+- `chmod`, `chown`, `utimes` and extended attributes on files the user owns. Under `dry_run` no external program starts, so this only matters with `writable_paths`, where such a program can still change modes outside the roots.
+- UDP and every other non-TCP network traffic. `allow_network: false` covers TCP only.
+- Reading any file the user can read, including `/proc` entries of the server.
+
+The command-name check that runs before anything starts only gives an early, readable `policy_blocked`. The kernel, the in-process roots and the refusal to spawn under `dry_run` are the guarantee.
+
 ## Limits
 
 - A command holds a whole table in memory before it passes it on. Tables do not stream.
-- The RPC policy matches names. `/usr/bin/touch` and `bash -c` get past it, so it is not a sandbox.
+- The name check is not a sandbox. `/usr/bin/touch` and `bash -c` pass it. With `writable_paths` only Landlock stops their writes, and under `dry_run` koa refuses to start them.
 - Redaction is a literal match of the secret values koa has seen and of the encodings koa itself writes (raw, JSON, CSV, TSV, Markdown, shell quoting, `printf %q`). It is not a boundary against a command that transforms a secret, such as `base64`, `rev` or `cut`, or that turns it into a number that prints differently (`from csv` reads `007654321` as `7654321`). The session forgets the oldest remembered values beyond 256 values or 64 KiB. A tool's own JSON escapes such as uppercase `\u00E9`, PHP's `\/` or a value trimmed of its trailing CR, LF or spaces are not matched.
 - macOS is untested.
 

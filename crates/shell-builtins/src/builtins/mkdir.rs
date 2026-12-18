@@ -1,12 +1,11 @@
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use shell_kernel::Session;
 use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{resolve_path, what_if};
-use super::fs_ops::{allow_write, fail, fail_io};
+use super::fs_ops::{fail, fail_io, writable};
 use crate::args::Args;
 use crate::builtin::{Flag, Run, Signature, builtin};
 
@@ -67,9 +66,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             continue;
         }
         let path = resolve_path(session, operand);
-        if !allow_write(session, &path) {
+        let Some(place) = writable(session, &path) else {
             continue;
-        }
+        };
         let missing: Vec<&Path> = path
             .ancestors()
             .take_while(|a| fs::symlink_metadata(a).is_err())
@@ -77,10 +76,12 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         if let Some(top) = missing.last() {
             session.record_preimage(top);
         }
-        let created = fs::DirBuilder::new()
-            .recursive(parents)
-            .mode(session.creation_mode(0o777))
-            .create(&path);
+        let mode = session.creation_mode(0o777);
+        let created = if parents {
+            place.mkdir_all(mode)
+        } else {
+            place.mkdir(mode)
+        };
         match created {
             Ok(()) => {
                 session.record_mutation(path.to_string_lossy().to_string());

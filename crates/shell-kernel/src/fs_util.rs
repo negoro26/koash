@@ -1,7 +1,7 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -239,14 +239,8 @@ pub(crate) fn reflink(src: &File, dst: &File) -> io::Result<()> {
     }
 }
 
-pub(crate) fn restore_file(mut from: File, dst: &Path, mode: u32) -> io::Result<()> {
-    let mut to = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode & 0o777)
-        .open(dst)?;
-    reflink(&from, &to).or_else(|_| io::copy(&mut from, &mut to).map(drop))
+pub(crate) fn restore_file(mut from: File, to: &mut File) -> io::Result<()> {
+    reflink(&from, to).or_else(|_| io::copy(&mut from, to).map(drop))
 }
 
 /// The kernel drops the lock when the process dies, which is how the sweep tells a crashed owner from a live one.
@@ -407,7 +401,13 @@ mod tests {
         let src = dir.join("src");
         std::fs::write(&src, "data").unwrap();
         let dst = dir.join("dst");
-        restore_file(File::open(&src).unwrap(), &dst, 0o600).unwrap();
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
+        let mut to = crate::confine::Gate::Open
+            .at(&dst)
+            .unwrap()
+            .open(flags, 0o600)
+            .unwrap();
+        restore_file(File::open(&src).unwrap(), &mut to).unwrap();
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "data");
         assert_eq!(mode(&dst), 0o600);
         std::fs::remove_dir_all(&dir).unwrap();

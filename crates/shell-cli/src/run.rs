@@ -174,12 +174,11 @@ pub fn execute(run: Run) -> ExitCode {
     match run.state_fd {
         Some(fd) => {
             debug_assert_eq!(fd, STATE_FD);
-            match load_state(fd) {
-                Ok(snapshot) => session.adopt(snapshot),
-                Err(message) => {
-                    eprintln!("koa: {message}");
-                    return ExitCode::from(1);
-                }
+            let adopted = load_state(fd)
+                .and_then(|snapshot| session.adopt_handoff(snapshot).map_err(|d| d.to_string()));
+            if let Err(message) = adopted {
+                eprintln!("koa: {message}");
+                return ExitCode::from(1);
             }
         }
         None => {

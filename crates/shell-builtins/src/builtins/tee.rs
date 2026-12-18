@@ -1,12 +1,12 @@
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+
+use nix::fcntl::OFlag;
 
 use shell_kernel::Session;
 use shell_value::{Code, Value};
 
 use super::common::resolve_path;
-use super::fs_ops::{allow_write, fail_io};
+use super::fs_ops::{fail_io, writable};
 use crate::args::Args;
 use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 
@@ -42,17 +42,18 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     };
     for raw in parsed.operands {
         let path = resolve_path(session, raw);
-        if !allow_write(session, &path) {
+        let Some(place) = writable(session, &path) else {
             continue;
-        }
+        };
         session.record_output_target(&path);
-        let file = OpenOptions::new()
-            .create(true)
-            .mode(session.creation_mode(0o666))
-            .write(true)
-            .truncate(!append)
-            .append(append)
-            .open(&path);
+        let mode = session.creation_mode(0o666);
+        let flags = OFlag::O_CREAT
+            | if append {
+                OFlag::O_WRONLY | OFlag::O_APPEND
+            } else {
+                OFlag::O_WRONLY | OFlag::O_TRUNC
+            };
+        let file = place.open(flags, mode);
         match file.and_then(|mut f| f.write_all(&bytes)) {
             Ok(()) => session.record_mutation(path.to_string_lossy().to_string()),
             Err(e) => {

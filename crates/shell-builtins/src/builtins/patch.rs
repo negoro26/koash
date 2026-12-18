@@ -1,3 +1,6 @@
+use std::io::Write;
+
+use nix::fcntl::OFlag;
 use shell_kernel::Session;
 use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record};
 
@@ -201,14 +204,17 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         return Ok(what_if([("patch", file_arg.as_str(), detail)]));
     }
 
-    session.check_write_allowed(&path)?;
+    let place = session.gate()?.at(&path)?;
     lines.splice(start - 1..end, new_lines);
     let mut updated = lines.join("\n");
     if content.ends_with('\n') && !updated.is_empty() {
         updated.push('\n');
     }
     session.record_preimage(&path);
-    std::fs::write(&path, updated)
+    let mode = session.creation_mode(0o666);
+    place
+        .open(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC, mode)
+        .and_then(|mut file| file.write_all(updated.as_bytes()))
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchWrite, &e, None))?;
     session.record_mutation(path.to_string_lossy().to_string());
     let mut rows = Rows::of::<PatchRow>(1);

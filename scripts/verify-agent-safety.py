@@ -166,7 +166,7 @@ if abi is not None and abi >= 1:
     expect(
         comp["exit_code"] != 0
         and not os.path.exists(blocked_file)
-        and comp.get("landlock_status") in ("fully_enforced", "partially_enforced"),
+        and comp.get("landlock_status") == "fully_enforced",
         f"Landlock failed to block {touch_bin} outside writable_paths: {events}",
     )
 
@@ -237,6 +237,74 @@ if abi is not None and abi >= 1:
             comp["exit_code"] != 0 and comp.get("landlock_status") == "fully_enforced",
             f"Landlock ABI {abi} failed to block python3 TCP connect: {events}",
         )
+
+policy = {"writable_paths": [allowed], "allow_network": True}
+victim = os.path.join(blocked_dir, "victim.txt")
+with open(victim, "w") as fh:
+    fh.write("precious\n")
+os.makedirs(os.path.join(allowed, "src"))
+os.makedirs(os.path.join(allowed, "dst", "src"))
+with open(os.path.join(allowed, "src", "x"), "w") as fh:
+    fh.write("attacker\n")
+os.symlink(victim, os.path.join(allowed, "dst", "src", "x"))
+rpc.call("exec", {"session_id": sid, "command": "cp -r src dst", "policy": policy})
+rpc.call("exec", {"session_id": sid, "command": "cp -rp src dst", "policy": policy})
+expect(open(victim).read() == "precious\n", "cp -r wrote through a symlink child out of the writable root")
+os.symlink(blocked_dir, os.path.join(allowed, "abs_out"))
+os.symlink("../blocked", os.path.join(allowed, "rel_out"))
+for target in ("abs_out", "rel_out", "../blocked"):
+    rpc.call("exec", {"session_id": sid, "command": f"echo pwn > {target}/leak.txt; mkdir -p {target}/dir; mv src {target}/moved", "policy": policy})
+expect(
+    sorted(os.listdir(blocked_dir)) == ["victim.txt"] and os.path.isdir(os.path.join(allowed, "src")),
+    f"a write left the writable root through a link or dotdot: {os.listdir(blocked_dir)}",
+)
+
+mode_file = os.path.join(allowed, "mode.txt")
+with open(mode_file, "w") as fh:
+    fh.write("m\n")
+os.chmod(mode_file, 0o600)
+chmod_bin = shutil.which("chmod") or "/usr/bin/chmod"
+events = rpc.call("exec", {"session_id": sid, "command": f"{chmod_bin} 777 {mode_file}", "policy": {"dry_run": True}})
+expect(
+    any(e.get("event") == "policy_blocked" for e in events) and os.stat(mode_file).st_mode & 0o777 == 0o600,
+    f"dry_run let an external change a mode: {events}",
+)
+
+mutate = os.path.join(allowed, "mutate")
+with open(mutate, "w") as fh:
+    fh.write(f"#!/bin/sh\n{chmod_bin} 777 \"$1\"\n")
+os.chmod(mutate, 0o755)
+chmod_cmd = f"{chmod_bin} 777 {mode_file}"
+for label, cmd in [
+    ("function defined after the call", f"mutate {mode_file}; mutate() {{ :; }}"),
+    ("command skips the function", f"mutate() {{ :; }}; command mutate {mode_file}"),
+    ("ERR trap", f"trap '{chmod_cmd}' ERR; false"),
+    ("EXIT trap", f"trap '{chmod_cmd}' EXIT"),
+    ("arithmetic command substitution", f"x='$({chmod_cmd})'; echo $((x))"),
+]:
+    other = rpc.call("session.create", {})["result"]["session_id"]
+    rpc.call("exec", {"session_id": other, "command": f"export PATH={allowed}:$PATH"})
+    for policy in ({"dry_run": True}, {"dry_run": True, "writable_paths": [allowed]}):
+        events = rpc.call("exec", {"session_id": other, "command": cmd, "policy": policy})
+        expect(
+            os.stat(mode_file).st_mode & 0o777 == 0o600,
+            f"dry_run ({label}, {sorted(policy)}) let an external change a mode: {events}",
+        )
+
+rpc.call("exec", {"session_id": sid, "command": f"mkdir -p {allowed} {allowed}/x/../y", "policy": {"writable_paths": [allowed]}})
+expect(os.path.isdir(os.path.join(allowed, "y")), "mkdir -p of the writable root or through dotdot failed")
+
+if abi is not None and abi >= 9:
+    sock_path = os.path.join(root, "outside.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(4)
+    connect = f"python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{sock_path}')\""
+    events = rpc.call("exec", {"session_id": sid, "command": connect, "policy": {"allow_network": True, "writable_paths": [allowed]}})
+    expect(events[-1]["exit_code"] != 0, f"a confined child reached a pathname unix socket: {events}")
+    events = rpc.call("exec", {"session_id": sid, "command": connect})
+    expect(events[-1]["exit_code"] == 0, f"an unconfined child could not reach the socket: {events}")
+    srv.close()
 
 rpc.close()
 shutil.rmtree(root)

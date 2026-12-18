@@ -159,6 +159,10 @@ impl Fds {
         }
     }
 
+    pub fn drop_files(&mut self) {
+        self.0.retain(|(_, e)| !matches!(e, Endpoint::File(_)));
+    }
+
     pub fn retire_run(&mut self) {
         self.0.retain(|(n, e)| {
             !e.lives_only_for_one_run() && !matches!(e, Endpoint::Tty(s) if s.fd() == *n)

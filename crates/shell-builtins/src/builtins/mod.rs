@@ -1,4 +1,5 @@
 pub(crate) mod common;
+mod dry_read;
 mod fs_ops;
 mod slice;
 mod source;
@@ -175,8 +176,21 @@ static INDEX: LazyLock<FxHashMap<&'static str, &'static dyn Builtin>> = LazyLock
     index
 });
 
+pub use dry_read::dry_run_read_refusal;
+
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
     INDEX.get(name).copied()
+}
+
+pub fn would_defer(name: &str, args: &[String]) -> bool {
+    lookup(name).is_some_and(|builtin| {
+        let sig = builtin.signature();
+        sig.strict_options && crate::args::Args::unknown_option(sig, args).is_some()
+    })
+}
+
+pub fn runs_system_program_on_text(name: &str, args: &[String]) -> bool {
+    lookup(name).is_some_and(|builtin| builtin.text_writes(args).is_some())
 }
 
 pub fn catalog() -> impl Iterator<Item = &'static Signature> {

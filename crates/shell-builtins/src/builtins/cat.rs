@@ -7,6 +7,7 @@ use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Opened, ReadSeek, Window, count_newlines, hashline_rows,
     operands_read_stdin, push_hashline_rows, resolve_path, text_lines, usage_error,
 };
+use super::dry_read::read_guarded;
 use super::fs_ops::fail_io;
 use super::grep::grep_files;
 use super::slice::select_lines;
@@ -106,7 +107,12 @@ pub(crate) fn read(
             ("<stdin>", bytes)
         } else {
             let path = resolve_path(session, operand);
-            match std::fs::read(&path) {
+            let read = match read_guarded(session, &path) {
+                Ok(Some(bytes)) => Ok(bytes),
+                Ok(None) => std::fs::read(&path),
+                Err(e) => Err(e),
+            };
+            match read {
                 Ok(bytes) => {
                     session.record_read(&path);
                     (*operand, bytes)
@@ -191,7 +197,12 @@ fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
     let mut sources: Vec<(&str, Opened)> = Vec::new();
     for &operand in operands {
         let path = resolve_path(session, operand);
-        match Opened::new(&path) {
+        let opened = match read_guarded(session, &path) {
+            Ok(Some(bytes)) => Ok(Opened::from_bytes(bytes)),
+            Ok(None) => Opened::new(&path),
+            Err(e) => Err(e),
+        };
+        match opened {
             Ok(opened) => {
                 session.record_read(&path);
                 sources.push((operand, opened));
