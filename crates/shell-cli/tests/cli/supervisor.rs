@@ -1,15 +1,11 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the test drives the real supervisor binary directly over pipes of its own"
-)]
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::common::{KOA, PATH, Scratch, Test, children_of};
+use crate::common::{KOA, Scratch, Test, children_of, hermetic};
 
 fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
@@ -59,11 +55,8 @@ fn a_later_kill_byte_does_not_push_back_the_supervisors_grace() -> Test {
     let dir = Scratch::new("supervisor-grace")?;
     let (control, _control_keep) = UnixStream::pair()?;
     let (gate_read, gate_write) = std::io::pipe()?;
-    let mut supervisor = Command::new(KOA)
+    let mut supervisor = hermetic(KOA, &dir)
         .arg("--worker")
-        .current_dir(&dir)
-        .env_clear()
-        .env("PATH", PATH)
         .stdin(Stdio::from(OwnedFd::from(control)))
         .stdout(Stdio::from(OwnedFd::from(gate_read)))
         .stderr(Stdio::null())
