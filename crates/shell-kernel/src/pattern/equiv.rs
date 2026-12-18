@@ -367,7 +367,6 @@ fn fold_agrees_with_bash_nocasematch_where_koa_matches_it() {
 }
 
 #[test]
-#[ignore = "open: bash's nocasematch folds literals and ranges but tests [[:upper:]] and [[:lower:]] on the character as written; Class::contains folds POSIX classes too"]
 fn fold_leaves_posix_classes_unfolded_like_bash() {
     assert!(!matches_with("[[:upper:]]", "a", true));
     assert!(!matches_with("[[:lower:]]", "A", true));

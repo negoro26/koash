@@ -555,7 +555,7 @@ impl<'a> Expander<'a> {
         for part in parts {
             match part {
                 WordPart::Literal { text: t, .. } => {
-                    if !quoted && is_glob(t) {
+                    if !quoted && (is_glob(t) || t.contains('[')) {
                         return Ok(false);
                     }
                     text.push_str(t);
