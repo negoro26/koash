@@ -12,7 +12,7 @@ use crate::protocol::diag;
 
 pub(crate) const MAX_FORK_IMAGE: usize = 128 * 1024 * 1024;
 const TOKEN_WAIT: Duration = Duration::from_secs(10);
-const MAX_OUTSTANDING: usize = 16;
+pub(crate) const MAX_OUTSTANDING: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct Handoffs {

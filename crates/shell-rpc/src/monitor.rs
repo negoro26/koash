@@ -21,6 +21,7 @@ use serde_json::Value;
 use shell_value::{Code, StructuredDiagnostic};
 
 use crate::frame::{self, Arrival};
+use crate::handoff::MAX_OUTSTANDING;
 use crate::link::{self, Order};
 use crate::protocol::{
     Envelope, ExecParams, ForkOrder, ForkParams, RpcResponse, SessionIdParams, answer_id, diag,
@@ -140,10 +141,19 @@ struct Worker {
     orders: Mutex<UnixStream>,
     replies: Mutex<BufReader<UnixStream>>,
     overran: AtomicBool,
+    forks: AtomicUsize,
     exit: Exit,
 }
 
 impl Worker {
+    fn admit_fork(self: &Arc<Self>) -> Option<ForkTicket> {
+        if self.forks.fetch_add(1, Ordering::SeqCst) >= MAX_OUTSTANDING {
+            self.forks.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ForkTicket(Arc::clone(self)))
+    }
+
     fn why(&self) -> Option<String> {
         if self.overran.load(Ordering::SeqCst) {
             return Some(format!(
@@ -257,6 +267,7 @@ impl Monitor {
             replies: Mutex::new(BufReader::new(mine.try_clone()?)),
             orders: Mutex::new(mine),
             overran: AtomicBool::new(false),
+            forks: AtomicUsize::new(0),
             exit: Exit::default(),
         });
         Ok((worker, theirs))
@@ -487,9 +498,38 @@ impl Client {
     }
 }
 
+type Answer = Result<Vec<u8>, StructuredDiagnostic>;
+
+struct Capture {
+    sender: mpsc::Sender<Answer>,
+    revoke: Option<(Arc<Worker>, String)>,
+    _ticket: Option<ForkTicket>,
+}
+
+impl Capture {
+    fn finish(self, answer: Answer) {
+        let acked = matches!(&answer, Ok(line) if matches!(verdict(line), Verdict::Succeeded));
+        if let (false, Some((worker, token))) = (acked, &self.revoke) {
+            let revoke = Order::Revoke {
+                token: token.clone(),
+            };
+            let _ = worker.tell(&revoke, None);
+        }
+        let _ = self.sender.send(answer);
+    }
+}
+
+struct ForkTicket(Arc<Worker>);
+
+impl Drop for ForkTicket {
+    fn drop(&mut self) {
+        self.0.forks.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Slot {
     id: Option<Value>,
-    capture: Option<mpsc::Sender<Result<Vec<u8>, StructuredDiagnostic>>>,
+    capture: Option<Capture>,
 }
 
 impl Slot {
@@ -568,7 +608,7 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
         let mut complete = chunk.last() == Some(&b'\n');
         let slot = answer_id(&chunk).and_then(|id| pending.answered(&id));
         if let Some(Slot {
-            capture: Some(sender),
+            capture: Some(capture),
             ..
         }) = slot
         {
@@ -576,18 +616,18 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
             while !complete {
                 chunk.clear();
                 if !read_window(&mut reader, &mut chunk) {
-                    let _ = sender.send(Err(lost(&worker.sid, worker.why())));
+                    capture.finish(Err(lost(&worker.sid, worker.why())));
                     break 'lines;
                 }
                 complete = chunk.last() == Some(&b'\n');
             }
-            let _ = sender.send(Ok(head));
+            capture.finish(Ok(head));
             continue;
         }
         let mut out = lock(&client.out);
         loop {
-            let drained = reader.buffer().is_empty();
-            if !client.put(&mut out, &chunk, complete && drained) {
+            let flush = complete && !reader.buffer().contains(&b'\n');
+            if !client.put(&mut out, &chunk, flush) {
                 let _ = reader.get_ref().shutdown(Shutdown::Both);
             }
             if complete {
@@ -609,7 +649,7 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
     for slot in unanswered {
         let error = lost(&worker.sid, how.clone());
         match slot.capture {
-            Some(sender) => drop(sender.send(Err(error))),
+            Some(capture) => capture.finish(Err(error)),
             None => client.respond(slot.id.as_ref(), Err(error)),
         }
     }
@@ -709,21 +749,6 @@ impl Link {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-    }
-}
-
-fn revoke_unless_acked(
-    parent: &Worker,
-    token: &str,
-    ack: &mpsc::Receiver<Result<Vec<u8>, StructuredDiagnostic>>,
-) {
-    if !matches!(ack.recv(), Ok(Ok(_))) {
-        let _ = parent.tell(
-            &Order::Revoke {
-                token: token.to_string(),
-            },
-            None,
-        );
     }
 }
 
@@ -918,6 +943,15 @@ impl Conn {
             let error = not_found(&params.session_id);
             return self.client.respond(id.as_ref(), Err(error));
         };
+        let Some(ticket) = parent.admit_fork() else {
+            let error = diag(
+                Code::SessionBusy,
+                format!(
+                    "{MAX_OUTSTANDING} forks of this session are already in flight; retry when one finishes"
+                ),
+            );
+            return self.client.respond(id.as_ref(), Err(error));
+        };
         let token = self.monitor.token();
         let order = ForkOrder {
             session_id: params.session_id.clone(),
@@ -925,15 +959,19 @@ impl Conn {
             token: token.clone(),
         };
         let request = serde_json::to_vec(&serde_json::json!({
-            "id": id,
+            "id": token,
             "method": "worker.fork",
             "params": order,
         }))
         .unwrap_or_default();
         let (sender, receiver) = mpsc::channel();
         let slot = Slot {
-            id: id.clone(),
-            capture: Some(sender),
+            id: Some(Value::String(token.clone())),
+            capture: Some(Capture {
+                sender,
+                revoke: Some((Arc::clone(&parent), token.clone())),
+                _ticket: Some(ticket),
+            }),
         };
         match self.deliver(&params.session_id, slot, &request) {
             Ok(()) => {}
@@ -947,9 +985,7 @@ impl Conn {
             let error = diag(Code::Snapshot, "cannot open a pipe for the copy");
             return self.client.respond(id.as_ref(), Err(error));
         };
-        let handoff = Order::Handoff {
-            token: token.clone(),
-        };
+        let handoff = Order::Handoff { token };
         if let Err(error) = parent.tell(&handoff, Some(parent_end.as_fd())) {
             return self.client.respond(id.as_ref(), Err(error));
         }
@@ -967,16 +1003,14 @@ impl Conn {
             self.monitor
                 .start_worker(sid, isolated, &adopt, Some(child_end.as_fd()), id.as_ref());
         drop(child_end);
-        match adopted {
+        let reply = match adopted {
             Ok((_, reply)) => {
-                revoke_unless_acked(&parent, &token, &receiver);
-                self.client.line(reply.as_bytes(), true);
+                let _ = receiver.recv();
+                reply.into_bytes()
             }
-            Err(refusal) => {
-                self.client.line(&refusal, true);
-                thread::spawn(move || revoke_unless_acked(&parent, &token, &receiver));
-            }
-        }
+            Err(refusal) => refusal,
+        };
+        self.client.line(&reply, true);
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {

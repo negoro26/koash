@@ -466,3 +466,112 @@ fn a_request_id_longer_than_the_limit_is_refused_before_any_work() {
     assert!(lines[0].len() < 400, "{}", lines[0].len());
     conn.finish();
 }
+
+#[test]
+fn a_complete_line_reaches_the_client_even_while_the_next_one_is_half_written() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "half", None, |stream| {
+        requests(stream, |id, out| {
+            let whole = format!(r#"{{"event":"completed","id":{id},"exit_code":0}}"#);
+            write!(out, "{whole}\n{{\"event\":\"strea").unwrap();
+            thread::sleep(Duration::from_millis(900));
+            writeln!(out, r#"m_chunk"}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "half"));
+    thread::sleep(Duration::from_millis(300));
+    let lines = wire.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(r#""event":"completed""#), "{lines:?}");
+    conn.finish();
+}
+
+#[test]
+fn a_fork_ticket_is_taken_per_outstanding_copy_and_given_back() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "p", None, drop);
+    let held: Vec<_> = (0..MAX_OUTSTANDING)
+        .map(|_| fake.worker.admit_fork().unwrap())
+        .collect();
+    assert!(fake.worker.admit_fork().is_none());
+    drop(held);
+    assert!(fake.worker.admit_fork().is_some());
+}
+
+#[test]
+fn a_fork_over_the_outstanding_limit_is_refused_as_busy_before_anything_starts() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "busy", None, drop);
+    fake.worker.forks.store(MAX_OUTSTANDING, Ordering::SeqCst);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(2, "busy"));
+    let lines = wire.until("a refusal", |l| !l.is_empty());
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_BUSY"),
+        "{lines:?}"
+    );
+    assert_eq!(id_of(&lines[0]), 2);
+}
+
+#[test]
+fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let fake = fake_worker(&monitor, "p", None, drop);
+    let capture = |worker: &Arc<Worker>| {
+        let (sender, _receiver) = mpsc::channel();
+        Capture {
+            sender,
+            revoke: Some((Arc::clone(worker), "t".to_string())),
+            _ticket: None,
+        }
+    };
+    capture(&fake.worker).finish(Ok(br#"{"id":"t","result":{}}"#.to_vec()));
+    assert!(
+        fake.orders
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    capture(&fake.worker).finish(Ok(br#"{"id":"t","error":{"code":"E_SNAPSHOT"}}"#.to_vec()));
+    assert!(
+        fake.orders
+            .recv_timeout(PATIENCE)
+            .unwrap()
+            .contains("Revoke")
+    );
+    capture(&fake.worker).finish(Err(lost("p", None)));
+    assert!(
+        fake.orders
+            .recv_timeout(PATIENCE)
+            .unwrap()
+            .contains("Revoke")
+    );
+}
+
+#[test]
+fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (seen, requests_seen) = mpsc::channel::<String>();
+    let seen = Mutex::new(seen);
+    fake_worker(&monitor, "parent", None, move |stream| {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let _ = lock(&seen).send(line);
+        }
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &fork_line(7, "parent"));
+    let lines = wire.until("the failed fork's answer", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 7, "{lines:?}");
+    let sent: Value = serde_json::from_str(&requests_seen.recv_timeout(PATIENCE).unwrap()).unwrap();
+    assert_eq!(sent["method"], "worker.fork");
+    assert!(
+        sent["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("copy-")),
+        "{sent}"
+    );
+    send(&mut conn, &exec_line(7, "parent"));
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(wire.lines().len(), 1, "{:?}", wire.lines());
+}

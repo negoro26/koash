@@ -2,7 +2,18 @@ use serde::{Deserialize, Serialize};
 use shell_kernel::{LandlockStatus, SandboxPolicy};
 use shell_value::{Code, Records, Status, StructuredDiagnostic};
 
+const MAX_MESSAGE: usize = 2048;
+
 pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
+    let mut message = message.into();
+    if message.len() > MAX_MESSAGE {
+        let mut end = MAX_MESSAGE;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push('…');
+    }
     StructuredDiagnostic::new(code, message, None, None)
 }
 
@@ -355,6 +366,19 @@ pub(crate) fn answer_id(prefix: &[u8]) -> Option<Option<serde_json::Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_diagnostic_never_echoes_more_than_a_few_kib_of_client_text() {
+        let long = "é".repeat(100_000);
+        let error = parse_params::<ExecParams>(serde_json::json!({ long.clone(): 1 })).unwrap_err();
+        assert!(
+            error.message.len() <= MAX_MESSAGE + 4,
+            "{}",
+            error.message.len()
+        );
+        assert!(error.message.ends_with('…'));
+        assert_eq!(diag(Code::RpcParse, "short").message, "short");
+    }
 
     fn line(event: &RpcEvent) -> Vec<u8> {
         serde_json::to_vec(event).unwrap()

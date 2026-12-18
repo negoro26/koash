@@ -594,8 +594,8 @@ fn a_fork_never_puts_the_session_copy_on_the_clients_stream() -> Test {
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("E_RPC_PARAMS") && l.contains("already in flight")),
-        "{:.600?}",
+            .any(|l| l.contains("sess-") && l.contains(r#""result""#)),
+        "the fork was not answered: {:.600?}",
         lines
     );
     Ok(())
@@ -664,25 +664,25 @@ fn socket_fds(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
 
 #[test]
 fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
+    use std::os::unix::ffi::OsStrExt;
     let dir = Scratch::new("rpc-fork-refused-fds")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;
-    rpc.exec(&sid, "true", None)?;
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    std::fs::create_dir(&odd)?;
+    std::os::unix::fs::symlink(&odd, dir.join("lnk"))?;
+    rpc.exec(&sid, "cd -P lnk", None)?;
     let worker = newest_worker_of(rpc.pid())?;
     let before = socket_fds(worker)?;
-    let busy = format!(
-        r#"{{"id":1,"method":"exec","params":{{"session_id":"{sid}","command":"sleep 1"}}}}"#
-    );
-    let fork = format!(r#"{{"id":1,"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#);
-    let mut wire = format!("{busy}\n");
-    for _ in 0..40 {
-        wire.push_str(&format!("{fork}\n"));
+    let mut wire = String::new();
+    for id in 1..=40 {
+        wire.push_str(&format!(
+            r#"{{"id":{id},"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#
+        ));
+        wire.push('\n');
     }
     rpc.send_raw(&wire)?;
-    let lines = rpc.collect(Duration::from_millis(1800));
-    let refused = lines
-        .iter()
-        .filter(|l| l.contains("already in flight"))
-        .count();
+    let lines = rpc.collect(Duration::from_millis(1500));
+    let refused = lines.iter().filter(|l| l.contains("E_SNAPSHOT")).count();
     assert_eq!(refused, 40, "{:.600?}", lines);
     assert_eq!(
         socket_fds(worker)?,

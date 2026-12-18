@@ -47,10 +47,13 @@ fn send_within(
         MsgFlags::empty(),
         None,
     )?;
-    let mut socket = socket;
+    finish_send(socket, sent, &header, &body)
+}
+
+fn finish_send(mut socket: impl Write, sent: usize, header: &[u8], body: &[u8]) -> io::Result<()> {
     if sent < header.len() {
         socket.write_all(&header[sent..])?;
-        socket.write_all(&body)
+        socket.write_all(body)
     } else {
         socket.write_all(&body[sent - header.len()..])
     }
@@ -96,6 +99,17 @@ mod tests {
         Order::Birth {
             sid: "s".to_string(),
             line,
+        }
+    }
+
+    #[test]
+    fn a_partly_sent_header_or_body_is_finished_from_where_it_stopped() {
+        let (header, body) = (*b"HEAD", *b"0123456789");
+        for sent in 0..header.len() + body.len() {
+            let mut rest = Vec::new();
+            finish_send(&mut rest, sent, &header, &body).unwrap();
+            let whole = [header.as_slice(), body.as_slice()].concat();
+            assert_eq!(rest, whole[sent..], "after {sent} bytes");
         }
     }
 

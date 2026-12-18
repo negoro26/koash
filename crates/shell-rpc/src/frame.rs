@@ -98,7 +98,7 @@ pub(crate) fn requests<R: Read>(
             && visit(Arrival {
                 line,
                 raw: &frame,
-                drained: reader.buffer().is_empty(),
+                drained: !reader.buffer().contains(&b'\n'),
             })
             .is_break()
         {
@@ -107,5 +107,37 @@ pub(crate) fn requests<R: Read>(
         if frame.capacity() > RETAINED_FRAME {
             frame = Vec::new();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_request_is_handed_on_while_the_next_one_is_still_arriving() {
+        let (mut near, far) = UnixStream::pair().unwrap();
+        let (seen, arrivals) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            requests(far, |arrival| {
+                let _ = seen.send((arrival.line.map(str::to_string).ok(), arrival.drained));
+                ControlFlow::Continue(())
+            })
+        });
+        near.write_all(b"alpha\nbet").unwrap();
+        let (line, drained) = arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(line.as_deref(), Some("alpha"));
+        assert!(drained, "a partial next request held the first one back");
+        near.write_all(b"a\ngamma\n").unwrap();
+        let (line, drained) = arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(line.as_deref(), Some("beta"));
+        assert!(!drained, "a whole request was already waiting");
+        drop(near);
+        reader.join().unwrap().unwrap();
     }
 }
