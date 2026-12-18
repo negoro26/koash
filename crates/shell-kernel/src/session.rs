@@ -699,7 +699,7 @@ impl Session {
     }
 
     pub fn is_expired(&self) -> bool {
-        self.jobs.is_empty() && self.last_active_at.elapsed() > self.idle_ttl
+        self.last_active_at.elapsed() > self.idle_ttl
     }
 
     pub fn record_read(&mut self, path: &Path) {
