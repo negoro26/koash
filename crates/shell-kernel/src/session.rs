@@ -98,6 +98,7 @@ impl Function {
 pub struct Reports {
     pub diags: Vec<StructuredDiagnostic>,
     pub status: Status,
+    pub downstream: Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,6 +472,14 @@ impl Session {
 
     pub fn report_status(&mut self, status: Status) {
         self.reports.status = self.reports.status.max(status);
+    }
+
+    pub fn settle_status(&mut self, status: Status) {
+        self.reports.status = status;
+    }
+
+    pub fn report_downstream_status(&mut self, status: Status) {
+        self.reports.downstream = self.reports.downstream.max(status);
     }
 
     pub fn take_reports(&mut self) -> Reports {

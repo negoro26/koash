@@ -20,7 +20,8 @@ builtin!(
     &SIGNATURE,
     run,
     reads_input = reads_input,
-    read_bound = read_bound
+    read_bound = read_bound,
+    unsupported_option = slice::trims_from_end
 );
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {

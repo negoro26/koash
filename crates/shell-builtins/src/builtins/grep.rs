@@ -4,12 +4,12 @@ use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
-use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::UTF8};
-use ignore::WalkBuilder;
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::Lossy};
 use rustc_hash::FxHashSet;
 use shell_kernel::Session;
 use shell_value::{
-    Code, Column, Datum, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
+    Code, Column, Datum, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value,
+    record,
 };
 
 use super::common::{
@@ -24,6 +24,34 @@ use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
 record! { struct FileRow<'a> { file: &'a str } }
 record! { struct CountRow<'a> { file: &'a str, count: u64 } }
 
+const STDIN: &str = "(standard input)";
+
+fn count_text(batch: &RecordBatch, out: &mut Vec<u8>, labeled: bool) {
+    for row in batch.rows() {
+        if labeled {
+            out.extend_from_slice(row.get(0).as_str().unwrap_or_default().as_bytes());
+            out.push(b':');
+        }
+        if let Datum::UInt(n) = row.get(1) {
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+        out.push(b'\n');
+    }
+}
+
+fn bare_counts(batch: &RecordBatch, out: &mut Vec<u8>) {
+    count_text(batch, out, false);
+}
+
+fn labeled_counts(batch: &RecordBatch, out: &mut Vec<u8>) {
+    count_text(batch, out, true);
+}
+
+pub(super) fn count_rows(labeled: bool) -> Rows {
+    let form = if labeled { labeled_counts } else { bare_counts };
+    Rows::new(Schema::of(CountRow::COLUMNS).with_text_form(form))
+}
+
 #[derive(Clone, Copy)]
 enum Output {
     Quiet,
@@ -32,34 +60,62 @@ enum Output {
     Lines { numbered: bool },
 }
 
-enum Found {
-    Quiet(bool),
+enum Collect {
+    Quiet,
     Lines(Rows),
     Files(Rows),
     Counts(Rows),
 }
 
+struct Found {
+    collect: Collect,
+    selected: bool,
+}
+
 impl Found {
-    fn new(output: Output) -> Self {
-        match output {
-            Output::Quiet => Found::Quiet(false),
-            Output::Count => Found::Counts(Rows::of::<CountRow>(0)),
-            Output::Files => Found::Files(Rows::of::<FileRow>(0)),
-            Output::Lines { .. } => Found::Lines(hashline_rows(64)),
+    fn new(output: Output, labeled: bool) -> Self {
+        let collect = match output {
+            Output::Quiet => Collect::Quiet,
+            Output::Count => Collect::Counts(count_rows(labeled)),
+            Output::Files => Collect::Files(Rows::of::<FileRow>(0)),
+            Output::Lines { .. } => Collect::Lines(hashline_rows(64)),
+        };
+        Self {
+            collect,
+            selected: false,
+        }
+    }
+
+    fn count_nothing(&mut self, label: &str) {
+        if let Collect::Counts(rows) = &mut self.collect {
+            rows.push(&CountRow {
+                file: label,
+                count: 0,
+            });
         }
     }
 
     fn done(&self) -> bool {
-        matches!(self, Found::Quiet(true))
+        matches!(self.collect, Collect::Quiet) && self.selected
     }
 
     fn finish(self, session: &mut Session) -> Run {
-        match self {
-            Found::Quiet(hit) => Ok(quiet_result(session, hit)),
-            Found::Lines(rows) | Found::Files(rows) | Found::Counts(rows) => {
-                Ok(Value::from_batch(rows.finish()))
+        let quiet = matches!(self.collect, Collect::Quiet);
+        settle(session, self.selected, quiet);
+        Ok(match self.collect {
+            Collect::Quiet => Value::Empty,
+            Collect::Lines(rows) | Collect::Files(rows) | Collect::Counts(rows) => {
+                Value::from_batch(rows.finish())
             }
-        }
+        })
+    }
+}
+
+fn settle(session: &mut Session, selected: bool, quiet: bool) {
+    if !selected {
+        session.report_status(Status::FAILURE);
+    } else if quiet {
+        session.settle_status(Status::OK);
     }
 }
 
@@ -75,14 +131,10 @@ impl Source<'_> {
         searcher: &mut Searcher,
         matcher: &LineMatcher,
         sink: impl FnMut(u64, &str) -> io::Result<bool>,
-    ) {
+    ) -> io::Result<()> {
         match self {
-            Source::Path(path) => {
-                let _ = searcher.search_path(matcher, path, UTF8(sink));
-            }
-            Source::Bytes(bytes) => {
-                let _ = searcher.search_slice(matcher, bytes, UTF8(sink));
-            }
+            Source::Path(path) => searcher.search_path(matcher, path, Lossy(sink)),
+            Source::Bytes(bytes) => searcher.search_slice(matcher, bytes, Lossy(sink)),
         }
     }
 }
@@ -93,46 +145,54 @@ fn search_target_file(
     source: Source<'_>,
     label: &str,
     found: &mut Found,
-) {
-    match found {
-        Found::Quiet(hit) => source.search(searcher, matcher, |_, _| {
-            *hit = true;
-            Ok(false)
-        }),
-        Found::Counts(rows) => {
+) -> io::Result<()> {
+    match &mut found.collect {
+        Collect::Quiet => {
+            let mut hit = false;
+            let result = source.search(searcher, matcher, |_, _| {
+                hit = true;
+                Ok(false)
+            });
+            found.selected |= hit;
+            result
+        }
+        Collect::Counts(rows) => {
             let mut count: u64 = 0;
-            source.search(searcher, matcher, |_, _| {
+            let result = source.search(searcher, matcher, |_, _| {
                 count += 1;
                 Ok(true)
             });
-            if count > 0 || matches!(source, Source::Bytes(_)) {
+            if result.is_ok() {
                 rows.push(&CountRow { file: label, count });
             }
+            found.selected |= count > 0;
+            result
         }
-        Found::Files(rows) => {
+        Collect::Files(rows) => {
             let mut hit = false;
-            source.search(searcher, matcher, |_, _| {
+            let result = source.search(searcher, matcher, |_, _| {
                 hit = true;
                 Ok(false)
             });
             if hit {
                 rows.push(&FileRow { file: label });
             }
+            found.selected |= hit;
+            result
         }
-        Found::Lines(rows) => source.search(searcher, matcher, |line_number, line| {
-            let trimmed = line.strip_suffix('\n').unwrap_or(line);
-            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-            push_hashline_row(rows, label, line_number, trimmed);
-            Ok(true)
-        }),
+        Collect::Lines(rows) => {
+            let mut hit = false;
+            let result = source.search(searcher, matcher, |line_number, line| {
+                hit = true;
+                let trimmed = line.strip_suffix('\n').unwrap_or(line);
+                let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                push_hashline_row(rows, label, line_number, trimmed);
+                Ok(true)
+            });
+            found.selected |= hit;
+            result
+        }
     }
-}
-
-fn quiet_result(session: &mut Session, hit: bool) -> Value {
-    if !hit {
-        session.report_status(Status::FAILURE);
-    }
-    Value::Empty
 }
 
 static SIGNATURE: Signature = Signature {
@@ -150,7 +210,7 @@ static SIGNATURE: Signature = Signature {
             "recursive",
             "search directory operands, or the current directory",
         ),
-        Flag::short_switch('R', "same as -r"),
+        Flag::short_switch('R', "same as -r, and follow symbolic links"),
         Flag::switch(
             'E',
             "extended-regexp",
@@ -180,7 +240,7 @@ static SIGNATURE: Signature = Signature {
         Flag::switch(
             'H',
             "with-filename",
-            "accepted; every row already names its file",
+            "prefix each count with its file name, even for one file",
         ),
         Flag::switch(
             's',
@@ -193,83 +253,217 @@ static SIGNATURE: Signature = Signature {
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
     strict_options: true,
+    write_error: Status::USAGE,
     ..Signature::BASE
 };
 
 builtin!(Grep, &SIGNATURE, run, reads_input = reads_input);
 
+fn grep_error(mut diag: StructuredDiagnostic) -> StructuredDiagnostic {
+    diag.code = Code::Grep;
+    diag
+}
+
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let opts = parse_grep_opts(args)?;
-    let matcher = opts.pattern.matcher()?;
+    let matcher = opts.pattern.matcher().map_err(grep_error)?;
     let mut searcher = SearcherBuilder::new().invert_match(opts.invert).build();
-    if opts.paths.is_empty() && !(opts.recursive && matches!(input, Value::Empty)) {
+    if opts.paths.is_empty() && !opts.recursive {
         let bytes = match input {
             Value::Batch(batch) if batch.schema().text_form().is_none() => {
                 return grep_table(session, &opts, &matcher, batch);
             }
             text => text.into_text_bytes(),
         };
-        let mut found = Found::new(opts.output);
-        search_target_file(
+        let mut found = Found::new(opts.output, opts.with_filename);
+        let searched = search_target_file(
             &mut searcher,
             &matcher,
             Source::Bytes(&bytes),
-            "<stdin>",
+            STDIN,
             &mut found,
         );
+        if let Err(e) = searched {
+            unreadable(session, &opts, STDIN, &e);
+        }
         return found.finish(session);
     }
-    let paths: Vec<&str> = if opts.paths.is_empty() {
-        vec!["."]
+    let operands: Vec<&str> = if opts.paths.is_empty() {
+        vec![""]
     } else {
         opts.paths.iter().map(String::as_str).collect()
     };
-    let mut found = Found::new(opts.output);
-    'paths: for path_arg in paths {
-        let target = resolve_path(session, path_arg);
-        let unusable = match std::fs::metadata(&target) {
-            Err(e) => Some(describe(&e)),
-            Ok(meta) if meta.is_dir() && !opts.recursive => Some("Is a directory".to_string()),
-            Ok(_) => None,
+    let labeled = opts.with_filename
+        || operands.len() > 1
+        || (opts.recursive
+            && operands
+                .first()
+                .is_some_and(|op| op.is_empty() || resolve_path(session, op).is_dir()));
+    let mut found = Found::new(opts.output, labeled);
+    let mut stdin = Some(input);
+    let mut visit = |session: &mut Session, target: Target<'_>, label: &str| {
+        let searched = match target {
+            Target::File(path) => {
+                session.record_read(path);
+                search_target_file(
+                    &mut searcher,
+                    &matcher,
+                    Source::Path(path),
+                    label,
+                    &mut found,
+                )
+            }
+            Target::Stdin => {
+                let bytes = stdin.take().map(Value::into_text_bytes).unwrap_or_default();
+                search_target_file(
+                    &mut searcher,
+                    &matcher,
+                    Source::Bytes(&bytes),
+                    label,
+                    &mut found,
+                )
+            }
+            Target::Directory => {
+                found.count_nothing(label);
+                Err(io::Error::from_raw_os_error(nix::libc::EISDIR))
+            }
         };
-        if let Some(reason) = unusable {
-            if opts.no_messages {
-                session.report_status(Status::USAGE);
-            } else {
-                fail(session, Code::Grep, format!("grep: {path_arg}: {reason}"));
+        if let Err(e) = searched {
+            unreadable(session, &opts, label, &e);
+        }
+        !found.done()
+    };
+    for operand in operands {
+        check_killed(session)?;
+        if operand == "-" {
+            if !visit(session, Target::Stdin, STDIN) {
+                break;
             }
             continue;
         }
-        for entry_res in WalkBuilder::new(&target).build() {
-            check_killed(session)?;
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            if !entry.file_type().is_some_and(|ft| ft.is_file())
-                || !path_matches_filters(&opts, entry.path())
-            {
-                continue;
+        let target = if operand.is_empty() {
+            session.cwd.clone()
+        } else {
+            resolve_path(session, operand)
+        };
+        match std::fs::metadata(&target) {
+            Err(e) => unreadable(session, &opts, operand, &e),
+            Ok(meta) if meta.is_dir() && opts.recursive => {
+                let mut chain = Vec::new();
+                let walked = walk(session, &opts, &target, operand, &mut chain, &mut visit)?;
+                if !walked {
+                    break;
+                }
             }
-            let path = entry.path();
-            session.record_read(path);
-            let label = path.to_string_lossy();
-            search_target_file(
-                &mut searcher,
-                &matcher,
-                Source::Path(path),
-                &label,
-                &mut found,
-            );
-            if found.done() {
-                break 'paths;
+            Ok(meta) if meta.is_dir() => {
+                if !visit(session, Target::Directory, operand) {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if opts.admits(&target) && !visit(session, Target::File(&target), operand) {
+                    break;
+                }
             }
         }
     }
     found.finish(session)
 }
 
+enum Target<'a> {
+    Stdin,
+    File(&'a Path),
+    Directory,
+}
+
+type Visit<'a> = dyn FnMut(&mut Session, Target<'_>, &str) -> bool + 'a;
+
+fn join_label(label: &str, name: &str) -> String {
+    if label.is_empty() {
+        name.to_string()
+    } else if label.ends_with('/') {
+        format!("{label}{name}")
+    } else {
+        format!("{label}/{name}")
+    }
+}
+
+fn walk(
+    session: &mut Session,
+    opts: &GrepOpts,
+    dir: &Path,
+    label: &str,
+    chain: &mut Vec<(u64, u64)>,
+    visit: &mut Visit<'_>,
+) -> Result<bool, StructuredDiagnostic> {
+    use std::os::unix::fs::MetadataExt;
+    check_killed(session)?;
+    if let Ok(meta) = std::fs::metadata(dir) {
+        let id = (meta.dev(), meta.ino());
+        if chain.contains(&id) {
+            return Ok(true);
+        }
+        chain.push(id);
+    }
+    let names = match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut names: Vec<_> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name())
+                .collect();
+            names.sort();
+            names
+        }
+        Err(e) => {
+            unreadable(session, opts, label, &e);
+            chain.pop();
+            return Ok(true);
+        }
+    };
+    let mut more = true;
+    for name in names {
+        let path = dir.join(&name);
+        let child = join_label(label, &name.to_string_lossy());
+        let meta = if opts.follow {
+            std::fs::metadata(&path)
+        } else {
+            std::fs::symlink_metadata(&path)
+        };
+        more = match meta {
+            Err(e) => {
+                unreadable(session, opts, &child, &e);
+                true
+            }
+            Ok(meta) if meta.is_dir() => walk(session, opts, &path, &child, chain, visit)?,
+            Ok(meta) if meta.is_file() && opts.admits(&path) => {
+                visit(session, Target::File(&path), &child)
+            }
+            Ok(_) => true,
+        };
+        if !more {
+            break;
+        }
+    }
+    chain.pop();
+    Ok(more)
+}
+
+fn unreadable(session: &mut Session, opts: &GrepOpts, label: &str, err: &io::Error) {
+    if opts.no_messages {
+        session.report_status(Status::USAGE);
+    } else {
+        fail(
+            session,
+            Code::Grep,
+            format!("grep: {label}: {}", describe(err)),
+        );
+    }
+}
+
 fn reads_input(args: &[String]) -> bool {
-    !parse_grep_opts(args).is_ok_and(|o| !o.paths.is_empty() || o.recursive)
+    parse_grep_opts(args).map_or(true, |o| {
+        (o.paths.is_empty() && !o.recursive) || o.paths.iter().any(|p| p == "-")
+    })
 }
 
 struct GrepOpts {
@@ -277,10 +471,30 @@ struct GrepOpts {
     invert: bool,
     output: Output,
     recursive: bool,
+    follow: bool,
+    with_filename: bool,
     no_messages: bool,
     includes: Option<GlobSet>,
     excludes: Option<GlobSet>,
     paths: Vec<String>,
+}
+
+impl GrepOpts {
+    fn admits(&self, path: &Path) -> bool {
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if let Some(inc) = &self.includes
+            && !inc.is_match(path)
+            && !inc.is_match(fname)
+        {
+            return false;
+        }
+        if let Some(exc) = &self.excludes
+            && (exc.is_match(path) || exc.is_match(fname))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, StructuredDiagnostic> {
@@ -311,10 +525,10 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     };
     let output = if args.has("quiet") || args.has("silent") {
         Output::Quiet
-    } else if args.has("count") {
-        Output::Count
     } else if args.has("files-with-matches") {
         Output::Files
+    } else if args.has("count") {
+        Output::Count
     } else {
         Output::Lines {
             numbered: args.has("line-number"),
@@ -331,27 +545,13 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
         invert: args.has("invert-match"),
         output,
         recursive: args.has("recursive") || args.has("R"),
+        follow: args.has("R"),
+        with_filename: args.has("with-filename"),
         no_messages: args.has("no-messages"),
         includes,
         excludes,
         paths: paths.iter().map(|&s| s.to_string()).collect(),
     })
-}
-
-fn path_matches_filters(opts: &GrepOpts, path: &Path) -> bool {
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if let Some(inc) = &opts.includes
-        && !inc.is_match(path)
-        && !inc.is_match(fname)
-    {
-        return false;
-    }
-    if let Some(exc) = &opts.excludes
-        && (exc.is_match(path) || exc.is_match(fname))
-    {
-        return false;
-    }
-    true
 }
 
 fn grep_table(
@@ -370,7 +570,6 @@ fn grep_table(
     let mut scratch = String::new();
     let mut seen = 0u64;
     let mut numbers = Vec::new();
-    let mut matched = false;
     batch.retain_rows(|row| {
         seen += 1;
         let bytes = match (cols.len(), row.get(cols.start)) {
@@ -382,20 +581,19 @@ fn grep_table(
             }
         };
         let kept = matcher.is_match(bytes).is_ok_and(|hit| hit) != opts.invert;
-        if kept {
-            matched = true;
-            if numbered {
-                numbers.push(seen);
-            }
+        if kept && numbered {
+            numbers.push(seen);
         }
         kept
     });
+    let selected = batch.nrows() > 0;
+    settle(session, selected, matches!(opts.output, Output::Quiet));
     match opts.output {
-        Output::Quiet => Ok(quiet_result(session, matched)),
+        Output::Quiet => Ok(Value::Empty),
         Output::Count => {
-            let mut counts = Rows::of::<CountRow>(0);
+            let mut counts = count_rows(opts.with_filename);
             counts.push(&CountRow {
-                file: "<input>",
+                file: STDIN,
                 count: batch.nrows() as u64,
             });
             Ok(Value::from_batch(counts.finish()))
@@ -408,7 +606,7 @@ fn grep_table(
                 let file = file_col.and_then(|col| row.get(col).as_str());
                 if named.insert(file) {
                     files.push(&FileRow {
-                        file: file.unwrap_or("<input>"),
+                        file: file.unwrap_or(STDIN),
                     });
                 }
             }
@@ -436,6 +634,7 @@ const CHUNK: usize = 256 * 1024;
 
 struct Keep {
     window: Window,
+    offered: bool,
     seen: u64,
     kept: u64,
     rows: Rows,
@@ -452,6 +651,7 @@ impl Keep {
     }
 
     fn offer(&mut self, files: &[&str], file: usize, line: u64, text: &[u8]) -> bool {
+        self.offered = true;
         let text = String::from_utf8_lossy(text);
         match self.window {
             Window::First(_) => {
@@ -612,6 +812,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
     };
     let mut keep = Keep {
         window: plan.window,
+        offered: false,
         seen: 0,
         kept: 0,
         rows: hashline_rows(0),
@@ -644,10 +845,14 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
             fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
         }
     }
+    let selected = if plan.count { total > 0 } else { keep.offered };
+    if !selected {
+        session.report_downstream_status(Status::FAILURE);
+    }
     if plan.count {
-        let mut counts = Rows::of::<CountRow>(0);
+        let mut counts = count_rows(false);
         counts.push(&CountRow {
-            file: "<input>",
+            file: STDIN,
             count: total,
         });
         return Ok(Value::from_batch(counts.finish()));

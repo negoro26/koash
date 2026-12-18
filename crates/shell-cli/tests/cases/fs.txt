@@ -692,3 +692,65 @@ grep 'alpha\|gamma' f | count | to compact; grep -E 'alpha|gamma' f | count | to
 1
 @schema:count
 0
+
+#### grep reports its own status in the stage, whatever follows it
+## setup: printf 'a\nb\n' > f
+grep zzz f | where text == a >/dev/null; echo "$? ${PIPESTATUS[*]}"
+cat f | grep zzz | first >/dev/null; echo "$? ${PIPESTATUS[*]}"
+ls | grep zzz | count >/dev/null; echo "$? ${PIPESTATUS[*]}"
+cat f | grep a | first >/dev/null; echo "$? ${PIPESTATUS[*]}"
+---
+0 1 0
+0 0 1 0
+0 0 1 0
+0 0 0 0
+
+#### grep -c returns a row for every operand, zero counts included
+## setup: printf 'a\nb\n' > f; printf 'c\n' > g
+grep -c zzz f | to compact; echo ${PIPESTATUS[0]}
+grep -c a f g | to compact; echo ${PIPESTATUS[0]}
+grep -c a f missing 2>/dev/null | to compact; echo ${PIPESTATUS[0]}
+---
+@schema:file|count
+f¦0
+1
+@schema:file|count
+f¦1
+g¦0
+0
+@schema:file|count
+f¦1
+2
+
+#### grep names a file as typed and -r reaches hidden files in sorted order
+## setup: mkdir -p d/sub; echo x > d/.h; echo x > d/sub/b; echo x > d/a
+grep -rl x d | to compact
+cd d; grep -rl x | to compact
+---
+@schema:file
+d/.h
+d/a
+d/sub/b
+@schema:file
+.h
+a
+sub/b
+
+#### grep - reads standard input among the operands
+## setup: printf 'a\n' > f
+echo a | grep -c a - f
+echo a | grep -l a f -
+---
+(standard input):1
+f:1
+f
+(standard input)
+
+#### head with a negative count and env with operands run the system program
+## setup: printf 'a\nb\nc\n' > f
+head -n -1 f; env true; echo $?; env false; echo $?
+---
+a
+b
+0
+1

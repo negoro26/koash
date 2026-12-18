@@ -92,6 +92,28 @@ Off a terminal, a table becomes text. That covers a pipe into a program, a file 
 
 `grep` on a table matches each row's text and keeps the whole row. `tee` and `uniq` on a table pass it through.
 
+### Builtins and the system programs
+
+A builtin that shares its name with a coreutils, grep, findutils or procps program exits with the status of that program, for success, no match and failure alike. `grep` exits 0 when it selects a line, 1 when it selects none and 2 on an error, except that `-q` with a selected line exits 0 whatever else went wrong. The status belongs to the `grep` stage of a pipeline: `PIPESTATUS` shows it, a `where` or `first` after it does not change it, and `cat f | grep x` fuses without moving it to the `cat` stage.
+
+`grep -c` returns one `file`, `count` row per operand, zero counts included, and prints the count the way GNU does: bare for one operand, `file:count` for several, with `-H` or with a directory under `-r`. `-l` names each file as you typed it, and `(standard input)` for input. `-` reads standard input. `-r` searches hidden files and ignores `.gitignore`, as GNU grep does, in name order, and `-R` follows symbolic links. An invalid pattern exits 2.
+
+`scripts/verify-gnu-status.py` runs a matrix of cases under koa and under the system programs and compares exit status, `PIPESTATUS`, the files left behind and, where koa promises text, stdout. It also fails when a builtin gains a system twin that the matrix does not cover. These differences are deliberate and the script lists each one:
+
+| Area | koa | System program |
+| --- | --- | --- |
+| Usage errors (a missing operand, a bad number) | Exit 2. | Coreutils exits 1. |
+| An option the builtin lacks, `head -n -N`, or any argument to `env` | Runs the system program, so the status is its own. | |
+| `cat`, `head`, `tail` on a file with no final newline | The last row gains a newline. `cat --raw` keeps the bytes. | Output is byte-exact. |
+| `head` and `tail` with several files, `grep` with several files or `-n` | Text output has no `==> name <==` headers and no `name:` or `line:` prefixes. The `file` and `line` columns carry them. | Prints them. |
+| `cat -n`, `cat -r`, `cat -L` | The line number is in the `line` column. `-r` and `-L` are koa options. | `-n` numbers the text. `-r` and `-L` are errors. |
+| `ls -a`, `ls d/*` | No `.` and `..` rows, and one table for all operands. | Lists `.` and `..` and prints a header per directory. |
+| `find` | Skips hidden entries and honours ignore files unless `--hidden` is given. | Lists everything. |
+| `kill` with a bad pid among good ones | Exit 1, as bash does. | The procps program exits 64. |
+| `cp -r d d/sub` | Refuses before copying. | Copies part of the tree, then fails with the same status. |
+| `test -v NAME`, `pwd` | `test -v` tests a variable and `pwd` prints the logical path, as bash does. | `test -v` is an error and `pwd` prints the physical path. |
+| `dir` | Alias of `ls`. | Coreutils `dir` is `ls -C -b`. |
+
 ### Safe edits with hashline
 
 `cat`, `grep`, `head` and `tail` return `file`, `line`, `hash` and `text` columns. The `hash` is a 3-character tag of the line text, without its line ending. It uses the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` compares tags without regard to case.

@@ -340,6 +340,12 @@ pub enum Window {
     From(u64),
 }
 
+impl Window {
+    pub fn is_empty(self) -> bool {
+        matches!(self, Window::First(0) | Window::Last(0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

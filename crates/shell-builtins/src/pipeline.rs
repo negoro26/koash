@@ -484,7 +484,7 @@ fn run_inline(
                 let saved = begin_temporary(session, &stage.env);
                 let sink = Sink::from_fds(&session.fds, ctx.mode);
                 let status = builtin.run_alone(session, &stage.argv[1..], &sink);
-                let status = sink.settle(stage.label(), status);
+                let status = sink.settle(stage.label(), builtin.signature().write_error, status);
                 end_temporary(session, saved);
                 for diag in &session.take_reports().diags {
                     sink.diag(diag);
@@ -562,7 +562,7 @@ fn defers_to_executable(
     }
     let option = match unaccepted {
         Some(argument) => argument.clone(),
-        None => Args::unknown_option(sig, &argv[1..])?,
+        None => builtin.unsupported_option(&argv[1..])?,
     };
     let path = find_executable(session, &argv[0])?;
     if !session.interactive() {
@@ -947,6 +947,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
     let mut link = Link::None;
     let mut launched = Launched::default();
     let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());
+    let mut inherited = Status::OK;
     let mut fatal = false;
     let mut aborted = false;
     let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: Status| {
@@ -961,6 +962,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         }
         let last = idx + 1 == stages.len();
         let incoming = std::mem::replace(&mut link, Link::None);
+        let carried = std::mem::take(&mut inherited);
         let reads_table = matches!(&incoming, Link::Value(Value::Batch(b)) if !is_hashline(b))
             && !redirects_stdin(stage.redirs);
         let twin = match stage.kind {
@@ -1045,7 +1047,8 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 for report in &reports.diags {
                     sink.diag(report);
                 }
-                let soft_failure = reports.status;
+                let soft_failure = reports.status.max(carried);
+                inherited = reports.downstream;
                 let to_link = marker
                     .as_ref()
                     .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
@@ -1077,7 +1080,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         diag.code.status()
                     }
                 };
-                let status = sink.settle(stage.label(), status);
+                let status = sink.settle(stage.label(), builtin.signature().write_error, status);
                 let written = marker.as_ref().map(|(_, buf)| {
                     std::mem::take(&mut *buf.lock().unwrap_or_else(|p| p.into_inner()))
                 });

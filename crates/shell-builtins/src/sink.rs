@@ -174,7 +174,7 @@ impl Sink {
         }
     }
 
-    pub(crate) fn settle(&self, name: &str, status: Status) -> Status {
+    pub(crate) fn settle(&self, name: &str, write_error: Status, status: Status) -> Status {
         let Some(why) = self.faults.take_failure() else {
             return status;
         };
@@ -184,11 +184,7 @@ impl Sink {
             None,
             None,
         ));
-        if status.is_ok() {
-            Status::FAILURE
-        } else {
-            status
-        }
+        status.max(write_error)
     }
 
     pub fn stderr_line(&self, line: &str) {

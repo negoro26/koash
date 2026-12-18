@@ -79,6 +79,14 @@ static SIGNATURE: Signature = Signature {
 
 builtin!(Find, &SIGNATURE, run);
 
+fn walk_error(err: &ignore::Error) -> Option<(&Path, &std::io::Error)> {
+    match err {
+        ignore::Error::WithPath { path, err } => err.io_error().map(|io| (path.as_path(), io)),
+        ignore::Error::WithDepth { err, .. } => walk_error(err),
+        _ => None,
+    }
+}
+
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let usage = "find [DIR...] [-type d|f] [-name GLOB] [-iname GLOB] [-maxdepth N] [--hidden]";
@@ -138,8 +146,20 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         }
         for entry_res in builder.build() {
             check_killed(session)?;
-            let Ok(entry) = entry_res else {
-                continue;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if let Some((path, io_err)) = walk_error(&err) {
+                        let rel = path.strip_prefix(&root).unwrap_or(path);
+                        let shown = child_label(label, &rel.to_string_lossy());
+                        fail(
+                            session,
+                            Code::Find,
+                            format!("find: '{shown}': {}", describe(io_err)),
+                        );
+                    }
+                    continue;
+                }
             };
             if entry.path() == root {
                 continue;
@@ -148,11 +168,21 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             if !filter.accepts(kind, &entry.file_name().to_string_lossy()) {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
             let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
             let display = child_label(label, &rel.to_string_lossy());
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if let Some((_, io_err)) = walk_error(&err) {
+                        fail(
+                            session,
+                            Code::Find,
+                            format!("find: '{display}': {}", describe(io_err)),
+                        );
+                    }
+                    continue;
+                }
+            };
             rows.push(&row(&display, kind, meta.len()));
         }
     }

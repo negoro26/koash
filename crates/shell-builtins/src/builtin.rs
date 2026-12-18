@@ -126,6 +126,11 @@ macro_rules! builtin {
             $hook(args)
         }
     };
+    (@unsupported_option $hook:path) => {
+        fn unsupported_option(&self, args: &[String]) -> Option<String> {
+            $hook(self.signature(), args)
+        }
+    };
     ($struct:ident, $sig:expr, $run:path $(, $hook:ident = $path:path)*) => {
         pub(super) struct $struct;
 
@@ -214,6 +219,7 @@ pub struct Signature {
     pub tx: TxPolicy,
     pub strict_options: bool,
     pub takes_arguments: bool,
+    pub write_error: Status,
 }
 
 impl Signature {
@@ -228,6 +234,7 @@ impl Signature {
         tx: TxPolicy::Track,
         strict_options: false,
         takes_arguments: true,
+        write_error: Status::FAILURE,
     };
 
     pub fn column_names(&self) -> impl Iterator<Item = &'static str> {
@@ -274,6 +281,10 @@ pub trait Builtin: Sync {
 
     fn text_writes(&self, _args: &[String]) -> Option<Vec<String>> {
         None
+    }
+
+    fn unsupported_option(&self, args: &[String]) -> Option<String> {
+        crate::args::Args::unknown_option(self.signature(), args)
     }
 
     fn run(

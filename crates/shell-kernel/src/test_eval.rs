@@ -90,9 +90,19 @@ pub fn unary(op: UnaryTest, operand: &str, ctx: &TestContext) -> bool {
 
 pub fn binary(op: BinaryTest, lhs: &str, rhs: &str, ctx: &TestContext) -> Result<bool, TestError> {
     let int = |text: &str| {
-        text.trim()
-            .parse::<i64>()
-            .map_err(|_| TestError::IntegerExpected(text.to_string()))
+        let trimmed = text.trim();
+        trimmed.parse::<i64>().or_else(|_| {
+            let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                Ok(if trimmed.starts_with('-') {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                })
+            } else {
+                Err(TestError::IntegerExpected(text.to_string()))
+            }
+        })
     };
     let mtimes = || (file_mtime(ctx, lhs), file_mtime(ctx, rhs));
     Ok(match op {
