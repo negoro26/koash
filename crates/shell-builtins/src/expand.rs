@@ -121,6 +121,24 @@ enum Val {
 }
 
 impl Val {
+    fn is_absent(&self) -> bool {
+        match self {
+            Val::Unset => true,
+            Val::One(_) => false,
+            Val::Many(items, _) => items.is_empty(),
+        }
+    }
+
+    fn is_null(&self, quoted: bool) -> bool {
+        match self {
+            Val::One(s) => s.is_empty(),
+            Val::Many(items, _) => {
+                items.is_empty() || (!quoted && items.len() == 1 && items[0].is_empty())
+            }
+            Val::Unset => true,
+        }
+    }
+
     fn map(self, f: impl Fn(String) -> String) -> Self {
         match self {
             Val::Unset => Val::Unset,
@@ -778,7 +796,11 @@ impl<'a> Expander<'a> {
         if let Param::Named(name) = &p.param
             && let ParamOp::TrimPrefix { longest, pattern }
             | ParamOp::TrimSuffix { longest, pattern } = &p.op
-            && self.session.vars.get_scalar(name.as_str()).is_some()
+            && self
+                .session
+                .vars
+                .get_scalar(name.as_str())
+                .is_some_and(|v| !v.is_empty())
         {
             let (_, pat) = self.compile(pattern)?;
             if let Some(value) = self.session.vars.get_scalar(name.as_str()) {
@@ -895,6 +917,11 @@ impl<'a> Expander<'a> {
                     _ => val,
                 }
             }
+            ParamOp::TrimPrefix { .. } | ParamOp::TrimSuffix { .. } if val.is_null(quoted) => val,
+            ParamOp::Replace { .. } | ParamOp::Case { .. } if val.is_absent() => val,
+            ParamOp::Slice { .. } if val.is_absent() && !matches!(p.param, Param::Special(_)) => {
+                val
+            }
             ParamOp::TrimPrefix { longest, pattern } => {
                 let (_, pat) = self.compile(pattern)?;
                 val.map(|v| match pat.match_prefix(&v, *longest) {
@@ -914,8 +941,8 @@ impl<'a> Expander<'a> {
                 pattern,
                 replacement,
             } => {
-                let replacement = self.string(replacement)?;
                 let (text, pat) = self.compile(pattern)?;
+                let replacement = self.string(replacement)?;
                 val.map(|v| {
                     if text.is_empty() && matches!(mode, ReplaceMode::First | ReplaceMode::All) {
                         v

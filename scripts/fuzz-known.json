@@ -1,13 +1,4 @@
 {
-  "5eca91a2a7c1": {
-    "reason": "set -u: koa reports an unbound variable inside the pattern of ${arr[*]#pat} on an unset array; bash never expands the pattern"
-  },
-  "37d9d3d3a6ef": {
-    "reason": "set -u: koa reports an unbound variable inside the pattern of ${arr[*]/pat/rep} on an unset array; bash never expands it"
-  },
-  "2c01a2038ef3": {
-    "reason": "set -u: koa reports an unbound variable inside the pattern of ${arr[@]//pat/rep}; bash never expands it"
-  },
   "1234a76f1195": {
     "reason": "printf %()T is unsupported in koa and exits 1"
   },
