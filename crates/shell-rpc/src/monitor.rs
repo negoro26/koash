@@ -189,8 +189,9 @@ impl Monitor {
         let monitor = self.clone();
         thread::Builder::new().spawn(move || {
             if let Ok(mut child) = arrival.recv() {
-                watcher.exit.finish(describe(child.wait()));
+                let how = describe(child.wait());
                 monitor.retire(&watcher);
+                watcher.exit.finish(how);
             }
         })?;
         let child = start_process(theirs)?;
