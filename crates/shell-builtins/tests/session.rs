@@ -6,7 +6,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
-use shell_builtins::{Chunk, Sink, run_program};
+use shell_builtins::{Base, Chunk, run_program};
 use shell_kernel::Session;
 use shell_value::Status;
 
@@ -40,7 +40,7 @@ fn session(dir: &Scratch) -> Result<Session, Box<dyn Error>> {
 
 fn run(session: &mut Session, script: &str) -> Result<Ran, Box<dyn Error>> {
     let (tx, rx) = channel();
-    let status = run_program(session, &shell_syntax::parse(script)?, &Sink::capture(tx));
+    let status = run_program(session, &shell_syntax::parse(script)?, &Base::capture(tx));
     let stdout = rx
         .try_iter()
         .filter_map(|chunk| match chunk {

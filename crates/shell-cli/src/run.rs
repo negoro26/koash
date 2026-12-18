@@ -3,7 +3,7 @@ use std::io::Read;
 use std::process::ExitCode;
 
 use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
-use shell_builtins::{STATE_FD, Sink, finish, run_program};
+use shell_builtins::{Base, STATE_FD, finish, run_program};
 use shell_kernel::{Session, SessionSnapshot};
 use shell_surface::SurfaceMode;
 use shell_syntax::{Status, SyntaxError, parse};
@@ -41,7 +41,7 @@ fn read_input(input: &Input) -> Result<(String, String), String> {
     }
 }
 
-fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Sink) -> Option<Status> {
+fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Base) -> Option<Status> {
     match session.parse(text) {
         Ok(program) => {
             run_program(session, &program, sink);
@@ -70,7 +70,7 @@ pub(crate) fn run_lines(
     session: &mut Session,
     text: &str,
     label: &str,
-    sink: &Sink,
+    sink: &Base,
     on_error: OnSyntaxError,
 ) -> Option<Status> {
     let mut chunk = String::new();
@@ -199,7 +199,7 @@ pub fn execute(run: Run) -> ExitCode {
     for id in run.flags {
         session.options.set(id, true);
     }
-    let sink = Sink::tty(SurfaceMode::detect(run.tsp));
+    let sink = Base::tty(SurfaceMode::detect(run.tsp));
     let failed = match run.input {
         Input::Stdin => run_lines(&mut session, &text, &label, &sink, OnSyntaxError::Stop),
         _ => run_whole(&mut session, &text, &label, &sink),

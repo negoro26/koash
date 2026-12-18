@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
-use shell_builtins::{Chunk, Sink, run_program};
+use shell_builtins::{Base, Chunk, run_program};
 use shell_kernel::Session;
 
 const FILES: [&str; 2] = ["a", "b"];
@@ -112,7 +112,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
     let mut session = Session::new(false).map_err(Violation::harness)?;
     session.cwd = dir.to_path_buf();
     let (tx, rx) = channel::<Chunk>();
-    let sink = Sink::capture(tx);
+    let sink = Base::capture(tx);
 
     let mut author: BTreeMap<&'static str, Author> =
         FILES.iter().map(|f| (*f, Author::Initial)).collect();

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use shell_builtins::walk::{Node, walk_items};
 use shell_builtins::{
-    Chunk, InputMode, NETWORK_COMMANDS, Signature, Sink, catalog, dry_run_read_refusal,
+    Base, Chunk, InputMode, NETWORK_COMMANDS, Signature, catalog, dry_run_read_refusal,
     expand_words_without_effects, flag_spellings, lookup, run_program, runs_system_program_on_text,
     would_defer, writes_file,
 };
@@ -1270,7 +1270,7 @@ fn run_captured(
     }
     let (chunks_tx, chunks_rx) = mpsc::channel::<Chunk>();
     let code = {
-        let sink = Sink::capture(chunks_tx);
+        let sink = Base::capture(chunks_tx);
         run_program(session, program, &sink)
     };
     Ok((code, collect_chunks(chunks_rx)))

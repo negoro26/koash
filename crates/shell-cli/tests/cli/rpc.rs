@@ -263,6 +263,19 @@ fn a_builtin_loop_into_a_closed_pipe_ends_the_exec_with_the_producers_status_141
 }
 
 #[test]
+fn a_builtin_that_cannot_write_its_redirect_fails_the_exec_step_and_names_the_error() -> Test {
+    let dir = Scratch::new("rpc-write-error")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let events = rpc.exec(&sid, "echo x > /dev/full; echo st=$?", None)?;
+    assert_eq!(stream(&events, "stdout"), "st=1\n", "{events:?}");
+    assert!(
+        mentions(&events, "echo: write error: No space left on device"),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn rm_r_refuses_the_workspace_root_of_an_isolated_fork() -> Test {
     let dir = Scratch::new("rpc-workspace-root")?;
     std::fs::write(dir.join("keep.txt"), "precious")?;

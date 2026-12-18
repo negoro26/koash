@@ -1,7 +1,7 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use shell_builtins::Sink;
+use shell_builtins::Base;
 use shell_kernel::Session;
 use shell_value::Status;
 
@@ -15,7 +15,7 @@ fn rc_path() -> Option<(PathBuf, bool)> {
     }
 }
 
-pub fn run_startup_file(session: &mut Session, sink: &Sink) -> Option<Status> {
+pub fn run_startup_file(session: &mut Session, sink: &Base) -> Option<Status> {
     let (path, explicit) = rc_path()?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

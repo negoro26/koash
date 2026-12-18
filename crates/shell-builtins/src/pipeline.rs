@@ -26,7 +26,7 @@ use crate::expand::{ExpandError, Expanded, Expander, Failure};
 use crate::fuse::{self, Fused};
 use crate::quote::{Quote, quote};
 use crate::redirect;
-use crate::sink::Sink;
+use crate::sink::{Base, Sink};
 use crate::timing;
 use crate::traps;
 use crate::wiring::{
@@ -157,11 +157,12 @@ impl Outcome {
     }
 }
 
-pub fn run_program(session: &mut Session, program: &Program, sink: &Sink) -> Status {
-    session.fds.install_base(sink.base());
-    session.fds.sigpipe().take();
+pub fn run_program(session: &mut Session, program: &Program, sink: &Base) -> Status {
+    session.fds.install_base(sink.endpoints());
+    session.fds.faults().clear();
+    let notices = Sink::from_fds(&session.fds, sink.mode());
     for notice in reap_background_jobs(session) {
-        sink.stderr_line(&notice);
+        notices.stderr_line(&notice);
     }
     run_parsed(session, program, sink.mode());
     session.fds.retire_run();
@@ -271,7 +272,7 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
         }
         session.last_status = end.status;
         traps::fire_pending(session, ctx.mode);
-        if session.fds.sigpipe().take() {
+        if session.fds.faults().take_broken_pipe() {
             session.last_status = Status::BROKEN_PIPE;
             return stop(session, Status::BROKEN_PIPE);
         }
@@ -479,6 +480,7 @@ fn run_inline(
                 let saved = begin_temporary(session, &stage.env);
                 let sink = Sink::from_fds(&session.fds, ctx.mode);
                 let status = builtin.run_alone(session, &stage.argv[1..], &sink);
+                let status = sink.settle(stage.label(), status);
                 end_temporary(session, saved);
                 for diag in &session.take_reports().diags {
                     sink.diag(diag);
@@ -1071,6 +1073,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         diag.code.status()
                     }
                 };
+                let status = sink.settle(stage.label(), status);
                 let written = marker.as_ref().map(|(_, buf)| {
                     std::mem::take(&mut *buf.lock().unwrap_or_else(|p| p.into_inner()))
                 });

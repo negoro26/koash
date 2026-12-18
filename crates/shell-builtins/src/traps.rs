@@ -4,7 +4,7 @@ use shell_surface::SurfaceMode;
 use shell_value::Status;
 
 use crate::pipeline::run_text;
-use crate::sink::Sink;
+use crate::sink::{Base, Sink};
 
 pub const EXIT: &str = "EXIT";
 pub const ERR: &str = "ERR";
@@ -78,8 +78,8 @@ pub(crate) fn run_exit_trap(session: &mut Session, mode: SurfaceMode) -> Status 
     session.exit_requested().unwrap_or(status)
 }
 
-pub fn finish(session: &mut Session, sink: &Sink) -> Status {
-    session.fds.install_base(sink.base());
+pub fn finish(session: &mut Session, sink: &Base) -> Status {
+    session.fds.install_base(sink.endpoints());
     let status = run_exit_trap(session, sink.mode());
     session.fds.retire_run();
     status

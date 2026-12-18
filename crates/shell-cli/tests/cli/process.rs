@@ -409,3 +409,55 @@ fn every_builtin_output_path_ends_the_shell_with_141_when_its_reader_closes() ->
     }
     Ok(())
 }
+
+#[test]
+fn a_builtin_reports_every_write_error_and_fails_with_status_1() -> Test {
+    let dir = Scratch::new("write-error")?;
+    let rows = "echo '[{\"a\":1}]' | from json";
+    for script in [
+        "echo x > /dev/full".to_string(),
+        "printf %s x > /dev/full".to_string(),
+        format!("{rows} > /dev/full"),
+        format!("{rows} | to json > /dev/full"),
+        format!("{rows} | to compact > /dev/full"),
+        "echo x >&-".to_string(),
+    ] {
+        let run = koa(&dir, &format!("{script}; echo st=$?"))?;
+        assert_eq!(run.stdout, "st=1\n", "{script}");
+        assert!(
+            run.stderr.contains("write error: "),
+            "{script}: {}",
+            run.stderr
+        );
+    }
+    let full = koa(&dir, "echo x > /dev/full")?;
+    assert!(
+        full.stderr
+            .contains("echo: write error: No space left on device"),
+        "{}",
+        full.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn output_that_cannot_reach_the_shells_stdout_fails_the_command_in_every_surface_mode() -> Test {
+    let dir = Scratch::new("write-error-stdout")?;
+    let rows = "echo '[{\"a\":1}]' | from json";
+    for flags in [&[][..], &["--tsp"][..]] {
+        for script in ["echo x", rows] {
+            let out = hermetic(KOA, &dir)
+                .args(flags)
+                .args(["-c", &format!("{script}; echo st=$? >&2")])
+                .stdout(std::fs::File::options().write(true).open("/dev/full")?)
+                .output()?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("st=1"), "{flags:?} {script}: {stderr}");
+            assert!(
+                stderr.contains("write error: "),
+                "{flags:?} {script}: {stderr}"
+            );
+        }
+    }
+    Ok(())
+}
