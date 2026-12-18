@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use shell_kernel::Session;
 use shell_value::{
     Code, Column, Record, RecordBatch, Rows, StructuredDiagnostic, Value, hashline_bytes, record,
@@ -167,7 +167,21 @@ impl Pattern {
             .fixed_strings(self.fixed)
             .word(self.word)
             .build(text)
-            .map_err(|e| StructuredDiagnostic::new(Code::Regex, e.to_string(), None, None))
+            .map_err(|e| {
+                let reason = match e.kind() {
+                    ErrorKind::Regex(message) => message
+                        .rsplit_once("\nerror: ")
+                        .map_or(message.as_str(), |(_, reason)| reason)
+                        .to_string(),
+                    _ => e.to_string(),
+                };
+                StructuredDiagnostic::new(
+                    Code::Regex,
+                    format!("invalid regular expression `{}`: {reason}", self.text),
+                    None,
+                    None,
+                )
+            })
     }
 }
 
@@ -328,4 +342,23 @@ pub enum Window {
     First(u64),
     Last(u64),
     From(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_regex_error_names_the_pattern_as_written() {
+        let pattern = Pattern {
+            text: r"a\|\(b".to_string(),
+            ignore_case: false,
+            fixed: false,
+            extended: false,
+            word: false,
+        };
+        let message = pattern.matcher().unwrap_err().to_string();
+        assert!(message.contains(r"`a\|\(b`"), "{message}");
+        assert!(!message.contains("a|(b"), "{message}");
+    }
 }
