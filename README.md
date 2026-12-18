@@ -1,143 +1,327 @@
 # koash
 
-`koa` is a shell for people and AI agents, written in Rust. It runs bash syntax in its own interpreter and never hands a line to bash. Its file and table commands pass tables instead of text, builtin file changes can be undone, and agents can drive it over JSON.
+`koa` is a shell written in Rust. It runs bash syntax in its own interpreter and never hands a line to bash.
+
+File and table commands such as `ls`, `cat` and `grep` return tables instead of text, builtin file changes can be undone, and a program can drive koa over JSON with sandbox policies. Linux is the supported platform. macOS is untested.
 
 ## Install
 
-Download a binary for x86_64 or aarch64 from [Releases](https://github.com/negoro26/koash/releases). Release binaries are statically linked and profile-guided (`scripts/pgo.sh`). To build from source:
+### Release tarball
+
+Each `v*` tag runs the release workflow. It publishes `koash-vX.Y.Z-TARGET.tar.gz` and a `.sha256` file for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` on the [Releases](https://github.com/negoro26/koash/releases) page. The archive holds `koa`, `README.md` and `LICENSE`. The binary is statically linked and profile-guided (`scripts/pgo.sh`).
 
 ```bash
-cargo install --git https://github.com/negoro26/koash
+sha256sum -c koash-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf koash-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+install -m755 koash-vX.Y.Z-x86_64-unknown-linux-gnu/koa ~/.local/bin/koa
 ```
 
-## Use
+### Arch Linux
+
+The `PKGBUILD` in this repository builds the tag that matches its `pkgver`, with the same static link flags, and installs `/usr/bin/koa`. It needs `cargo`.
 
 ```bash
-koa                          # interactive shell
-koa -c 'ls | first 5'        # run a command string: koa -c STRING [NAME [ARGS...]]
-koa deploy.sh arg1 arg2      # run a script: $0 is deploy.sh, $1 is arg1
-koa -s < deploy.sh           # run a script from stdin
-koa -n deploy.sh             # parse only: exit 0 if it parses, 2 with file:line:col if not
+makepkg -si
 ```
 
-A script can start with `#!/usr/bin/env koa`. `-e`, `-u`, `-f` and `-o pipefail` set the matching shell options at startup. `--norc` skips the startup file, `--tsp` forces Tern Surface Protocol frames, and `-V` prints the version.
+### From source
 
-`koa -c` and `koa FILE` parse the whole text before they run anything, and `koa -n` also reads `-c STRING` or stdin. A syntax error prints `file:line:col: message (CODE)` and a hint, then exits 2 with nothing run. Piped stdin runs each complete command as it arrives. A missing script and an unknown command exit 127.
+`rust-toolchain.toml` pins Rust 1.100.1, which rustup installs on the first build. These builds are dynamic and not profile-guided.
 
-The interactive shell parses one line at a time, so put multi-line `if`, loops and functions in a file. It keeps history in `~/.koa_history` (mode 0600, never through a symlink). Up, Down and Ctrl-R browse it, ghost autosuggestions appear from history (Right, End or Ctrl-E accepts the line, Alt-F one word), Tab completes commands, aliases, flags, table columns and paths, and the usual readline keys work.
+```bash
+cargo install --git https://github.com/negoro26/koash --locked
+```
 
-Before the first prompt it runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file, an empty `KOA_RC` runs none, and `--norc` skips it. `-c`, scripts and RPC never read it. A syntax error prints `file:line:`, and the rest of the file still runs.
+To build in a clone instead, run `cargo build --release --locked --bin koa`. The binary is `target/release/koa`.
 
-Functions, arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `source` and `eval` all run inside koa. `time CMD` prints real, user and sys time on stderr. `trap` handles `EXIT`, `ERR`, `RETURN` and signals. A `DEBUG` trap is accepted and never runs. `umask` is per session, so over RPC sessions do not share a mask. `$(...)` and `( )` run on a saved copy of the shell state. A builtin that gets an option it does not implement runs the system program of the same name instead; only an interactive session prints one `koa: cmd: '-x' is not built in, running /path` notice per command.
+## Use koa
 
-### Unsupported bash
+| Command | Effect |
+| --- | --- |
+| `koa` | Interactive shell. With piped stdin, runs stdin as a script. |
+| `koa -c STRING [NAME [ARGS...]]` | Runs a command string. `$0` is `NAME`, `$1` is the first of `ARGS`. |
+| `koa FILE [ARGS...]` | Runs a script. `$0` is `FILE`. |
+| `koa -s < FILE` | Runs a script from stdin. |
+| `koa -n FILE` | Parses only. Exits 0 if the text parses and 2 with `file:line:col` if not. `-n` also reads `-c STRING` or stdin. |
+| `koa -e`, `-u`, `-f`, `-o pipefail` | Start with `errexit`, `nounset`, `noglob` or `pipefail` set. |
+| `koa --norc` | Skips the startup file. |
+| `koa --tsp` | Forces Tern Surface Protocol output: a JSON table frame in an OSC 9001 escape ahead of each table. koa does the same when `TERM_PROGRAM` is `Tern`. |
+| `koa --rpc`, `koa --socket PATH` | Serve the [RPC protocol](#for-agents). |
+| `koa -V`, `koa -h` | Print the version, or the usage. |
 
-These stop at parse time with `E_UNSUPPORTED`:
+A script can start with `#!/usr/bin/env koa`. `koa -c` and `koa FILE` parse the whole text before they run anything. A syntax error prints `file:line:col: message (CODE)` and a hint, exits 2, and runs nothing. Piped stdin runs each complete command as it arrives. A missing script and an unknown command exit 127.
 
-- `coproc` and `select` loops
-- extglob patterns such as `@(a|b)` and `+(x)`, in words, `case` patterns and `[[ ]]`
-- named file descriptors, `{fd}>file`
-- `${x@op}` other than `@Q`
+### Bash compatibility
 
-`set -C` (noclobber) makes `>` refuse an existing regular file with `cannot overwrite existing file` and status 1; `>|` overrides it. `set` with no arguments lists variables in bash's `name=value` form, and `set -o` lists the options as `name<TAB>on|off` lines when piped or redirected. Options koa does not implement, such as `set -x` and `set -a`, print a warning and are ignored. `declare -n` is rejected.
+Functions, arrays, associative arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `source`, `eval` and `trap` (`EXIT`, `ERR`, `RETURN` and signals) run inside koa. `time CMD` prints real, user and sys time on stderr. `$(...)` and `( )` run on a saved copy of the shell state. The bash-oracle corpus in `scripts/posix-cases/` compares koa with bash on every change.
 
-An alias applies only to text parsed after it is defined, so in a `-c` string or a script file it does not affect later lines.
+These differences are deliberate:
 
-## Tables
+| Area | koa | bash |
+| --- | --- | --- |
+| Syntax errors | Rejected at parse time. Nothing in the text runs. | Runs the lines before the error. |
+| `coproc`, `select`, extglob (`@(a\|b)`, `+(x)`), `{fd}>file`, `${x@op}` other than `@Q` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
+| `declare -n` | Refused when it runs with `E_ARGS: declare: unknown option '-n'` and status 2. | Supported. |
+| `disown`, `compgen`, `complete`, `caller`, `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
+| `DEBUG` trap | Accepted, never runs. | Runs. |
+| `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob`, `pipefail`, `nullglob`, `dotglob` and `globstar` take effect. `set -x` and `set -a` print a warning. `shopt -s` accepts any other name and ignores it, for example `nocasematch`. | All implemented. |
+| `globstar` | On by default, as in zsh. | Off by default. |
+| Brace expansion over 1048576 words | Fails with `E_EXPANSION`. | Leaves the word literal. |
+| `printf %(...)T` | Unsupported. Use `date +FORMAT`. | Supported. |
 
-`ls`, `find`, `stat`, `ps`, `cat`, `grep` and `env` return tables. `where`, `select`, `reject`, `sort-by`, `reverse`, `first`, `last`, `skip`, `count`, `group-by`, `uniq`, `stats`, `schema`, `from` and `to` work on them. `help` lists every command with its columns, and `help ls` shows one in full.
+An alias applies only to text parsed after it is defined, so in a `-c` string or a script file it does not affect later lines. `ps` with any option or operand (`ps aux`, `ps -p PID`) runs the system `ps`. There is no `which` builtin: use `command -v`, `type -P` or the system `which`.
+
+`set -C` makes `>` refuse an existing regular file with `cannot overwrite existing file` and status 1. `>|` overrides it. `set` with no arguments lists variables as `name=value`. `set -o`, piped or redirected, prints `name<TAB>on|off` lines. `umask` belongs to the session, so RPC sessions do not share a mask.
+
+A builtin that gets an option it does not implement runs the system program of the same name. An interactive session prints one `koa: cmd: '-x' is not built in, running /path` notice per command. `tee` and `uniq` on text input also run the system program.
+
+### Tables and formats
+
+`ls`, `find`, `stat`, `ps`, `cat`, `grep`, `env`, `history` and `type` return tables. `where`, `select`, `reject`, `sort-by`, `reverse`, `first`, `last`, `skip`, `count`, `group-by`, `uniq`, `stats`, `schema`, `from` and `to` work on tables. `help` lists every builtin with its flags and columns. `help ls` shows one.
 
 ```bash
 koa -c 'ls | where size > 1000 | sort-by size | select name size'
 koa -c 'find src | where ext == rs | group-by ext'
 ```
 
-On a terminal a table fits the screen. The widest columns are cut first and a cut cell ends in `…`. koa reads the width from the terminal or `COLUMNS`. A single row that does not fit prints as one `name  value` line per column. `to json`, `to compact`, `to csv`, `to tsv` and `to md` print a table in another form.
+`to json`, `to compact`, `to csv`, `to tsv` and `to md` print a table in another form. `from json`, `from csv`, `from tsv` and `from lines` read one. A command holds a whole table in memory before it passes it on. The exception is a `cat FILE... | first|last|skip N` window, which reads only the lines it keeps.
 
-Off a terminal a table becomes text: a pipe into a program, a file written with `>` or `>>`, or redirected stdout. The text is the one column marked as the line text (`name` for `ls`, `path` for `find`, `text` for `cat`). Without a marked column it is every cell, tab-separated, with no header. `ls | wc -l` counts files, `cat a > b` copies a file, and `ls | to json > files.json` writes JSON. `select` clears the mark, so picked columns arrive as picked.
+On a terminal, a table fits the screen. koa reads the width from the terminal or `COLUMNS`, cuts the widest columns first, and ends a cut cell in `…`. A single row that does not fit prints as one `name  value` line per column.
 
-`grep` on a table matches each row's text and keeps the whole row. `uniq` and `tee` work on tables. With text input they run the system programs. `ps` with any option or operand (`ps -p PID`, `ps -o pid`, `ps aux`) runs the system `ps`, and there is no `which` builtin: use `command -v`, `type -P` or the system `which`.
+Off a terminal, a table becomes text. That covers a pipe into a program, a file written with `>` or `>>`, and redirected stdout. The text is the column marked as the line text: `name` for `ls`, `path` for `find`, `text` for `cat`. A table without a marked column prints every cell, tab-separated, with no header. `select` clears the mark. So `ls | wc -l` counts files, `cat a > b` copies a file, and `ls | to json > files.json` writes JSON.
 
-## Undo
+`grep` on a table matches each row's text and keeps the whole row. `tee` and `uniq` on a table pass it through.
 
-Before a builtin changes a file, koa saves the old one. That covers `rm`, `cp`, `mv`, `mkdir`, `patch`, `tee` and the `>` and `>>` redirects, also inside functions, loops and scripts. Each pipeline is one entry.
+### Safe edits with hashline
 
-```bash
-koa -c 'rm notes.txt; undo'
-```
+`cat`, `grep`, `head` and `tail` return `file`, `line`, `hash` and `text` columns. The `hash` is a 3-character tag of the line text, without its line ending. It uses the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` compares tags without regard to case.
 
-`tx-log` lists entries, `undo` reverts the last one, `redo` reapplies it, and `rollback ID` reverts one entry and everything after it. A program koa does not know, such as `touch`, may change anything, so after it `undo` refuses with `E_TX_OPAQUE`. `rollback ID` still works.
-
-Snapshots live in `.koa/undo/` under the directory where koa started and are removed when it exits. On a filesystem with reflinks a snapshot costs no extra space. Otherwise koa copies, up to 64 MiB and 10,000 paths per entry, and a larger change makes the entry opaque. The ledger holds the last 50 entries.
-
-## Safe edits
-
-`cat` shows a 3-character hash for each line, written in the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` accepts it in either case. It changes a line only if it still has that hash, so an edit based on an old read fails with `E_HASH_MISMATCH` instead of overwriting newer text.
+`patch` edits a line only if the line still has the tag you give. After a change by anyone else, it fails with `E_HASH_MISMATCH` and writes nothing. A tag holds 15 bits, so about 1 in 32768 changed lines keeps its tag.
 
 ```bash
-koa -c 'patch main.rs 12:4c7 "let x = 2;"'
+koa -c 'cat main.rs | to json'                          # main.rs line 2 has hash x6k
+koa -c 'patch main.rs 2:x6k "    let x = 2;"'          # replace one line
+koa -c 'patch main.rs 1:127..2:x6k "one line"'          # replace a range
+koa -c 'patch main.rs 2:x6k --delete'                   # delete a line or a range
+koa -c 'printf "a\nb\n" | patch --stdin main.rs 2:x6k' # replacement text from stdin
+koa -c 'patch --what-if main.rs 2:x6k "x"'              # check the tags, write nothing
 ```
 
-## Jobs
+`cat --raw` writes the bytes unchanged. `cat -L START:END` keeps an inclusive range of lines.
 
-End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash. `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state and the sandbox policy. Its variable and directory changes do not come back, `undo` refuses afterwards, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline also runs in a child `koa`.
+### Undo, redo and rollback
+
+Before a builtin changes a file, koa saves the old one. That covers `rm`, `cp`, `mv`, `mkdir`, `patch`, `tee` and the `>` and `>>` redirects, also inside functions, loops and scripts. Each pipeline is one entry, and a compound command or function call is one entry.
+
+```bash
+koa -c 'rm notes.txt; tx-log; undo'
+```
+
+| Command | Effect |
+| --- | --- |
+| `tx-log` | Lists entries. Ids look like `tx_001`. |
+| `undo` | Reverts the last entry. |
+| `redo` | Reapplies the entry `undo` reverted. A new entry clears what `redo` can reapply. |
+| `rollback ID` | Reverts that entry and every entry after it. |
+
+An external program such as `touch` or `sh` can change files that koa did not record. After one runs, `undo` refuses with `E_TX_OPAQUE` when it cannot show that the files of the last entry are unchanged. `undo -f` and `rollback ID` overwrite those changes. If an external program ran before anything was recorded, `undo` also refuses.
+
+Snapshots live in `.koa/undo/` under the directory where koa started. koa deletes them when it exits and leaves `.koa/` with a `.gitignore` that ignores it. On a filesystem with reflinks a snapshot costs no extra space. Otherwise koa copies, up to 64 MiB and 10,000 paths per entry, and a larger change makes the entry refuse `undo`. The ledger holds the last 50 entries.
+
+### Jobs
+
+End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash, and `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state and the sandbox policy. Its variable and directory changes do not come back, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline also runs in a child `koa`.
+
+### The interactive shell
+
+Before the first prompt, koa runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file. An empty `KOA_RC` or `--norc` runs none. `-c`, scripts and RPC never read it. A syntax error prints `file:line:col: message`, and the rest of the file still runs.
+
+The prompt parses one line at a time, so put multi-line `if`, loops and functions in a file.
+
+| Key | Effect |
+| --- | --- |
+| Up, Down | Walk the history. |
+| Ctrl-R | Search the history. Ctrl-R again finds the next match. Enter runs the match, Esc or Ctrl-G cancels. |
+| Right at the end of the line, End, Ctrl-E | Accept the grey suggestion from history. |
+| Alt-F | Move one word right, or accept one word of the suggestion at the end of the line. |
+| Alt-B | Move one word left. |
+| Tab | Complete commands, aliases, flags, paths, and the columns of the previous builtin after a pipe. |
+| Ctrl-A, Home | Move to the start of the line. |
+| Ctrl-U, Ctrl-K, Ctrl-W | Delete to the start of the line, to the end, or the previous word. |
+| Ctrl-C | Clear the line. |
+| Ctrl-D | Exit on an empty line. |
+
+History goes to `~/.koa_history` as one JSON object per line, with mode 0600, and koa never writes it through a symlink. `history [N]` prints it as a table.
 
 ## For agents
 
-`koa --rpc` reads one JSON request per line on stdin and answers on stdout. `koa --socket PATH` speaks the same protocol on a Unix socket. The socket's directory must be yours with mode 0700, the socket is created with mode 0600, only your own user may connect, and a second server refuses to start over a live socket, a socket another server claims through its `.lock` file, or any file that is not a socket. A server serves at most 64 connections at once and closes the rest. The methods are `session.create`, `session.fork`, `session.snapshot`, `session.restore`, `session.schemas` and `exec`.
+`koa --rpc` reads one JSON request per line on stdin and answers on stdout. `koa --socket PATH` speaks the same protocol on a Unix socket. Requests on one connection run in order. A request larger than 16 MiB gets `E_RPC_FRAME`.
 
-Each session keeps its own directory, variables, functions, aliases and undo ledger, and expires after 15 idle minutes (5 for a fork). `session.fork` copies those into a new session whose changes stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent.
+The socket's directory must be yours with mode 0700. koa creates the socket with mode 0600 and serves only your own user. A second server refuses to start over a live socket, over a socket another server claims through its `PATH.lock` file, or over a file that is not a socket. A server serves at most 64 connections at once and closes the rest.
 
-`exec` takes `session_id` and `command`, and streams events: `process_spawned`, `stream_chunk`, `policy_blocked`, `rule_triggered` and `completed`. Tables arrive as records in `stream_chunk`, or as one compact string with `format: "compact"`. A syntax error is returned as a structured error with a code, a span and a hint, and nothing runs.
+A response is `{"id":..,"result":{..}}` or `{"id":..,"error":{"code":"E_..","message":"..","span":..,"hint":..}}`. Unknown request fields and unknown `params` fields are an error.
 
-- `timeout_ms` stops the command, including its child processes, and completes with exit code 124.
-- `max_output_bytes` cuts the output. `completed` then has `truncated: true` and a `spill_uri` that points at a 0600 file with the output (redacted, capped at 64 MiB) in `$XDG_RUNTIME_DIR/koa`, or in `koa-<uid>` under the temp directory when that variable is unset; the directory is 0700 and owned by you. The server removes spill files older than an hour, sweeping every 30 seconds. Without `max_output_bytes`, stdout and stderr are still captured only up to 64 MiB each; the rest is dropped and the output ends in a truncation marker.
-- `policy` takes `allow_network`, `writable_paths` (directories) and `dry_run`; unknown fields are an error. A session's first policy, from `session.create`, `session.restore` or the `exec` that creates it, is its ceiling, and forks keep it. A writable path that does not exist is an error. Later execs can only narrow it: an exec without a policy gets the ceiling, and a writable path outside it blocks the exec. koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. A confined child does not get `KOA_SOCK`. [What a policy guarantees](#what-a-policy-guarantees) lists what the kernel enforces and what it cannot.
-- `stream_rules` take a `name`, a `pattern` and `abort_on_match`. A line that contains the pattern sends `rule_triggered` and can end the run with exit code 1.
-- `completed` lists the files builtins changed in `mutated_files_manifest`.
-- After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs (by name or path), the session stays tainted: from then on, values of 8 bytes or more of exported variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are replaced by `[REDACTED]` in every output path (records, text, stderr, spill files, rule matches and `session.snapshot`), before `max_output_bytes` cuts the output. The values in koa's own startup environment count too. The session remembers the values that leave its environment, so a value stays redacted after you unset the variable or copy it into another one.
+### Methods
 
-`koa -c` attaches to the server named by `KOA_SOCK` and sends `KOA_WRITABLE_PATHS` (colon separated), `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN`, `KOA_TIMEOUT_MS` and `KOA_MAX_OUTPUT_BYTES` as the policy. When any of them is set, koa never runs a command itself: an unreachable or busy server, a server run by another user, an unparsable or empty value, `KOA_WRITABLE_PATHS` without a directory, or any invocation that cannot attach (`-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name or stdin) ends with exit code 2 and nothing runs. Two runs are exempt: the interactive prompt, where a person is typing, and koa's own background children, which carry the policy of the session that started them. Booleans are `1/true/yes/on` or `0/false/no/off`; limits are plain integers.
+| Method | Params | Result |
+| --- | --- | --- |
+| `session.create` | `policy` | `session_id`, `landlock_abi` |
+| `session.fork` | `session_id`, `isolated` | A new `session_id` and `landlock_abi`. |
+| `session.snapshot` | `session_id` | `snapshot`, a JSON string. |
+| `session.restore` | `snapshot`, `policy` | A new `session_id` and `landlock_abi`. |
+| `session.schemas` | none | `schemas`: name, description, flags, columns and `reads_input` of every builtin. |
+| `exec` | see below | Events, ending in `completed`. |
 
-### What a policy guarantees
+Each session keeps its own directory, variables, functions, aliases, options and undo ledger. It expires after 15 idle minutes. A fork copies directory, variables, functions, aliases and options into a new session that has its own undo ledger and expires after 5 idle minutes. Changes in the fork stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent. koa assigns ids such as `sess-1`.
 
-A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: false`) needs Landlock. If the kernel cannot enforce what the policy asks for, the exec is refused with `policy_blocked` and the reason, and nothing runs. An exec with no policy runs on any kernel. Write confinement needs Landlock ABI 3 (Linux 6.2), because `truncate(2)` is a write. `allow_network: false` needs ABI 4 (Linux 6.7).
+### exec
 
-What the kernel enforces on every child process of a confined exec, including background children:
+`exec` takes these params.
 
-- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. A file descriptor that `exec 3>file` left open in the session is closed when a later exec has a different `dry_run` or `writable_paths`, so it cannot carry a write across policies. Reads are not confined.
-- `allow_network: false` denies TCP bind and connect.
-- Pathname Unix sockets cannot be connected to (ABI 9). Abstract Unix sockets and signals to processes outside the exec are denied from ABI 6.
-- `ioctl` commands specific to a device file that the child opens are denied from ABI 5, except on `/dev/null` and under the `writable_paths` directories. Descriptors the child inherits from koa keep working. Below ABI 5 device `ioctl`s are not restricted.
+| Param | Meaning |
+| --- | --- |
+| `session_id`, `command` | Required. A syntax error returns an error with a code, a span and a hint, and runs nothing. |
+| `policy` | `allow_network`, `writable_paths` and `dry_run`. See [policies](#policies). |
+| `timeout_ms` | Stops the command and its child processes, then completes with exit code 124. |
+| `max_output_bytes` | Cuts the output. See [output limits](#output-limits-and-spills). |
+| `format` | `json` (default) sends tables as `records` in `stream_chunk`. `compact` sends one `compact` string. `text` sends `stdout` text. |
+| `stream_rules` | List of `name`, `pattern` and `abort_on_match` (default `true`). A line that contains the pattern sends `rule_triggered`. With `abort_on_match` the run ends with exit code 1. |
+| `auto_create` | Creates the session if `session_id` does not exist. The policy of that exec becomes its ceiling. |
+| `initial_cwd` | Starting directory of an auto-created session. |
 
-Under `dry_run` koa starts no external program. The executor refuses each one at the point it would be spawned, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy. `tee` and `uniq` run the real program on text input, so `dry_run` refuses them, and any builtin given an option koa leaves to the real program, with `policy_blocked` before anything runs. `cat` reads regular files, `/dev/null` and process substitutions, up to 16 MiB from a substitution, and refuses any other device, FIFO, `/dev/stdin` or `/dev/fd/N` path with `policy_blocked` before anything runs.
+`exec` streams these events, each with the request `id`:
 
-What builtins enforce in-process: each writable root is opened when the exec is admitted and held until it ends, and `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused, and `cp -r` and `rm -r` never follow a link inside the tree.
+| Event | Fields |
+| --- | --- |
+| `process_spawned` | `pid` of the server, `argv` (the command text) and `cwd`. Sent once per exec. |
+| `stream_chunk` | One of `records`, `compact`, `stdout` or `stderr`. |
+| `policy_blocked` | `reason` and `command`. Nothing ran. `completed` follows with exit code 1. |
+| `rule_triggered` | `rule` and `matched_line`. |
+| `completed` | `exit_code`, `duration_ms`, `mutated_files_manifest` (files builtins changed), `read_files_manifest` (files builtins read, omitted when empty), `landlock_status` (`not_requested`, `fully_enforced` or `not_enforced`), `truncated` and `spill_uri`. |
 
-What Landlock cannot enforce, so a policy does not stop it:
+Exit codes: 0 success, 1 failure, 2 syntax error or usage error, 124 timeout, 127 command not found.
 
-- `chmod`, `chown`, `utimes` and extended attributes on files the user owns. Under `dry_run` no external program starts, so this only matters with `writable_paths`, where such a program can still change modes outside the roots.
+### Policies
+
+`policy` takes `allow_network` (default `true`), `writable_paths` (directories, default none) and `dry_run` (default `false`). A writable path that does not exist is an error. A relative path resolves against the directory where the session started.
+
+The first policy a session gets is its ceiling. That is the `policy` of `session.create`, the `policy` of `session.restore`, or the `policy` of the `exec` that creates it with `auto_create`. A session made without a policy has no ceiling. Forks keep the ceiling of their parent. A restore takes the ceiling in its own request, not the one of the session that made the snapshot.
+
+An exec can only narrow the ceiling:
+
+- An exec with no policy gets the ceiling.
+- `allow_network` is true only if the ceiling and the exec both allow it.
+- `dry_run` is true if the ceiling or the exec sets it.
+- Every `writable_paths` entry of the exec must lie under a ceiling path, or the exec is blocked. The exec's list replaces the ceiling's list.
+
+koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. Dynamic commands such as `eval` and `source` are blocked under a confining policy. [Sandbox guarantees](#sandbox-guarantees-and-limits) says what the kernel enforces and what it cannot.
+
+### Attach variables
+
+`koa -c STRING` attaches to the server named by `KOA_SOCK`, runs the command there, and exits with its exit code. The command runs in the session `KOA_SESSION` (default `default`), which koa creates on first use in the current directory. These variables set the request:
+
+| Variable | Meaning |
+| --- | --- |
+| `KOA_WRITABLE_PATHS` | Colon-separated directories. |
+| `KOA_ALLOW_NETWORK`, `KOA_DRY_RUN` | Booleans: `1/true/yes/on` or `0/false/no/off`. |
+| `KOA_TIMEOUT_MS`, `KOA_MAX_OUTPUT_BYTES` | Plain integers. |
+| `KOA_FORMAT` | `text` (default), `json` or `compact`. |
+| `KOA_META_LOG` | A file that receives each `completed` event as a JSON line, mode 0600. |
+
+With only `KOA_SOCK` set, koa runs the command itself when the server is unreachable. When any of the five policy variables is set, koa never runs a command itself. It exits with code 2 and runs nothing when:
+
+- The server is unreachable or busy, or another user runs it.
+- A value is empty or does not parse, or `KOA_WRITABLE_PATHS` names no directory.
+- The invocation cannot attach: `-e`, `-u`, `-f`, `-o`, `--tsp`, a script, a script name, `-s` or stdin.
+
+Two runs are exempt: the interactive prompt, where a person is typing, and koa's own background children, which carry the policy of the session that started them. `-n` runs nothing and is also exempt. A confined child does not get `KOA_SOCK`.
+
+The ceiling comes from the first command in a session. Give every `KOA_SESSION` the same policy variables each time.
+
+### Output limits and spills
+
+Without `max_output_bytes`, koa captures stdout and stderr up to 64 MiB each. It drops the rest, ends the output with `[koa: output truncated]` and sets `truncated: true`.
+
+With `max_output_bytes`, koa cuts the output there, sets `truncated: true` and returns `spill_uri`. It points at a 0600 file that holds the full output, redacted and capped at 64 MiB. The file lives in `$XDG_RUNTIME_DIR/koa`, or in `koa-<uid>` under the temp directory when that variable is unset. The directory is 0700 and owned by you. The server removes spill files older than an hour and sweeps every 30 seconds.
+
+### Redaction
+
+After `curl`, `wget`, `nc`, `ssh`, `scp` or `rsync` runs, by name or path, the session stays tainted. From then on koa replaces secrets with `[REDACTED]` in every output path: records, text, stderr, spill files, rule matches and `session.snapshot`. It does this before `max_output_bytes` cuts the output.
+
+A secret is the value, at least 8 bytes long, of an exported variable whose name ends in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD`, in any case. The values in koa's own startup environment count. The session remembers the values that leave its environment, so a value stays masked after you unset the variable or copy it into another one. It forgets the oldest values beyond 256 values or 64 KiB.
+
+Redaction is a literal match, not a boundary. It matches the raw value and the encodings koa writes itself: JSON, CSV, TSV, Markdown, shell quoting and `printf %q`. A multi-line secret is also masked line by line, for each line of 8 or more characters. That masks the public lines of a secret too, such as the `BEGIN` and `END` lines of a PEM. These cases are not covered:
+
+- A command that transforms the secret, such as `base64`, `rev` or `cut`.
+- A number parsed from text. `from csv` reads `007654321` as `7654321`, which prints differently.
+- An external program's own quoting of a value, for example the system `rm` echoing a path.
+- A tool's own JSON escapes such as uppercase `\u00E9` or PHP's `\/`, and a value trimmed of its trailing CR, LF or spaces.
+
+## Sandbox guarantees and limits
+
+A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: false`) needs Landlock. If the kernel cannot enforce what the policy asks for, koa refuses the exec with `policy_blocked` and the reason, and nothing runs. An exec with no policy runs on any kernel. `session.create` reports the kernel's `landlock_abi`.
+
+| Feature | Landlock ABI | Linux | If the kernel is older |
+| --- | --- | --- | --- |
+| Write confinement (`writable_paths`, `dry_run`), including `truncate(2)` | 3 | 6.2 | The exec is refused. |
+| `allow_network: false`, TCP bind and connect | 4 | 6.7 | The exec is refused. |
+| `ioctl` commands specific to a device file the child opens, except on `/dev/null` and under `writable_paths` | 5 | | Device `ioctl`s are not restricted. |
+| Abstract Unix sockets, and signals to processes outside the exec | 6 | | Not restricted. |
+| Connecting to pathname Unix sockets | 9 | | Not restricted. See below. |
+
+The kernel enforces this on every child process of a confined exec, background children included:
+
+- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. Reads are not confined.
+- A file descriptor that `exec 3>file` left open is closed when a later exec has a different `dry_run` or `writable_paths`, so it cannot carry a write across policies.
+
+Inside koa:
+
+- Each writable root is opened when the exec is admitted and held until it ends. `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused. `cp -r` and `rm -r` never follow a link inside the tree.
+- Under `dry_run`, koa starts no external program. The executor refuses each one where it would spawn it, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy. `dry_run` also refuses `tee`, `uniq` and any builtin given an option that koa leaves to the real program. `cat` reads regular files, `/dev/null` and process substitutions (up to 16 MiB from a substitution) and refuses any other device, FIFO, `/dev/stdin` and `/dev/fd/N`.
+
+The command-name check only gives an early, readable `policy_blocked`. The kernel, the in-process roots and the refusal to spawn under `dry_run` are the guarantee. The check is not a sandbox: `/usr/bin/touch` and `bash -c` pass it, and with `writable_paths` only Landlock stops their writes.
+
+Landlock cannot enforce these, so a policy does not stop them:
+
+- `chmod`, `chown`, `utimes` and extended attributes on files the user owns. Under `dry_run` no external program starts, so this matters with `writable_paths`, where such a program can change modes outside the roots.
 - UDP and every other non-TCP network traffic. `allow_network: false` covers TCP only.
 - Reading any file the user can read, including `/proc` entries of the server.
 
-The command-name check that runs before anything starts only gives an early, readable `policy_blocked`. The kernel, the in-process roots and the refusal to spawn under `dry_run` are the guarantee.
-
-## Limits
-
-- A command holds a whole table in memory before it passes it on. Tables do not stream.
-- The name check is not a sandbox. `/usr/bin/touch` and `bash -c` pass it. With `writable_paths` only Landlock stops their writes, and under `dry_run` koa refuses to start them.
-- Redaction is a literal match of the secret values koa has seen and of the encodings koa itself writes (raw, JSON, CSV, TSV, Markdown, shell quoting, `printf %q`). It is not a boundary against a command that transforms a secret, such as `base64`, `rev` or `cut`, or that turns it into a number that prints differently (`from csv` reads `007654321` as `7654321`). The session forgets the oldest remembered values beyond 256 values or 64 KiB. A tool's own JSON escapes such as uppercase `\u00E9`, PHP's `\/` or a value trimmed of its trailing CR, LF or spaces are not matched.
-- macOS is untested.
+Known gap, called I1: below ABI 9 a confined command can connect to the server socket. It can send `session.create` or `session.restore` with a wider policy and get a session that has network access. The ceiling binds execs, not clients, and any process of your user can create a session with no policy. Removing `KOA_SOCK` from the child hides the path, but does not stop a command that finds it. On a kernel below ABI 9, do not rely on a confining policy served by `koa --socket`. `koa --rpc` has no socket to reach.
 
 ## Development
 
-`scripts/check.sh` runs what CI runs, including checks that compare the built `koa` with bash, Python and GNU coreutils. `docs/ARCHITECTURE.md` lists the verification layers, including the fuzzer and the Lean proofs, and explains how to add a command.
+`scripts/check.sh` runs what CI runs: `--lint-only` and `--build-only` run each half.
+
+| Step | What it runs |
+| --- | --- |
+| Detectors | `scripts/hard-constraints.sh`: no `sh` or `bash` program names in `crates/*/src`, only allowlisted files at the repository root, no lint suppression except `clippy::disallowed_methods` with a reason, `unsafe` only in allowlisted files, no banned dependencies, and fixed direct dependencies for the core crates. `clippy.toml` disallows path-based writes and direct spawns outside the confinement and spawn modules. A comment budget (`scripts/comment-budget`) caps comment lines in `crates/`. |
+| Format and lint | `cargo fmt --check`, `taplo fmt --check`, `typos`, `cargo deny check`, `cargo machete`, `cargo clippy -D warnings`. |
+| Tests | `cargo nextest run`. Flaky tests fail. `crates/shell-cli/tests/cli` drives the built binary and the RPC server, including a policy-by-effect-route matrix, secret canaries for redaction, and tests that compare duplicated facts such as option names and hashline tags. |
+| Real-binary checks | `scripts/run-verify.py` runs every `scripts/verify-*.py` against the built `koa`. They compare builtins with bash, Python and GNU coreutils, and drive the terminal through a pty. |
+| Fuzz gate | `scripts/fuzz-gate.py` runs `scripts/fuzz-posix.py` at seed 1 over 2000 snippets under bash and koa. Every divergence class must be in `scripts/fuzz-known.json` with a reason. A listed class that stops reproducing also fails the gate. |
+
+`check.sh` needs `cargo-nextest`, `cargo-deny`, `cargo-machete`, `taplo`, `typos`, `python3`, bash and GNU coreutils. For deeper fuzzing and for the bash-oracle corpus:
 
 ```bash
-python3 scripts/verify-posix.py target/debug/koa           # bash-oracle corpus
-python3 scripts/fuzz-posix.py target/debug/koa --count 1000  # random snippets, compared with bash
-scripts/verify-undo.sh                                      # undo rules, all short sequences
+python3 scripts/verify-posix.py target/debug/koa
+python3 scripts/fuzz-posix.py target/debug/koa --count 1000
+scripts/verify-undo.sh
 ```
+
+### Proofs and model checks
+
+`proofs/glob` and `proofs/fusion` are Lean 4 models of the pattern matcher and of the `cat | first|last|skip` window. Lean proves them for all inputs of the model. The Rust code is not proved. Differential tests compare it with the model, up to a count. `check.sh` and CI do not build the Lean proofs.
+
+Three skills under `.omp/skills/` check what `check.sh` does not:
+
+| Skill | Run | Checks |
+| --- | --- | --- |
+| `verify-proofs` | `bash .omp/skills/verify-proofs/run.sh all` | The Lean proofs still describe the code they guard, and the differentials pass. `run.sh drift` lists covered files that changed. |
+| `verify-policy-ceiling` | `python3 .omp/skills/verify-policy-ceiling/run.py` | A TLA+ model of the session policy ceiling, with a replay of 18 scenarios against a built `koa`. |
+| `verify-koa` | `python3 .omp/skills/verify-koa/koactl.py doctor` | Drives the real binary through the prompt, `-c` and RPC in a scratch directory and records evidence. |
+
+Run `verify-proofs` after a change to the pattern matcher or the fusion code, and `verify-policy-ceiling` after a change to sessions, the policy or the socket. `docs/ARCHITECTURE.md` maps the crates, explains the decisions behind them and says how to add a command.
 
 ## License
 
