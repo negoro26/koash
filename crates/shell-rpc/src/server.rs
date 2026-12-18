@@ -328,7 +328,7 @@ fn respond(
 ) -> Result<(), StructuredDiagnostic> {
     let response = match result {
         Ok(result) => RpcResponse::Ok { id, result },
-        Err(error) => RpcResponse::Err { id, error },
+        Err(error) => RpcResponse::failed(id, error),
     };
     send_now(writer, &response)
 }
@@ -558,6 +558,9 @@ impl RpcServer {
             .spawn(move || server.dispatch(rx, &writer))
             .map_err(io_err(Code::RpcThread))?;
         let read = frame::requests(source, |arrival| {
+            if arrival.blank {
+                return ControlFlow::Continue(());
+            }
             let parsed = match arrival.line {
                 Ok(text) => frame::parse_request::<RpcRequest>(Ok(text))
                     .map(classify)

@@ -62,6 +62,10 @@ fn send(conn: &mut Conn, line: &str) {
 }
 
 fn exec_line(id: u64, sid: &str) -> String {
+    exec_line_with(&id.to_string(), sid)
+}
+
+fn exec_line_with(id: &str, sid: &str) -> String {
     format!(r#"{{"id":{id},"method":"exec","params":{{"session_id":"{sid}","command":"true"}}}}"#)
 }
 
@@ -574,4 +578,84 @@ fn a_failed_fork_frees_the_clients_id_while_the_parent_has_not_answered() {
     send(&mut conn, &exec_line(7, "parent"));
     thread::sleep(Duration::from_millis(150));
     assert_eq!(wire.lines().len(), 1, "{:?}", wire.lines());
+}
+
+#[test]
+fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    fake_worker(&monitor, "batch", None, |stream| {
+        let mut reply = stream.try_clone().unwrap();
+        let mut asked = Vec::new();
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            asked.push(serde_json::from_str::<Value>(&line).unwrap()["id"].clone());
+            if asked.len() == 2 {
+                let done = format!(r#"{{"event":"completed","id":{},"exit_code":0}}"#, asked[0]);
+                let ack = format!(r#"{{"id":{},"result":{{}}}}"#, asked[1]);
+                reply
+                    .write_all(format!("{done}\n{ack}\n").as_bytes())
+                    .unwrap();
+            }
+        }
+    });
+    let (mut conn, wire) = conn(&monitor);
+    let (sender, _receiver) = mpsc::channel();
+    let capture = Slot {
+        id: Some(Value::String("copy-9".into())),
+        capture: Some(Capture {
+            sender,
+            revoke: None,
+            _ticket: None,
+        }),
+    };
+    send(&mut conn, &exec_line(1, "batch"));
+    conn.deliver(
+        "batch",
+        capture,
+        br#"{"id":"copy-9","method":"worker.fork"}"#,
+    )
+    .ok()
+    .unwrap();
+    conn.flush_links();
+    thread::sleep(Duration::from_millis(400));
+    let lines = wire.lines();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the completed line is still in the buffer: {lines:?}"
+    );
+    conn.finish();
+}
+
+#[test]
+fn a_fork_whose_token_equals_a_clients_request_id_takes_the_next_token() {
+    let monitor = Monitor::with(MAX_CONTROL_REPLY);
+    let (seen, requests_seen) = mpsc::channel::<String>();
+    let seen = Mutex::new(seen);
+    fake_worker(&monitor, "parent", None, move |stream| {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let _ = lock(&seen).send(line);
+        }
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line_with(r#""copy-1""#, "parent"));
+    let first: Value =
+        serde_json::from_str(&requests_seen.recv_timeout(PATIENCE).unwrap()).unwrap();
+    assert_eq!(first["id"], "copy-1");
+    send(&mut conn, &fork_line(50, "parent"));
+    let lines = wire.until("the fork's answer", |l| !l.is_empty());
+    assert!(!lines[0].contains("already in flight"), "{lines:?}");
+    assert_eq!(id_of(&lines[0]), 50, "{lines:?}");
+    let sent: Value = serde_json::from_str(&requests_seen.recv_timeout(PATIENCE).unwrap()).unwrap();
+    assert_eq!(sent["id"], "copy-2");
+}
+
+#[test]
+fn the_workers_token_table_holds_twice_what_the_monitor_admits() {
+    let handoffs = crate::handoff::Handoffs::default();
+    for n in 0..MAX_OUTSTANDING * 2 {
+        handoffs.put(format!("t{n}"), UnixStream::pair().unwrap().0);
+    }
+    for n in 0..MAX_OUTSTANDING * 2 {
+        assert!(handoffs.take(&format!("t{n}")).is_ok(), "t{n} was dropped");
+    }
 }

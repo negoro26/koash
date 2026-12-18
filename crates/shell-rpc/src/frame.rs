@@ -77,6 +77,7 @@ pub(crate) struct Arrival<'a> {
     pub line: Result<&'a str, StructuredDiagnostic>,
     pub raw: &'a [u8],
     pub drained: bool,
+    pub blank: bool,
 }
 
 pub(crate) fn requests<R: Read>(
@@ -92,10 +93,11 @@ pub(crate) fn requests<R: Read>(
                 Code::RpcFrame,
                 format!("request frame exceeds {MAX_FRAME} bytes"),
             ))),
-            Frame::Request => text(&frame),
+            Frame::Request => Some(text(&frame).unwrap_or(Ok(""))),
         };
         if let Some(line) = line
             && visit(Arrival {
+                blank: matches!(line, Ok("")),
                 line,
                 raw: &frame,
                 drained: !reader.buffer().contains(&b'\n'),
@@ -118,6 +120,26 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn blank_lines_after_a_request_do_not_keep_it_from_being_flushed() {
+        let (mut near, far) = UnixStream::pair().unwrap();
+        let (seen, arrivals) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            requests(far, |arrival| {
+                let _ = seen.send((arrival.blank, arrival.drained));
+                ControlFlow::Continue(())
+            })
+        });
+        near.write_all(b"alpha\n\n\n").unwrap();
+        let mut last = (false, false);
+        while let Ok(arrival) = arrivals.recv_timeout(Duration::from_millis(500)) {
+            last = arrival;
+        }
+        assert!(last.1, "nothing told the caller the input had run dry");
+        drop(near);
+        reader.join().unwrap().unwrap();
+    }
 
     #[test]
     fn a_request_is_handed_on_while_the_next_one_is_still_arriving() {

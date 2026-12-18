@@ -30,6 +30,7 @@ use crate::protocol::{
 use crate::socket;
 
 const MAX_CONNECTIONS: usize = 64;
+const MAX_TOKEN_SKIPS: usize = 8;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
@@ -44,7 +45,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn response_line(id: Option<&Value>, result: Result<Value, StructuredDiagnostic>) -> Vec<u8> {
     let response = match result {
         Ok(result) => RpcResponse::Ok { id, result },
-        Err(error) => RpcResponse::Err { id, error },
+        Err(error) => RpcResponse::failed(id, error),
     };
     let mut line = serde_json::to_vec(&response).unwrap_or_default();
     line.push(b'\n');
@@ -249,7 +250,14 @@ impl Monitor {
             return Ok(Arc::clone(worker));
         }
         let worker = self.spawn(String::new(), None).map_err(spawn_failure)?;
-        worker.ask(&Order::Janitor, None)?;
+        let started = worker.ask(&Order::Janitor, None)?;
+        if !matches!(verdict(started.as_bytes()), Verdict::Succeeded) {
+            worker.dismiss();
+            return Err(diag(
+                Code::RpcThread,
+                "the helper worker could not start its janitor",
+            ));
+        }
         *slot = Some(Arc::clone(&worker));
         Ok(worker)
     }
@@ -622,6 +630,9 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
                 complete = chunk.last() == Some(&b'\n');
             }
             capture.finish(Ok(head));
+            if !reader.buffer().contains(&b'\n') {
+                client.flush();
+            }
             continue;
         }
         let mut out = lock(&client.out);
@@ -663,6 +674,7 @@ enum Sent {
 
 enum Refusal {
     Missing(Slot),
+    Taken(Slot),
     Answer(StructuredDiagnostic),
 }
 
@@ -762,6 +774,7 @@ struct Conn {
 impl Conn {
     fn handle(&mut self, arrival: Arrival) -> ControlFlow<()> {
         match arrival.line {
+            Ok(_) if arrival.blank => {}
             Ok(line) => self.route(line, arrival.raw),
             Err(error) => self.client.respond(None, Err(error)),
         }
@@ -819,7 +832,7 @@ impl Conn {
             if let Some(link) = self.sessions.get_mut(sid) {
                 match link.send(slot, raw) {
                     Sent::Queued => return Ok(()),
-                    Sent::Duplicate(held) => return Err(Refusal::Answer(duplicate(&held))),
+                    Sent::Duplicate(held) => return Err(Refusal::Taken(held)),
                     Sent::Back(back) => slot = back,
                 }
             }
@@ -873,6 +886,9 @@ impl Conn {
         let slot = match self.deliver(&sid, Slot::relay(id.clone()), raw) {
             Ok(()) => return,
             Err(Refusal::Answer(error)) => return self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Taken(held)) => {
+                return self.client.respond(id.as_ref(), Err(duplicate(&held)));
+            }
             Err(Refusal::Missing(slot)) => slot,
         };
         if !route.auto_create {
@@ -894,6 +910,7 @@ impl Conn {
         match self.deliver(&sid, slot, raw) {
             Ok(()) => {}
             Err(Refusal::Answer(error)) => self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Taken(held)) => self.client.respond(id.as_ref(), Err(duplicate(&held))),
             Err(Refusal::Missing(_)) => self.client.respond(id.as_ref(), Err(not_found(&sid))),
         }
     }
@@ -909,6 +926,7 @@ impl Conn {
         match self.deliver(&sid, Slot::relay(id.clone()), raw) {
             Ok(()) => {}
             Err(Refusal::Answer(error)) => self.client.respond(id.as_ref(), Err(error)),
+            Err(Refusal::Taken(held)) => self.client.respond(id.as_ref(), Err(duplicate(&held))),
             Err(Refusal::Missing(_)) => {
                 self.refuse_missing::<SessionIdParams>(envelope, id.as_ref(), &sid);
             }
@@ -952,35 +970,49 @@ impl Conn {
             );
             return self.client.respond(id.as_ref(), Err(error));
         };
-        let token = self.monitor.token();
-        let order = ForkOrder {
-            session_id: params.session_id.clone(),
-            isolated: params.isolated,
-            token: token.clone(),
-        };
-        let request = serde_json::to_vec(&serde_json::json!({
-            "id": token,
-            "method": "worker.fork",
-            "params": order,
-        }))
-        .unwrap_or_default();
         let (sender, receiver) = mpsc::channel();
-        let slot = Slot {
-            id: Some(Value::String(token.clone())),
-            capture: Some(Capture {
-                sender,
-                revoke: Some((Arc::clone(&parent), token.clone())),
-                _ticket: Some(ticket),
-            }),
+        let mut capture = Capture {
+            sender,
+            revoke: None,
+            _ticket: Some(ticket),
         };
-        match self.deliver(&params.session_id, slot, &request) {
-            Ok(()) => {}
-            Err(Refusal::Answer(error)) => return self.client.respond(id.as_ref(), Err(error)),
-            Err(Refusal::Missing(_)) => {
-                let error = not_found(&params.session_id);
-                return self.client.respond(id.as_ref(), Err(error));
+        let mut skipped = 0;
+        let token = loop {
+            let token = self.monitor.token();
+            capture.revoke = Some((Arc::clone(&parent), token.clone()));
+            let order = ForkOrder {
+                session_id: params.session_id.clone(),
+                isolated: params.isolated,
+                token: token.clone(),
+            };
+            let request = serde_json::to_vec(&serde_json::json!({
+                "id": token,
+                "method": "worker.fork",
+                "params": order,
+            }))
+            .unwrap_or_default();
+            let slot = Slot {
+                id: Some(Value::String(token.clone())),
+                capture: Some(capture),
+            };
+            match self.deliver(&params.session_id, slot, &request) {
+                Ok(()) => break token,
+                Err(Refusal::Taken(held)) => match held.capture {
+                    Some(back) if skipped < MAX_TOKEN_SKIPS => {
+                        capture = back;
+                        skipped += 1;
+                    }
+                    _ => return self.client.respond(id.as_ref(), Err(duplicate(&held))),
+                },
+                Err(Refusal::Answer(error)) => {
+                    return self.client.respond(id.as_ref(), Err(error));
+                }
+                Err(Refusal::Missing(_)) => {
+                    let error = not_found(&params.session_id);
+                    return self.client.respond(id.as_ref(), Err(error));
+                }
             }
-        }
+        };
         let Ok((parent_end, child_end)) = UnixStream::pair() else {
             let error = diag(Code::Snapshot, "cannot open a pipe for the copy");
             return self.client.respond(id.as_ref(), Err(error));

@@ -727,6 +727,37 @@ fn a_pending_copy_pipe_is_not_inherited_by_the_sessions_children() -> Test {
 }
 
 #[test]
+fn a_request_followed_by_blank_lines_runs_at_once() -> Test {
+    let dir = Scratch::new("rpc-blank-lines")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    rpc.send_raw(&format!(
+        r#"{{"id":9,"method":"exec","params":{{"session_id":"{sid}","command":"echo now"}}}}"#
+    ))?;
+    rpc.send_raw("\n\n")?;
+    let lines = rpc.collect(Duration::from_millis(1000));
+    assert!(lines.iter().any(|l| l.contains("now")), "{lines:?}");
+    Ok(())
+}
+
+#[test]
+fn a_policy_error_that_echoes_a_huge_path_is_still_the_policy_error() -> Test {
+    let dir = Scratch::new("rpc-huge-path")?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let path = format!("/nonexistent/{}", "a".repeat(100 * 1024));
+    let reply = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [path]}}),
+    )?;
+    assert_eq!(error_code(&reply), Some("E_POLICY"), "{:.300?}", reply);
+    let message = reply.last().ok_or("no reply")?["error"]["message"]
+        .as_str()
+        .ok_or("no message")?
+        .len();
+    assert!(message < 4096, "{message}");
+    Ok(())
+}
+
+#[test]
 fn a_session_that_lowered_a_limit_still_forks() -> Test {
     let dir = Scratch::new("rpc-fork-ulimit")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;
