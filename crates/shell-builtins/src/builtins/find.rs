@@ -2,13 +2,14 @@ use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
-use shell_kernel::Session;
-use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::Session;
+use shell_core::value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::{check_killed, resolve_path, usage_error};
 use super::fs_ops::{child_label, describe, fail};
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 record! {
     struct FindRow<'a> {

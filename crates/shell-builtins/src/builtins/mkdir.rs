@@ -1,13 +1,14 @@
 use std::fs;
 use std::path::Path;
 
-use shell_kernel::Session;
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{resolve_path, what_if};
 use super::fs_ops::{fail, fail_io, writable};
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "mkdir",

@@ -5,8 +5,8 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shell_kernel::ForkImage;
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::ForkImage;
+use shell_core::value::{Code, StructuredDiagnostic};
 
 use crate::protocol::diag;
 
@@ -114,7 +114,7 @@ pub(crate) fn receive(pipe: impl Read, limit: usize) -> Result<ForkImage, Struct
 
 #[cfg(test)]
 mod tests {
-    use shell_kernel::Session;
+    use shell_core::Session;
 
     use super::*;
 

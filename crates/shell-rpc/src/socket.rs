@@ -10,7 +10,7 @@ use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::geteuid;
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::value::{Code, StructuredDiagnostic};
 
 fn refuse(message: String) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::SocketBind, message, None, None)

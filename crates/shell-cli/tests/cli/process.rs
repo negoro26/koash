@@ -320,7 +320,7 @@ fn last_argument_starts_as_the_invoking_path() -> Test {
 #[test]
 fn a_state_handoff_without_a_sandbox_policy_is_refused_not_read_as_unrestricted() -> Test {
     let dir = Scratch::new("handoff-nosandbox")?;
-    let session = shell_kernel::Session::new(false)?;
+    let session = shell_core::Session::new(false)?;
     let run_with = |file: &str| -> Result<Run, std::io::Error> {
         Ok(hermetic("bash", &dir)
             .args([

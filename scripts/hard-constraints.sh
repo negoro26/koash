@@ -6,7 +6,7 @@ printf '\n== hard constraints\n'
 bad=0
 fail() { printf 'FAIL %s\n' "$*" >&2; bad=1; }
 exec_allow=(
-  "crates/shell-kernel/src/test_eval.rs:#!/bin/sh"
+  "crates/shell-core/src/sys/test_eval.rs:#!/bin/sh"
 )
 while IFS= read -r hit; do
   file=${hit%%:*}
@@ -48,12 +48,12 @@ done < <(grep -rnwE -e setenv -e unsetenv -e putenv -e clearenv -e tzset crates/
 
 unsafe_allow=(
   crates/shell-builtins/src/builtins/wait.rs
-  crates/shell-kernel/src/exec.rs
-  crates/shell-kernel/src/fs_util.rs
-  crates/shell-kernel/src/job_signals.rs
-  crates/shell-kernel/src/landlock.rs
-  crates/shell-kernel/src/session.rs
-  crates/shell-surface/src/lib.rs
+  crates/shell-cli/src/surface.rs
+  crates/shell-core/src/policy/landlock.rs
+  crates/shell-core/src/state/session.rs
+  crates/shell-core/src/sys/exec.rs
+  crates/shell-core/src/sys/fs_util.rs
+  crates/shell-core/src/sys/job_signals.rs
 )
 while IFS= read -r f; do
   listed=0
@@ -83,10 +83,9 @@ dep_check() {
   fi
 }
 dep_check shell-syntax serde
-dep_check shell-kernel nix rustc-hash serde serde_json shell-syntax shell-value
-dep_check shell-value serde serde_json shell-syntax unicode-width
+dep_check shell-core memchr nix regex-automata rustc-hash serde serde_json shell-syntax unicode-width
 
-layers=(shell-syntax shell-value shell-kernel shell-surface shell-builtins shell-rpc shell-tui shell-cli)
+layers=(shell-syntax shell-core shell-builtins shell-rpc shell-cli)
 workspace=$(jq -r '.packages[].name' <<<"$metadata" | sort)
 [[ "$workspace" == "$(printf '%s\n' "${layers[@]}" | sort)" ]] ||
   fail "workspace crates [${workspace//$'\n'/ }] differ from the layer list in scripts/hard-constraints.sh; add the new crate to layers at the position of the crates it may depend on"

@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::Session;
+use shell_core::value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "pwd",

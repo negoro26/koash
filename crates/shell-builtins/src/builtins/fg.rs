@@ -1,11 +1,12 @@
 use nix::sys::signal::{Signal, killpg};
-use shell_kernel::Session;
-use shell_value::Status;
+use shell_core::Session;
+use shell_core::value::Status;
 
 use super::common::job_index;
-use crate::builtin::{Placement, Signature, alone};
-use crate::sink::Sink;
-use crate::wiring::finish_foreground;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature};
+use shell_core::exec::sink::Sink;
+use shell_core::exec::wiring::finish_foreground;
 
 static SIGNATURE: Signature = Signature {
     name: "fg",

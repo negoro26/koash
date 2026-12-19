@@ -3,14 +3,12 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::path::PathBuf;
 
-use shell_kernel::Session;
-use shell_value::{
-    Code, Column, Line, Record, RecordBatch, Rows, StructuredDiagnostic, Value, record,
-};
+use shell_core::Session;
+use shell_core::value::{Code, Column, Line, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::line_matcher::{LineMatcher, LineMatcherBuilder};
-use crate::args::Args;
-use crate::builtin::Signature;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::Signature;
 
 pub(crate) fn check_killed(session: &Session) -> Result<(), StructuredDiagnostic> {
     if session.kill.is_killed() {
@@ -25,12 +23,7 @@ pub(crate) fn check_killed(session: &Session) -> Result<(), StructuredDiagnostic
 }
 
 pub(crate) fn resolve_path(session: &Session, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if raw.is_empty() || p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        session.cwd.join(p)
-    }
+    session.resolve_path(raw)
 }
 
 record! {
@@ -66,13 +59,6 @@ pub(crate) const HASHLINE_COLUMNS: &[Column] = <HashlineRow<'static> as Record>:
 
 pub(crate) fn hashline_rows(rows: usize) -> Rows {
     Rows::of::<HashlineRow>(rows)
-}
-
-pub(crate) fn is_hashline(batch: &RecordBatch) -> bool {
-    batch
-        .schema()
-        .names()
-        .eq(HASHLINE_COLUMNS.iter().map(Column::name))
 }
 
 pub(crate) fn push_hashline_line(rows: &mut Rows, file: &str, line: u64, text: Line<'_>) {
@@ -170,16 +156,14 @@ impl Pattern {
         }
         .build(text)
         .map_err(|message| {
-            StructuredDiagnostic::new(Code::Regex, regex_error(&self.text, &message), None, None)
+            StructuredDiagnostic::new(
+                Code::Regex,
+                shell_core::exec::cond::regex_error(&self.text, &message),
+                None,
+                None,
+            )
         })
     }
-}
-
-pub(crate) fn regex_error(written: &str, message: &str) -> String {
-    let reason = message
-        .rsplit_once("\nerror: ")
-        .map_or(message, |(_, reason)| reason);
-    format!("invalid regular expression `{written}`: {reason}")
 }
 
 #[derive(Clone, Debug)]

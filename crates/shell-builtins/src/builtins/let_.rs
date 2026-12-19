@@ -1,12 +1,13 @@
-use shell_kernel::Session;
+use shell_core::Session;
+use shell_core::value::{Code, Status, StructuredDiagnostic};
 use shell_syntax::{completed_operands, parse_arith};
-use shell_value::{Code, Status, StructuredDiagnostic};
 
-use crate::arith::plain;
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::expand::{ExpandError, Expander, Failure};
-use crate::pipeline::{Ctx, failure};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::arith::plain;
+use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
+use shell_core::exec::expand::{ExpandError, Expander, Failure};
+use shell_core::exec::pipeline::{Ctx, failure};
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "let",
@@ -16,7 +17,7 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-alone!(Let, &SIGNATURE, run_let);
+alone!(Let, &SIGNATURE, run_let, registry);
 
 fn syntax_error(text: &str, message: &str) -> ExpandError {
     ExpandError {
@@ -53,12 +54,17 @@ fn evaluate(expander: &mut Expander<'_>, text: &str) -> Result<i64, ExpandError>
     Err(syntax_error(text, &message))
 }
 
-fn run_let(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+fn run_let(
+    session: &mut Session,
+    args: &[String],
+    sink: &Sink,
+    registry: &'static dyn Registry,
+) -> Status {
     if args.is_empty() {
         sink.stderr_line("koa: let: expression expected");
         return Status::FAILURE;
     }
-    let ctx = Ctx::new(sink.mode(), "");
+    let ctx = Ctx::new(sink.terminal(), registry, "");
     let mut last = 0;
     for arg in args {
         let result = evaluate(&mut Expander::new(session, &ctx), arg);

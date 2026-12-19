@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use shell_kernel::{Key, Session, VarError, VarValue};
+use shell_core::value::Status;
+use shell_core::{Key, Session, VarError, VarValue};
 use shell_syntax::ast::Name;
-use shell_value::Status;
 
-use crate::arith::parse_int;
-use crate::builtin::{Placement, Signature, alone};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::arith::parse_int;
+use shell_core::exec::builtin::{Placement, Signature};
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "unset",

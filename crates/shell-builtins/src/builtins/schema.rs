@@ -1,9 +1,10 @@
-use shell_kernel::Session;
-use shell_value::{ColType, Datum, Record, RecordBatch, Rows, Value, record};
+use shell_core::Session;
+use shell_core::value::{ColType, Datum, Record, RecordBatch, Rows, Value, record};
 
 use super::common::usage_error;
-use crate::args::Args;
-use crate::builtin::{InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{InputMode, Run, Signature};
 
 record! {
     struct SchemaRow<'a> {

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
-use shell_kernel::Session;
-use shell_value::{Column, Datum, RecordBatch, Rows, Schema, Value};
+use shell_core::Session;
+use shell_core::value::{Column, Datum, RecordBatch, Rows, Schema, Value};
 
 use super::common::usage_error;
-use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
 const COUNT_NAMES: [&str; 2] = ["count", "uniq_count"];
 

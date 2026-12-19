@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::value::{Code, StructuredDiagnostic};
 
 use crate::protocol::{diag, io_err};
 

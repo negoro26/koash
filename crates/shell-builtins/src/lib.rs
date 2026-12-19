@@ -1,33 +1,133 @@
-pub mod args;
-mod arith;
-pub mod builtin;
 pub mod builtins;
-mod compound;
-mod cond;
-mod detach;
-pub mod diagnostics;
-mod expand;
 mod fuse;
-pub mod pipeline;
-mod procsubst;
-mod quote;
-mod redirect;
-pub mod sink;
-mod timing;
-mod traps;
-pub mod walk;
-pub mod wiring;
 
-pub use builtin::{Builtin, Flag, InputMode, Placement, Signature, TxPolicy, flag_spellings};
 pub use builtins::{
-    REGISTRY, catalog, dry_run_read_refusal, lookup, runs_system_program_on_text, would_defer,
+    BUILTINS, Builtins, REGISTRY, catalog, dry_run_read_refusal, lookup,
+    runs_system_program_on_text, would_defer,
 };
-pub use detach::STATE_FD;
-pub use expand::expand_words_without_effects;
-pub use pipeline::{Ctx, Flow, NETWORK_COMMANDS, run_program};
-pub use redirect::writes_file;
-pub use shell_kernel::Chunk;
-pub use sink::{Base, Sink};
-pub use traps::finish;
 
-pub const INTERPRETER_BUILTINS: [&str; 1] = ["exec"];
+macro_rules! builtin {
+    (@reads_input $hook:path) => {
+        fn reads_input(&self, args: &[String]) -> bool {
+            $hook(args)
+        }
+    };
+    (@read_bound $hook:path) => {
+        fn read_bound(&self, args: &[String]) -> Option<shell_core::exec::ReadBound> {
+            $hook(args)
+        }
+    };
+    (@text_writes $hook:path) => {
+        fn text_writes(&self, args: &[String]) -> Option<Vec<String>> {
+            $hook(args)
+        }
+    };
+    (@unsupported_option $hook:path) => {
+        fn unsupported_option(&self, args: &[String]) -> Option<String> {
+            $hook(self.signature(), args)
+        }
+    };
+    ($struct:ident, $sig:expr, $run:path $(, $hook:ident = $path:path)*) => {
+        pub(super) struct $struct;
+
+        impl shell_core::exec::Builtin for $struct {
+            fn signature(&self) -> &'static shell_core::exec::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                session: &mut shell_core::Session,
+                args: &[String],
+                input: shell_core::value::Value,
+            ) -> shell_core::exec::Run {
+                $run(session, args, input)
+            }
+
+            $($crate::builtin!(@$hook $path);)*
+        }
+    };
+}
+pub(crate) use builtin;
+
+macro_rules! simple {
+    ($struct:ident, $sig:expr, $run:path) => {
+        pub(super) struct $struct;
+
+        impl shell_core::exec::Builtin for $struct {
+            fn signature(&self) -> &'static shell_core::exec::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                session: &mut shell_core::Session,
+                args: &[String],
+                _input: shell_core::value::Value,
+            ) -> shell_core::exec::Run {
+                $run(session, args)
+            }
+        }
+    };
+}
+pub(crate) use simple;
+
+macro_rules! alone {
+    ($struct:ident, $sig:expr, $run_alone:path) => {
+        pub(super) struct $struct;
+
+        impl shell_core::exec::Builtin for $struct {
+            fn signature(&self) -> &'static shell_core::exec::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                _session: &mut shell_core::Session,
+                _args: &[String],
+                _input: shell_core::value::Value,
+            ) -> shell_core::exec::Run {
+                Err($crate::builtins::common::sole_stage_only($sig))
+            }
+
+            fn run_alone(
+                &self,
+                session: &mut shell_core::Session,
+                args: &[String],
+                sink: &shell_core::exec::Sink,
+                _registry: &'static dyn shell_core::exec::Registry,
+            ) -> shell_core::value::Status {
+                $run_alone(session, args, sink)
+            }
+        }
+    };
+    ($struct:ident, $sig:expr, $run_alone:path, registry) => {
+        pub(super) struct $struct;
+
+        impl shell_core::exec::Builtin for $struct {
+            fn signature(&self) -> &'static shell_core::exec::Signature {
+                $sig
+            }
+
+            fn run(
+                &self,
+                _session: &mut shell_core::Session,
+                _args: &[String],
+                _input: shell_core::value::Value,
+            ) -> shell_core::exec::Run {
+                Err($crate::builtins::common::sole_stage_only($sig))
+            }
+
+            fn run_alone(
+                &self,
+                session: &mut shell_core::Session,
+                args: &[String],
+                sink: &shell_core::exec::Sink,
+                registry: &'static dyn shell_core::exec::Registry,
+            ) -> shell_core::value::Status {
+                $run_alone(session, args, sink, registry)
+            }
+        }
+    };
+}
+pub(crate) use alone;

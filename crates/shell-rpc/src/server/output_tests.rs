@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 
-use shell_builtins::Chunk;
-use shell_kernel::spill::MAX_BYTES;
-use shell_value::{RecordBatch, Records, Redactor};
+use shell_core::Chunk;
+use shell_core::state::spill::MAX_BYTES;
+use shell_core::value::{RecordBatch, Records, Redactor};
 
 use super::{Budget, CAPTURE_MAX, collect_chunks};
 

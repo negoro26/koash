@@ -17,7 +17,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill, sigprocmask};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, dup2, getpid, setsid};
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::value::{Code, StructuredDiagnostic};
 
 use crate::protocol::io_err;
 

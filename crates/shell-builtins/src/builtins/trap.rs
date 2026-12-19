@@ -1,12 +1,13 @@
 use std::fmt::Write as _;
 
-use shell_kernel::Session;
-use shell_value::Status;
+use shell_core::Session;
+use shell_core::value::Status;
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::quote::{Quote, quote};
-use crate::sink::Sink;
-use crate::traps::EXIT;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
+use shell_core::exec::quote::{Quote, quote};
+use shell_core::exec::sink::Sink;
+use shell_core::exec::traps::EXIT;
 
 static SIGNATURE: Signature = Signature {
     name: "trap",

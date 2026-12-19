@@ -1,7 +1,7 @@
 use std::io::{self, SeekFrom};
 
-use shell_kernel::Session;
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Opened, ReadSeek, Window, count_newlines, hashline_rows,
@@ -11,8 +11,9 @@ use super::dry_read::read_guarded;
 use super::fs_ops::fail_io;
 use super::grep::grep_files;
 use super::slice::select_lines;
-use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "cat",

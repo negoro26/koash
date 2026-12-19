@@ -1,7 +1,8 @@
-use shell_kernel::Session;
-use shell_value::{RecordBatch, StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{RecordBatch, StructuredDiagnostic, Value};
 
-use crate::builtin::{InputMode, ReadBound, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{InputMode, ReadBound, Run, Signature};
 
 pub(super) const fn slice_sig(
     name: &'static str,

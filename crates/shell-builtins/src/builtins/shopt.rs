@@ -1,9 +1,10 @@
-use shell_kernel::Session;
-use shell_kernel::options::{OptionId, Options, Scope};
-use shell_value::{Code, Status, StructuredDiagnostic};
+use shell_core::Session;
+use shell_core::state::options::{OptionId, Options, Scope};
+use shell_core::value::{Code, Status, StructuredDiagnostic};
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "shopt",

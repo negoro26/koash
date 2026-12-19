@@ -80,7 +80,7 @@ fn receive_within(
     limit: usize,
 ) -> io::Result<Option<(Order, Option<OwnedFd>)>> {
     let mut header = [0u8; 4];
-    let (got, descriptor) = shell_kernel::receive_with_fd(socket, &mut header)?;
+    let (got, descriptor) = shell_core::receive_with_fd(socket, &mut header)?;
     if got == 0 {
         return Ok(None);
     }

@@ -140,7 +140,7 @@ fn log_completion(path: &str, script: &str, completed: &Value) {
         map.remove("id");
         map.insert("command".to_string(), json!(script));
     }
-    if let Ok(mut file) = shell_kernel::open_private_append(Path::new(path)) {
+    if let Ok(mut file) = shell_core::open_private_append(Path::new(path)) {
         let _ = writeln!(file, "{entry}");
     }
 }

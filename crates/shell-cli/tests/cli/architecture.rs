@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use shell_builtins::{REGISTRY, TxPolicy};
+use shell_builtins::REGISTRY;
+use shell_core::exec::TxPolicy;
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -39,16 +40,14 @@ fn file_name(path: &Path) -> String {
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
-const SHELL_CRATES: &[&str] = &[
-    "shell_kernel",
-    "shell_builtins",
-    "shell_syntax",
-    "shell_surface",
-    "shell_tui",
-    "shell_cli",
-];
+const SHELL_CRATES: &[&str] = &["shell_core", "shell_builtins", "shell_syntax", "shell_cli"];
 
 const WORKER_SIDE: &[&str] = &["server", "worker"];
+
+fn allowed_monitor_path(path: &[String]) -> bool {
+    path.first().map(String::as_str) == Some("shell_core")
+        && path.get(1).map(String::as_str) == Some("value")
+}
 
 #[derive(Default)]
 struct Reach {
@@ -61,7 +60,9 @@ impl Reach {
             return;
         };
         if SHELL_CRATES.contains(&first.as_str()) {
-            self.found.insert(path.join("::"));
+            if !allowed_monitor_path(path) {
+                self.found.insert(path.join("::"));
+            }
             return;
         }
         let rooted = path
@@ -140,7 +141,19 @@ impl<'ast> Visit<'ast> for Reach {
             }
         }
         for name in SHELL_CRATES {
-            if text.contains(&format!("{name}::")) {
+            let needle = format!("{name}::");
+            if *name == "shell_core" {
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find(&needle) {
+                    let after = &rest[at + needle.len()..];
+                    if !after.starts_with("value::") {
+                        self.found
+                            .insert("shell_core:: in a macro body".to_string());
+                        break;
+                    }
+                    rest = after;
+                }
+            } else if text.contains(&needle) {
                 self.found.insert(format!("{name}:: in a macro body"));
             }
         }
@@ -187,7 +200,12 @@ fn the_reach_check_sees_every_way_to_name_shell_code() -> Test {
             "use ::shell_builtins::REGISTRY;",
             "shell_builtins::REGISTRY",
         ),
-        ("use shell_kernel as k;", "shell_kernel"),
+        ("use shell_core as k;", "shell_core"),
+        ("use shell_core::Session;", "shell_core::Session"),
+        (
+            "use shell_core::state::session;",
+            "shell_core::state::session",
+        ),
         (
             "use super::super::{server::Reaped};",
             "super::super::server::Reaped",
@@ -210,8 +228,105 @@ fn the_reach_check_sees_every_way_to_name_shell_code() -> Test {
             "{code:?} should be caught as {expected:?}, found {found:?}"
         );
     }
-    let clean = "use crate::{frame, link::Order, protocol::diag};\nuse shell_value::Code;\nuse super::*;\nfn f() { let _ = crate::frame::X; }";
+    let clean = "use crate::{frame, link::Order, protocol::diag};\nuse shell_core::value::Code;\nuse super::*;\nfn f() { let _ = crate::frame::X; }";
     assert!(reaches(&syn::parse_file(clean)?).is_empty());
+    Ok(())
+}
+
+struct LayerCheck<'a> {
+    forbidden: &'a [&'a str],
+    found: BTreeSet<String>,
+}
+
+impl LayerCheck<'_> {
+    fn check(&mut self, path: &[String]) {
+        if path.first().map(String::as_str) == Some("crate")
+            && let Some(module) = path.get(1)
+            && self.forbidden.contains(&module.as_str())
+        {
+            self.found.insert(path.join("::"));
+        }
+    }
+
+    fn tree(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
+        match tree {
+            UseTree::Path(path) => {
+                prefix.push(path.ident.to_string());
+                self.tree(&path.tree, prefix);
+                prefix.pop();
+            }
+            UseTree::Name(name) => {
+                let mut full = prefix.clone();
+                if name.ident != "self" {
+                    full.push(name.ident.to_string());
+                }
+                self.check(&full);
+            }
+            UseTree::Rename(rename) => {
+                let mut full = prefix.clone();
+                if rename.ident != "self" {
+                    full.push(rename.ident.to_string());
+                }
+                self.check(&full);
+            }
+            UseTree::Glob(_) => self.check(prefix),
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.tree(item, prefix);
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for LayerCheck<'_> {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.tree(&item.tree, &mut Vec::new());
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        self.check(&segments);
+        visit::visit_path(self, path);
+    }
+}
+
+#[test]
+fn shell_core_module_layers_hold() -> Test {
+    let rules: &[(&str, &[&str])] = &[
+        ("value", &["policy", "state", "sys", "exec"]),
+        ("policy", &["state", "sys", "exec"]),
+        ("state", &["exec"]),
+        ("sys", &["exec"]),
+    ];
+    let root = repo().join("crates/shell-core/src");
+    let mut offences = Vec::new();
+    for (dir, forbidden) in rules {
+        for path in rust_files(&root.join(dir))? {
+            let mut check = LayerCheck {
+                forbidden,
+                found: BTreeSet::new(),
+            };
+            check.visit_file(&parse(&path)?);
+            for hit in check.found {
+                offences.push(format!("{dir}/{}: {hit}", file_name(&path)));
+            }
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "shell-core internal module layering violated: {offences:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn shell_rpc_does_not_depend_on_shell_builtins() -> Test {
+    let manifest = std::fs::read_to_string(repo().join("crates/shell-rpc/Cargo.toml"))?;
+    assert!(
+        !manifest.contains("shell-builtins"),
+        "shell-rpc must depend only on shell-core and shell-syntax, receiving Registry from shell-cli"
+    );
     Ok(())
 }
 

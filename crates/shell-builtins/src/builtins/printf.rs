@@ -1,11 +1,12 @@
-use shell_kernel::Session;
-use shell_kernel::printf::Clock;
+use shell_core::Session;
+use shell_core::sys::printf::Clock;
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 use shell_syntax::ast::Name;
-use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 const USAGE: &str = "printf [-v var] format [arguments]";
 
@@ -45,7 +46,7 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
         shell_start: session.vars.started_epoch(),
         zone: session.vars.get_scalar("TZ"),
     };
-    let printed = shell_kernel::printf::format(fmt, &args, clock);
+    let printed = shell_core::sys::printf::format(fmt, &args, clock);
     for error in &printed.errors {
         let message = error.strip_prefix("printf: ").unwrap_or(error);
         session.report(StructuredDiagnostic::new(Code::Printf, message, None, None));

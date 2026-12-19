@@ -1,11 +1,11 @@
-use shell_kernel::Session;
-use shell_kernel::test_eval::{TestError, run_test};
-use shell_value::{Status, Value};
+use shell_core::Session;
+use shell_core::sys::test_eval::{TestError, run_test};
+use shell_core::value::{Status, Value};
 
 use super::common::sole_stage_only;
-use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
-use crate::cond::with_context;
-use crate::sink::Sink;
+use shell_core::exec::builtin::{Builtin, Placement, Registry, Run, Signature, TxPolicy};
+use shell_core::exec::cond::with_context;
+use shell_core::exec::sink::Sink;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -36,7 +36,13 @@ impl Builtin for TestCmd {
         Err(sole_stage_only(self.sig))
     }
 
-    fn run_alone(&self, session: &mut Session, args: &[String], sink: &Sink) -> Status {
+    fn run_alone(
+        &self,
+        session: &mut Session,
+        args: &[String],
+        sink: &Sink,
+        _registry: &'static dyn Registry,
+    ) -> Status {
         let tested = match self.kind {
             Kind::Test => args,
             Kind::Bracket => match args.split_last() {

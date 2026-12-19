@@ -1,10 +1,11 @@
-use shell_kernel::Session;
-use shell_value::Value;
+use shell_core::Session;
+use shell_core::value::Value;
 
 use super::common::usage_error;
 use super::first::slice_sig;
-use crate::args::Args;
-use crate::builtin::{Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Run, Signature};
 
 static SIGNATURE: Signature = slice_sig("skip", "Skip the first N records", true);
 

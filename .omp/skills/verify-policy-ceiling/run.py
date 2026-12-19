@@ -4,7 +4,7 @@
     python3 .omp/skills/verify-policy-ceiling/run.py [--drift] [--deep] [--mutants] [--known] [--breaks] [--all] [--sync] [--no-extract] [--no-replay]
 
 Default run: report covered code that changed since sync.json, rebuild the
-kernel tables from the real shell-kernel, probe what Landlock does on this machine,
+kernel tables from the real shell-core, probe what Landlock does on this machine,
 replay scenarios against a built koa, then model-check the ceiling. Exit 0 = passes and nothing drifted, 1 = a property
 is violated (a finding), 2 = the tooling or the model is broken, 3 = passes but
 covered code changed since sync.json.
@@ -286,7 +286,7 @@ def prepare_extract(root):
 
 
 def extract_tables(root, out_model, target=None):
-    say("== Building kernel tables from the real shell-kernel")
+    say("== Building kernel tables from the real shell-core")
     text = cargo(["tables"], prepare_extract(root), target)
     (out_model / "RealKernel.tla").write_text(text)
 

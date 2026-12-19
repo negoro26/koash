@@ -5,9 +5,10 @@ Judgment only: what the code and `scripts/check.sh` cannot say. Layer order, the
 ## Where code goes
 
 - `shell-syntax` is grammar only: it expands no words. `select` and `where` appear in the parser for diagnostics, and `declare`, `typeset`, `local`, `export`, `readonly` for assignment arguments. Any other command-specific rule belongs in `shell-builtins`.
-- `shell-kernel` holds `Session` and the engines that need no executor (pattern matching, brace and pathname expansion, `printf`, `test`, spawning). Anything that must call a builtin lives in `shell-builtins`.
-- `shell-builtins` holds the executor and every command. A command is one `Signature` plus a `run`; the executor, `help`, `session.schemas`, completion and highlighting all read the signature, so describe the command there and nowhere else.
-- `shell-rpc` owns the wire protocol and the process model below.
+- `shell-core` holds values (`value/`), confinement and Landlock policy (`policy/`), `Session` state (`state/`), OS/pattern/expansion engines (`sys/`), and the executor (`exec/`), taking the builtin `Registry` by trait.
+- `shell-builtins` holds leaf commands and pipeline fusion rules. A command is one `Signature` plus a `run`; the executor, `help`, `session.schemas`, completion and highlighting all read the signature, so describe the command there and nowhere else.
+- `shell-rpc` owns the wire protocol and the process model below, depending only on `shell-core` and `shell-syntax`.
+- `shell-cli` owns the `koa` binary, terminal rendering (`surface`) and the line editor (`tui`).
 
 ## Process model
 
@@ -27,7 +28,7 @@ One worker process per session, started by the monitor as `/proc/self/exe --work
 - A compound command or function that must stream or run in the background becomes a child `koa --state-fd 63 -c`, fed a `SessionSnapshot`. That gives bash's rule that every pipeline stage is a subshell. Its changes never come back, and it marks the ledger opaque like any external program.
 - File descriptors belong to the `Session`, because a library user runs many sessions in one process. Never touch process-wide descriptors, cwd, environment or umask from a session. Clippy's `disallowed-methods` enforces most of this.
 - `umask` is a session field. The process mask can only lose bits, so it never masks more than a session's does; a spawned program gets its session's mask in `pre_exec`.
-- `shell-kernel/src/pattern.rs` is the one matcher; do not add a second.
+- `shell-core/src/sys/pattern.rs` is the one matcher; do not add a second.
 
 ## Adding a command
 

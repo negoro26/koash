@@ -1,14 +1,13 @@
 mod grep_rule;
 mod ls_rule;
 
-use shell_kernel::Session;
-use shell_value::Value;
+use shell_core::Session;
+use shell_core::exec::{FusedStage, Run, Stage};
+use shell_core::value::Value;
 
-use crate::builtin::Run;
 use crate::builtins::cat;
 use crate::builtins::common::{GrepPlan, Window};
 use crate::builtins::ls::{self, LsPlan};
-use crate::pipeline::{Kind, Stage};
 
 pub(crate) enum Fused {
     Window(Window),
@@ -16,11 +15,13 @@ pub(crate) enum Fused {
     Ls(LsPlan),
 }
 
-pub(crate) fn run(session: &mut Session, fused: &Fused, args: &[String], input: Value) -> Run {
-    match fused {
-        Fused::Window(window) => cat::read(session, args, Some(*window), input),
-        Fused::Grep(plan) => cat::grepped(session, args, plan),
-        Fused::Ls(plan) => ls::run_fused(session, args, plan, input),
+impl FusedStage for Fused {
+    fn run(&self, session: &mut Session, args: &[String], input: Value) -> Run {
+        match self {
+            Fused::Window(window) => cat::read(session, args, Some(*window), input),
+            Fused::Grep(plan) => cat::grepped(session, args, plan),
+            Fused::Ls(plan) => ls::run_fused(session, args, plan, input),
+        }
     }
 }
 
@@ -32,23 +33,18 @@ fn count(text: &str) -> Option<u64> {
 }
 
 pub(super) fn is_plain_cat(stage: &Stage<'_>) -> bool {
-    matches!(&stage.kind, Kind::Builtin(b) if b.signature().name == "cat")
-        && stage.redirs.is_empty()
-        && stage.env.is_empty()
-        && stage.assigns.is_empty()
-        && stage.arrays.is_empty()
-        && stage.argv.len() > 1
-        && stage.argv[1..].iter().all(|a| !a.starts_with('-'))
+    stage.builtin().is_some_and(|b| b.signature().name == "cat")
+        && stage.is_plain_command()
+        && stage.argv().len() > 1
+        && stage.argv()[1..].iter().all(|a| !a.starts_with('-'))
 }
 
 fn window_of(stage: &Stage<'_>) -> Option<(Window, Option<&'static [&'static str]>)> {
-    let Kind::Builtin(builtin) = &stage.kind else {
-        return None;
-    };
-    if !stage.redirs.is_empty() {
+    let builtin = stage.builtin()?;
+    if stage.has_redirs() {
         return None;
     }
-    let args: Vec<&str> = stage.argv.get(1..)?.iter().map(String::as_str).collect();
+    let args: Vec<&str> = stage.argv().get(1..)?.iter().map(String::as_str).collect();
     let drop_none: &'static [&'static str] = &["0"];
     let tail_all: &'static [&'static str] = &["-n", "+1"];
     Some(match (builtin.signature().name, args.as_slice()) {
@@ -72,8 +68,9 @@ fn window_of(stage: &Stage<'_>) -> Option<(Window, Option<&'static [&'static str
 fn absorb(next: &mut Stage<'_>) -> Option<Window> {
     let (window, rewrite) = window_of(next)?;
     if let Some(args) = rewrite {
-        next.argv.truncate(1);
-        next.argv.extend(args.iter().map(|a| (*a).to_string()));
+        let argv = next.argv_mut();
+        argv.truncate(1);
+        argv.extend(args.iter().map(|a| (*a).to_string()));
     }
     Some(window)
 }
@@ -84,19 +81,23 @@ pub(crate) fn apply(stages: &mut [Stage<'_>]) {
         return;
     }
     let [cat, next, ..] = stages else { return };
-    if is_plain_cat(cat) {
-        cat.fused = absorb(next).map(Fused::Window);
+    if is_plain_cat(cat)
+        && let Some(window) = absorb(next)
+    {
+        cat.set_fused(Box::new(Fused::Window(window)));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use super::*;
     use crate::builtins::lookup;
 
     fn stage(words: &[&str]) -> Option<Stage<'static>> {
         let argv: Vec<String> = words.iter().map(|w| (*w).to_string()).collect();
-        Some(Stage::new(Kind::Builtin(lookup(words[0])?), argv))
+        Some(Stage::for_builtin(lookup(words[0])?, argv))
     }
 
     fn fused(first: &[&str], second: &[&str]) -> Option<(Stage<'static>, Stage<'static>)> {
@@ -107,15 +108,18 @@ mod tests {
     }
 
     fn carried(stage: &Stage<'_>) -> Option<Window> {
-        match stage.fused {
-            Some(Fused::Window(window)) => Some(window),
+        let fused = (stage.fused()? as &dyn Any).downcast_ref::<Fused>()?;
+        match fused {
+            Fused::Window(window) => Some(*window),
             _ => None,
         }
     }
 
     fn unchanged(first: &[&str], second: &[&str]) -> bool {
         fused(first, second).is_some_and(|(a, b)| {
-            a.fused.is_none() && a.argv.iter().eq(first.iter()) && b.argv.iter().eq(second.iter())
+            a.fused().is_none()
+                && a.argv().iter().eq(first.iter())
+                && b.argv().iter().eq(second.iter())
         })
     }
 
@@ -132,7 +136,8 @@ mod tests {
             (&["tail", "-n", "+5"], Window::From(5)),
         ];
         for (verb, window) in cases {
-            let cat = fused(&["cat", "a", "b"], verb).map(|(cat, _)| (carried(&cat), cat.argv));
+            let cat = fused(&["cat", "a", "b"], verb)
+                .map(|(cat, _)| (carried(&cat), cat.argv().to_vec()));
             let argv = ["cat", "a", "b"].map(String::from).to_vec();
             assert_eq!(cat, Some((Some(window), argv)), "{verb:?}");
         }
@@ -140,9 +145,10 @@ mod tests {
 
     #[test]
     fn skip_windows_leave_an_identity_stage_behind() {
-        let skip = fused(&["cat", "a"], &["skip", "5"]).map(|(_, next)| next.argv);
+        let skip = fused(&["cat", "a"], &["skip", "5"]).map(|(_, next)| next.argv().to_vec());
         assert_eq!(skip, Some(vec!["skip".to_string(), "0".to_string()]));
-        let tail = fused(&["cat", "a"], &["tail", "-n", "+5"]).map(|(_, next)| next.argv);
+        let tail =
+            fused(&["cat", "a"], &["tail", "-n", "+5"]).map(|(_, next)| next.argv().to_vec());
         let want = ["tail", "-n", "+1"].map(String::from).to_vec();
         assert_eq!(tail, Some(want));
     }

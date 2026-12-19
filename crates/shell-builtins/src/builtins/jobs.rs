@@ -1,8 +1,9 @@
-use shell_kernel::{JobState, Session};
-use shell_value::Status;
+use shell_core::value::Status;
+use shell_core::{JobState, Session};
 
-use crate::builtin::{Placement, Signature, alone};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature};
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "jobs",

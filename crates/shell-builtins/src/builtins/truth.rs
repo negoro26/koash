@@ -1,9 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{Status, Value};
+use shell_core::Session;
+use shell_core::value::{Status, Value};
 
 use super::common::sole_stage_only;
-use crate::builtin::{Builtin, Placement, Run, Signature, TxPolicy};
-use crate::sink::Sink;
+use shell_core::exec::builtin::{Builtin, Placement, Registry, Run, Signature, TxPolicy};
+use shell_core::exec::sink::Sink;
 
 pub(super) struct Truth {
     status: Status,
@@ -19,7 +19,13 @@ impl Builtin for Truth {
         Err(sole_stage_only(self.sig))
     }
 
-    fn run_alone(&self, _session: &mut Session, _args: &[String], _sink: &Sink) -> Status {
+    fn run_alone(
+        &self,
+        _session: &mut Session,
+        _args: &[String],
+        _sink: &Sink,
+        _registry: &'static dyn Registry,
+    ) -> Status {
         self.status
     }
 }

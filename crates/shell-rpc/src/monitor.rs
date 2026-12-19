@@ -22,7 +22,7 @@ use nix::unistd::Pid;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::value::{Code, StructuredDiagnostic};
 
 use crate::cgroup::{Cgroups, Group};
 use crate::frame::{self, Arrival};

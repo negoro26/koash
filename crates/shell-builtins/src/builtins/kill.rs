@@ -1,11 +1,12 @@
 use nix::sys::signal::{Signal, kill as nix_kill, killpg};
 use nix::unistd::Pid;
-use shell_kernel::{JobState, Session};
-use shell_value::{Code, Status, StructuredDiagnostic, Value};
+use shell_core::value::{Code, Status, StructuredDiagnostic, Value};
+use shell_core::{JobState, Session};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::builtin::{Flag, Run, Signature, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "kill",
@@ -109,7 +110,7 @@ fn deliver(session: &Session, target: Target, sig: Option<Signal>) -> Result<(),
                     .traps
                     .contains_key(sig.as_str().trim_start_matches("SIG"))
             {
-                shell_kernel::queue_signal(sig as i32);
+                shell_core::queue_signal(sig as i32);
                 return Ok(());
             }
             return nix_kill(pid, sig).map_err(|e| e.desc());

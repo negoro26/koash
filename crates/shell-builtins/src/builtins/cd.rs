@@ -3,14 +3,15 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use nix::unistd::{AccessFlags, access};
-use shell_kernel::Session;
+use shell_core::Session;
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 use shell_syntax::ast::Name;
-use shell_value::{Code, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::describe;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "cd",

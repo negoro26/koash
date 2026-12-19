@@ -4,8 +4,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use nix::fcntl::OFlag;
-use shell_kernel::{Place, Removal, Session};
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::value::{Code, StructuredDiagnostic};
+use shell_core::{Place, Removal, Session};
 
 use super::common::resolve_path;
 

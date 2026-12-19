@@ -1,10 +1,11 @@
-use shell_kernel::Session;
-use shell_value::{Code, Value};
+use shell_core::Session;
+use shell_core::value::{Code, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "unalias",

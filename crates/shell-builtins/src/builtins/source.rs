@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-use shell_kernel::{Flow, Session};
-use shell_value::Status;
+use shell_core::value::Status;
+use shell_core::{Flow, Session};
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::diagnostics::syntax_error_line;
-use crate::pipeline::run_parsed;
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
+use shell_core::exec::diagnostics::syntax_error_line;
+use shell_core::exec::pipeline::run_parsed;
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "source",
@@ -17,7 +18,7 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-alone!(Source, &SIGNATURE, run_source);
+alone!(Source, &SIGNATURE, run_source, registry);
 
 fn locate(session: &Session, file: &str) -> PathBuf {
     if !file.contains('/')
@@ -31,7 +32,12 @@ fn locate(session: &Session, file: &str) -> PathBuf {
     session.cwd.join(file)
 }
 
-fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+fn run_source(
+    session: &mut Session,
+    args: &[String],
+    sink: &Sink,
+    registry: &'static dyn Registry,
+) -> Status {
     let Some(file) = args.first() else {
         sink.stderr_line("koa: source: filename argument required");
         return Status::USAGE;
@@ -54,7 +60,7 @@ fn run_source(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     };
     let saved = (args.len() > 1).then(|| session.vars.replace_positional(args[1..].to_vec()));
     session.begin_call();
-    let flow = run_parsed(session, &program, sink.mode());
+    let flow = run_parsed(session, &program, sink.terminal(), registry);
     session.end_call();
     if let Some(saved) = saved {
         session.vars.set_positional(saved);

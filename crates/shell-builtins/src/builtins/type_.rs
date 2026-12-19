@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 
-use shell_kernel::{Session, find_executable};
-use shell_value::{
+use shell_core::value::{
     Code, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
 };
+use shell_core::{Session, find_executable};
 
 use super::common::usage_error;
 use super::lookup;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 record! {
     struct TypeRow<'a> {
@@ -117,7 +118,7 @@ fn describe<'a>(session: &'a Session, name: &str) -> Option<(&'static str, Cow<'
             "function",
             Cow::Borrowed(function.def.body.span.slice(&function.source)),
         ))
-    } else if lookup(name).is_some() || crate::INTERPRETER_BUILTINS.contains(&name) {
+    } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
         Some(("builtin", Cow::Borrowed("")))
     } else {
         external(session, name)

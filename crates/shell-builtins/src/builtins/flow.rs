@@ -1,8 +1,9 @@
-use shell_kernel::{Flow, Session};
-use shell_value::Status;
+use shell_core::value::Status;
+use shell_core::{Flow, Session};
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
+use shell_core::exec::sink::Sink;
 
 static RETURN: Signature = Signature {
     name: "return",

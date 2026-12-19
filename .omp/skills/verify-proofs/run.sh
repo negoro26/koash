@@ -50,7 +50,7 @@ glob() {
   local ref="$root/proofs/glob/.lake/build/bin/globref"
   test -x "$ref" || { echo "FAIL: $ref missing after lake build" >&2; exit 1; }
   step "cargo test pattern (Rust fast paths vs Rust spec, and vs the Lean globref)"
-  clean KOA_LEAN_REF="$ref" cargo test --locked -p shell-kernel --lib pattern::
+  clean KOA_LEAN_REF="$ref" cargo test --locked -p shell-core --lib pattern::
 }
 
 cli() {

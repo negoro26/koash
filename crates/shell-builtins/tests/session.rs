@@ -6,9 +6,11 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 
-use shell_builtins::{Base, Chunk, run_program};
-use shell_kernel::Session;
-use shell_value::Status;
+use shell_builtins::BUILTINS;
+use shell_core::Chunk;
+use shell_core::Session;
+use shell_core::exec::{Base, run_program};
+use shell_core::value::Status;
 
 type Test = Result<(), Box<dyn Error>>;
 
@@ -40,7 +42,12 @@ fn session(dir: &Scratch) -> Result<Session, Box<dyn Error>> {
 
 fn run(session: &mut Session, script: &str) -> Result<Ran, Box<dyn Error>> {
     let (tx, rx) = channel();
-    let status = run_program(session, &shell_syntax::parse(script)?, &Base::capture(tx));
+    let status = run_program(
+        session,
+        &shell_syntax::parse(script)?,
+        &Base::capture(tx),
+        &BUILTINS,
+    );
     let stdout = rx
         .try_iter()
         .filter_map(|chunk| match chunk {

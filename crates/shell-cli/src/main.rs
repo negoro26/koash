@@ -7,6 +7,8 @@ mod invocation;
 mod rc;
 mod repl;
 mod run;
+mod surface;
+mod tui;
 
 use invocation::Invocation;
 
@@ -65,7 +67,7 @@ fn on_big_stack(work: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
         })
 }
 
-fn serve(result: Result<(), shell_value::StructuredDiagnostic>) -> ExitCode {
+fn serve(result: Result<(), shell_core::value::StructuredDiagnostic>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(diag) => {
@@ -96,7 +98,10 @@ fn main() -> ExitCode {
         Invocation::Rpc => serve(shell_rpc::serve_stdio()),
         Invocation::Socket(path) => serve(shell_rpc::serve_socket(Path::new(&path))),
         Invocation::Worker { self_cap } => serve(shell_rpc::run_worker(self_cap)),
-        Invocation::WorkerBody { self_cap } => serve(shell_rpc::run_worker_body(self_cap)),
+        Invocation::WorkerBody { self_cap } => serve(shell_rpc::run_worker_body(
+            self_cap,
+            &shell_builtins::BUILTINS,
+        )),
         Invocation::Interactive { tsp, read_rc } => {
             on_big_stack(move || repl::run_interactive(tsp, read_rc))
         }

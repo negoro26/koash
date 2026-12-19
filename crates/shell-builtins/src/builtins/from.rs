@@ -1,11 +1,12 @@
 use serde_json::Value as JsonVal;
-use shell_kernel::Session;
-use shell_value::{
+use shell_core::Session;
+use shell_core::value::{
     Code, Column, Datum, RecordBatch, Rows, Schema, StructuredDiagnostic, StructuredRecord, Value,
 };
 
 use super::common::text_lines;
-use crate::builtin::{InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{InputMode, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "from",
@@ -93,7 +94,7 @@ fn parse_delimited(bytes: &[u8], delim: char) -> Result<Value, StructuredDiagnos
     Ok(Value::from_batch(rows.finish()))
 }
 
-fn put_inferred(sink: &mut shell_value::RowSink<'_>, raw: &str) {
+fn put_inferred(sink: &mut shell_core::value::RowSink<'_>, raw: &str) {
     if raw == "true" {
         sink.put(Datum::Bool(true));
     } else if raw == "false" {

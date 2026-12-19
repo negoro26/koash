@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use shell_kernel::{Session, VarValue};
-use shell_value::{Code, Value};
+use shell_core::value::{Code, Value};
+use shell_core::{Session, VarValue};
 
 use super::fs_ops::fail;
 use super::read::{Input, ScanEnd, indexed_name, option_value, scan_record};
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "mapfile",

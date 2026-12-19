@@ -2,12 +2,12 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use shell_kernel::{Endpoint, Session};
+use shell_core::{Endpoint, Session};
 
 use super::common::resolve_path;
 use super::fs_ops::describe;
 use super::lookup;
-use crate::args::Args;
+use shell_core::exec::args::Args;
 
 const CHUNK: usize = 64 * 1024;
 const CAPTURE_CAP: usize = 16 * 1024 * 1024;
@@ -56,7 +56,7 @@ pub(crate) fn classify(session: &Session, path: &Path) -> io::Result<Operand> {
         return Ok(Operand::Null);
     }
     if let Some(n) = descriptor_number(path) {
-        return if session.procsubst.contains(&n) {
+        return if session.is_procsubst_fd(n) {
             Ok(Operand::Substitution(n))
         } else {
             Err(refused())

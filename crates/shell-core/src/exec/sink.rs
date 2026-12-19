@@ -1,0 +1,254 @@
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsFd;
+use std::sync::mpsc::Sender;
+
+use crate::value::{Code, Status, StructuredDiagnostic, Value};
+use crate::{Chunk, Endpoint, Fds, Stream, WriteFaults};
+
+pub type TerminalRender = fn(Value, &mut dyn Write, Option<&str>);
+
+#[derive(Clone, Copy)]
+pub struct Terminal {
+    render: Option<TerminalRender>,
+    force_surface: bool,
+    child_args: &'static [&'static str],
+}
+
+impl Terminal {
+    pub const PLAIN: Self = Self {
+        render: None,
+        force_surface: false,
+        child_args: &[],
+    };
+
+    pub const fn new(
+        render: TerminalRender,
+        force_surface: bool,
+        child_args: &'static [&'static str],
+    ) -> Self {
+        Self {
+            render: Some(render),
+            force_surface,
+            child_args,
+        }
+    }
+
+    pub fn child_args(self) -> &'static [&'static str] {
+        self.child_args
+    }
+}
+
+#[derive(Clone)]
+pub struct Base {
+    fds: [Endpoint; 3],
+    terminal: Terminal,
+}
+
+#[derive(Clone)]
+pub struct Sink {
+    fds: [Endpoint; 3],
+    terminal: Terminal,
+    faults: WriteFaults,
+}
+
+struct Watched<'a, W> {
+    inner: W,
+    faults: &'a WriteFaults,
+}
+
+impl<W: Write> Watched<'_, W> {
+    fn watch<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &result {
+            self.faults.record(e);
+        }
+        result
+    }
+}
+
+impl<W: Write> Write for Watched<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.watch(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.watch(result)
+    }
+}
+
+fn bad_fd() -> io::Error {
+    io::Error::from_raw_os_error(nix::libc::EBADF)
+}
+
+pub(crate) fn write_endpoint(endpoint: &Endpoint, bytes: Vec<u8>) -> io::Result<()> {
+    match endpoint {
+        Endpoint::Tty(Stream::Out) => {
+            let mut out = io::stdout().lock();
+            out.write_all(&bytes)?;
+            out.flush()
+        }
+        Endpoint::Tty(Stream::Err) => io::stderr().lock().write_all(&bytes),
+        Endpoint::Rpc(rpc) => {
+            let chunk = match rpc.stream {
+                Stream::Err => Chunk::Stderr(bytes),
+                _ => Chunk::Stdout(bytes),
+            };
+            let _ = rpc.tx.send(chunk);
+            Ok(())
+        }
+        Endpoint::Buffer(buf) => {
+            buf.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(&bytes);
+            Ok(())
+        }
+        Endpoint::File(fd) => {
+            let mut rest = &bytes[..];
+            while !rest.is_empty() {
+                match nix::unistd::write(fd.as_fd(), rest) {
+                    Ok(n) => rest = &rest[n..],
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(e) => return Err(io::Error::from(e)),
+                }
+            }
+            Ok(())
+        }
+        Endpoint::Null => Ok(()),
+        Endpoint::Closed | Endpoint::Bytes(_) | Endpoint::Tty(Stream::In) => Err(bad_fd()),
+    }
+}
+
+impl Base {
+    pub fn tty(terminal: Terminal) -> Self {
+        Self {
+            fds: [
+                Endpoint::Tty(Stream::In),
+                Endpoint::Tty(Stream::Out),
+                Endpoint::Tty(Stream::Err),
+            ],
+            terminal,
+        }
+    }
+
+    pub fn capture(tx: Sender<Chunk>) -> Self {
+        Self {
+            fds: [
+                Endpoint::Null,
+                Endpoint::rpc(Stream::Out, tx.clone()),
+                Endpoint::rpc(Stream::Err, tx),
+            ],
+            terminal: Terminal::PLAIN,
+        }
+    }
+
+    pub fn terminal(&self) -> Terminal {
+        self.terminal
+    }
+
+    pub(crate) fn endpoints(&self) -> [Endpoint; 3] {
+        self.fds.clone()
+    }
+}
+
+impl Sink {
+    pub fn from_fds(fds: &Fds, terminal: Terminal) -> Self {
+        let get = |fd| fds.get(fd).cloned().unwrap_or(Endpoint::Closed);
+        Self {
+            fds: [get(0), get(1), get(2)],
+            terminal,
+            faults: fds.faults().clone(),
+        }
+    }
+
+    pub fn terminal(&self) -> Terminal {
+        self.terminal
+    }
+
+    pub fn wants_text(&self) -> bool {
+        match &self.fds[1] {
+            Endpoint::Rpc(_) => false,
+            Endpoint::Tty(Stream::Out) => {
+                !self.terminal.force_surface && !io::stdout().is_terminal()
+            }
+            _ => true,
+        }
+    }
+
+    pub fn emit(&self, value: Value, columns: Option<&str>) {
+        match (&self.fds[1], value) {
+            (Endpoint::Rpc(rpc), Value::Batch(batch)) => {
+                let _ = rpc.tx.send(Chunk::Batch(batch));
+            }
+            (Endpoint::Tty(Stream::Out), value)
+                if self.terminal.force_surface || io::stdout().is_terminal() =>
+            {
+                if let Some(render) = self.terminal.render {
+                    let mut stdout = Watched {
+                        inner: io::stdout().lock(),
+                        faults: &self.faults,
+                    };
+                    render(value, &mut stdout, columns);
+                } else {
+                    let bytes = value.into_text_bytes();
+                    if !bytes.is_empty() {
+                        self.put_out(&self.fds[1], bytes);
+                    }
+                }
+            }
+            (out, value) => {
+                let bytes = value.into_text_bytes();
+                if !bytes.is_empty() {
+                    self.put_out(out, bytes);
+                }
+            }
+        }
+    }
+
+    fn put_out(&self, endpoint: &Endpoint, bytes: Vec<u8>) {
+        if let Err(e) = write_endpoint(endpoint, bytes) {
+            self.faults.record(&e);
+        }
+    }
+
+    pub fn stdout(&self, bytes: Vec<u8>) {
+        self.put_out(&self.fds[1], bytes);
+    }
+
+    pub fn stderr(&self, bytes: Vec<u8>) {
+        if let Err(e) = write_endpoint(&self.fds[2], bytes)
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            self.faults.raise_broken_pipe();
+        }
+    }
+
+    pub(crate) fn settle(&self, name: &str, write_error: Status, status: Status) -> Status {
+        let Some(why) = self.faults.take_failure() else {
+            return status;
+        };
+        self.diag(&StructuredDiagnostic::new(
+            Code::Stdout,
+            format!("{name}: write error: {why}"),
+            None,
+            None,
+        ));
+        status.max(write_error)
+    }
+
+    pub fn stderr_line(&self, line: &str) {
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        self.stderr(bytes);
+    }
+
+    pub fn diag(&self, diag: &StructuredDiagnostic) {
+        match &self.fds[2] {
+            Endpoint::Rpc(rpc) if rpc.stream == Stream::Err => {
+                let _ = rpc.tx.send(Chunk::Diag(Box::new(diag.clone())));
+            }
+            _ => self.stderr_line(&format!("koa: {diag}")),
+        }
+    }
+}

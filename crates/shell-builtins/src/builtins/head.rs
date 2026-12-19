@@ -1,9 +1,10 @@
-use shell_kernel::Session;
-use shell_value::Value;
+use shell_core::Session;
+use shell_core::value::Value;
 
 use super::common::{HASHLINE_COLUMNS, operands_read_stdin};
 use super::slice::{self, End};
-use crate::builtin::{InputMode, ReadBound, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{InputMode, ReadBound, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "head",

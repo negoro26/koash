@@ -7,15 +7,16 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
-use shell_kernel::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
-use shell_surface::SurfaceMode;
+use shell_core::exec::sink::Terminal;
+use shell_core::value::{Code, Status, Value};
+use shell_core::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
 use shell_syntax::ast::Name;
-use shell_value::{Code, Status, Value};
 
 use super::fs_ops::fail;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
-use crate::sink::Sink;
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "read",
@@ -489,7 +490,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     if let Some(prompt) = args.value("prompt")
         && tty_in
     {
-        Sink::from_fds(&session.fds, SurfaceMode::Plain).stderr(prompt.as_bytes().to_vec());
+        Sink::from_fds(&session.fds, Terminal::PLAIN).stderr(prompt.as_bytes().to_vec());
     }
 
     let stdin = std::io::stdin();
