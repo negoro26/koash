@@ -1101,3 +1101,56 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
     );
     fs::remove_dir_all(&own).unwrap();
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test spawns a scratch sleep child to verify Worker::terminate kills a real process"
+)]
+fn a_stalled_worker_process_is_killed_not_only_dismissed() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (worker, _control) = monitor
+        .worker(
+            "stalled-proc".to_string(),
+            None,
+            monitor.0.limits.defaults(),
+        )
+        .unwrap();
+    let mut child = Command::new("sleep").arg("100").spawn().unwrap();
+    *lock(&worker.pid) = Some(Pid::from_raw(child.id() as i32));
+    worker.stall();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stalled worker process is still alive");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test creates a scratch cgroup.kill file under the temp dir; no agent names it"
+)]
+fn terminating_a_worker_writes_cgroup_kill() {
+    let dir = std::env::temp_dir().join(format!("koa-terminate-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let kill_file = dir.join("cgroup.kill");
+    fs::write(&kill_file, "0").unwrap();
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (worker, _control) = monitor
+        .worker("grp-term".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    *lock(&worker.group) = Some(dir.clone());
+    worker.terminate();
+    assert_eq!(fs::read_to_string(&kill_file).unwrap(), "1");
+    fs::remove_dir_all(&dir).unwrap();
+}
