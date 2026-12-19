@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{self, Read, SeekFrom, Write};
 
 use shell_core::Session;
@@ -9,10 +8,10 @@ use shell_core::value::{
 };
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, Opened, ReadSeek, Window, count_newlines, hashline_rows,
-    operands_read_stdin, push_hashline_rows, raw_lines, resolve_path, usage_error,
+    GrepPlan, HASHLINE_COLUMNS, Opened, OperandRead, ReadSeek, Window, count_newlines,
+    hashline_rows, open_guarded_operand, operands_read_stdin, push_hashline_rows, raw_lines,
+    read_operand, resolve_path, usage_error,
 };
-use super::dry_read::read_guarded;
 use super::fs_ops::fail_io;
 use super::grep::grep_files;
 use super::slice::select_lines;
@@ -136,25 +135,15 @@ fn stream_raw_operands(
             }
             continue;
         }
-        let path = resolve_path(session, operand);
-        match read_guarded(session, &path) {
-            Ok(Some(bytes)) => {
-                session.record_read(&path);
+        match open_guarded_operand(session, operand) {
+            Ok(OperandRead::Bytes(bytes)) => {
                 if out.write_bytes(&bytes).is_err() {
                     break;
                 }
             }
-            Ok(None) => match File::open(&path) {
-                Ok(file) => {
-                    session.record_read(&path);
-                    match copy_reader(file, &mut out, &mut buf) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
-                        }
-                    }
-                }
+            Ok(OperandRead::File(file)) => match copy_reader(file, &mut out, &mut buf) {
+                Ok(true) => {}
+                Ok(false) => break,
                 Err(e) => {
                     fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
                 }
@@ -262,15 +251,13 @@ pub(crate) fn to_json(session: &mut Session, args: &[String]) -> Run {
     let mut first = true;
     let mut read_buf = vec![0u8; 256 * 1024];
     for operand in &args.operands {
-        let path = resolve_path(session, operand);
         let mut file_prefix = Vec::with_capacity(operand.len() + 36);
         file_prefix.extend_from_slice(b"    \"file\": ");
         let _ = write_json_str(&mut file_prefix, operand);
         file_prefix.extend_from_slice(b",\n    \"hash\": \"");
         let mut line_no = 0u64;
-        match read_guarded(session, &path) {
-            Ok(Some(bytes)) => {
-                session.record_read(&path);
+        match open_guarded_operand(session, operand) {
+            Ok(OperandRead::Bytes(bytes)) => {
                 append_json_chunk(&bytes, &file_prefix, &mut line_no, &mut first, &mut out);
                 if let Some(s) = stream.as_mut()
                     && !out.is_empty()
@@ -279,58 +266,52 @@ pub(crate) fn to_json(session: &mut Session, args: &[String]) -> Run {
                     out.clear();
                 }
             }
-            Ok(None) => match File::open(&path) {
-                Ok(mut file) => {
-                    session.record_read(&path);
-                    let mut filled = 0usize;
-                    loop {
-                        let read = match file.read(&mut read_buf[filled..]) {
-                            Ok(n) => n,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(e) => {
-                                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
-                                break;
-                            }
-                        };
-                        let eof = read == 0;
-                        filled += read;
-                        let end = if eof {
-                            filled
-                        } else if let Some(at) = memchr::memrchr(b'\n', &read_buf[..filled]) {
-                            at + 1
-                        } else {
-                            read_buf.resize(read_buf.len() * 2, 0);
-                            continue;
-                        };
-                        if end > 0 {
-                            append_json_chunk(
-                                &read_buf[..end],
-                                &file_prefix,
-                                &mut line_no,
-                                &mut first,
-                                &mut out,
-                            );
-                            if let Some(s) = stream.as_mut()
-                                && out.len() >= 128 * 1024
-                            {
-                                let failed = s.write_bytes(&out).is_err();
-                                out.clear();
-                                if failed {
-                                    break;
-                                }
-                            }
-                        }
-                        if eof {
+            Ok(OperandRead::File(mut file)) => {
+                let mut filled = 0usize;
+                loop {
+                    let read = match file.read(&mut read_buf[filled..]) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
                             break;
                         }
-                        read_buf.copy_within(end..filled, 0);
-                        filled -= end;
+                    };
+                    let eof = read == 0;
+                    filled += read;
+                    let end = if eof {
+                        filled
+                    } else if let Some(at) = memchr::memrchr(b'\n', &read_buf[..filled]) {
+                        at + 1
+                    } else {
+                        read_buf.resize(read_buf.len() * 2, 0);
+                        continue;
+                    };
+                    if end > 0 {
+                        append_json_chunk(
+                            &read_buf[..end],
+                            &file_prefix,
+                            &mut line_no,
+                            &mut first,
+                            &mut out,
+                        );
+                        if let Some(s) = stream.as_mut()
+                            && out.len() >= 128 * 1024
+                        {
+                            let failed = s.write_bytes(&out).is_err();
+                            out.clear();
+                            if failed {
+                                break;
+                            }
+                        }
                     }
+                    if eof {
+                        break;
+                    }
+                    read_buf.copy_within(end..filled, 0);
+                    filled -= end;
                 }
-                Err(e) => {
-                    fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
-                }
-            },
+            }
             Err(e) => {
                 fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
             }
@@ -410,17 +391,8 @@ pub(crate) fn read(
             };
             ("<stdin>", bytes)
         } else {
-            let path = resolve_path(session, operand);
-            let read = match read_guarded(session, &path) {
-                Ok(Some(bytes)) => Ok(bytes),
-                Ok(None) => std::fs::read(&path),
-                Err(e) => Err(e),
-            };
-            match read {
-                Ok(bytes) => {
-                    session.record_read(&path);
-                    (*operand, bytes)
-                }
+            match read_operand(session, operand, true) {
+                Ok((_, bytes)) => (*operand, bytes),
                 Err(e) => {
                     fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
                     continue;
@@ -511,17 +483,12 @@ fn skipped_whole(s: &mut dyn ReadSeek, len: u64, skip: u64) -> io::Result<Option
 fn windowed(session: &mut Session, operands: &[&str], window: Window) -> Value {
     let mut sources: Vec<(&str, Opened)> = Vec::new();
     for &operand in operands {
-        let path = resolve_path(session, operand);
-        let opened = match read_guarded(session, &path) {
-            Ok(Some(bytes)) => Ok(Opened::from_bytes(bytes)),
-            Ok(None) => Opened::new(&path),
-            Err(e) => Err(e),
-        };
+        let opened = open_guarded_operand(session, operand).and_then(|read| match read {
+            OperandRead::Bytes(bytes) => Ok(Opened::from_bytes(bytes)),
+            OperandRead::File(file) => Opened::from_file(file),
+        });
         match opened {
-            Ok(opened) => {
-                session.record_read(&path);
-                sources.push((operand, opened));
-            }
+            Ok(opened) => sources.push((operand, opened)),
             Err(e) => {
                 fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
             }

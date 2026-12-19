@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use shell_core::Session;
 use shell_core::value::{Code, FileMode, OrBlank, Record, Rows, UnixTime, Value, record};
 
-use super::common::{kind_of, resolve_path, usage_error};
+use super::common::{kind_of, metadata_operand, usage_error};
 use super::fs_ops::fail_io;
 use crate::builtin;
 use shell_core::exec::args::Args;
@@ -40,15 +40,13 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     }
     let mut rows = Rows::of::<StatRow>(0);
     for arg in &args.operands {
-        let p = resolve_path(session, arg);
-        let meta = match std::fs::symlink_metadata(&p) {
-            Ok(meta) => meta,
+        let meta = match metadata_operand(session, arg, false) {
+            Ok((_, meta)) => meta,
             Err(e) => {
                 fail_io(session, Code::Stat, format!("cannot stat '{arg}'"), &e);
                 continue;
             }
         };
-        session.record_read(&p);
         let perms = meta.permissions();
         rows.push(&StatRow {
             kind: kind_of(&meta),

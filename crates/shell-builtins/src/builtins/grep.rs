@@ -17,8 +17,8 @@ use shell_core::value::{
 };
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, push_hashline_line,
-    resolve_path, usage_error,
+    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, open_file_operand,
+    push_hashline_line, resolve_path, usage_error,
 };
 use super::fs_ops::{describe, fail, fail_io};
 use super::line_matcher::LineMatcher;
@@ -1085,11 +1085,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
     };
     let mut total = 0u64;
     for (index, &operand) in files.iter().enumerate() {
-        let path = resolve_path(session, operand);
-        let opened = File::open(&path);
-        if opened.is_ok() {
-            session.record_read(&path);
-        }
+        let opened = open_file_operand(session, operand);
         let result = if plan.count || raw_text || !keep.full() {
             opened.and_then(|file| {
                 let reader = NulMap::new(file, Rc::clone(&binary), true);

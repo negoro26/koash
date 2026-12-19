@@ -8,7 +8,7 @@ use shell_core::value::{
     Code, Line, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record,
 };
 
-use super::common::{resolve_path, what_if};
+use super::common::{read_operand, what_if};
 use crate::builtin;
 use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
@@ -250,10 +250,8 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         ));
     };
 
-    let path = resolve_path(session, file_arg);
-    let content = std::fs::read(&path)
+    let (path, content) = read_operand(session, file_arg, false)
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchRead, &e, None))?;
-    session.record_read(&path);
     let located = locate_lines(&content, start, end).map_err(|(line, total)| {
         StructuredDiagnostic::new(
             Code::HashMismatch,
