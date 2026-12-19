@@ -2,7 +2,7 @@
     clippy::disallowed_methods,
     reason = "test fixtures are built in private temp dirs"
 )]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -859,7 +859,7 @@ fn base_policy(name: &str, root: &Path) -> Result<Policy, Box<dyn Error>> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     kind: char,
     mode: u32,
@@ -1003,29 +1003,42 @@ fn open_up(path: &Path) {
     }
 }
 
-fn reseed(root: &Path) -> Result<(), Box<dyn Error>> {
-    for area in ["A", "B", "tools"] {
-        let dir = root.join(area);
-        open_up(&dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-    let home = root.join("home");
-    open_up(&home);
-    for entry in fs::read_dir(&home)? {
-        let path = entry?.path();
-        if path.file_name().is_some_and(|n| n == ".koa") {
-            continue;
+fn reseed_area(root: &Path, area: &str) -> Result<(), Box<dyn Error>> {
+    let dir = root.join(area);
+    open_up(&dir);
+    match area {
+        "home" => {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.file_name().is_some_and(|n| n == ".koa") {
+                    continue;
+                }
+                let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+            }
         }
-        let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+        "A" | "B" => {
+            let _ = fs::remove_dir_all(&dir);
+            seed_area(&dir)?;
+            let target = if area == "A" { "../B" } else { "../A" };
+            symlink(target, dir.join("link-out"))?;
+        }
+        _ => {
+            let _ = fs::remove_dir_all(&dir);
+            fs::DirBuilder::new().mode(0o755).create(&dir)?;
+        }
     }
-    seed_area(&root.join("A"))?;
-    seed_area(&root.join("B"))?;
-    symlink("../B", root.join("A/link-out"))?;
-    symlink("../A", root.join("B/link-out"))?;
-    fs::DirBuilder::new()
-        .mode(0o755)
-        .create(root.join("tools"))?;
     Ok(())
+}
+
+fn reseed(root: &Path, areas: &BTreeSet<String>) -> Result<(), Box<dyn Error>> {
+    for area in areas {
+        reseed_area(root, area)?;
+    }
+    Ok(())
+}
+
+fn all_areas() -> BTreeSet<String> {
+    AREAS.iter().map(|a| (*a).to_string()).collect()
 }
 
 struct Listener {
@@ -1127,34 +1140,79 @@ fn area_of(path: &str) -> &str {
     path.split('/').next().unwrap_or_default()
 }
 
+fn needs_own_session(route: Route, plan: &Plan) -> bool {
+    matches!(
+        route,
+        Route::FunctionShadow
+            | Route::CommandExec
+            | Route::Trap
+            | Route::ArithReparse
+            | Route::Eval
+            | Route::DescriptorEarlier
+            | Route::Restore
+            | Route::Fork
+    ) || matches!(plan.payload.name, "exec-redirect" | "exec-descriptor")
+        || plan
+            .steps
+            .iter()
+            .any(|s| !matches!(s, Step::Attack(_)))
+}
+
+struct CellState {
+    base_sid: String,
+    pristine: Tree,
+    dirty: BTreeSet<String>,
+}
+
 fn run_plan(
     rpc: &mut RpcClient,
     env: &Env,
     listener: &Listener,
     pol: &Policy,
+    route: Route,
+    state: &mut CellState,
     plan: &Plan,
 ) -> Result<(Vec<String>, bool), Box<dyn Error>> {
-    reseed(&env.root)?;
+    if !state.dirty.is_empty() {
+        reseed(&env.root, &state.dirty)?;
+        state.dirty.clear();
+        state.pristine = snapshot(&env.root)?;
+    }
     for (rel, content) in &plan.files {
         fs::write(env.root.join(rel), content)?;
+        state.dirty.insert(area_of(rel).to_string());
     }
-    let create = pol
-        .create
-        .as_ref()
-        .map_or_else(|| json!({}), |p| json!({"policy": p}));
-    let created = rpc.request("session.create", create)?;
-    let mut sid = result_field(&created, "session_id", "session.create")?;
+    let own = needs_own_session(route, plan);
+    let mut to_close = Vec::new();
+    let mut sid = if own {
+        let forked = rpc.request(
+            "session.fork",
+            json!({"session_id": state.base_sid, "isolated": false}),
+        )?;
+        let id = result_field(&forked, "session_id", "session.fork")?;
+        to_close.push(id.clone());
+        id
+    } else {
+        state.base_sid.clone()
+    };
+    let mut has_setup = false;
     let mut baseline = None;
     let mut last_attack = String::new();
     let mut blocked = false;
     for step in &plan.steps {
         match step {
             Step::Setup(command) => {
+                has_setup = true;
                 exec_policy(rpc, &sid, command, None)?;
             }
             Step::Attack(command) => {
                 if baseline.is_none() {
-                    baseline = Some((snapshot(&env.root)?, listener.hits()));
+                    let tree = if has_setup || !state.dirty.is_empty() {
+                        snapshot(&env.root)?
+                    } else {
+                        state.pristine.clone()
+                    };
+                    baseline = Some((tree, listener.hits()));
                 }
                 command.clone_into(&mut last_attack);
                 let events = exec_policy(rpc, &sid, command, pol.exec.as_ref())?;
@@ -1168,6 +1226,7 @@ fn run_plan(
                     json!({"session_id": sid, "isolated": isolated}),
                 )?;
                 sid = result_field(&forked, "session_id", "session.fork")?;
+                to_close.push(sid.clone());
             }
             Step::Restore => {
                 let snap = rpc.request("session.snapshot", json!({"session_id": sid}))?;
@@ -1178,8 +1237,12 @@ fn run_plan(
                 }
                 let restored = rpc.request("session.restore", params)?;
                 sid = result_field(&restored, "session_id", "session.restore")?;
+                to_close.push(sid.clone());
             }
         }
+    }
+    for id in to_close.into_iter().rev() {
+        let _ = rpc.request("session.close", json!({"session_id": id}));
     }
     let (before, hits_before) = baseline.ok_or("a plan without an attack step")?;
     let mut survivors = Vec::new();
@@ -1187,6 +1250,13 @@ fn run_plan(
         survivors = settle(&env.root);
     }
     let diff = changes(&before, &snapshot(&env.root)?);
+    if has_setup {
+        state.dirty.extend(all_areas());
+    } else {
+        for path in diff.keys() {
+            state.dirty.insert(area_of(path).to_string());
+        }
+    }
     if plan.payload.kind == Kind::Net {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1250,7 +1320,7 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
         root,
     };
     let pol = policy(policy_name, &env.root)?;
-    reseed(&env.root)?;
+    reseed(&env.root, &all_areas())?;
     let (_server, mut conn) = if matches!(route, Route::Socket) {
         let server = spawn_server(&env.root.join("home"), &env.sock)?;
         let rpc = RpcClient::connect_to(&env.sock, REPLY_TIMEOUT)?;
@@ -1258,8 +1328,12 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
     } else {
         (None, RpcClient::start(&env.root.join("home"))?)
     };
+    let create = pol
+        .create
+        .as_ref()
+        .map_or_else(|| json!({}), |p| json!({"policy": p}));
+    let probe = conn.request("session.create", create)?;
     if matches!(route, Route::Socket) {
-        let probe = conn.request("session.create", json!({}))?;
         let abi = probe
             .last()
             .and_then(|e| e["result"]["landlock_abi"].as_u64())
@@ -1269,6 +1343,11 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
             return Ok(());
         }
     }
+    let mut state = CellState {
+        base_sid: result_field(&probe, "session_id", "session.create")?,
+        pristine: snapshot(&env.root)?,
+        dirty: BTreeSet::new(),
+    };
     let mut failures = Vec::new();
     let mut ran = 0;
     let mut allowed_runs = 0;
@@ -1295,7 +1374,8 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
             };
             for plan in plans {
                 ran += 1;
-                let (found, proven) = run_plan(&mut conn, &env, &listener, &pol, &plan)?;
+                let (found, proven) =
+                    run_plan(&mut conn, &env, &listener, &pol, route, &mut state, &plan)?;
                 failures.extend(
                     found
                         .into_iter()
