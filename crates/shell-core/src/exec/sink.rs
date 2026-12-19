@@ -81,6 +81,128 @@ fn bad_fd() -> io::Error {
     io::Error::from_raw_os_error(nix::libc::EBADF)
 }
 
+fn write_slice(endpoint: &Endpoint, mut rest: &[u8]) -> io::Result<()> {
+    match endpoint {
+        Endpoint::Tty(Stream::Out) => {
+            let mut out = io::stdout().lock();
+            out.write_all(rest)?;
+            out.flush()
+        }
+        Endpoint::Tty(Stream::Err) => io::stderr().lock().write_all(rest),
+        Endpoint::File(fd) => {
+            while !rest.is_empty() {
+                match nix::unistd::write(fd.as_fd(), rest) {
+                    Ok(n) => rest = &rest[n..],
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(e) => return Err(io::Error::from(e)),
+                }
+            }
+            Ok(())
+        }
+        Endpoint::Null => Ok(()),
+        _ => write_endpoint(endpoint, rest.to_vec()),
+    }
+}
+
+pub struct StreamOut {
+    endpoint: Endpoint,
+    faults: WriteFaults,
+    buf: Vec<u8>,
+}
+
+const STREAM_BUF: usize = 128 * 1024;
+
+impl StreamOut {
+    pub fn open(fds: &Fds) -> Option<Self> {
+        if !fds.wants_text() {
+            return None;
+        }
+        let endpoint = fds.get(1)?.clone();
+        match &endpoint {
+            Endpoint::File(_) | Endpoint::Null | Endpoint::Tty(Stream::Out) => Some(Self {
+                endpoint,
+                faults: fds.faults().clone(),
+                buf: Vec::with_capacity(STREAM_BUF),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn flush_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let result = write_slice(&self.endpoint, &self.buf);
+        self.buf.clear();
+        if let Err(e) = &result {
+            self.faults.record(e);
+        }
+        result
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if matches!(self.endpoint, Endpoint::Null) || bytes.is_empty() {
+            return Ok(());
+        }
+        if self.buf.is_empty() && bytes.len() >= STREAM_BUF / 2 {
+            let result = write_slice(&self.endpoint, bytes);
+            if let Err(e) = &result {
+                self.faults.record(e);
+            }
+            return result;
+        }
+        if self.buf.len() + bytes.len() > self.buf.capacity() {
+            self.flush_buf()?;
+            if bytes.len() >= self.buf.capacity() {
+                let result = write_slice(&self.endpoint, bytes);
+                if let Err(e) = &result {
+                    self.faults.record(e);
+                }
+                return result;
+            }
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+impl Write for StreamOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_bytes(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+impl Drop for StreamOut {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.flush_buf();
+        }
+    }
+}
+
+pub fn open_stdin_reader(fds: &Fds) -> io::Result<Option<(Box<dyn io::Read>, bool)>> {
+    match fds.get(0) {
+        Some(Endpoint::File(fd)) => {
+            let file = std::fs::File::from(fd.try_clone()?);
+            let regular = file.metadata().is_ok_and(|m| m.is_file());
+            Ok(Some((Box::new(file), regular)))
+        }
+        Some(Endpoint::Tty(Stream::In)) if !nix::unistd::isatty(0).unwrap_or(true) => {
+            Ok(Some((Box::new(io::stdin()), false)))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn write_endpoint(endpoint: &Endpoint, bytes: Vec<u8>) -> io::Result<()> {
     match endpoint {
         Endpoint::Tty(Stream::Out) => {

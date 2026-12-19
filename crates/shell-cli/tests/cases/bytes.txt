@@ -254,3 +254,53 @@ differ
 1
 unchanged
 patched
+
+#### grep binary window boundary at 65536 and 98303 suppresses earlier matches across all paths
+## setup: python3 -c 'open("n65536","wb").write(b"hit\n"+b"a"*65532+b"\0tail\n"); open("n98303","wb").write(b"hit\n"+b"a"*98299+b"\0tail\n")'
+grep hit n65536 2>e1; echo d1:$?; grep -c "binary file matches" e1
+grep hit < n65536 2>e2; echo s1:$?; grep -c "binary file matches" e2
+cat n65536 | grep hit 2>e3; echo f1:$?; grep -c "binary file matches" e3
+grep hit n98303 2>e4; echo d2:$?; grep -c "binary file matches" e4
+grep hit < n98303 2>e5; echo s2:$?; grep -c "binary file matches" e5
+cat n98303 | grep hit 2>e6; echo f2:$?; grep -c "binary file matches" e6
+---
+d1:0
+1
+s1:0
+1
+f1:0
+1
+d2:0
+1
+s2:0
+1
+f2:0
+1
+
+#### grep binary window boundary at 98304 and 131072 prints earlier matches across all paths
+## setup: python3 -c 'open("n98304","wb").write(b"hit\n"+b"a"*98300+b"\0hit2\n"); open("n131072","wb").write(b"hit\n"+b"a"*131068+b"\0hit2\n")'
+grep hit n98304 2>e1; echo d1:$?; grep -c "binary file matches" e1
+grep hit < n98304 2>e2; echo s1:$?; grep -c "binary file matches" e2
+cat n98304 | grep hit 2>e3; echo f1:$?; grep -c "binary file matches" e3
+grep hit n131072 2>e4; echo d2:$?; grep -c "binary file matches" e4
+grep hit < n131072 2>e5; echo s2:$?; grep -c "binary file matches" e5
+cat n131072 | grep hit 2>e6; echo f2:$?; grep -c "binary file matches" e6
+---
+hit
+d1:0
+1
+hit
+s1:0
+1
+hit
+f1:0
+1
+hit
+d2:0
+1
+hit
+s2:0
+1
+hit
+f2:0
+1

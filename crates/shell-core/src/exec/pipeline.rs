@@ -141,6 +141,14 @@ impl<'a> Stage<'a> {
         !self.redirs.is_empty()
     }
 
+    pub fn has_stdin_redir(&self) -> bool {
+        redirects_stdin(self.redirs)
+    }
+
+    pub fn has_no_env_or_assigns(&self) -> bool {
+        self.env.is_empty() && self.assigns.is_empty() && self.arrays.is_empty()
+    }
+
     pub fn argv(&self) -> &[String] {
         &self.argv
     }
@@ -927,34 +935,47 @@ fn builtin_input(
     builtin: &dyn Builtin,
     stage: &Stage,
     input: Link,
-    fds: &Fds,
+    fds: &mut Fds,
     ambient: &Fds,
     watch: Option<Pid>,
     plan: &Plan,
 ) -> Result<Value, StructuredDiagnostic> {
     let args = &stage.argv[1..];
-    let stdin = fds.get(0).unwrap_or(&Endpoint::Closed);
-    let redirected = !ambient.get(0).is_some_and(|e| e.same(stdin));
+    let stdin = fds.get(0).cloned().unwrap_or(Endpoint::Closed);
+    let redirected = !ambient.get(0).is_some_and(|e| e.same(&stdin));
     let io_err = |e: std::io::Error| StructuredDiagnostic::from_io(Code::Stdin, &e, None);
     let reads = builtin.reads_input(args);
     let bound = builtin.read_bound(args);
+    let stream = builtin.streams_stdin(args, fds.wants_text()) && bound.is_none();
     if redirected && redirects_stdin(stage.redirs) && reads {
-        return read_endpoint(stdin, bound)
+        if stream && matches!(stdin, Endpoint::File(_) | Endpoint::Tty(Stream::In)) {
+            return Ok(Value::Empty);
+        }
+        return read_endpoint(&stdin, bound)
             .map(Value::Bytes)
             .map_err(io_err);
     }
     match input {
         Link::Value(value) => Ok(value),
         Link::Pipe(_) if !reads => Ok(Value::Empty),
-        Link::Pipe(fd) => match watch {
-            Some(producers) => read_pipe_watching(plan, fd, producers, bound),
-            None => read_bounded(std::fs::File::from(fd), bound),
+        Link::Pipe(fd) => {
+            if stream && watch.is_none() {
+                fds.set(0, Endpoint::File(Arc::new(fd)));
+                return Ok(Value::Empty);
+            }
+            match watch {
+                Some(producers) => read_pipe_watching(plan, fd, producers, bound),
+                None => read_bounded(std::fs::File::from(fd), bound),
+            }
+            .map(Value::Bytes)
+            .map_err(|e| StructuredDiagnostic::from_io(Code::Pipe, &e, None))
         }
-        .map(Value::Bytes)
-        .map_err(|e| StructuredDiagnostic::from_io(Code::Pipe, &e, None)),
         Link::None => {
-            if (is_live(stdin) || matches!(stdin, Endpoint::Bytes(_))) && reads {
-                read_endpoint(stdin, bound)
+            if (is_live(&stdin) || matches!(stdin, Endpoint::Bytes(_))) && reads {
+                if stream && matches!(stdin, Endpoint::File(_) | Endpoint::Tty(Stream::In)) {
+                    return Ok(Value::Empty);
+                }
+                read_endpoint(&stdin, bound)
                     .map(Value::Bytes)
                     .map_err(io_err)
             } else {
@@ -1034,7 +1055,11 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
 
         let mut fds = ambient.clone();
         let input = match incoming {
-            Link::Value(_) | Link::Pipe(_) if native => incoming,
+            Link::Value(_) if native => {
+                fds.set(0, Endpoint::Null);
+                incoming
+            }
+            Link::Pipe(_) if native => incoming,
             Link::Value(value) => {
                 fds.set(0, Endpoint::Bytes(ByteSource::new(value.into_text_bytes())));
                 Link::None
@@ -1101,14 +1126,12 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     .as_ref()
                     .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
                 fds.want_text(if piped {
-                    stages
-                        .get(idx + 1)
-                        .is_some_and(|next| takes_text(session, next))
+                    downstream_takes_text(session, &stages[idx + 1..], &ambient, plan.ctx.terminal)
                 } else {
                     sink.wants_text()
                 });
                 let watch = launched.pgid.filter(|_| session.interactive());
-                let result = builtin_input(*builtin, stage, input, &fds, &ambient, watch, plan)
+                let result = builtin_input(*builtin, stage, input, &mut fds, &ambient, watch, plan)
                     .and_then(|value| {
                         isolated(session, !single, Ok(Value::Empty), |session| {
                             run_native(session, *builtin, stage, value, &fds, plan.ctx)
@@ -1329,6 +1352,53 @@ fn text_twin(
         return None;
     }
     Some(writes.iter().map(|raw| session.resolve_path(raw)).collect())
+}
+
+fn is_identity_cat(stage: &Stage) -> bool {
+    stage.builtin().is_some_and(|b| b.signature().name == "cat")
+        && stage.argv.len() == 1
+        && stage.fused.is_none()
+        && stage.env.is_empty()
+        && stage.assigns.is_empty()
+        && stage.arrays.is_empty()
+        && !redirects_stdin(stage.redirs)
+}
+
+fn redirects_stdout(redirs: &[Redirection]) -> bool {
+    redirs.iter().any(|r| {
+        r.fd.unwrap_or_else(|| r.kind.default_fd()) == 1
+            && matches!(
+                r.kind,
+                RedirectKind::Write
+                    | RedirectKind::Append
+                    | RedirectKind::Clobber
+                    | RedirectKind::ReadWrite
+                    | RedirectKind::DupWrite
+            )
+    })
+}
+
+fn downstream_takes_text(
+    session: &Session,
+    rest: &[Stage],
+    ambient: &Fds,
+    terminal: Terminal,
+) -> bool {
+    let mut i = 0;
+    while let Some(stage) = rest.get(i) {
+        if is_identity_cat(stage) {
+            if redirects_stdout(stage.redirs) {
+                return true;
+            }
+            if i + 1 == rest.len() {
+                return Sink::from_fds(ambient, terminal).wants_text();
+            }
+            i += 1;
+            continue;
+        }
+        return takes_text(session, stage);
+    }
+    false
 }
 
 fn takes_text(session: &Session, stage: &Stage) -> bool {

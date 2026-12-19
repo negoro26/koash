@@ -1,4 +1,5 @@
 use shell_core::Session;
+use shell_core::exec::StreamOut;
 use shell_core::value::{Code, RecordBatch, StructuredDiagnostic, Value, batch_to_compact_sigil};
 
 use crate::builtin;
@@ -13,15 +14,21 @@ static SIGNATURE: Signature = Signature {
 
 builtin!(ToFormat, &SIGNATURE, run);
 
-fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
+fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
     let batch = input.into_batch();
     match fmt {
         "json" => {
-            let mut json = serde_json::to_string_pretty(&batch.records())
+            if let Some(mut stream) = StreamOut::open(&session.fds) {
+                let _ = batch.write_pretty_json(&mut stream);
+                let _ = stream.finish();
+                return Ok(Value::Empty);
+            }
+            let mut out = Vec::with_capacity(batch.nrows().saturating_mul(64).max(4));
+            batch
+                .write_pretty_json(&mut out)
                 .map_err(|e| StructuredDiagnostic::new(Code::Json, e.to_string(), None, None))?;
-            json.push('\n');
-            Ok(Value::from_bytes(json.into_bytes()))
+            Ok(Value::from_bytes(out))
         }
         "compact" => {
             let sigil = batch_to_compact_sigil(&batch);
