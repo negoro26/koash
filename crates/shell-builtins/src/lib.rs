@@ -12,6 +12,11 @@ macro_rules! builtin {
             $hook(args)
         }
     };
+    (@streams_stdin $hook:path) => {
+        fn streams_stdin(&self, args: &[String], wants_text: bool) -> bool {
+            $hook(args, wants_text)
+        }
+    };
     (@read_bound $hook:path) => {
         fn read_bound(&self, args: &[String]) -> Option<shell_core::exec::ReadBound> {
             $hook(args)

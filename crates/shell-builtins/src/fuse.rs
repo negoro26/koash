@@ -13,6 +13,7 @@ pub(crate) enum Fused {
     Window(Window),
     Grep(GrepPlan),
     Ls(LsPlan),
+    CatToJson,
 }
 
 impl FusedStage for Fused {
@@ -21,6 +22,7 @@ impl FusedStage for Fused {
             Fused::Window(window) => cat::read(session, args, Some(*window), input),
             Fused::Grep(plan) => cat::grepped(session, args, plan),
             Fused::Ls(plan) => ls::run_fused(session, args, plan, input),
+            Fused::CatToJson => cat::to_json(session, args),
         }
     }
 }
@@ -75,16 +77,31 @@ fn absorb(next: &mut Stage<'_>) -> Option<Window> {
     Some(window)
 }
 
+fn is_to_json(stage: &Stage<'_>) -> bool {
+    let args = stage.argv().get(1..).unwrap_or_default();
+    stage.builtin().is_some_and(|b| b.signature().name == "to")
+        && stage.has_no_env_or_assigns()
+        && !stage.has_stdin_redir()
+        && (args.is_empty() || (args.len() == 1 && args[0] == "json"))
+}
+
 pub(crate) fn apply(stages: &mut [Stage<'_>]) {
     ls_rule::apply(stages);
     if grep_rule::apply(stages) {
         return;
     }
     let [cat, next, ..] = stages else { return };
-    if is_plain_cat(cat)
-        && let Some(window) = absorb(next)
-    {
-        cat.set_fused(Box::new(Fused::Window(window)));
+    if is_plain_cat(cat) {
+        if is_to_json(next)
+            && let Some(identity) = cat.builtin()
+        {
+            next.replace_builtin(identity, vec![cat.argv()[0].clone()]);
+            cat.set_fused(Box::new(Fused::CatToJson));
+            return;
+        }
+        if let Some(window) = absorb(next) {
+            cat.set_fused(Box::new(Fused::Window(window)));
+        }
     }
 }
 

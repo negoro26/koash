@@ -53,7 +53,7 @@ The third column is the part of `model/PolicyCeiling.tla` or `model/RealKernel.t
 | `crates/shell-cli/src/attach.rs` | `fn refuse_unattachable`, `fn policy_variable_set`, `const POLICY_VARIABLES`, `Settings::from_env`, `Settings::request`, `fn attach`, `fn try_attach_socket` | `AttachFindsNoServer`, `FailClosed`; the policy `request` sends is a `Reqs` element |
 | `crates/shell-core/src/exec/pipeline.rs` | `const NETWORK_COMMANDS` | `Cmds`: a visible command with `net` |
 | `crates/shell-builtins/src/builtins/dry_read.rs` | `fn dry_run_read_refusal` | `Rejects`: under `dry_run` only koa's own builtins run |
-| `crates/shell-builtins/src/builtins/mod.rs` | `fn would_defer`, `fn runs_system_program_on_text` | `Rejects`: an external program under `dry_run` |
+| `crates/shell-builtins/src/builtins.rs` | `fn would_defer`, `fn runs_system_program_on_text` | `Rejects`: an external program under `dry_run` |
 
 Assumptions the model and the replay do not check:
 

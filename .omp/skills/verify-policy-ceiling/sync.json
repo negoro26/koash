@@ -402,12 +402,12 @@
   ]
  ],
  "items": {
-  "crates/shell-builtins/src/builtins/dry_read.rs": {
-   "fn dry_run_read_refusal": "800d22152c7a8058"
-  },
-  "crates/shell-builtins/src/builtins/mod.rs": {
+  "crates/shell-builtins/src/builtins.rs": {
    "fn runs_system_program_on_text": "f57794e0b0cfc378",
    "fn would_defer": "e0d64ea78e8c23be"
+  },
+  "crates/shell-builtins/src/builtins/dry_read.rs": {
+   "fn dry_run_read_refusal": "800d22152c7a8058"
   },
   "crates/shell-cli/src/attach.rs": {
    "Settings::from_env": "75da4f7d0561d033",
@@ -450,10 +450,10 @@
    "Session::snapshot": "293838ce1438d7df",
    "struct ForkImage": "cf3000096d38b06f",
    "struct SessionSnapshot": "8de5e1c2af64cf18",
-   "struct SessionState": "f869b3cc8a729c0f"
+   "struct SessionState": "4c76e4f699b00db6"
   },
   "crates/shell-core/src/state/session.rs": {
-   "Session::blank": "34ccfbf72b38bef1",
+   "Session::blank": "931c45a382393b45",
    "Session::end_exec": "e0bb7c80d7050a5f",
    "Session::fork_image": "33243b6b8d2d6ea0",
    "Session::from_fork_image": "95330607819f5474",
@@ -467,7 +467,7 @@
    "Session::release_sandbox": "860bc73cac1d8ee8",
    "Session::rooted": "ce4b61a035b52902",
    "Session::write_roots": "2bae3c94aee66f3f",
-   "struct Session": "61e68c4b26c12fd1"
+   "struct Session": "51fc3f607ecd35a3"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "4616b0ef3a66e48d",

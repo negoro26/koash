@@ -477,17 +477,11 @@ impl<'a> Expander<'a> {
             out.push(text.clone());
             return Ok(());
         }
-        let mut syms = Vec::new();
         if let Some(value) = self.sole_value(&word.parts)? {
-            if self.session.options.noglob || !value.contains(['*', '?', '[']) {
-                split_value(&value, self.session.vars.ifs(), out);
-                return Ok(());
-            }
-            syms.extend(value.chars().map(|ch| Sym {
-                ch,
-                kind: Kind::Value,
-            }));
-        } else {
+            return self.expand_sole_value(value, out);
+        }
+        let mut syms = Vec::new();
+        {
             let mut shape = Shape::default();
             if single_field(&word.parts, false, &mut shape)
                 && !(shape.arith && shape.may_bail)
@@ -509,7 +503,32 @@ impl<'a> Expander<'a> {
             }
             self.parts(&word.parts, false, &mut syms)?;
         }
-        for field in split_fields(&syms, self.session.vars.ifs()) {
+        self.glob_fields(&syms, out)
+    }
+
+    pub(crate) fn expand_sole_value(
+        &mut self,
+        value: String,
+        out: &mut Vec<String>,
+    ) -> Expanded<()> {
+        if self.session.options.noglob
+            || memchr::memchr3(b'*', b'?', b'[', value.as_bytes()).is_none()
+        {
+            split_value(&value, self.session.vars.ifs(), out);
+            return Ok(());
+        }
+        let syms: Vec<Sym> = value
+            .chars()
+            .map(|ch| Sym {
+                ch,
+                kind: Kind::Value,
+            })
+            .collect();
+        self.glob_fields(&syms, out)
+    }
+
+    fn glob_fields(&mut self, syms: &[Sym], out: &mut Vec<String>) -> Expanded<()> {
+        for field in split_fields(syms, self.session.vars.ifs()) {
             if !self.session.options.noglob && has_meta(&field.syms) {
                 let matches = pathname_expand(
                     &field.syms,
@@ -1359,7 +1378,26 @@ pub(crate) fn split_fields(syms: &[Sym], ifs: &str) -> Vec<Field> {
     fields
 }
 
+pub(crate) fn iter_default_ifs(value: &str) -> impl Iterator<Item = &str> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        (start < i).then(|| &value[start..i])
+    })
+}
+
 fn split_value(value: &str, ifs: &str, out: &mut Vec<String>) {
+    if ifs == " \t\n" {
+        out.extend(iter_default_ifs(value).map(str::to_owned));
+        return;
+    }
     let mut current = String::new();
     let mut ws_ended_field = false;
     for ch in value.chars() {

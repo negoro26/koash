@@ -1,7 +1,12 @@
-use std::io::{self, SeekFrom};
+use std::fs::File;
+use std::io::{self, Read, SeekFrom, Write};
 
 use shell_core::Session;
-use shell_core::value::{Code, StructuredDiagnostic, Value};
+use shell_core::exec::{StreamOut, open_stdin_reader};
+use shell_core::value::{
+    Code, StructuredDiagnostic, Value, hashline_bytes, hashline_bytes_x4, write_json_str,
+    write_u64_ascii,
+};
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Opened, ReadSeek, Window, count_newlines, hashline_rows,
@@ -41,7 +46,13 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(Cat, &SIGNATURE, run, reads_input = reads_input);
+builtin!(
+    Cat,
+    &SIGNATURE,
+    run,
+    reads_input = reads_input,
+    streams_stdin = streams_stdin
+);
 
 fn parse_line_range(spec: &str) -> Result<(u64, u64), StructuredDiagnostic> {
     let invalid = || {
@@ -77,6 +88,267 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     read(session, args, None, input)
 }
 
+fn copy_reader(mut reader: impl Read, out: &mut StreamOut, buf: &mut [u8]) -> io::Result<bool> {
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if out.write_bytes(&buf[..n]).is_err() {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn stream_raw_operands(
+    session: &mut Session,
+    operands: &[&str],
+    mut stdin: Option<Value>,
+    mut out: StreamOut,
+) -> Value {
+    let mut buf = vec![0u8; 128 * 1024];
+    for operand in operands {
+        if *operand == "-" {
+            match stdin.take() {
+                Some(Value::Empty) => match open_stdin_reader(&session.fds) {
+                    Ok(Some((reader, _))) => match copy_reader(reader, &mut out, &mut buf) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            fail_io(session, Code::Cat, "cat: -".to_string(), &e);
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        fail_io(session, Code::Cat, "cat: -".to_string(), &e);
+                    }
+                },
+                Some(value) => {
+                    let bytes = value.into_text_bytes();
+                    if out.write_bytes(&bytes).is_err() {
+                        break;
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
+        let path = resolve_path(session, operand);
+        match read_guarded(session, &path) {
+            Ok(Some(bytes)) => {
+                session.record_read(&path);
+                if out.write_bytes(&bytes).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => match File::open(&path) {
+                Ok(file) => {
+                    session.record_read(&path);
+                    match copy_reader(file, &mut out, &mut buf) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+                }
+            },
+            Err(e) => {
+                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+            }
+        }
+    }
+    let _ = out.finish();
+    Value::Empty
+}
+
+fn strip_ending(raw: &[u8]) -> &[u8] {
+    let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+    body.strip_suffix(b"\r").unwrap_or(body)
+}
+
+fn write_json_line(
+    out: &mut Vec<u8>,
+    first: &mut bool,
+    file_prefix: &[u8],
+    line_no: u64,
+    tag: [u8; 3],
+    body: &[u8],
+    valid_utf8: bool,
+) {
+    if *first {
+        out.extend_from_slice(b"[\n  {\n");
+        *first = false;
+    } else {
+        out.extend_from_slice(b",\n  {\n");
+    }
+    out.extend_from_slice(file_prefix);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(b"\",\n    \"line\": ");
+    let _ = write_u64_ascii(out, line_no);
+    out.extend_from_slice(b",\n    \"text\": ");
+    if valid_utf8 && let Ok(text) = std::str::from_utf8(body) {
+        let _ = write_json_str(out, text);
+    } else {
+        let text = String::from_utf8_lossy(body);
+        let _ = write_json_str(out, &text);
+    }
+    out.extend_from_slice(b"\n  }");
+}
+
+fn append_json_chunk(
+    chunk: &[u8],
+    file_prefix: &[u8],
+    line_no: &mut u64,
+    first: &mut bool,
+    out: &mut Vec<u8>,
+) {
+    let valid_utf8 = std::str::from_utf8(chunk).is_ok();
+    let mut batch: [&[u8]; 4] = [&[]; 4];
+    let mut batch_len = 0usize;
+    let mut pos = 0usize;
+    for nl in memchr::memchr_iter(b'\n', chunk) {
+        batch[batch_len] = strip_ending(&chunk[pos..=nl]);
+        batch_len += 1;
+        pos = nl + 1;
+        if batch_len == 4 {
+            let tags = hashline_bytes_x4(batch);
+            for i in 0..4 {
+                *line_no += 1;
+                write_json_line(
+                    out,
+                    first,
+                    file_prefix,
+                    *line_no,
+                    tags[i],
+                    batch[i],
+                    valid_utf8,
+                );
+            }
+            batch_len = 0;
+        }
+    }
+    if pos < chunk.len() {
+        batch[batch_len] = strip_ending(&chunk[pos..]);
+        batch_len += 1;
+    }
+    for body in &batch[..batch_len] {
+        *line_no += 1;
+        let tag = hashline_bytes(body);
+        write_json_line(out, first, file_prefix, *line_no, tag, body, valid_utf8);
+    }
+}
+
+pub(crate) fn to_json(session: &mut Session, args: &[String]) -> Run {
+    let args = Args::parse(&SIGNATURE, args)?;
+    let mut stream = StreamOut::open(&session.fds);
+    let mut out = if stream.is_some() {
+        Vec::with_capacity(256 * 1024)
+    } else {
+        let est: usize = args
+            .operands
+            .iter()
+            .filter_map(|op| std::fs::metadata(resolve_path(session, op)).ok())
+            .map(|m| m.len() as usize)
+            .sum();
+        Vec::with_capacity(est.saturating_mul(5) / 2 + 64)
+    };
+    let mut first = true;
+    let mut read_buf = vec![0u8; 256 * 1024];
+    for operand in &args.operands {
+        let path = resolve_path(session, operand);
+        let mut file_prefix = Vec::with_capacity(operand.len() + 36);
+        file_prefix.extend_from_slice(b"    \"file\": ");
+        let _ = write_json_str(&mut file_prefix, operand);
+        file_prefix.extend_from_slice(b",\n    \"hash\": \"");
+        let mut line_no = 0u64;
+        match read_guarded(session, &path) {
+            Ok(Some(bytes)) => {
+                session.record_read(&path);
+                append_json_chunk(&bytes, &file_prefix, &mut line_no, &mut first, &mut out);
+                if let Some(s) = stream.as_mut()
+                    && !out.is_empty()
+                {
+                    let _ = s.write_bytes(&out);
+                    out.clear();
+                }
+            }
+            Ok(None) => match File::open(&path) {
+                Ok(mut file) => {
+                    session.record_read(&path);
+                    let mut filled = 0usize;
+                    loop {
+                        let read = match file.read(&mut read_buf[filled..]) {
+                            Ok(n) => n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+                                break;
+                            }
+                        };
+                        let eof = read == 0;
+                        filled += read;
+                        let end = if eof {
+                            filled
+                        } else if let Some(at) = memchr::memrchr(b'\n', &read_buf[..filled]) {
+                            at + 1
+                        } else {
+                            read_buf.resize(read_buf.len() * 2, 0);
+                            continue;
+                        };
+                        if end > 0 {
+                            append_json_chunk(
+                                &read_buf[..end],
+                                &file_prefix,
+                                &mut line_no,
+                                &mut first,
+                                &mut out,
+                            );
+                            if let Some(s) = stream.as_mut()
+                                && out.len() >= 128 * 1024
+                            {
+                                let failed = s.write_bytes(&out).is_err();
+                                out.clear();
+                                if failed {
+                                    break;
+                                }
+                            }
+                        }
+                        if eof {
+                            break;
+                        }
+                        read_buf.copy_within(end..filled, 0);
+                        filled -= end;
+                    }
+                }
+                Err(e) => {
+                    fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+                }
+            },
+            Err(e) => {
+                fail_io(session, Code::Cat, format!("cat: {operand}"), &e);
+            }
+        }
+    }
+    if first {
+        out.extend_from_slice(b"[]\n");
+    } else {
+        out.extend_from_slice(b"\n]\n");
+    }
+    if let Some(mut s) = stream {
+        let _ = s.write_bytes(&out);
+        let _ = s.finish();
+        return Ok(Value::Empty);
+    }
+    Ok(Value::from_bytes(out))
+}
+
 pub(crate) fn read(
     session: &mut Session,
     args: &[String],
@@ -88,6 +360,18 @@ pub(crate) fn read(
     let raw = args.has("raw") || (session.fds.wants_text() && !args.has("number"));
     let range = args.value("lines").map(parse_line_range).transpose()?;
     if args.operands.is_empty() && !number && range.is_none() {
+        if matches!(input, Value::Empty) {
+            if raw && let Some(out) = StreamOut::open(&session.fds) {
+                return Ok(stream_raw_operands(session, &["-"], Some(input), out));
+            }
+            if let Ok(Some((mut reader, _))) = open_stdin_reader(&session.fds) {
+                let mut buf = Vec::new();
+                if let Err(e) = reader.read_to_end(&mut buf) {
+                    fail_io(session, Code::Cat, "cat: -".to_string(), &e);
+                }
+                return Ok(Value::from_bytes(buf));
+            }
+        }
         return Ok(input);
     }
     let operands: &[&str] = if args.operands.is_empty() {
@@ -98,13 +382,32 @@ pub(crate) fn read(
     if let Some(window) = window {
         return Ok(windowed(session, operands, window));
     }
+    if raw
+        && !number
+        && range.is_none()
+        && let Some(out) = StreamOut::open(&session.fds)
+    {
+        return Ok(stream_raw_operands(session, operands, Some(input), out));
+    }
     let mut stdin = Some(input);
     let mut out = Vec::new();
     let mut sources: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
     for operand in operands {
         let (label, bytes) = if *operand == "-" {
-            let bytes = stdin.take().map(Value::into_text_bytes).unwrap_or_default();
+            let bytes = match stdin.take() {
+                Some(Value::Empty) => {
+                    let mut buf = Vec::new();
+                    if let Ok(Some((mut reader, _))) = open_stdin_reader(&session.fds)
+                        && let Err(e) = reader.read_to_end(&mut buf)
+                    {
+                        fail_io(session, Code::Cat, "cat: -".to_string(), &e);
+                    }
+                    buf
+                }
+                Some(value) => value.into_text_bytes(),
+                None => Vec::new(),
+            };
             ("<stdin>", bytes)
         } else {
             let path = resolve_path(session, operand);
@@ -127,39 +430,40 @@ pub(crate) fn read(
         total += bytes.len();
         sources.push((label, bytes));
     }
+    if raw {
+        let mut numbered = 0u64;
+        for (_, bytes) in sources {
+            let (start, end) = range.unwrap_or((1, u64::MAX));
+            if number || range.is_some() {
+                let lines = bytes.split_inclusive(|b| *b == b'\n').zip(1u64..);
+                for (line, at) in lines
+                    .skip(start as usize - 1)
+                    .take_while(|(_, at)| *at <= end)
+                {
+                    if number {
+                        numbered += 1;
+                        let shown = if range.is_some() { at } else { numbered };
+                        let _ = write!(&mut out, "{shown:>6}\t");
+                    }
+                    out.extend_from_slice(line);
+                }
+            } else if out.is_empty() {
+                out = bytes;
+            } else {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        return Ok(Value::from_bytes(out));
+    }
     let mut rows = hashline_rows(total / 16 + 16);
-    let mut numbered = 0u64;
     for (label, bytes) in sources {
         let (start, end) = range.unwrap_or((1, u64::MAX));
-        if !raw {
-            let lines = raw_lines(&bytes)
-                .skip(start as usize - 1)
-                .take((end - start).saturating_add(1) as usize);
-            push_hashline_rows(&mut rows, label, start, lines);
-        } else if number || range.is_some() {
-            let lines = bytes.split_inclusive(|b| *b == b'\n').zip(1u64..);
-            for (line, at) in lines
-                .skip(start as usize - 1)
-                .take_while(|(_, at)| *at <= end)
-            {
-                if number {
-                    numbered += 1;
-                    let shown = if range.is_some() { at } else { numbered };
-                    out.extend_from_slice(format!("{shown:>6}\t").as_bytes());
-                }
-                out.extend_from_slice(line);
-            }
-        } else if out.is_empty() {
-            out = bytes;
-        } else {
-            out.extend_from_slice(&bytes);
-        }
+        let lines = raw_lines(&bytes)
+            .skip(start as usize - 1)
+            .take((end - start).saturating_add(1) as usize);
+        push_hashline_rows(&mut rows, label, start, lines);
     }
-    Ok(if raw {
-        Value::from_bytes(out)
-    } else {
-        Value::from_batch(rows.finish())
-    })
+    Ok(Value::from_batch(rows.finish()))
 }
 
 pub(crate) fn grepped(session: &mut Session, args: &[String], plan: &GrepPlan) -> Run {
@@ -169,6 +473,14 @@ pub(crate) fn grepped(session: &mut Session, args: &[String], plan: &GrepPlan) -
 
 fn reads_input(args: &[String]) -> bool {
     operands_read_stdin(&SIGNATURE, args)
+}
+
+fn streams_stdin(args: &[String], wants_text: bool) -> bool {
+    let Ok(parsed) = Args::parse(&SIGNATURE, args) else {
+        return false;
+    };
+    let raw = parsed.has("raw") || (wants_text && !parsed.has("number"));
+    raw && !parsed.has("number") && parsed.value("lines").is_none()
 }
 
 struct Part<'a> {

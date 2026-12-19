@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
@@ -97,6 +97,7 @@ pub(crate) struct SessionState {
     soft_limits: BTreeMap<i32, u64>,
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<FunctionName, Function>>,
+    ignored_on_entry: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +157,7 @@ impl Session {
             umask: Some(self.umask),
             soft_limits: self.soft_limits.clone(),
             functions: Arc::clone(&self.functions),
+            ignored_on_entry: self.ignored_on_entry.clone(),
         }
     }
 
@@ -170,13 +172,20 @@ impl Session {
         }
         self.soft_limits = state.soft_limits;
         self.functions = state.functions;
+        self.ignored_on_entry = state.ignored_on_entry;
     }
 
     fn enter_scope(&mut self) -> Saved {
+        let traps = std::mem::take(&mut self.traps);
+        self.traps = traps
+            .iter()
+            .filter(|(_, action)| action.is_empty())
+            .map(|(name, action)| (name.clone(), action.clone()))
+            .collect();
         let saved = Saved {
             state: self.state(),
             positional: self.vars.positional().to_vec(),
-            traps: std::mem::take(&mut self.traps),
+            traps,
             fds: self.fds.clone(),
             exit_request: self.exit_request.take(),
             owns_process: std::mem::replace(&mut self.owns_process, false),

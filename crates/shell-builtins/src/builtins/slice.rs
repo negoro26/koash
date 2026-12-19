@@ -34,6 +34,40 @@ enum Unit {
     Bytes,
 }
 
+fn suffix_multiplier(suffix: &str) -> Option<u64> {
+    let mult = match suffix {
+        "" => 1,
+        "b" => 512,
+        "kB" => 1_000,
+        "K" | "KiB" => 1_024,
+        "MB" => 1_000_u64.pow(2),
+        "M" | "MiB" => 1_024_u64.pow(2),
+        "GB" => 1_000_u64.pow(3),
+        "G" | "GiB" => 1_024_u64.pow(3),
+        "TB" => 1_000_u64.pow(4),
+        "T" | "TiB" => 1_024_u64.pow(4),
+        "PB" => 1_000_u64.pow(5),
+        "P" | "PiB" => 1_024_u64.pow(5),
+        "EB" => 1_000_u64.pow(6),
+        "E" | "EiB" => 1_024_u64.pow(6),
+        _ => return None,
+    };
+    Some(mult)
+}
+
+fn parse_count(raw: &str) -> Option<u64> {
+    let split = raw
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(raw.len());
+    let (digits, suffix) = raw.split_at(split);
+    let mult = suffix_multiplier(suffix)?;
+    if digits.is_empty() {
+        return (!suffix.is_empty()).then_some(mult);
+    }
+    digits.parse::<u64>().ok()?.checked_mul(mult)
+}
+
 fn parse_window(
     sig: &Signature,
     end: End,
@@ -47,14 +81,14 @@ fn parse_window(
         )
     };
     match (end, raw.strip_prefix('+')) {
-        (End::Tail, Some(from)) => from.parse().map(Window::From).map_err(|_| invalid()),
-        (End::Head, _) => raw.parse().map(Window::First).map_err(|_| invalid()),
-        (End::Tail, None) => raw
-            .strip_prefix('-')
-            .unwrap_or(raw)
-            .parse()
+        (End::Tail, Some(from)) => parse_count(from).map(Window::From).ok_or_else(invalid),
+        (End::Head, Some(rest)) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+            parse_count(rest).map(Window::First).ok_or_else(invalid)
+        }
+        (End::Head, _) => parse_count(raw).map(Window::First).ok_or_else(invalid),
+        (End::Tail, None) => parse_count(raw.strip_prefix('-').unwrap_or(raw))
             .map(Window::Last)
-            .map_err(|_| invalid()),
+            .ok_or_else(invalid),
     }
 }
 
@@ -104,7 +138,7 @@ pub(super) fn trims_from_end(sig: &'static Signature, raw_args: &[String]) -> Op
     let value = args.value(key)?;
     value
         .strip_prefix('-')
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|rest| parse_count(rest).is_some())
         .then(|| format!("-{key} {value}"))
 }
 
@@ -317,4 +351,53 @@ pub(super) fn select_lines(
     window: Window,
 ) -> io::Result<(u64, Vec<u8>)> {
     select(s, len, Unit::Lines, window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_count_supports_gnu_suffixes_and_rejects_overflow() {
+        assert_eq!(parse_count("0"), Some(0));
+        assert_eq!(parse_count("42"), Some(42));
+        assert_eq!(parse_count("b"), Some(512));
+        assert_eq!(parse_count("2b"), Some(1_024));
+        assert_eq!(parse_count("kB"), Some(1_000));
+        assert_eq!(parse_count("K"), Some(1_024));
+        assert_eq!(parse_count("3KiB"), Some(3_072));
+        assert_eq!(parse_count("2MB"), Some(2_000_000));
+        assert_eq!(parse_count("2M"), Some(2 * 1_024 * 1_024));
+        assert_eq!(parse_count("2MiB"), Some(2 * 1_024 * 1_024));
+        assert_eq!(parse_count("4GB"), Some(4_000_000_000));
+        assert_eq!(parse_count("4G"), Some(4 * 1_024_u64.pow(3)));
+        assert_eq!(parse_count("4GiB"), Some(4 * 1_024_u64.pow(3)));
+        assert_eq!(parse_count("T"), Some(1_024_u64.pow(4)));
+        assert_eq!(parse_count("TB"), Some(1_000_u64.pow(4)));
+        assert_eq!(parse_count("TiB"), Some(1_024_u64.pow(4)));
+        assert_eq!(parse_count("P"), Some(1_024_u64.pow(5)));
+        assert_eq!(parse_count("PB"), Some(1_000_u64.pow(5)));
+        assert_eq!(parse_count("PiB"), Some(1_024_u64.pow(5)));
+        assert_eq!(parse_count("15E"), Some(15 * 1_024_u64.pow(6)));
+        assert_eq!(parse_count("EB"), Some(1_000_u64.pow(6)));
+        assert_eq!(parse_count("EiB"), Some(1_024_u64.pow(6)));
+        assert_eq!(parse_count("16E"), None);
+        assert_eq!(parse_count("19EB"), None);
+        assert_eq!(parse_count(""), None);
+        assert_eq!(parse_count("1x"), None);
+        assert_eq!(parse_count("+K"), None);
+    }
+
+    #[test]
+    fn trims_from_end_detects_negative_suffixed_counts() {
+        static SIG: Signature = Signature {
+            name: "head",
+            flags: &FLAGS,
+            ..Signature::BASE
+        };
+        let args = ["-c".to_string(), "-1K".to_string()];
+        assert_eq!(trims_from_end(&SIG, &args).as_deref(), Some("-c -1K"));
+        let bad = ["-c".to_string(), "-1Z".to_string()];
+        assert_eq!(trims_from_end(&SIG, &bad), None);
+    }
 }

@@ -178,6 +178,10 @@ pub trait Builtin: Sync {
         self.signature().input != InputMode::None
     }
 
+    fn streams_stdin(&self, _args: &[String], _wants_text: bool) -> bool {
+        false
+    }
+
     fn read_bound(&self, _args: &[String]) -> Option<ReadBound> {
         None
     }

@@ -204,6 +204,7 @@ pub struct Session {
     pub(crate) procsubst: Vec<u32>,
     pub functions: Arc<BTreeMap<FunctionName, Function>>,
     pub traps: BTreeMap<String, String>,
+    pub ignored_on_entry: HashSet<String>,
     pub last_status: Status,
     pub shell_pgid: Pid,
     pub(crate) terminal: Option<Terminal>,
@@ -252,6 +253,7 @@ impl Session {
             procsubst: Vec::new(),
             functions: Arc::default(),
             traps: BTreeMap::new(),
+            ignored_on_entry: HashSet::new(),
             last_status: Status::OK,
             shell_pgid: getpgrp(),
             terminal: None,
@@ -341,8 +343,33 @@ impl Session {
         }
         if interactive && isatty(0).unwrap_or(false) {
             session.claim_terminal()?;
+        } else if !interactive {
+            session.record_ignored_signals();
         }
         Ok(session)
+    }
+
+    fn record_ignored_signals(&mut self) {
+        const TRAPABLE: [(Signal, &str); 10] = [
+            (Signal::SIGHUP, "HUP"),
+            (Signal::SIGINT, "INT"),
+            (Signal::SIGQUIT, "QUIT"),
+            (Signal::SIGTERM, "TERM"),
+            (Signal::SIGALRM, "ALRM"),
+            (Signal::SIGUSR1, "USR1"),
+            (Signal::SIGUSR2, "USR2"),
+            (Signal::SIGTSTP, "TSTP"),
+            (Signal::SIGTTIN, "TTIN"),
+            (Signal::SIGTTOU, "TTOU"),
+        ];
+        for (sig, name) in TRAPABLE {
+            let mut old: nix::libc::sigaction = unsafe { std::mem::zeroed() };
+            let rc = unsafe { nix::libc::sigaction(sig as i32, std::ptr::null(), &mut old) };
+            if rc == 0 && old.sa_sigaction == nix::libc::SIG_IGN {
+                self.ignored_on_entry.insert(name.to_string());
+                self.traps.insert(name.to_string(), String::new());
+            }
+        }
     }
 
     fn claim_terminal(&mut self) -> Result<(), StructuredDiagnostic> {
@@ -593,6 +620,14 @@ impl Session {
 
     pub fn record_preimage(&mut self, path: &Path) -> bool {
         self.ledger.record_preimage(path)
+    }
+
+    pub fn record_postimage_hash(&mut self, path: &Path, len: u64, mode: u32, hash: u64) {
+        self.ledger.record_postimage_hash(path, len, mode, hash);
+    }
+
+    pub fn hash_postimage_slices(slices: &[&[u8]]) -> u64 {
+        crate::state::postimage::hash_slices(slices)
     }
 
     pub fn record_tree(&mut self, path: &Path) -> bool {

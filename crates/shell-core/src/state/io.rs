@@ -153,6 +153,9 @@ impl WriteFaults {
     }
 
     pub fn take_broken_pipe(&self) -> bool {
+        if !self.0.broken_pipe.load(Ordering::Relaxed) {
+            return false;
+        }
         self.0.broken_pipe.swap(false, Ordering::AcqRel)
     }
 

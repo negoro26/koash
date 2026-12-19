@@ -3,10 +3,12 @@ use crate::sys::pattern::Pattern;
 use crate::value::{Code, Status, StructuredDiagnostic};
 use crate::{Function, Session};
 use shell_syntax::ast::{
-    Arith, CaseEnd, Compound, CompoundKind, ListItem, Name, Redirection, Word,
+    Arith, CaseEnd, Compound, CompoundKind, ListItem, Name, Redirection, Word, WordPart,
 };
 
 use super::cond;
+use super::expand::iter_default_ifs;
+use super::fast_loop;
 use super::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
 use super::redirect;
 use super::traps;
@@ -43,7 +45,7 @@ pub(crate) fn with_redirections(
     out
 }
 
-fn status_of(session: &Session, flow: Flow) -> Outcome {
+pub(super) fn status_of(session: &Session, flow: Flow) -> Outcome {
     Outcome {
         status: session.last_status,
         flow,
@@ -55,12 +57,12 @@ fn list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Outcome {
     status_of(session, flow)
 }
 
-fn finished(session: &mut Session, status: Status) -> Outcome {
+pub(super) fn finished(session: &mut Session, status: Status) -> Outcome {
     session.last_status = status;
     Outcome::of(status)
 }
 
-fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &Arith) -> Run<i64> {
+pub(super) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &Arith) -> Run<i64> {
     expand(session, ctx, true, |e| e.arith_command(expr))
 }
 
@@ -108,26 +110,14 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
             cond,
             step,
             body,
-        } => {
-            if let Some(init) = init
-                && let Err(out) = eval(session, ctx, init)
-            {
-                return out;
-            }
-            iterate(
-                session,
-                ctx,
-                body,
-                |s| match cond {
-                    Some(cond) => Ok(eval(s, ctx, cond)? != 0),
-                    None => Ok(true),
-                },
-                |s| {
-                    step.as_ref()
-                        .map_or(Ok(()), |step| eval(s, ctx, step).map(drop))
-                },
-            )
-        }
+        } => arith_for(
+            session,
+            init.as_ref(),
+            cond.as_ref(),
+            step.as_ref(),
+            body,
+            ctx,
+        ),
         CompoundKind::Case { word, arms } => {
             let subject = match expand(session, ctx, true, |e| e.string(word)) {
                 Ok(subject) => subject,
@@ -226,6 +216,30 @@ fn for_in(
     body: &[ListItem],
     ctx: &Ctx<'_>,
 ) -> Outcome {
+    if let Some([word]) = words
+        && let [WordPart::CommandSubst { body: subst, .. }] = word.parts.as_slice()
+    {
+        let output = match expand(session, ctx, true, |e| e.command_subst(subst)) {
+            Ok(output) => output,
+            Err(out) => return out,
+        };
+        if session.vars.ifs() == " \t\n"
+            && (session.options.noglob
+                || memchr::memchr3(b'*', b'?', b'[', output.as_bytes()).is_none())
+        {
+            return run_for_default_ifs(session, var, body, ctx, &output);
+        }
+        let (items, _lease) = match expand(session, ctx, true, |e| {
+            let mut out = Vec::new();
+            e.expand_sole_value(output, &mut out)?;
+            Ok((out, Some(e.take_lease())))
+        }) {
+            Ok(held) => held,
+            Err(out) => return out,
+        };
+        let mut iter = items.iter().map(String::as_str);
+        return run_for_strs(session, var, body, ctx, &mut iter);
+    }
     let (items, _lease) = match words {
         None => (session.vars.positional().to_vec(), None),
         Some(words) => match expand(session, ctx, true, |e| {
@@ -236,23 +250,175 @@ fn for_in(
             Err(out) => return out,
         },
     };
-    let mut items = items.into_iter();
-    iterate(
+    let mut iter = items.iter().map(String::as_str);
+    run_for_strs(session, var, body, ctx, &mut iter)
+}
+
+fn run_for_default_ifs(
+    session: &mut Session,
+    var: &Name,
+    body: &[ListItem],
+    ctx: &Ctx<'_>,
+    output: &str,
+) -> Outcome {
+    if let Some(outcome) = fast_loop::try_for_default_ifs(session, var, body, ctx, output) {
+        return outcome;
+    }
+    let mut items = iter_default_ifs(output);
+    iterate_for_strs(session, var, body, ctx, &mut items, Status::OK)
+}
+
+fn run_for_strs<'a>(
+    session: &mut Session,
+    var: &Name,
+    body: &[ListItem],
+    ctx: &Ctx<'_>,
+    items: &mut impl Iterator<Item = &'a str>,
+) -> Outcome {
+    if let Some(outcome) = fast_loop::try_for_strs(session, var, body, ctx, items) {
+        return outcome;
+    }
+    iterate_for_strs(session, var, body, ctx, items, Status::OK)
+}
+
+pub(super) fn assign_loop_var(s: &mut Session, var: &Name, item: &str, ctx: &Ctx<'_>) -> Run<()> {
+    s.vars.set_scalar_str(var, item).map_err(|err| {
+        let diag = StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None);
+        report(s, ctx, &diag);
+        finished(s, Status::FAILURE)
+    })
+}
+
+pub(super) fn iterate_for_strs<'a>(
+    session: &mut Session,
+    var: &Name,
+    body: &[ListItem],
+    ctx: &Ctx<'_>,
+    items: &mut impl Iterator<Item = &'a str>,
+    initial: Status,
+) -> Outcome {
+    iterate_from(
         session,
         ctx,
         body,
+        initial,
         |s| {
             let Some(item) = items.next() else {
                 return Ok(false);
             };
-            s.vars.set_scalar(var, item).map_err(|err| {
-                let diag = StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None);
-                report(s, ctx, &diag);
-                finished(s, Status::FAILURE)
-            })?;
+            assign_loop_var(s, var, item, ctx)?;
             Ok(true)
         },
         |_| Ok(()),
+    )
+}
+
+pub(super) fn iterate_from(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    body: &[ListItem],
+    mut status: Status,
+    mut head: impl FnMut(&mut Session) -> Run<bool>,
+    mut tail: impl FnMut(&mut Session) -> Run<()>,
+) -> Outcome {
+    session.begin_loop();
+    let out = loop {
+        if killed(session) {
+            break status_of(session, Flow::Exit);
+        }
+        match head(session) {
+            Ok(true) => {}
+            Ok(false) => break finished(session, status),
+            Err(out) => break out,
+        }
+        let flow = run_list(session, body, ctx);
+        status = session.last_status;
+        match flow {
+            Flow::Next | Flow::Continue(0 | 1) => {}
+            Flow::Break(0 | 1) => break finished(session, status),
+            Flow::Break(n) => {
+                break Outcome {
+                    status,
+                    flow: Flow::Break(n - 1),
+                };
+            }
+            Flow::Continue(n) => {
+                break Outcome {
+                    status,
+                    flow: Flow::Continue(n - 1),
+                };
+            }
+            Flow::Return | Flow::Exit | Flow::Abort => break Outcome { status, flow },
+        }
+        if let Err(out) = tail(session) {
+            break out;
+        }
+    };
+    session.end_loop();
+    out
+}
+
+pub(super) fn resume_after_body_fail(
+    session: &mut Session,
+    body: &[ListItem],
+    start_idx: usize,
+    ctx: &Ctx<'_>,
+    head: impl FnMut(&mut Session) -> Run<bool>,
+    mut tail: impl FnMut(&mut Session) -> Run<()>,
+) -> Outcome {
+    session.begin_loop();
+    let flow = run_list(session, &body[start_idx..], ctx);
+    let status = session.last_status;
+    let early = match flow {
+        Flow::Next | Flow::Continue(0 | 1) => None,
+        Flow::Break(0 | 1) => Some(finished(session, status)),
+        Flow::Break(n) => Some(Outcome {
+            status,
+            flow: Flow::Break(n - 1),
+        }),
+        Flow::Continue(n) => Some(Outcome {
+            status,
+            flow: Flow::Continue(n - 1),
+        }),
+        Flow::Return | Flow::Exit | Flow::Abort => Some(Outcome { status, flow }),
+    };
+    if let Some(out) = early {
+        session.end_loop();
+        return out;
+    }
+    if let Err(out) = tail(session) {
+        session.end_loop();
+        return out;
+    }
+    session.end_loop();
+    iterate_from(session, ctx, body, status, head, tail)
+}
+
+fn arith_for(
+    session: &mut Session,
+    init: Option<&Arith>,
+    cond: Option<&Arith>,
+    step: Option<&Arith>,
+    body: &[ListItem],
+    ctx: &Ctx<'_>,
+) -> Outcome {
+    if let Some(outcome) = fast_loop::try_arith_for(session, init, cond, step, body, ctx) {
+        return outcome;
+    }
+    if let Some(init) = init
+        && let Err(out) = eval(session, ctx, init)
+    {
+        return out;
+    }
+    iterate(
+        session,
+        ctx,
+        body,
+        |s| match cond {
+            Some(cond) => Ok(eval(s, ctx, cond)? != 0),
+            None => Ok(true),
+        },
+        |s| step.map_or(Ok(()), |step| eval(s, ctx, step).map(drop)),
     )
 }
 

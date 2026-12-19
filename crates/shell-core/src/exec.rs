@@ -6,6 +6,7 @@ pub mod cond;
 pub mod detach;
 pub mod diagnostics;
 pub mod expand;
+mod fast_loop;
 pub mod pipeline;
 mod procsubst;
 pub mod quote;
@@ -24,7 +25,7 @@ pub use detach::STATE_FD;
 pub use expand::expand_words_without_effects;
 pub use pipeline::{Ctx, Flow, NETWORK_COMMANDS, Stage, run_parsed, run_program, run_text};
 pub use redirect::writes_file;
-pub use sink::{Base, Sink, Terminal, TerminalRender};
+pub use sink::{Base, Sink, StreamOut, Terminal, TerminalRender, open_stdin_reader};
 pub use traps::finish;
 
 pub const INTERPRETER_BUILTINS: [&str; 1] = ["exec"];

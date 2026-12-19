@@ -1,5 +1,6 @@
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt;
 
 use nix::fcntl::OFlag;
 use shell_core::Session;
@@ -131,33 +132,81 @@ fn line_tag(raw: &[u8]) -> String {
     String::from_utf8_lossy(&Line::new(raw).tag()).into_owned()
 }
 
-fn spliced(raws: &[&[u8]], replaced: Range<usize>, new_lines: &[String]) -> Vec<u8> {
-    let ending = |at: usize| Line::new(raws[at]).terminator();
-    let fallback = raws
-        .iter()
-        .map(|raw| Line::new(raw).terminator())
-        .find(|ending| !ending.is_empty())
-        .unwrap_or(b"\n");
-    let size = raws.iter().map(|raw| raw.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(size);
-    for raw in &raws[..replaced.start] {
-        out.extend_from_slice(raw);
+struct Located {
+    start: Range<usize>,
+    end: Range<usize>,
+    fallback: &'static [u8],
+}
+
+fn locate_lines(content: &[u8], start: usize, end: usize) -> Result<Located, (usize, usize)> {
+    let mut line_no = 1usize;
+    let mut line_start = 0usize;
+    let mut start_range = None;
+    let mut end_range = None;
+    let mut fallback = b"\n" as &'static [u8];
+    for nl in memchr::memchr_iter(b'\n', content) {
+        let range = line_start..nl + 1;
+        if line_no == 1 {
+            fallback = Line::new(&content[range.clone()]).terminator();
+        }
+        if line_no == start {
+            start_range = Some(range.clone());
+        }
+        if line_no == end {
+            end_range = Some(range);
+            break;
+        }
+        line_start = nl + 1;
+        line_no += 1;
     }
-    let last = replaced.end - 1;
+    let total = if line_start < content.len() {
+        let range = line_start..content.len();
+        if line_no == start && start_range.is_none() {
+            start_range = Some(range.clone());
+        }
+        if line_no == end && end_range.is_none() {
+            end_range = Some(range);
+        }
+        line_no
+    } else {
+        line_no - 1
+    };
+    let Some(start_range) = start_range else {
+        return Err((start, total));
+    };
+    let Some(end_range) = end_range else {
+        return Err((end, total));
+    };
+    Ok(Located {
+        start: start_range,
+        end: end_range,
+        fallback,
+    })
+}
+
+fn replacement_bytes(content: &[u8], located: &Located, new_lines: &[String]) -> Vec<u8> {
+    if new_lines.is_empty() {
+        return Vec::new();
+    }
+    let slice = &content[located.start.start..located.end.end];
+    let endings: Vec<&'static [u8]> = slice
+        .split_inclusive(|b| *b == b'\n')
+        .map(|raw| Line::new(raw).terminator())
+        .collect();
+    let last = endings.len().saturating_sub(1);
+    let cap = new_lines.iter().map(|s| s.len() + 2).sum();
+    let mut out = Vec::with_capacity(cap);
     for (at, text) in new_lines.iter().enumerate() {
         out.extend_from_slice(text.as_bytes());
-        let paired = ending((replaced.start + at).min(last));
+        let paired = endings[at.min(last)];
         let kept = if at + 1 == new_lines.len() {
-            ending(last)
+            endings[last]
         } else if paired.is_empty() {
-            fallback
+            located.fallback
         } else {
             paired
         };
         out.extend_from_slice(kept);
-    }
-    for raw in &raws[replaced.end..] {
-        out.extend_from_slice(raw);
     }
     out
 }
@@ -205,17 +254,19 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let content = std::fs::read(&path)
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchRead, &e, None))?;
     session.record_read(&path);
-    let raws: Vec<&[u8]> = content.split_inclusive(|b| *b == b'\n').collect();
-    for (line, expected) in [(start, start_hash), (end, end_hash)] {
-        let Some(raw) = raws.get(line - 1) else {
-            return Err(StructuredDiagnostic::new(
-                Code::HashMismatch,
-                format!("line {line} out of bounds (file has {} lines)", raws.len()),
-                None,
-                Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
-            ));
-        };
-        let actual = line_tag(raw);
+    let located = locate_lines(&content, start, end).map_err(|(line, total)| {
+        StructuredDiagnostic::new(
+            Code::HashMismatch,
+            format!("line {line} out of bounds (file has {total} lines)"),
+            None,
+            Some("re-read the file with `cat` or `grep` to get fresh anchors".to_string()),
+        )
+    })?;
+    for (line, expected, range) in [
+        (start, start_hash, &located.start),
+        (end, end_hash, &located.end),
+    ] {
+        let actual = line_tag(&content[range.clone()]);
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(StructuredDiagnostic::new(
                 Code::HashMismatch,
@@ -227,7 +278,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             ));
         }
     }
-    let old_hash = line_tag(raws[start - 1]);
+    let old_hash = line_tag(&content[located.start.clone()]);
     let new_hash = new_lines
         .first()
         .map(|line| hashline_tag(line))
@@ -244,13 +295,24 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     }
 
     let place = session.gate()?.at(&path)?;
-    let updated = spliced(&raws, start - 1..end, &new_lines);
+    let replacement = replacement_bytes(&content, &located, &new_lines);
+    let start_off = located.start.start;
+    let tail = &content[located.end.end..];
+    let new_len = (start_off + replacement.len() + tail.len()) as u64;
     session.record_preimage(&path);
     let mode = session.creation_mode(0o666);
-    place
-        .open(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC, mode)
-        .and_then(|mut file| file.write_all(&updated))
+    let mut file = place
+        .open(OFlag::O_RDWR | OFlag::O_CREAT, mode)
         .map_err(|e| StructuredDiagnostic::from_io(Code::PatchWrite, &e, None))?;
+    file.seek(SeekFrom::Start(start_off as u64))
+        .and_then(|_| file.write_all(&replacement))
+        .and_then(|_| file.write_all(tail))
+        .and_then(|_| file.set_len(new_len))
+        .map_err(|e| StructuredDiagnostic::from_io(Code::PatchWrite, &e, None))?;
+    if let Ok(meta) = file.metadata() {
+        let hash = Session::hash_postimage_slices(&[&content[..start_off], &replacement, tail]);
+        session.record_postimage_hash(&path, new_len, meta.mode() & 0o7777, hash);
+    }
     session.record_mutation(path.to_string_lossy().to_string());
     let mut rows = Rows::of::<PatchRow>(1);
     rows.push(&PatchRow {

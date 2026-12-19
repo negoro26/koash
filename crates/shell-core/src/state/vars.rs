@@ -158,6 +158,9 @@ enum Computed {
 
 impl Computed {
     fn of(name: &str) -> Option<Self> {
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+            return None;
+        }
         Some(match name {
             "RANDOM" => Self::Random,
             "SECONDS" => Self::Seconds,
@@ -314,7 +317,8 @@ impl Dynamic {
 #[derive(Debug)]
 pub struct Vars {
     store: LazyCell<Store>,
-    pipestatus: Variable,
+    pipestatus: OnceCell<Variable>,
+    pipestatus_single: Option<Status>,
     funcname: OnceCell<Variable>,
     frames: Vec<Frame>,
     positional: Vec<String>,
@@ -329,6 +333,7 @@ impl Clone for Vars {
         let mut vars = Self {
             store: LazyCell::new(Store::default),
             pipestatus: self.pipestatus.clone(),
+            pipestatus_single: self.pipestatus_single,
             funcname: OnceCell::new(),
             frames: self.frames.clone(),
             positional: self.positional.clone(),
@@ -358,7 +363,8 @@ impl Vars {
     pub fn new() -> Self {
         Self {
             store: LazyCell::new(Store::default),
-            pipestatus: Variable::default(),
+            pipestatus: OnceCell::new(),
+            pipestatus_single: None,
             funcname: OnceCell::new(),
             frames: Vec::new(),
             positional: Vec::new(),
@@ -390,7 +396,13 @@ impl Vars {
 
     pub fn get(&self, name: &str) -> Option<&Variable> {
         if name == "PIPESTATUS" {
-            return self.pipestatus.value.is_set().then_some(&self.pipestatus);
+            if let Some(code) = self.pipestatus_single {
+                return Some(self.pipestatus.get_or_init(|| Variable {
+                    value: VarValue::Indexed(BTreeMap::from([(0, code.to_string())])),
+                    ..Variable::default()
+                }));
+            }
+            return self.pipestatus.get().filter(|v| v.value.is_set());
         }
         if name == "FUNCNAME" {
             let mut names = self.function_names().peekable();
@@ -508,8 +520,16 @@ impl Vars {
     }
 
     pub fn set_pipestatus(&mut self, codes: &[Status]) {
-        match &mut self.pipestatus.value {
-            VarValue::Indexed(map) if map.len() == codes.len() => {
+        if let [code] = codes {
+            self.pipestatus_single = Some(*code);
+            if self.pipestatus.get().is_some() {
+                self.pipestatus = OnceCell::new();
+            }
+            return;
+        }
+        self.pipestatus_single = None;
+        match self.pipestatus.get_mut().map(|v| &mut v.value) {
+            Some(VarValue::Indexed(map)) if map.len() == codes.len() => {
                 for (text, code) in map.values_mut().zip(codes) {
                     text.clear();
                     text.push_str(crate::state::io::decimal(
@@ -518,9 +538,13 @@ impl Vars {
                     ));
                 }
             }
-            value => {
-                *value =
-                    VarValue::Indexed((0..).zip(codes).map(|(i, c)| (i, c.to_string())).collect());
+            _ => {
+                self.pipestatus = OnceCell::from(Variable {
+                    value: VarValue::Indexed(
+                        (0..).zip(codes).map(|(i, c)| (i, c.to_string())).collect(),
+                    ),
+                    ..Variable::default()
+                });
             }
         }
     }
@@ -614,6 +638,40 @@ impl Vars {
             var.value = value;
             Ok(())
         })
+    }
+
+    pub fn is_computed(name: &str) -> bool {
+        Computed::of(name).is_some()
+    }
+
+    pub fn has_isolated_frame(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|f| matches!(f.kind, FrameKind::Isolated))
+    }
+
+    pub fn set_scalar_str(&mut self, name: &Name, value: &str) -> Result<(), VarError> {
+        let key = name.as_str();
+        if let Some(computed) = Computed::of(key) {
+            if self.dynamic.assign(computed, value) {
+                return Ok(());
+            }
+            if computed.readonly() {
+                return Err(VarError::Readonly(name.to_string()));
+            }
+        }
+        if self.frames.is_empty()
+            && let Some(var) = LazyCell::get_mut(&mut self.store).and_then(|s| s.table.get_mut(key))
+            && !var.readonly
+            && !var.exported
+            && var.case == CaseAttr::Plain
+            && let VarValue::Scalar(buf) = &mut var.value
+        {
+            buf.clear();
+            buf.push_str(value);
+            return Ok(());
+        }
+        self.set_scalar(name, value.to_owned())
     }
 
     pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {

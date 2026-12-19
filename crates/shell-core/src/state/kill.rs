@@ -17,7 +17,7 @@ pub struct KillSwitch(Arc<KillState>);
 
 impl KillSwitch {
     pub fn is_killed(&self) -> bool {
-        self.0.killed.load(Ordering::SeqCst)
+        self.0.killed.load(Ordering::Relaxed)
     }
 
     pub fn reset(&self) {
