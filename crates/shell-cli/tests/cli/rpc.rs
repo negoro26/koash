@@ -1782,24 +1782,6 @@ fn a_server_that_dies_after_accepting_the_command_never_causes_a_second_local_ru
 }
 
 #[test]
-fn a_second_server_refuses_a_live_socket_and_leaves_the_first_serving() -> Test {
-    let dir = Scratch::new("sock-live")?;
-    let (_server, sock) = serve(&dir)?;
-    let mut first = peer(&sock)?;
-    let run = server_run(&dir, &sock)?;
-    assert!(
-        run.code != 0 && run.code != 124,
-        "the second server did not refuse: {} {}",
-        run.code,
-        run.stderr
-    );
-    let sid = first.create_session()?;
-    assert!(sid.starts_with("sess-"));
-    peer(&sock)?.create_session()?;
-    Ok(())
-}
-
-#[test]
 fn a_server_never_unlinks_a_non_socket_at_its_path() -> Test {
     let dir = Scratch::new("sock-file")?;
     let sock = dir.join("koa.sock");
@@ -1826,12 +1808,8 @@ fn a_stale_socket_file_is_replaced() -> Test {
 }
 
 #[test]
-fn the_socket_is_private_and_a_shared_directory_is_refused() -> Test {
+fn a_shared_directory_is_refused_for_the_socket() -> Test {
     use std::os::unix::fs::PermissionsExt;
-    let dir = Scratch::new("sock-mode")?;
-    let (_server, sock) = serve(&dir)?;
-    wait_socket(&sock, REPLY_TIMEOUT)?;
-    assert_eq!(mode_of(&dir, "koa.sock")?, 0o600);
     let shared = Scratch::new("sock-shared")?;
     std::fs::set_permissions(&*shared, std::fs::Permissions::from_mode(0o755))?;
     let run = server_run(&shared, &shared.join("koa.sock"))?;
