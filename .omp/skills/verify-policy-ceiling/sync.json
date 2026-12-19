@@ -166,7 +166,11 @@
   ],
   [
    "crates/shell-core/src/state/scope.rs",
-   "if let Err(refusal) = self.admit_policy(Some(&sandbox), |_, _| None) {"
+   "if let Err(refusal) = self.admit_policy(None, |_, _| None) {"
+  ],
+  [
+   "crates/shell-core/src/state/scope.rs",
+   "let ceiling = match Ceiling::pin(&sandbox, &snapshot.state.cwd) {"
   ],
   [
    "crates/shell-core/src/state/scope.rs",
@@ -195,6 +199,14 @@
   [
    "crates/shell-core/src/state/scope.rs",
    "self.seal_deny_all();"
+  ],
+  [
+   "crates/shell-core/src/state/scope.rs",
+   "self.seal_deny_all();"
+  ],
+  [
+   "crates/shell-core/src/state/scope.rs",
+   "self.set_ceiling(ceiling);"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -519,7 +531,7 @@
   },
   "crates/shell-core/src/state/scope.rs": {
    "Session::adopt": "bb1876357785eeb8",
-   "Session::adopt_handoff": "c7c87960247705c0",
+   "Session::adopt_handoff": "5b3c9d89b6bbc3f6",
    "Session::handoff": "df4e859feeeca893",
    "Session::restore": "fb1aee8fca192bf5",
    "Session::snapshot": "293838ce1438d7df",
