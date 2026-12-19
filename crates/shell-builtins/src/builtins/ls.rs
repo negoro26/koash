@@ -487,12 +487,16 @@ fn catalog(session: &mut Session, args: &[String], skip_sort: bool) -> Option<Ca
     Some(Catalog { entries, base })
 }
 
-fn narrow(session: &mut Session, base: RecordBatch, plan: &LsPlan) -> Option<RecordBatch> {
+fn narrow(
+    session: &mut Session,
+    base: RecordBatch,
+    plan: &LsPlan,
+) -> Result<RecordBatch, StructuredDiagnostic> {
     let mut value = Value::from_batch(base);
     for (builtin, args) in &plan.chain {
-        value = builtin.run(session, args, value).ok()?;
+        value = builtin.run(session, args, value)?;
     }
-    Some(value.into_batch())
+    Ok(value.into_batch())
 }
 
 fn materialize(entries: &[DirEntry], survivors: &RecordBatch) -> Option<Value> {
@@ -517,14 +521,23 @@ fn materialize(entries: &[DirEntry], survivors: &RecordBatch) -> Option<Value> {
     Some(Value::from_batch(listing.rows.finish()))
 }
 
-fn stat_survivors_only(session: &mut Session, args: &[String], plan: &LsPlan) -> Option<Value> {
-    let Catalog { entries, base } = catalog(session, args, sorts_by_name_before_window(plan))?;
+fn stat_survivors_only(
+    session: &mut Session,
+    args: &[String],
+    plan: &LsPlan,
+) -> Result<Option<Value>, StructuredDiagnostic> {
+    let Some(Catalog { entries, base }) = catalog(session, args, sorts_by_name_before_window(plan))
+    else {
+        return Ok(None);
+    };
     if base.is_empty() {
-        return Some(Value::from_batch(base));
+        return Ok(Some(Value::from_batch(base)));
     }
-    entries.first()?.metadata().ok()?;
+    if entries.first().and_then(|e| e.metadata().ok()).is_none() {
+        return Ok(None);
+    }
     let survivors = narrow(session, base, plan)?;
-    materialize(&entries, &survivors)
+    Ok(materialize(&entries, &survivors))
 }
 
 pub(crate) fn run_fused(
@@ -533,7 +546,7 @@ pub(crate) fn run_fused(
     plan: &LsPlan,
     input: Value,
 ) -> Run {
-    if let Some(value) = stat_survivors_only(session, args, plan) {
+    if let Some(value) = stat_survivors_only(session, args, plan)? {
         return Ok(value);
     }
     let mut value = run(session, args, input)?;
