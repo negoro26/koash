@@ -388,7 +388,9 @@ fn a_queued_exec_on_one_connection_never_delays_another_connections_session() ->
         start.elapsed()
     );
     assert!(
-        snapshot.last().is_some_and(|e| e.to_string().contains("snapshot")),
+        snapshot
+            .last()
+            .is_some_and(|e| e.to_string().contains("snapshot")),
         "{snapshot:?}"
     );
     let rest = a.until_done(2)?;
@@ -1840,7 +1842,9 @@ fn admitting_a_large_exec_never_holds_the_registry_against_other_sessions() -> T
         start.elapsed()
     );
     assert!(
-        snapshot.last().is_some_and(|e| e.to_string().contains("snapshot")),
+        snapshot
+            .last()
+            .is_some_and(|e| e.to_string().contains("snapshot")),
         "{snapshot:?}"
     );
     Ok(())
@@ -2490,10 +2494,7 @@ mod heavy {
 
     fn assert_refused_under(command: &str, dir: &std::path::Path, limit_kib: u64) -> Test {
         let (events, grew) = growth_while(command, dir)?;
-        let text = events
-            .iter()
-            .map(ToString::to_string)
-            .collect::<String>();
+        let text = events.iter().map(ToString::to_string).collect::<String>();
         assert!(text.contains("E_EXPANSION"), "{:.300}", text);
         assert!(grew < limit_kib, "worker grew {grew} KiB before refusing");
         Ok(())
@@ -2577,10 +2578,7 @@ mod heavy {
             format!("printf '{wide}' a b c d e f g h | wc -c"),
         ] {
             let (events, grew) = growth_while(&command, &dir)?;
-            let text = events
-                .iter()
-                .map(ToString::to_string)
-                .collect::<String>();
+            let text = events.iter().map(ToString::to_string).collect::<String>();
             assert!(
                 text.contains("over the limit"),
                 "`{command}`: {:.300}",

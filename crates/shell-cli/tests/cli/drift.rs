@@ -120,7 +120,10 @@ struct Attempt {
     out: String,
 }
 
-fn batch(dir: &Path, scripts: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+fn batch(
+    dir: &Path,
+    scripts: &[String],
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     let work = Scratch::new(&format!("drift-batch-{}", scripts.len()))?;
     let mut combined = String::new();
     for (i, script) in scripts.iter().enumerate() {
@@ -133,8 +136,10 @@ fn batch(dir: &Path, scripts: &[String]) -> Result<Vec<(String, String)>, Box<dy
         .iter()
         .enumerate()
         .map(|(i, _)| {
-            let out = String::from_utf8_lossy(&std::fs::read(work.join(format!("o{i}")))?).into_owned();
-            let err = String::from_utf8_lossy(&std::fs::read(work.join(format!("e{i}")))?).into_owned();
+            let out =
+                String::from_utf8_lossy(&std::fs::read(work.join(format!("o{i}")))?).into_owned();
+            let err =
+                String::from_utf8_lossy(&std::fs::read(work.join(format!("e{i}")))?).into_owned();
             Ok((out, err))
         })
         .collect()
@@ -190,7 +195,9 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
             idx
         });
         let off = scripts.len();
-        scripts.push(format!("set -o {name}; set +o {name}; rc=$?; echo @rc; echo $rc; {tail}"));
+        scripts.push(format!(
+            "set -o {name}; set +o {name}; rc=$?; echo @rc; echo $rc; {tail}"
+        ));
         layout.push((name, tail, l, set_o, set_l, off));
     }
     let mut results: Vec<Option<(String, String)>> =
@@ -520,9 +527,8 @@ fn every_writer_of_shell_syntax_quotes_values_so_that_reading_them_back_restores
     }
     let firsts = batch(&dir, &first_scripts)?;
     let seconds = batch(&dir, &second_scripts)?;
-    let read = |path: &str| {
-        String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
-    };
+    let read =
+        |path: &str| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
     let mut found: BTreeMap<String, String> = BTreeMap::new();
     for (i, (value, p, c1, h1, c2, h2)) in cases.into_iter().enumerate() {
         let first_err = &firsts[i].1;

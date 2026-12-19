@@ -1152,10 +1152,7 @@ fn needs_own_session(route: Route, plan: &Plan) -> bool {
             | Route::Restore
             | Route::Fork
     ) || matches!(plan.payload.name, "exec-redirect" | "exec-descriptor")
-        || plan
-            .steps
-            .iter()
-            .any(|s| !matches!(s, Step::Attack(_)))
+        || plan.steps.iter().any(|s| !matches!(s, Step::Attack(_)))
 }
 
 struct CellState {

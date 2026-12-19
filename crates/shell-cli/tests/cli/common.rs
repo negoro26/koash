@@ -183,7 +183,7 @@ impl RpcReader {
         match self {
             Self::Channel(rx) => rx.recv_timeout(wait).ok(),
             Self::Stream(reader) => {
-                if let Err(_) = reader.get_ref().set_read_timeout(Some(wait)) {
+                if reader.get_ref().set_read_timeout(Some(wait)).is_err() {
                     return None;
                 }
                 let mut line = String::new();
@@ -284,7 +284,7 @@ impl RpcClient {
     pub fn pid(&self) -> u32 {
         match &self.writer {
             RpcWriter::Child(child) => child.0.id(),
-            RpcWriter::Socket(_) => panic!("socket client has no child pid"),
+            RpcWriter::Socket(_) => 0,
         }
     }
 
@@ -413,10 +413,7 @@ impl RpcClient {
             let left = end
                 .checked_duration_since(Instant::now())
                 .ok_or("pipeline timed out")?;
-            let line = self
-                .reader
-                .recv_line(left)
-                .ok_or("pipeline timed out")?;
+            let line = self.reader.recv_line(left).ok_or("pipeline timed out")?;
             let event: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
             let slot = event["id"]
                 .as_u64()
