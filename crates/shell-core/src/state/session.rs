@@ -14,7 +14,7 @@ use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 
-use crate::policy::confine::{Gate, WriteRoots};
+use crate::policy::confine::{Ceiling, Gate, WriteRoots};
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::budget::Pool;
 use crate::state::io::Fds;
@@ -191,6 +191,28 @@ struct Pinned {
     roots: Arc<WriteRoots>,
 }
 
+#[derive(Debug, Clone)]
+pub enum Refusal {
+    Policy(StructuredDiagnostic),
+    Precheck(String),
+}
+
+impl Refusal {
+    pub fn message(self) -> String {
+        match self {
+            Self::Policy(diag) => diag.message,
+            Self::Precheck(reason) => reason,
+        }
+    }
+
+    pub(crate) fn into_diag(self) -> StructuredDiagnostic {
+        match self {
+            Self::Policy(diag) => diag,
+            Self::Precheck(reason) => StructuredDiagnostic::new(Code::Policy, reason, None, None),
+        }
+    }
+}
+
 pub struct Isolation {
     pub protected_root: PathBuf,
 }
@@ -220,7 +242,7 @@ pub struct Session {
     pub mutated_files: Vec<String>,
     pub read_files: Vec<String>,
     pub sandbox: SandboxPolicy,
-    ceiling: SandboxPolicy,
+    ceiling: Ceiling,
     pinned: Option<Pinned>,
     fds_opened_under: SandboxPolicy,
     pub ledger: Ledger,
@@ -269,7 +291,7 @@ impl Session {
             mutated_files: Vec::new(),
             read_files: Vec::new(),
             sandbox: SandboxPolicy::default(),
-            ceiling: SandboxPolicy::default(),
+            ceiling: Ceiling::unbounded(),
             pinned: None,
             fds_opened_under: SandboxPolicy::default(),
             ledger: Ledger::new(undo_store),
@@ -569,7 +591,7 @@ impl Session {
     pub fn fork_image(&self, isolated: bool) -> ForkImage {
         ForkImage {
             snapshot: self.snapshot(),
-            ceiling: self.ceiling.clone(),
+            ceiling: self.ceiling.policy().clone(),
             traps: self.traps.clone(),
             taint: self.taint,
             seen_secrets: (*self.seen_secrets).clone(),
@@ -586,7 +608,19 @@ impl Session {
         child.seen_secrets = Arc::new(image.seen_secrets);
         child.origin = image.origin;
         child.sandbox = image.ceiling.clone();
-        child.ceiling = image.ceiling;
+        child.ceiling = match Ceiling::pin(&image.ceiling, &child.origin) {
+            Ok(ceiling) => {
+                child.pinned = ceiling.roots().map(|roots| Pinned {
+                    paths: ceiling.policy().writable_paths.clone(),
+                    roots: Arc::clone(roots),
+                });
+                ceiling
+            }
+            Err(_) => {
+                child.sandbox = SandboxPolicy::deny_all();
+                Ceiling::deny_all()
+            }
+        };
         child.idle_ttl = Duration::from_secs(300);
         child.ledger.next_id = image.ledger_next_id;
         if image.isolated {
@@ -656,75 +690,48 @@ impl Session {
         self.ledger.redo_last(&gate)
     }
 
-    fn rooted(&self, policy: &SandboxPolicy) -> Result<SandboxPolicy, StructuredDiagnostic> {
-        let writable_paths = policy
-            .writable_paths
-            .iter()
-            .map(|path| {
-                let root = self.origin.join(path);
-                root.canonicalize().map_err(|e| {
-                    StructuredDiagnostic::new(
-                        Code::Policy,
-                        format!("writable path `{}` cannot be resolved: {e}", root.display()),
-                        None,
-                        None,
-                    )
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(SandboxPolicy {
-            writable_paths,
-            ..policy.clone()
-        })
+    pub fn set_ceiling(&mut self, ceiling: Ceiling) {
+        self.sandbox = ceiling.policy().clone();
+        self.pinned = ceiling.roots().map(|roots| Pinned {
+            paths: ceiling.policy().writable_paths.clone(),
+            roots: Arc::clone(roots),
+        });
+        self.ceiling = ceiling;
     }
 
-    pub fn pin_ceiling(&mut self, policy: &SandboxPolicy) -> Result<(), StructuredDiagnostic> {
-        self.ceiling = self.rooted(policy)?;
-        self.sandbox = self.ceiling.clone();
-        Ok(())
-    }
-
-    pub fn release_sandbox(&mut self) {
-        self.sandbox = self.ceiling.clone();
+    fn deny_all(&mut self) {
+        self.sandbox = SandboxPolicy::deny_all();
         self.pinned = None;
     }
 
-    pub fn narrow_sandbox(
+    pub(crate) fn seal_deny_all(&mut self) {
+        self.ceiling = Ceiling::deny_all();
+        self.deny_all();
+    }
+
+    pub fn admit_policy(
         &mut self,
         request: Option<&SandboxPolicy>,
-    ) -> Result<(), StructuredDiagnostic> {
-        let Some(request) = request else {
-            self.release_sandbox();
-            return Ok(());
+        precheck: impl FnOnce(&mut Session, &SandboxPolicy) -> Option<String>,
+    ) -> Result<(), Refusal> {
+        let narrowed = match self.ceiling.narrow(request, &self.origin) {
+            Ok(narrowed) => narrowed,
+            Err(diag) => {
+                self.deny_all();
+                return Err(Refusal::Policy(diag));
+            }
         };
-        let wanted = self.rooted(request)?;
-        let ceiling = &self.ceiling;
-        let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();
-        if bounded
-            && let Some(root) = wanted
-                .writable_paths
-                .iter()
-                .find(|r| !ceiling.permits_write(r))
-        {
-            return Err(StructuredDiagnostic::new(
-                Code::Policy,
-                format!(
-                    "writable path `{}` is outside the session's policy",
-                    root.display()
-                ),
-                None,
-                None,
-            ));
+        self.deny_all();
+        self.reconcile_descriptors(&narrowed.policy);
+        if let Some(reason) = precheck(self, &narrowed.policy) {
+            self.deny_all();
+            return Err(Refusal::Precheck(reason));
         }
-        self.sandbox = SandboxPolicy {
-            allow_network: ceiling.allow_network && wanted.allow_network,
-            dry_run: ceiling.dry_run || wanted.dry_run,
-            writable_paths: if wanted.writable_paths.is_empty() {
-                ceiling.writable_paths.clone()
-            } else {
-                wanted.writable_paths
-            },
-        };
+        self.pinned = narrowed.roots.map(|roots| Pinned {
+            paths: narrowed.policy.writable_paths.clone(),
+            roots,
+        });
+        self.sandbox = narrowed.policy;
         Ok(())
     }
 
@@ -779,24 +786,19 @@ impl Session {
         self.sandbox.ruleset(roots.as_deref())
     }
 
-    pub fn reconcile_descriptors(&mut self, sandbox: &SandboxPolicy) {
+    fn reconcile_descriptors(&mut self, sandbox: &SandboxPolicy) {
         if !self.fds_opened_under.same_write_scope(sandbox) {
             self.fds.drop_files();
             self.fds_opened_under = sandbox.clone();
         }
     }
 
-    pub fn install_policy(&mut self, sandbox: SandboxPolicy) -> Result<(), StructuredDiagnostic> {
-        self.reconcile_descriptors(&sandbox);
-        self.pinned = None;
-        self.sandbox = sandbox;
-        self.write_roots()
-            .map(drop)
-            .inspect_err(|_| self.release_sandbox())
-    }
-
     pub fn end_exec(&mut self) {
-        self.pinned = None;
+        self.sandbox = self.ceiling.policy().clone();
+        self.pinned = self.ceiling.roots().map(|roots| Pinned {
+            paths: self.ceiling.policy().writable_paths.clone(),
+            roots: Arc::clone(roots),
+        });
     }
 
     pub fn record_mutation(&mut self, path: impl Into<String>) {

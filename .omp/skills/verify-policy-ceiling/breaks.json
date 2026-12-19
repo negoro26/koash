@@ -8,9 +8,9 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
-    "old": "allow_network: ceiling.allow_network && wanted.allow_network,",
-    "new": "allow_network: wanted.allow_network,"
+    "file": "crates/shell-core/src/policy/confine.rs",
+    "old": "let allow_network = ceiling.allow_network && request.allow_network;",
+    "new": "let allow_network = request.allow_network;"
    }
   ],
   "replay": [
@@ -26,9 +26,9 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
-    "old": "dry_run: ceiling.dry_run || wanted.dry_run,",
-    "new": "dry_run: wanted.dry_run,"
+    "file": "crates/shell-core/src/policy/confine.rs",
+    "old": "let dry_run = ceiling.dry_run || request.dry_run;",
+    "new": "let dry_run = request.dry_run;"
    }
   ],
   "replay": [
@@ -44,7 +44,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
+    "file": "crates/shell-core/src/policy/confine.rs",
     "old": "let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();",
     "new": "let bounded = false;"
    }
@@ -62,9 +62,9 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
-    "old": "            writable_paths: if wanted.writable_paths.is_empty() {\n                ceiling.writable_paths.clone()\n            } else {\n                wanted.writable_paths\n            },\n",
-    "new": "            writable_paths: wanted.writable_paths,\n"
+    "file": "crates/shell-core/src/policy/confine.rs",
+    "old": "        if request.writable_paths.is_empty() {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    writable_paths: ceiling.writable_paths.clone(),\n                },\n                roots: if dry_run { None } else { self.roots.clone() },\n            });\n        }",
+    "new": "        if request.writable_paths.is_empty() {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    writable_paths: Vec::new(),\n                },\n                roots: None,\n            });\n        }"
    }
   ],
   "replay": [
@@ -80,9 +80,9 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
-    "old": "        let wanted = self.rooted(request)?;\n        let ceiling = &self.ceiling;",
-    "new": "        let wanted = self.rooted(request)?;\n        if wanted.allow_network || !wanted.allow_network {\n            self.release_sandbox();\n            return Ok(());\n        }\n        let ceiling = &self.ceiling;"
+    "file": "crates/shell-core/src/policy/confine.rs",
+    "old": "        let ceiling = &self.policy;\n        let dry_run = ceiling.dry_run || request.dry_run;",
+    "new": "        let _ = request;\n        if !self.policy.dry_run || self.policy.dry_run {\n            return Ok(Narrowed {\n                policy: self.policy.clone(),\n                roots: if self.policy.dry_run {\n                    None\n                } else {\n                    self.roots.clone()\n                },\n            });\n        }\n        let ceiling = &self.policy;\n        let dry_run = ceiling.dry_run || request.dry_run;"
    }
   ],
   "replay": [
@@ -99,7 +99,7 @@
   "edits": [
    {
     "file": "crates/shell-core/src/state/session.rs",
-    "old": "        child.sandbox = image.ceiling.clone();\n        child.ceiling = image.ceiling;\n",
+    "old": "        child.sandbox = image.ceiling.clone();\n        child.ceiling = match Ceiling::pin(&image.ceiling, &child.origin) {\n            Ok(ceiling) => {\n                child.pinned = ceiling.roots().map(|roots| Pinned {\n                    paths: ceiling.policy().writable_paths.clone(),\n                    roots: Arc::clone(roots),\n                });\n                ceiling\n            }\n            Err(_) => {\n                child.sandbox = SandboxPolicy::deny_all();\n                Ceiling::deny_all()\n            }\n        };\n",
     "new": ""
    }
   ],
@@ -118,7 +118,7 @@
   "edits": [
    {
     "file": "crates/shell-core/src/state/session.rs",
-    "old": "            ceiling: self.ceiling.clone(),\n",
+    "old": "            ceiling: self.ceiling.policy().clone(),\n",
     "new": "            ceiling: SandboxPolicy::default(),\n"
    }
   ],
@@ -243,8 +243,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "session.pin_ceiling(ceiling)?;",
-    "new": "let _ = session.pin_ceiling(ceiling);"
+    "old": "session.set_ceiling(shell_core::Ceiling::pin(ceiling, session.origin())?);",
+    "new": "if let Ok(pinned) = shell_core::Ceiling::pin(ceiling, session.origin()) { session.set_ceiling(pinned); }"
    }
   ],
   "variant": "pin_failure_ignored",
@@ -262,8 +262,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n    if let Some(reason) = check_policy(session, &program, &sandbox, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n",
-    "new": "    let stale = session.sandbox.clone();\n    if let Some(reason) = check_policy(session, &program, &stale, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n"
+    "old": "    session\n        .admit_policy(params.policy.as_ref(), |session, policy| {\n            check_policy(session, &program, policy, builtins)\n        })\n        .map_err(|refusal| Admission::Blocked(refusal.message(), held_secrets(session)))?;\n",
+    "new": "    let stale = session.sandbox.clone();\n    if let Some(reason) = check_policy(session, &program, &stale, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .admit_policy(params.policy.as_ref(), |_, _| None)\n        .map_err(|refusal| Admission::Blocked(refusal.message(), held_secrets(session)))?;\n"
    }
   ],
   "variant": "check_before_narrow",
@@ -281,12 +281,12 @@
   "edits": [
    {
     "file": "crates/shell-core/src/state/session.rs",
-    "old": "        let wanted = self.rooted(request)?;\n        let ceiling = &self.ceiling;",
-    "new": "        let wanted = self.rooted(request)?;\n        self.sandbox = wanted.clone();\n        let ceiling = &self.ceiling;"
+    "old": "        let narrowed = match self.ceiling.narrow(request, &self.origin) {\n            Ok(narrowed) => narrowed,\n            Err(diag) => {\n                self.deny_all();\n                return Err(Refusal::Policy(diag));\n            }\n        };",
+    "new": "        let narrowed = match self.ceiling.narrow(request, &self.origin) {\n            Ok(narrowed) => narrowed,\n            Err(diag) => {\n                if let Some(req) = request {\n                    self.sandbox = req.clone();\n                }\n                return Err(Refusal::Policy(diag));\n            }\n        };"
    },
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "    fn finish(&self, mut session: Box<Session>) -> Phase {\n        session.release_sandbox();\n",
+    "old": "    fn finish(&self, mut session: Box<Session>) -> Phase {\n        session.end_exec();\n",
     "new": "    fn finish(&self, session: Box<Session>) -> Phase {\n"
    }
   ],
@@ -337,8 +337,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/state/session.rs",
-    "old": "    pub fn release_sandbox(&mut self) {\n        self.sandbox = self.ceiling.clone();\n",
-    "new": "    pub fn release_sandbox(&mut self) {\n        self.ceiling = self.sandbox.clone();\n"
+    "old": "    pub fn end_exec(&mut self) {\n        self.sandbox = self.ceiling.policy().clone();\n",
+    "new": "    pub fn end_exec(&mut self) {\n        if let Ok(c) = Ceiling::pin(&self.sandbox, &self.origin) {\n            self.ceiling = c;\n        }\n        self.sandbox = self.ceiling.policy().clone();\n"
    }
   ],
   "variant": "finish_rewrites_ceiling",
@@ -448,6 +448,22 @@
      "file": "crates/shell-rpc/src/server.rs",
      "old": "    let mut table = lock(sessions);\n    if table.closing {\n        return Err(ending(key));\n    }\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;",
      "new": "    let mut table = lock(sessions);\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;"
+    }
+   ]
+  },
+  {
+   "name": "refusal_keeps_narrowed",
+   "says": "a refused policy admission does not fall back to deny_all",
+   "catch": "variant",
+   "expect": [
+    "SandboxWithinCeiling"
+   ],
+   "variant": "refusal_keeps_narrowed",
+   "edits": [
+    {
+     "file": "crates/shell-core/src/state/session.rs",
+     "old": "    fn deny_all(&mut self) {\n        self.sandbox = SandboxPolicy::deny_all();\n",
+     "new": "    fn deny_all(&mut self) {\n        self.sandbox = SandboxPolicy::default();\n"
     }
    ]
   }

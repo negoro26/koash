@@ -69,7 +69,8 @@ MUTANTS = {
     "pin_failure_ignored": ({}, {"PinnedOrRefused"}, "confine: a refused pin_ceiling leaves the session without a ceiling"),
     "fork_child_unpinned": ({}, {"ForkNeverWidens"}, "from_fork_image: the child does not keep the parent's ceiling"),
     "check_before_narrow": ({}, {"AdmissionChecksTheEffectivePolicy"}, "vet: check_policy runs before narrow_sandbox"),
-    "install_first_no_release": ({}, {"SandboxWithinCeiling"}, "narrow_sandbox installs before it checks and finish does not release"),
+    "install_first_no_release": ({}, {"SandboxWithinCeiling"}, "admit_policy installs before it checks and finish does not release"),
+    "refusal_keeps_narrowed": ({}, {"SandboxWithinCeiling"}, "admit_policy leaves a failed policy instead of falling back to deny_all"),
     "no_peer_check": ({}, {"OnlyOwner"}, "serve_socket: no same_user check on the peer"),
     "attach_falls_back_when_constrained": ({}, {"FailClosed"}, "try_attach_socket: runs locally although a policy variable is set"),
     "restricted_ignores_dry_run": ({}, {"RestrictedMeansNarrowerThanDefault"}, "SandboxPolicy::restricted: dry_run does not count"),
@@ -81,8 +82,8 @@ MUTANTS = {
 }
 
 SENSITIVE = re.compile(
-    r"pin_ceiling\(|narrow_sandbox\(|release_sandbox\(|install_policy\(|reconcile_descriptors\(|"
-    r"fork_image\(|from_fork_image\(|adopt_handoff\(|\.handoff\(\)|"
+    r"admit_policy\(|set_ceiling\(|end_exec\(|Ceiling::pin\(|\.narrow\(|deny_all\(|seal_deny_all\(|"
+    r"reconcile_descriptors\(|fork_image\(|from_fork_image\(|adopt_handoff\(|\.handoff\(\)|"
     r"Session::(?:new|restore|blank)\(|\.sandbox\s*=[^=]|\.ceiling\s*=[^=]|ceiling:|sandbox:|"
     r"ruleset(?:_at)?\(|landlock_ruleset\(|\.gate\(\)|enforceable(?:_at)?\(|SandboxPolicy\s*\{|"
     r"\.restricted\(\)|permits_write\(|same_user\(|check_server\(|policy_variable_set\(|"

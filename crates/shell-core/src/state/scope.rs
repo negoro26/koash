@@ -232,15 +232,19 @@ impl Session {
         &mut self,
         mut snapshot: SessionSnapshot,
     ) -> Result<(), StructuredDiagnostic> {
-        let sandbox = snapshot.sandbox.take().ok_or_else(|| {
-            StructuredDiagnostic::new(
+        let Some(sandbox) = snapshot.sandbox.take() else {
+            self.seal_deny_all();
+            return Err(StructuredDiagnostic::new(
                 Code::State,
                 "state handoff carries no sandbox policy",
                 None,
                 None,
-            )
-        })?;
-        self.install_policy(sandbox)?;
+            ));
+        };
+        if let Err(refusal) = self.admit_policy(Some(&sandbox), |_, _| None) {
+            self.seal_deny_all();
+            return Err(refusal.into_diag());
+        }
         self.adopt(snapshot);
         Ok(())
     }
