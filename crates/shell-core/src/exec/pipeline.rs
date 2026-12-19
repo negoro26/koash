@@ -1129,7 +1129,19 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                     .as_ref()
                     .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
                 fds.want_text(if piped {
-                    downstream_takes_text(session, &stages[idx + 1..], &ambient, plan.ctx.terminal)
+                    let produces_table = !builtin
+                        .signature()
+                        .columns
+                        .iter()
+                        .map(|c| c.name())
+                        .eq(["file", "line", "hash", "text"]);
+                    downstream_takes_text(
+                        session,
+                        &stages[idx + 1..],
+                        &ambient,
+                        plan.ctx.terminal,
+                        produces_table,
+                    )
                 } else {
                     sink.wants_text()
                 });
@@ -1386,6 +1398,7 @@ fn downstream_takes_text(
     rest: &[Stage],
     ambient: &Fds,
     terminal: Terminal,
+    mut upstream_table: bool,
 ) -> bool {
     let mut i = 0;
     while let Some(stage) = rest.get(i) {
@@ -1396,18 +1409,25 @@ fn downstream_takes_text(
             if i + 1 == rest.len() {
                 return Sink::from_fds(ambient, terminal).wants_text();
             }
+            upstream_table = false;
             i += 1;
             continue;
         }
-        return takes_text(session, stage);
+        return takes_text(session, stage, upstream_table);
     }
     false
 }
 
-fn takes_text(session: &Session, stage: &Stage) -> bool {
+fn takes_text(session: &Session, stage: &Stage, upstream_table: bool) -> bool {
     match &stage.kind {
         Kind::External(_) | Kind::Detached(_) => true,
-        Kind::Builtin(builtin) => text_twin(session, *builtin, stage, false).is_some(),
+        Kind::Builtin(builtin) => text_twin(
+            session,
+            *builtin,
+            stage,
+            upstream_table && !redirects_stdin(stage.redirs),
+        )
+        .is_some(),
         _ => false,
     }
 }
