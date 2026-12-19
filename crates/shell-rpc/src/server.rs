@@ -28,7 +28,7 @@ use crate::frame;
 use crate::handoff::{self, Handoffs, MAX_FORK_IMAGE};
 use crate::protocol::{
     CreateParams, ExecParams, ForkOrder, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
-    RpcResponse, SessionIdParams, StreamRule, diag, io_err, not_found, parse_params, salvage_id,
+    SessionIdParams, StreamRule, answer_line, diag, io_err, not_found, parse_params, salvage_id,
 };
 
 pub(crate) const STACK: usize = 256 * 1024 * 1024;
@@ -332,11 +332,13 @@ fn respond(
     id: Option<&serde_json::Value>,
     result: Result<serde_json::Value, StructuredDiagnostic>,
 ) -> Result<(), StructuredDiagnostic> {
-    let response = match result {
-        Ok(result) => RpcResponse::Ok { id, result },
-        Err(error) => RpcResponse::failed(id, error),
-    };
-    send_now(writer, &response)
+    let line = answer_line(id, result);
+    let mut out = lock_out(writer);
+    if out.wire == Wire::Closed {
+        return Err(diag(Code::RpcWrite, "connection closed"));
+    }
+    out.buf.extend_from_slice(&line);
+    drain(&mut out)
 }
 
 #[derive(Clone)]

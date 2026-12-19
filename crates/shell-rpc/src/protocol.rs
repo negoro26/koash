@@ -31,6 +31,19 @@ impl RpcResponse<'_> {
     }
 }
 
+pub(crate) fn answer_line(
+    id: Option<&serde_json::Value>,
+    result: Result<serde_json::Value, StructuredDiagnostic>,
+) -> Vec<u8> {
+    let response = match result {
+        Ok(result) => RpcResponse::Ok { id, result },
+        Err(error) => RpcResponse::failed(id, error),
+    };
+    let mut line = serde_json::to_vec(&response).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
 pub(crate) fn not_found(id: &str) -> StructuredDiagnostic {
     diag(Code::SessionNotFound, format!("session `{id}` not found"))
 }
@@ -63,70 +76,10 @@ pub(crate) struct Envelope {
 
 #[derive(Default, Deserialize)]
 struct Routing {
-    #[serde(default, deserialize_with = "scalar")]
-    session_id: Scalar,
-    #[serde(default, deserialize_with = "scalar")]
-    auto_create: Scalar,
-}
-
-#[derive(Default)]
-enum Scalar {
-    #[default]
-    Absent,
-    Text(String),
-    Flag(bool),
-    Other,
-}
-
-struct ScalarVisitor;
-
-impl<'de> serde::de::Visitor<'de> for ScalarVisitor {
-    type Value = Scalar;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("any JSON value")
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Scalar, E> {
-        Ok(Scalar::Text(v.to_string()))
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Scalar, E> {
-        Ok(Scalar::Flag(v))
-    }
-
-    fn visit_unit<E>(self) -> Result<Scalar, E> {
-        Ok(Scalar::Other)
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Scalar, E> {
-        Ok(Scalar::Other)
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Scalar, E> {
-        Ok(Scalar::Other)
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Scalar, E> {
-        Ok(Scalar::Other)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Scalar, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(Scalar::Other)
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Scalar, A::Error> {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok(Scalar::Other)
-    }
-}
-
-fn scalar<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Scalar, D::Error> {
-    deserializer.deserialize_any(ScalarVisitor)
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    auto_create: bool,
 }
 
 pub(crate) struct Route {
@@ -154,26 +107,28 @@ impl Envelope {
             .as_ref()
             .and_then(|raw| serde_json::from_str(raw.get()).ok())
             .unwrap_or_default();
-        let session_id = match routing.session_id {
-            Scalar::Text(sid) if sid.len() > MAX_SESSION_ID => {
-                return Err(diag(
-                    Code::RpcParams,
-                    format!("session_id is longer than {MAX_SESSION_ID} bytes"),
-                ));
-            }
-            Scalar::Text(sid) => Some(sid),
-            _ => None,
-        };
+        if let Some(sid) = &routing.session_id
+            && sid.len() > MAX_SESSION_ID
+        {
+            return Err(diag(
+                Code::RpcParams,
+                format!("session_id is longer than {MAX_SESSION_ID} bytes"),
+            ));
+        }
         Ok(Route {
-            session_id,
-            auto_create: matches!(routing.auto_create, Scalar::Flag(true)),
+            session_id: routing.session_id,
+            auto_create: routing.auto_create,
         })
     }
 
     pub(crate) fn params<T: serde::de::DeserializeOwned>(&self) -> Result<T, StructuredDiagnostic> {
-        let text = self.params.as_ref().map_or("null", |raw| raw.get());
-        let text = if text == "null" { "{}" } else { text };
-        serde_json::from_str(text).map_err(|e| diag(Code::RpcParams, without_position(&e)))
+        let value = match &self.params {
+            Some(raw) => {
+                serde_json::from_str(raw.get()).map_err(|e| diag(Code::RpcParams, e.to_string()))?
+            }
+            None => serde_json::Value::Null,
+        };
+        parse_params(value)
     }
 }
 
@@ -187,14 +142,6 @@ pub(crate) fn salvage_id(line: &str) -> Option<serde_json::Value> {
         return None;
     }
     serde_json::from_str(raw.get()).ok()
-}
-
-fn without_position(error: &serde_json::Error) -> String {
-    let text = error.to_string();
-    match text.rsplit_once(" at line ") {
-        Some((message, _)) => message.to_string(),
-        None => text,
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
