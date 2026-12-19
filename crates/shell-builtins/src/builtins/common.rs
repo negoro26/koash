@@ -56,9 +56,7 @@ pub(crate) fn read_operand(
     guarded: bool,
 ) -> io::Result<(PathBuf, Vec<u8>)> {
     let path = resolve_path(session, operand);
-    let bytes = if guarded
-        && let Some(bytes) = super::dry_read::read_guarded(session, &path)?
-    {
+    let bytes = if guarded && let Some(bytes) = super::dry_read::read_guarded(session, &path)? {
         bytes
     } else {
         std::fs::read(&path)?

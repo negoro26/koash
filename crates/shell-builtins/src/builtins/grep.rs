@@ -588,9 +588,7 @@ fn search_stdin(
                 label,
                 found,
             ),
-            Ok(None) => {
-                search_target_file(searcher, matcher, Source::Bytes(&[]), label, found)
-            }
+            Ok(None) => search_target_file(searcher, matcher, Source::Bytes(&[]), label, found),
             Err(e) => Err(e),
         },
         other => {
