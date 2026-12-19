@@ -386,6 +386,10 @@
   ],
   [
    "crates/shell-rpc/src/socket.rs",
+   "check_server(stream).is_ok()"
+  ],
+  [
+   "crates/shell-rpc/src/socket.rs",
    "pub fn check_server(stream: &UnixStream) -> Result<(), String> {"
   ],
   [
@@ -439,7 +443,7 @@
    "SandboxPolicy::ruleset_at": "c7cef31ba2d50cbd",
    "SandboxPolicy::same_write_scope": "fa1aba6c18fb335c",
    "fn add_rule": "0aebb350be0cc4f9",
-   "fn resolved": "409b70b87475bb22",
+   "fn resolved": "dddbe8e9ad22d48f",
    "struct SandboxPolicy": "56b0594393151d70"
   },
   "crates/shell-core/src/state/scope.rs": {
@@ -481,27 +485,27 @@
    "enum Order": "df4d6dc5cf9d8d52"
   },
   "crates/shell-rpc/src/monitor.rs": {
-   "Conn::close": "34b131893c5329cb",
+   "Conn::close": "b0c5d2eeac2356db",
    "Conn::create": "9734e8a3355d66ce",
-   "Conn::deliver": "6d2d4665a413bca0",
-   "Conn::exec": "12a0762e795cd8c1",
-   "Conn::fork": "b09d5b523b45f68a",
+   "Conn::deliver": "a9f91859082a3d50",
+   "Conn::exec": "338edc67453bc734",
+   "Conn::fork": "0da614b780d35353",
    "Conn::route": "13ec36d3a6818fd3",
-   "Conn::snapshot": "45d9bc9fb61ae06d",
+   "Conn::snapshot": "3e6b82bbcced4e29",
    "Monitor::allocate": "7159c6667b0e2201",
    "Monitor::claim": "7d01c62011bfe849",
    "Monitor::lookup": "8f960e8e12cc42ed",
    "Monitor::release": "d1f9647be30ec7b8",
    "Monitor::retire": "08838555af26288d",
    "Monitor::settle": "392c186912e4c589",
-   "Monitor::start_worker": "9ec90ae90264cfd6",
+   "Monitor::start_worker": "f0ca907ac7992682",
    "fn isolated_under": "96a204fab964c4d8",
    "fn serve_socket": "d43029c69aec7f32",
    "fn serve_stdio": "61a2578a97185f91",
    "fn start_process": "3ce61376ae911fea"
   },
   "crates/shell-rpc/src/protocol.rs": {
-   "Envelope::route": "7f1ab467c65b4ac3",
+   "Envelope::route": "ad80aa5d29b7beba",
    "struct CreateParams": "ca3375ffd9d23f80",
    "struct ExecParams": "463fdb4677abedce",
    "struct ForkParams": "c8a2558a9ee41986",
@@ -539,7 +543,7 @@
    "fn bind_private": "c9fd20abb39a9498",
    "fn check_server": "6db143d76ba3adaf",
    "fn peer_uid": "3fdbaa6e8ed854df",
-   "fn same_user": "b43df01ac702fd6a"
+   "fn same_user": "8a164126a6b71af8"
   },
   "crates/shell-rpc/src/worker.rs": {
    "fn kill_own_children": "8397e8729ca72021",
