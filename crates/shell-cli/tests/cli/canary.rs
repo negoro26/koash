@@ -360,9 +360,9 @@ const DRIVERS: &[(&str, &[&str])] = &[
     (
         "ps",
         &[
-            "/bin/sh -c '/bin/sleep 1' {v} & ps",
-            "/bin/sh -c '/bin/sleep 1' {v} & ps | select cmdline",
-            "/bin/sh -c '/bin/sleep 1' {v} & ps | to json",
+            "/bin/sh -c '/bin/sleep 2; :' {v} & p=$!; i=0; while [ $i -lt 50 ] && kill -0 $p 2>/dev/null && ! grep -qa 'sleep 2; :' \"/proc/$p/cmdline\" 2>/dev/null; do i=$((i+1)); done; ps; kill $p 2>/dev/null; wait $p 2>/dev/null",
+            "/bin/sh -c '/bin/sleep 2; :' {v} & p=$!; i=0; while [ $i -lt 50 ] && kill -0 $p 2>/dev/null && ! grep -qa 'sleep 2; :' \"/proc/$p/cmdline\" 2>/dev/null; do i=$((i+1)); done; ps | select cmdline; kill $p 2>/dev/null; wait $p 2>/dev/null",
+            "/bin/sh -c '/bin/sleep 2; :' {v} & p=$!; i=0; while [ $i -lt 50 ] && kill -0 $p 2>/dev/null && ! grep -qa 'sleep 2; :' \"/proc/$p/cmdline\" 2>/dev/null; do i=$((i+1)); done; ps | to json; kill $p 2>/dev/null; wait $p 2>/dev/null",
         ],
     ),
     (
@@ -1184,7 +1184,15 @@ impl Worker {
                 continue;
             };
             let file = json!({"spill_file": String::from_utf8_lossy(&bytes)});
-            self.record("unreferenced spill", &path.to_string_lossy(), 0, &[file]);
+            if let Some((canary, detail)) = first_leak(&[file], self.strict) {
+                self.outcome.findings.push(Finding {
+                    canary,
+                    label: "unreferenced spill".to_string(),
+                    command: path.to_string_lossy().into_owned(),
+                    variant: 0,
+                    detail,
+                });
+            }
         }
     }
 }
