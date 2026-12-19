@@ -16,10 +16,226 @@ use nix::sys::stat::{FchmodatFlags, Mode, UtimensatFlags, fchmodat, mkdirat, uti
 use nix::sys::time::TimeSpec;
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 
-use super::landlock::{own_fd, resolved};
+use super::landlock::{SandboxPolicy, own_fd, resolved};
 
 fn policy_error(message: String) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Policy, message, None, None)
+}
+
+fn open_dir_no_symlinks(path: &Path) -> Result<OwnedFd, StructuredDiagnostic> {
+    let how = OpenHow::new()
+        .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_MAGICLINKS);
+    let raw = openat2(nix::libc::AT_FDCWD, path, how)
+        .map_err(|e| policy_error(format!("writable root `{}`: {}", path.display(), e.desc())))?;
+    Ok(own_fd(raw))
+}
+
+fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()
+}
+
+fn rooted(policy: &SandboxPolicy, origin: &Path) -> Result<SandboxPolicy, StructuredDiagnostic> {
+    let writable_paths = policy
+        .writable_paths
+        .iter()
+        .map(|path| {
+            let root = origin.join(path);
+            root.canonicalize().map_err(|e| {
+                policy_error(format!(
+                    "writable path `{}` cannot be resolved: {e}",
+                    root.display()
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(SandboxPolicy {
+        writable_paths,
+        ..policy.clone()
+    })
+}
+
+fn select_for_narrow(
+    ceiling: &WriteRoots,
+    abs: &Path,
+) -> Result<(usize, PathBuf), StructuredDiagnostic> {
+    let by_prefix = |candidate: &Path| {
+        ceiling.roots.iter().enumerate().find_map(|(index, root)| {
+            [&root.real, &root.given]
+                .into_iter()
+                .find_map(|base| candidate.strip_prefix(base).ok())
+                .map(|rel| (index, rel.to_path_buf()))
+        })
+    };
+    if let Some(hit) = by_prefix(abs) {
+        return Ok(hit);
+    }
+    let canonical = abs.canonicalize().map_err(|e| {
+        policy_error(format!(
+            "writable path `{}` cannot be resolved: {e}",
+            abs.display()
+        ))
+    })?;
+    by_prefix(&canonical).ok_or_else(|| {
+        policy_error(format!(
+            "writable path `{}` is outside the session's policy",
+            abs.display()
+        ))
+    })
+}
+
+fn open_beneath_ceiling(
+    ceiling: &WriteRoots,
+    origin: &Path,
+    paths: &[PathBuf],
+) -> Result<(Vec<PathBuf>, WriteRoots), StructuredDiagnostic> {
+    let how = OpenHow::new()
+        .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS);
+    let mut resolved_paths = Vec::with_capacity(paths.len());
+    let mut roots = Vec::with_capacity(paths.len());
+    for path in paths {
+        let abs = origin.join(path);
+        let (index, rel) = select_for_narrow(ceiling, &abs)?;
+        let raw = openat2(ceiling.roots[index].fd.as_raw_fd(), dot_if_empty(&rel), how).map_err(
+            |errno| {
+                if errno == Errno::EXDEV {
+                    policy_error(format!(
+                        "writable path `{}` is outside the session's policy",
+                        abs.display()
+                    ))
+                } else {
+                    policy_error(format!(
+                        "writable path `{}` cannot be resolved: {}",
+                        abs.display(),
+                        errno.desc()
+                    ))
+                }
+            },
+        )?;
+        let fd = own_fd(raw);
+        let real = fd_path(&fd).unwrap_or_else(|| abs.clone());
+        resolved_paths.push(real.clone());
+        roots.push(Root {
+            given: abs,
+            real,
+            fd,
+        });
+    }
+    Ok((resolved_paths, WriteRoots { roots }))
+}
+
+#[derive(Debug, Clone)]
+pub struct Narrowed {
+    pub policy: SandboxPolicy,
+    pub roots: Option<Arc<WriteRoots>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Ceiling {
+    policy: SandboxPolicy,
+    roots: Option<Arc<WriteRoots>>,
+}
+
+impl Default for Ceiling {
+    fn default() -> Self {
+        Self::unbounded()
+    }
+}
+
+impl Ceiling {
+    pub fn unbounded() -> Self {
+        Self {
+            policy: SandboxPolicy::default(),
+            roots: None,
+        }
+    }
+
+    pub fn deny_all() -> Self {
+        Self {
+            policy: SandboxPolicy::deny_all(),
+            roots: None,
+        }
+    }
+
+    pub fn policy(&self) -> &SandboxPolicy {
+        &self.policy
+    }
+
+    pub fn roots(&self) -> Option<&Arc<WriteRoots>> {
+        self.roots.as_ref()
+    }
+
+    pub fn pin(request: &SandboxPolicy, origin: &Path) -> Result<Self, StructuredDiagnostic> {
+        let policy = rooted(request, origin)?;
+        let roots = if policy.writable_paths.is_empty() {
+            None
+        } else {
+            Some(Arc::new(WriteRoots::open(&policy.writable_paths)?))
+        };
+        Ok(Self { policy, roots })
+    }
+
+    pub fn narrow(
+        &self,
+        request: Option<&SandboxPolicy>,
+        origin: &Path,
+    ) -> Result<Narrowed, StructuredDiagnostic> {
+        let Some(request) = request else {
+            return Ok(Narrowed {
+                policy: self.policy.clone(),
+                roots: if self.policy.dry_run {
+                    None
+                } else {
+                    self.roots.clone()
+                },
+            });
+        };
+        let ceiling = &self.policy;
+        let dry_run = ceiling.dry_run || request.dry_run;
+        let allow_network = ceiling.allow_network && request.allow_network;
+        if request.writable_paths.is_empty() {
+            return Ok(Narrowed {
+                policy: SandboxPolicy {
+                    allow_network,
+                    dry_run,
+                    writable_paths: ceiling.writable_paths.clone(),
+                },
+                roots: if dry_run { None } else { self.roots.clone() },
+            });
+        }
+        let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();
+        if bounded {
+            let ceiling_roots = self.roots.as_ref().ok_or_else(|| {
+                policy_error("session ceiling has no held writable roots".to_string())
+            })?;
+            let (writable_paths, roots) =
+                open_beneath_ceiling(ceiling_roots, origin, &request.writable_paths)?;
+            Ok(Narrowed {
+                policy: SandboxPolicy {
+                    allow_network,
+                    dry_run,
+                    writable_paths,
+                },
+                roots: if dry_run { None } else { Some(Arc::new(roots)) },
+            })
+        } else {
+            let wanted = rooted(request, origin)?;
+            let roots = if dry_run {
+                None
+            } else {
+                Some(Arc::new(WriteRoots::open(&wanted.writable_paths)?))
+            };
+            Ok(Narrowed {
+                policy: SandboxPolicy {
+                    allow_network,
+                    dry_run,
+                    writable_paths: wanted.writable_paths,
+                },
+                roots,
+            })
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -36,17 +252,15 @@ pub struct WriteRoots {
 
 impl WriteRoots {
     pub(crate) fn open(paths: &[PathBuf]) -> Result<Self, StructuredDiagnostic> {
-        let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
         let roots = paths
             .iter()
             .map(|path| {
-                let raw = openat(None, path.as_path(), flags, Mode::empty()).map_err(|e| {
-                    policy_error(format!("writable root `{}`: {}", path.display(), e.desc()))
-                })?;
+                let fd = open_dir_no_symlinks(path)?;
+                let real = fd_path(&fd).unwrap_or_else(|| path.clone());
                 Ok(Root {
                     given: path.clone(),
-                    real: path.canonicalize().unwrap_or_else(|_| path.clone()),
-                    fd: own_fd(raw),
+                    real,
+                    fd,
                 })
             })
             .collect::<Result<Vec<_>, StructuredDiagnostic>>()?;

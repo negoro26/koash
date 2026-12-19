@@ -5,6 +5,7 @@ use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{Command, FunctionName};
 
+use crate::policy::confine::Ceiling;
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::io::Fds;
 use crate::state::options::Options;
@@ -232,15 +233,27 @@ impl Session {
         &mut self,
         mut snapshot: SessionSnapshot,
     ) -> Result<(), StructuredDiagnostic> {
-        let sandbox = snapshot.sandbox.take().ok_or_else(|| {
-            StructuredDiagnostic::new(
+        let Some(sandbox) = snapshot.sandbox.take() else {
+            self.seal_deny_all();
+            return Err(StructuredDiagnostic::new(
                 Code::State,
                 "state handoff carries no sandbox policy",
                 None,
                 None,
-            )
-        })?;
-        self.install_policy(sandbox)?;
+            ));
+        };
+        let ceiling = match Ceiling::pin(&sandbox, &snapshot.state.cwd) {
+            Ok(ceiling) => ceiling,
+            Err(diag) => {
+                self.seal_deny_all();
+                return Err(diag);
+            }
+        };
+        self.set_ceiling(ceiling);
+        if let Err(refusal) = self.admit_policy(None, |_, _| None) {
+            self.seal_deny_all();
+            return Err(refusal.into_diag());
+        }
         self.adopt(snapshot);
         Ok(())
     }

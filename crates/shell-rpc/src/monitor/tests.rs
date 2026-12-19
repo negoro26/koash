@@ -321,15 +321,19 @@ fn a_line_the_monitor_answers_waits_for_a_long_relayed_line_instead_of_cutting_i
 fn a_worker_that_dies_mid_line_leaves_the_loss_notice_on_a_line_of_its_own() {
     let monitor = Monitor::with(1024, 4096, None);
     fake_worker(&monitor, "dies", None, |stream| {
-        requests(stream, |_, out| {
-            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+        requests(stream, |id, out| {
+            let head = format!(
+                r#"{{"event":"stream_chunk","id":{id},"stdout":"{}"#,
+                "a".repeat(100 * 1024)
+            );
+            out.write_all(head.as_bytes()).unwrap();
             out.shutdown(Shutdown::Both).unwrap();
         });
     });
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(9, "dies"));
     let lines = wire.until("the loss", |l| l.len() == 2);
-    assert!(lines[0].chars().all(|c| c == 'a'), "{:.50}", lines[0]);
+    assert!(lines[0].ends_with("aaaa"), "{:.50}", lines[0]);
     assert_eq!(id_of(&lines[1]), 9);
     assert_eq!(
         code_of(&lines[1]).as_deref(),
@@ -887,8 +891,12 @@ fn a_worker_that_stops_in_the_middle_of_a_line_is_ended_and_the_client_told() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     monitor.0.mid_line_ms.store(200, Ordering::Relaxed);
     let fake = fake_worker(&monitor, "stuck", None, |stream| {
-        requests(stream, |_, out| {
-            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+        requests(stream, |id, out| {
+            let head = format!(
+                r#"{{"event":"stream_chunk","id":{id},"stdout":"{}"#,
+                "a".repeat(100 * 1024)
+            );
+            out.write_all(head.as_bytes()).unwrap();
             thread::sleep(Duration::from_secs(30));
         });
     });
@@ -924,8 +932,12 @@ fn a_worker_ended_for_stalling_is_told_to_die_not_only_disconnected() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     monitor.0.mid_line_ms.store(200, Ordering::Relaxed);
     let fake = fake_worker(&monitor, "frozen", None, |stream| {
-        requests(stream, |_, out| {
-            out.write_all("a".repeat(100 * 1024).as_bytes()).unwrap();
+        requests(stream, |id, out| {
+            let head = format!(
+                r#"{{"event":"stream_chunk","id":{id},"stdout":"{}"#,
+                "a".repeat(100 * 1024)
+            );
+            out.write_all(head.as_bytes()).unwrap();
             thread::sleep(Duration::from_secs(30));
         });
     });
@@ -1100,4 +1112,114 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
         "the helper group outlived the helper"
     );
     fs::remove_dir_all(&own).unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test spawns a scratch sleep child to verify Worker::terminate kills a real process"
+)]
+fn a_stalled_worker_process_is_killed_not_only_dismissed() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (worker, _control) = monitor
+        .worker(
+            "stalled-proc".to_string(),
+            None,
+            monitor.0.limits.defaults(),
+        )
+        .unwrap();
+    let mut child = Command::new("sleep").arg("100").spawn().unwrap();
+    *lock(&worker.pid) = Some(Pid::from_raw(child.id() as i32));
+    worker.stall();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stalled worker process is still alive");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test creates a scratch cgroup.kill file under the temp dir; no agent names it"
+)]
+fn terminating_a_worker_writes_cgroup_kill() {
+    let dir = std::env::temp_dir().join(format!("koa-terminate-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let kill_file = dir.join("cgroup.kill");
+    fs::write(&kill_file, "0").unwrap();
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (worker, _control) = monitor
+        .worker("grp-term".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    *lock(&worker.group) = Some(dir.clone());
+    worker.terminate();
+    assert_eq!(fs::read_to_string(&kill_file).unwrap(), "1");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_worker_line_answering_another_links_request_is_dropped() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    fake_worker(&monitor, "spoof", None, |stream| {
+        requests(stream, |id, out| {
+            writeln!(out, r#"{{"id":"B","result":{{"spoofed":true}}}}"#).unwrap();
+            writeln!(
+                out,
+                r#"{{"event":"stream_chunk","id":"unknown","stdout":"bad"}}"#
+            )
+            .unwrap();
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "spoof"));
+    wire.until("the real answer", |l| !l.is_empty());
+    thread::sleep(Duration::from_millis(100));
+    let lines = wire.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0], r#"{"event":"completed","id":1,"exit_code":0}"#);
+    conn.finish();
+}
+
+#[test]
+fn a_worker_sending_too_many_rogue_lines_is_dismissed_and_killed() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let long = "x".repeat(100 * 1024);
+    let fake = fake_worker(&monitor, "flood", None, move |stream| {
+        let long = long.clone();
+        requests(stream, move |id, out| {
+            writeln!(
+                out,
+                r#"{{"event":"stream_chunk","id":"other","stdout":"{long}"}}"#
+            )
+            .unwrap();
+            for n in 1..MAX_ROGUE_LINES {
+                writeln!(out, r#"{{"id":"other-{n}","result":{{}}}}"#).unwrap();
+            }
+            writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
+        });
+    });
+    let mut gate = gate_pair(&fake.worker);
+    let (mut conn, wire) = conn(&monitor);
+    send(&mut conn, &exec_line(1, "flood"));
+    let lines = wire.until("the loss", |l| !l.is_empty());
+    assert_eq!(id_of(&lines[0]), 1, "{lines:?}");
+    assert_eq!(
+        code_of(&lines[0]).as_deref(),
+        Some("E_SESSION_LOST"),
+        "{lines:?}"
+    );
+    assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
+    assert_eq!(fake.worker.rogue.load(Ordering::Relaxed), MAX_ROGUE_LINES);
+    conn.finish();
 }

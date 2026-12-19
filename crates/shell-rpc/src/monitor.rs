@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -31,7 +31,7 @@ use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{
     Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams, answer_id,
-    answer_line, diag, io_err, not_found,
+    answer_line, diag, io_err, line_id, not_found,
 };
 use crate::socket;
 use crate::supervisor;
@@ -51,6 +51,7 @@ const DESCRIPTOR_TABLE: i32 = 4096;
 pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
 const MID_LINE: Duration = Duration::from_secs(30);
+const MAX_ROGUE_LINES: usize = 16;
 const DEFAULT_MAX_SESSIONS: usize = 256;
 const SUPERVISOR_WAIT: Duration = Duration::from_secs(5);
 const SUPERVISOR_MARGIN: Duration = Duration::from_millis(500);
@@ -173,9 +174,12 @@ struct Worker {
     stalled: AtomicBool,
     mid_line: Duration,
     gate: Mutex<Option<File>>,
+    pid: Mutex<Option<Pid>>,
+    group: Mutex<Option<PathBuf>>,
     watch: Mutex<Watch>,
     watch_wake: Condvar,
     forks: AtomicUsize,
+    rogue: AtomicUsize,
     exit: Exit,
 }
 
@@ -207,11 +211,41 @@ impl Worker {
     fn stall(&self) {
         self.stalled.store(true, Ordering::SeqCst);
         self.dismiss();
+        self.terminate();
     }
 
     fn overrun(&self) {
         self.overran.store(true, Ordering::SeqCst);
         self.dismiss();
+        self.terminate();
+    }
+
+    fn terminate(&self) {
+        if self.exit.gone() {
+            return;
+        }
+        if let Some(pid) = *lock(&self.pid) {
+            let _ = kill(pid, Signal::SIGKILL);
+        }
+        if let Some(dir) = lock(&self.group).as_deref() {
+            kill_group(dir);
+        }
+    }
+
+    fn rogue_line(&self) -> bool {
+        let seen = self.rogue.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen == 1 {
+            eprintln!(
+                "koa: session `{}`: dropped an unsolicited worker line",
+                self.sid
+            );
+        }
+        if seen >= MAX_ROGUE_LINES {
+            self.dismiss();
+            self.terminate();
+            return true;
+        }
+        false
     }
 
     fn ask(
@@ -427,9 +461,12 @@ impl Monitor {
             stalled: AtomicBool::new(false),
             mid_line: Duration::from_millis(self.0.mid_line_ms.load(Ordering::Relaxed)),
             gate: Mutex::new(None),
+            pid: Mutex::new(None),
+            group: Mutex::new(None),
             watch: Mutex::new(Watch::default()),
             watch_wake: Condvar::new(),
             forks: AtomicUsize::new(0),
+            rogue: AtomicUsize::new(0),
             exit: Exit::default(),
         });
         Ok((worker, theirs))
@@ -453,6 +490,7 @@ impl Monitor {
                 let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
                 let how = describe(status, granted.memory_mb, at_limit, self_cap.is_some());
                 if let Some(group) = &group {
+                    *lock(&watcher.group) = None;
                     group.kill_and_remove();
                 }
                 monitor.retire(&watcher);
@@ -460,10 +498,14 @@ impl Monitor {
             }
         })?;
         let (pid, mut gate) = start_process(theirs, self_cap)?;
+        *lock(&worker.pid) = Some(Pid::from_raw(pid));
         let group = match self.0.cgroups.as_ref() {
             None => None,
             Some(cgroups) => match self.group_for(cgroups, &sid, pid, granted.memory_mb) {
-                Ok(group) => Some(group),
+                Ok((group, dir)) => {
+                    *lock(&worker.group) = Some(dir);
+                    Some(group)
+                }
                 Err(e) => {
                     eprintln!(
                         "koa: session `{sid}`: cgroup under {} refused: {e}",
@@ -503,14 +545,14 @@ impl Monitor {
         sid: &str,
         pid: i32,
         memory_mb: u64,
-    ) -> std::io::Result<Group> {
+    ) -> std::io::Result<(Group, PathBuf)> {
         let name = group_name(sid, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
         let group = cgroups.create(&name, memory_mb)?;
         if let Err(e) = group.admit(pid as u32) {
             group.kill_and_remove();
             return Err(e);
         }
-        Ok(group)
+        Ok((group, cgroups.base().join(name)))
     }
 
     fn retire(&self, worker: &Arc<Worker>) {
@@ -764,6 +806,24 @@ fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<
     Ok((pid, File::from(OwnedFd::from(gate_write))))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "cgroup.kill belongs to the monitor and is written directly by path; no agent names it"
+)]
+fn kill_group(dir: &Path) {
+    let kill_file = dir.join("cgroup.kill");
+    if kill_file.exists() && std::fs::write(kill_file, "1").is_ok() {
+        return;
+    }
+    let members = std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+    for pid in members
+        .split_whitespace()
+        .filter_map(|pid| pid.parse::<i32>().ok())
+    {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
 fn spawn_failure(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::Spawn, &e, None)
 }
@@ -776,6 +836,7 @@ fn await_supervisor(pid: Pid, worker: &Worker) -> std::io::Result<ExitStatus> {
             Err(e) => return Err(e.into()),
         }
     };
+    *lock(&worker.pid) = None;
     let mut watch = lock(&worker.watch);
     watch.exited = true;
     worker.watch_wake.notify_all();
@@ -905,9 +966,11 @@ impl Slot {
     }
 }
 
+type IdKey = Option<String>;
+
 #[derive(Default)]
 struct Queue {
-    slots: HashMap<Option<String>, (u64, Slot)>,
+    slots: HashMap<IdKey, (u64, Slot)>,
     next: u64,
     closed: bool,
 }
@@ -920,7 +983,7 @@ enum Refused {
     Duplicate(Slot),
 }
 
-fn key(id: &Option<Value>) -> Option<String> {
+fn key(id: &Option<Value>) -> IdKey {
     id.as_ref().map(Value::to_string)
 }
 
@@ -938,6 +1001,10 @@ impl Pending {
         queue.next += 1;
         queue.slots.insert(key, (order, slot));
         Ok(())
+    }
+
+    fn holds(&self, key: &IdKey) -> bool {
+        lock(&self.0).slots.contains_key(key)
     }
 
     fn answered(&self, id: &Option<Value>) -> Option<Slot> {
@@ -993,7 +1060,26 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
             break;
         }
         let mut complete = chunk.last() == Some(&b'\n');
-        let slot = answer_id(&chunk).and_then(|id| pending.answered(&id));
+        let Some(id) = line_id(&chunk).filter(|id| pending.holds(&key(id))) else {
+            let kill = worker.rogue_line();
+            while !complete {
+                chunk.clear();
+                match read_window(&mut reader, &mut chunk, patience) {
+                    Window::Read => complete = chunk.last() == Some(&b'\n'),
+                    other => {
+                        if matches!(other, Window::Stalled) {
+                            worker.stall();
+                        }
+                        break 'lines;
+                    }
+                }
+            }
+            if kill {
+                break 'lines;
+            }
+            continue;
+        };
+        let slot = answer_id(&chunk).and_then(|_| pending.answered(&id));
         if let Some(Slot {
             capture: Some(capture),
             ..
@@ -1531,7 +1617,11 @@ impl Conn {
             .iter()
             .filter(|worker| {
                 let left = end.saturating_duration_since(Instant::now());
-                worker.exit.describe(left).is_none()
+                let timed_out = worker.exit.describe(left).is_none();
+                if timed_out {
+                    worker.terminate();
+                }
+                timed_out
             })
             .map(|worker| worker.sid.as_str())
             .collect();

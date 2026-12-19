@@ -4,7 +4,7 @@ pub mod state;
 pub mod sys;
 pub mod value;
 
-pub use policy::confine::{Gate, Place, Removal};
+pub use policy::confine::{Ceiling, Gate, Narrowed, Place, Removal};
 pub use policy::landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
 pub use state::history::History;
 pub use state::io::{ByteSource, Chunk, Endpoint, Fds, Stream, WriteFaults};
@@ -12,7 +12,7 @@ pub use state::kill::KillSwitch;
 pub use state::ledger::{Ledger, TxRecord};
 pub use state::scope::{ForkImage, SessionSnapshot};
 pub use state::session::{
-    Flow, Function, Isolation, Job, JobState, Last, Reports, Session, cap_process,
+    Flow, Function, Isolation, Job, JobState, Last, Refusal, Reports, Session, cap_process,
 };
 pub use state::vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};
 pub use sys::exec::{

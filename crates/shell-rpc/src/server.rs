@@ -369,7 +369,7 @@ impl Lease {
     }
 
     fn finish(&self, mut session: Box<Session>) -> Phase {
-        session.release_sandbox();
+        session.end_exec();
         let mut table = lock(&self.sessions);
         let Some(entry) = table.entries.get_mut(&self.key) else {
             return Phase::Abandoned;
@@ -394,11 +394,11 @@ struct Touched {
 }
 
 impl Touched {
-    fn take(session: &mut Session) -> Self {
+    fn take(session: &mut Session, landlock: LandlockStatus) -> Self {
         Self {
             mutated: std::mem::take(&mut session.mutated_files),
             read: std::mem::take(&mut session.read_files),
-            landlock: session.sandbox.landlock_status(),
+            landlock,
         }
     }
 
@@ -893,7 +893,7 @@ fn confine(
         let _ = session.vars.unset(&name);
     }
     if let Some(ceiling) = ceiling {
-        session.pin_ceiling(ceiling)?;
+        session.set_ceiling(shell_core::Ceiling::pin(ceiling, session.origin())?);
     }
     Ok(session)
 }
@@ -948,16 +948,10 @@ fn vet(
     };
     let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
     session
-        .narrow_sandbox(params.policy.as_ref())
-        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
-    let sandbox = session.sandbox.clone();
-    session.reconcile_descriptors(&sandbox);
-    if let Some(reason) = check_policy(session, &program, &sandbox, builtins) {
-        return Err(Admission::Blocked(reason, held_secrets(session)));
-    }
-    session
-        .install_policy(sandbox)
-        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
+        .admit_policy(params.policy.as_ref(), |session, policy| {
+            check_policy(session, &program, policy, builtins)
+        })
+        .map_err(|refusal| Admission::Blocked(refusal.message(), held_secrets(session)))?;
     Ok(program)
 }
 
@@ -1115,6 +1109,7 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
+    let landlock = session.sandbox.landlock_status();
     let env_before = session.vars.environment();
     let secrets_before = redactor_over(&session.seen_secrets, &env_before, std::iter::empty());
     let ran = run_captured(
@@ -1137,7 +1132,7 @@ fn run_job(
             return Err(err);
         }
     };
-    let mut touched = Touched::take(&mut session);
+    let mut touched = Touched::take(&mut session, landlock);
     touched.redact(&redactor);
     let exit_code = match lease.finish(session) {
         Phase::Abandoned => return Ok(()),

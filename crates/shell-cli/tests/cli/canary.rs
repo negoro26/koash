@@ -1237,7 +1237,7 @@ fn jobs() -> Vec<(String, Vec<&'static str>, bool)> {
         .collect()
 }
 
-fn collect_sweep() -> Result<Sweep, String> {
+fn collect_sweep(selected: &(dyn Fn(&Canary, &str) -> bool + Sync)) -> Result<Sweep, String> {
     let all = jobs();
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..WORKERS)
@@ -1250,6 +1250,9 @@ fn collect_sweep() -> Result<Sweep, String> {
                             continue;
                         }
                         for (position, canary) in CANARIES.iter().enumerate() {
+                            if !selected(canary, label) {
+                                continue;
+                            }
                             worker
                                 .drive(label, scripts, canary, *isolated, n + position)
                                 .map_err(|e| format!("{label}: {e}"))?;
@@ -1275,19 +1278,11 @@ fn collect_sweep() -> Result<Sweep, String> {
     Ok(merged)
 }
 
-fn shared_sweep() -> Result<&'static Sweep, Box<dyn std::error::Error>> {
-    static SWEEP: OnceLock<Result<Sweep, String>> = OnceLock::new();
-    match SWEEP.get_or_init(collect_sweep) {
-        Ok(sweep) => Ok(sweep),
-        Err(err) => Err(err.clone().into()),
-    }
-}
-
 fn evaluate(
-    selected: impl Fn(&Canary, &str) -> bool,
+    selected: impl Fn(&Canary, &str) -> bool + Sync,
     strict: bool,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let sweep = shared_sweep()?;
+    let sweep = collect_sweep(&selected).map_err(Box::<dyn std::error::Error>::from)?;
     let mut outcome = Outcome {
         stalled: sweep.stalled.clone(),
         unmasked_controls: sweep.unmasked_controls.clone(),

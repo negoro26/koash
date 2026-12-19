@@ -329,19 +329,77 @@ pub enum RpcEvent<'a> {
 }
 
 const EVENT_PREFIX: &[u8] = b"{\"event\":\"";
+const EVENTS: [&[u8]; 5] = [
+    b"completed",
+    b"stream_chunk",
+    b"process_spawned",
+    b"policy_blocked",
+    b"rule_triggered",
+];
+
+fn leading_id(rest: &[u8]) -> Option<Option<serde_json::Value>> {
+    let value = rest.strip_prefix(b"\"id\":")?;
+    let id = serde_json::Deserializer::from_slice(value)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    Some((!id.is_null()).then_some(id))
+}
+
+fn event_tail(prefix: &[u8]) -> Option<(&[u8], &[u8])> {
+    let after = prefix.strip_prefix(EVENT_PREFIX)?;
+    EVENTS.into_iter().find_map(|name| {
+        let rest = after.strip_prefix(name)?.strip_prefix(b"\",")?;
+        Some((name, rest))
+    })
+}
+
+fn is_event_field(name: &[u8], rest: &[u8]) -> bool {
+    let fields: &[&[u8]] = match name {
+        b"completed" => &[b"\"exit_code\":"],
+        b"stream_chunk" => &[
+            b"\"records\":",
+            b"\"compact\":",
+            b"\"stdout\":",
+            b"\"stderr\":",
+        ],
+        b"process_spawned" => &[b"\"pid\":"],
+        b"policy_blocked" => &[b"\"reason\":"],
+        b"rule_triggered" => &[b"\"rule\":"],
+        _ => &[],
+    };
+    fields.iter().any(|field| rest.starts_with(field))
+}
+
+pub fn line_id(prefix: &[u8]) -> Option<Option<serde_json::Value>> {
+    match event_tail(prefix) {
+        Some((name, rest)) => {
+            if rest.starts_with(b"\"id\":") {
+                leading_id(rest)
+            } else if is_event_field(name, rest) {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        None => {
+            let rest = prefix.strip_prefix(b"{")?;
+            if rest.starts_with(b"\"id\":") {
+                leading_id(rest)
+            } else if rest.starts_with(b"\"result\":") || rest.starts_with(b"\"error\":") {
+                Some(None)
+            } else {
+                None
+            }
+        }
+    }
+}
 
 pub(crate) fn answer_id(prefix: &[u8]) -> Option<Option<serde_json::Value>> {
-    let rest = match prefix.strip_prefix(EVENT_PREFIX) {
-        Some(event) => event.strip_prefix(b"completed\",")?,
-        None => prefix.strip_prefix(b"{")?,
-    };
-    let id = rest.strip_prefix(b"\"id\":").and_then(|value| {
-        serde_json::Deserializer::from_slice(value)
-            .into_iter::<serde_json::Value>()
-            .next()?
-            .ok()
-    });
-    Some(id.filter(|id| !id.is_null()))
+    match event_tail(prefix) {
+        Some((name, _)) if name != b"completed" => None,
+        _ => line_id(prefix),
+    }
 }
 
 #[cfg(test)]
@@ -422,5 +480,128 @@ mod tests {
         .unwrap();
         assert_eq!(answer_id(&ok), Some(Some(id)));
         assert_eq!(answer_id(&failed), Some(None));
+    }
+
+    #[test]
+    fn line_id_extracts_ids_for_every_worker_line_shape_and_rejects_garbage() {
+        let id = serde_json::json!("req-7");
+        let events = [
+            line(&RpcEvent::Completed {
+                id: Some(&id),
+                exit_code: Status::OK,
+                duration_ms: 1,
+                mutated_files_manifest: Vec::new(),
+                read_files_manifest: Vec::new(),
+                landlock_status: LandlockStatus::default(),
+                truncated: false,
+                spill_uri: None,
+            }),
+            line(&RpcEvent::StreamChunk {
+                id: Some(&id),
+                records: None,
+                compact: None,
+                stdout: Some("hi".into()),
+                stderr: None,
+            }),
+            line(&RpcEvent::ProcessSpawned {
+                id: Some(&id),
+                pid: 42,
+                argv: Vec::new(),
+                cwd: String::new(),
+            }),
+            line(&RpcEvent::PolicyBlocked {
+                id: Some(&id),
+                reason: "no".into(),
+                command: "x".into(),
+            }),
+            line(&RpcEvent::RuleTriggered {
+                id: Some(&id),
+                rule: "r".into(),
+                matched_line: "m".into(),
+            }),
+            serde_json::to_vec(&RpcResponse::Ok {
+                id: Some(&id),
+                result: serde_json::json!({}),
+            })
+            .unwrap(),
+            serde_json::to_vec(&RpcResponse::Err {
+                id: Some(&id),
+                error: diag(Code::RpcParse, "bad"),
+            })
+            .unwrap(),
+        ];
+        for bytes in events {
+            assert_eq!(
+                line_id(&bytes),
+                Some(Some(id.clone())),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let idless = [
+            line(&RpcEvent::Completed {
+                id: None,
+                exit_code: Status::OK,
+                duration_ms: 1,
+                mutated_files_manifest: Vec::new(),
+                read_files_manifest: Vec::new(),
+                landlock_status: LandlockStatus::default(),
+                truncated: false,
+                spill_uri: None,
+            }),
+            line(&RpcEvent::StreamChunk {
+                id: None,
+                records: None,
+                compact: None,
+                stdout: Some("hi".into()),
+                stderr: None,
+            }),
+            line(&RpcEvent::ProcessSpawned {
+                id: None,
+                pid: 42,
+                argv: Vec::new(),
+                cwd: String::new(),
+            }),
+            line(&RpcEvent::PolicyBlocked {
+                id: None,
+                reason: "no".into(),
+                command: "x".into(),
+            }),
+            line(&RpcEvent::RuleTriggered {
+                id: None,
+                rule: "r".into(),
+                matched_line: "m".into(),
+            }),
+            serde_json::to_vec(&RpcResponse::Ok {
+                id: None,
+                result: serde_json::json!({}),
+            })
+            .unwrap(),
+            serde_json::to_vec(&RpcResponse::Err {
+                id: None,
+                error: diag(Code::RpcParse, "bad"),
+            })
+            .unwrap(),
+            br#"{"id":null,"result":{}}"#.to_vec(),
+        ];
+        for bytes in idless {
+            assert_eq!(
+                line_id(&bytes),
+                Some(None),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let bad = [
+            br#" {"id":1,"result":{}}"#.as_slice(),
+            br#"not json"#.as_slice(),
+            br#"{"event":"unknown","id":1}"#.as_slice(),
+            br#"{"event":"stream_chunk","foo":1,"id":"B"}"#.as_slice(),
+            br#"{"foo":1,"id":"B","result":{}}"#.as_slice(),
+            br#"{"id":broken,"result":{}}"#.as_slice(),
+        ];
+        for bytes in bad {
+            assert_eq!(line_id(bytes), None, "{}", String::from_utf8_lossy(bytes));
+        }
     }
 }

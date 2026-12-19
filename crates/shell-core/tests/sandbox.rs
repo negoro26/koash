@@ -6,7 +6,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use nix::fcntl::OFlag;
-use shell_core::{ChildGroup, ExternalSpec, SandboxPolicy, Session, spawn_external};
+use shell_core::{
+    Ceiling, ChildGroup, ExternalSpec, Refusal, SandboxPolicy, Session, spawn_external,
+};
 use shell_syntax::ast::Name;
 
 fn scratch(tag: &str) -> PathBuf {
@@ -195,7 +197,7 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
 fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
     let root = scratch("fork-image");
     let mut parent = Session::new(false).unwrap();
-    parent.pin_ceiling(&confined(&root, false)).unwrap();
+    parent.set_ceiling(Ceiling::pin(&confined(&root, false), parent.origin()).unwrap());
     parent.taint = shell_core::value::TaintLevel::UntrustedExternal;
     parent
         .vars
@@ -322,26 +324,133 @@ fn roots_are_opened_when_the_policy_is_installed_and_dropped_when_it_is_cleared(
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&other).unwrap();
     let mut session = Session::new(false).unwrap();
-    session.install_policy(confined(&first, false)).unwrap();
+    session
+        .admit_policy(Some(&confined(&first, false)), |_, _| None)
+        .unwrap();
     std::fs::rename(&first, root.join("moved")).unwrap();
     symlink(&other, &first).unwrap();
     assert!(create(&mut session, &first.join("f")));
     assert!(root.join("moved/f").exists() && !other.join("f").exists());
 
-    session.release_sandbox();
+    session.end_exec();
     std::fs::remove_file(&first).unwrap();
     std::fs::create_dir(&first).unwrap();
-    session.install_policy(confined(&first, false)).unwrap();
+    session
+        .admit_policy(Some(&confined(&first, false)), |_, _| None)
+        .unwrap();
     assert!(create(&mut session, &first.join("g")));
     assert!(first.join("g").exists());
 
-    session.release_sandbox();
+    session.end_exec();
     assert!(!session.sandbox.restricted());
     assert!(
         session
-            .install_policy(confined(&root.join("nope"), false))
+            .admit_policy(Some(&confined(&root.join("nope"), false)), |_, _| None)
             .is_err()
     );
-    assert!(!session.sandbox.restricted());
+    assert_eq!(session.sandbox, SandboxPolicy::deny_all());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_narrowed_root_stays_under_the_ceilings_held_directory_after_its_path_is_swapped() {
+    let root = scratch("narrow-swap").canonicalize().unwrap();
+    let (r, d) = (root.join("r"), root.join("d"));
+    std::fs::create_dir_all(r.join("sub")).unwrap();
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let mut session = Session::new(false).unwrap();
+    session.set_ceiling(Ceiling::pin(&confined(&r, false), &root).unwrap());
+    std::fs::rename(&r, root.join("r.old")).unwrap();
+    symlink(&d, &r).unwrap();
+    session
+        .admit_policy(Some(&confined(&r.join("sub"), false)), |_, _| None)
+        .unwrap();
+    assert!(create(&mut session, &r.join("sub/f")));
+    assert!(root.join("r.old/sub/f").exists());
+    assert!(!d.join("sub/f").exists());
+    assert!(!create(&mut session, &d.join("sub/g")));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_absolute_symlink_inside_the_ceiling_cannot_carry_a_root_out() {
+    let root = scratch("abs-symlink-narrow").canonicalize().unwrap();
+    let (r, d) = (root.join("r"), root.join("d"));
+    std::fs::create_dir_all(&r).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    symlink(&d, r.join("a")).unwrap();
+    let ceiling = Ceiling::pin(&confined(&r, false), &root).unwrap();
+    let err = ceiling
+        .narrow(Some(&confined(&r.join("a"), false)), &root)
+        .unwrap_err();
+    assert!(
+        err.message.contains("outside the session's policy"),
+        "{}",
+        err.message
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_refused_admission_leaves_deny_all_not_the_ceiling() {
+    let root = scratch("refused-deny-all").canonicalize().unwrap();
+    let (r, d) = (root.join("r"), root.join("d"));
+    std::fs::create_dir_all(&r).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    let mut session = Session::new(false).unwrap();
+    session.set_ceiling(Ceiling::pin(&confined(&r, false), &root).unwrap());
+
+    assert!(matches!(
+        session.admit_policy(Some(&confined(&d, false)), |_, _| None),
+        Err(Refusal::Policy(_))
+    ));
+    assert_eq!(session.sandbox, SandboxPolicy::deny_all());
+    assert!(!create(&mut session, &r.join("f")));
+
+    session.end_exec();
+    assert!(matches!(
+        session.admit_policy(Some(&confined(&r, false)), |_, _| Some(
+            "blocked".to_string()
+        )),
+        Err(Refusal::Precheck(_))
+    ));
+    assert_eq!(session.sandbox, SandboxPolicy::deny_all());
+    assert!(!create(&mut session, &r.join("f")));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_failed_install_in_a_handoff_child_is_deny_all() {
+    let root = scratch("handoff-fail").canonicalize().unwrap();
+    let mut parent = Session::new(false).unwrap();
+    parent.sandbox = confined(&root.join("gone"), false);
+
+    let mut wire = Vec::new();
+    parent.handoff().write_to(&mut wire).unwrap();
+    let mut child = Session::new(false).unwrap();
+    assert!(
+        child
+            .adopt_handoff(shell_core::SessionSnapshot::read_from(wire.as_slice()).unwrap())
+            .is_err()
+    );
+    assert_eq!(child.sandbox, SandboxPolicy::deny_all());
+    assert!(!create(&mut child, &root.join("f")));
+    child.end_exec();
+    assert_eq!(child.sandbox, SandboxPolicy::deny_all());
+
+    let mut empty_wire = Vec::new();
+    Session::new(false)
+        .unwrap()
+        .snapshot()
+        .write_to(&mut empty_wire)
+        .unwrap();
+    let mut missing = Session::new(false).unwrap();
+    assert!(
+        missing
+            .adopt_handoff(shell_core::SessionSnapshot::read_from(empty_wire.as_slice()).unwrap())
+            .is_err()
+    );
+    assert_eq!(missing.sandbox, SandboxPolicy::deny_all());
+    assert!(!create(&mut missing, &root.join("g")));
     std::fs::remove_dir_all(&root).unwrap();
 }

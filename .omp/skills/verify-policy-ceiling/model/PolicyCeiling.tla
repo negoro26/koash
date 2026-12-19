@@ -58,6 +58,7 @@ Code(p) == B2N(p.allow_network) + 2 * B2N(p.dry_run)
            + 4 * B2N("a" \in p.writable_paths)
            + 8 * B2N("a/b" \in p.writable_paths)
 Top == Policy(1)    \* SandboxPolicy::default(): network on, no paths, no dry run
+Deny == Policy(2)   \* SandboxPolicy::deny_all(): network off, no paths, dry run
 
 Req(kind, p) == [kind |-> kind, pol |-> p]
 Reqs == {Req("policy", p) : p \in Pols} \cup {Req("none", Top), Req("bad", Top)}
@@ -319,7 +320,9 @@ ExecOp(a, s, r, c, inst) ==
     /\ LET nr == Narrow(ceil[s], r)
            p == nr.pol
            checked == IF Variant = "check_before_narrow" THEN ceil[s] ELSE p
-           refusedSb == IF Variant = "install_first_no_release" THEN Unchecked(ceil[s], r) ELSE ceil[s]
+           refusedSb == IF Variant = "install_first_no_release" THEN Unchecked(ceil[s], r)
+                        ELSE IF Variant = "refusal_keeps_narrowed" THEN p
+                        ELSE Deny
            h1 == Reconcile(held[s], p)
            refuses == Rejects(checked, c) \/ (Unconfined(checked) /\ AdmissionRefusesUnenforceable)
            rootsFail == ~p.dry_run /\ p.writable_paths /= {} /\ ~inst
@@ -329,12 +332,12 @@ ExecOp(a, s, r, c, inst) ==
                /\ step' = Sent(a, "exec refused: the policy does not fit the ceiling", [session |-> s, policy |-> r, command |-> c])
                /\ UNCHANGED <<run, held, execs, viol>>
           ELSE IF refuses
-          THEN /\ sb' = [sb EXCEPT ![s] = IF Variant = "install_first_no_release" THEN p ELSE ceil[s]]
+          THEN /\ sb' = [sb EXCEPT ![s] = IF Variant \in {"install_first_no_release", "refusal_keeps_narrowed"} THEN p ELSE Deny]
                /\ held' = [held EXCEPT ![s] = h1]
                /\ step' = Sent(a, "exec refused: check_policy", [session |-> s, policy |-> r, command |-> c])
                /\ UNCHANGED <<run, execs, viol>>
           ELSE IF rootsFail
-          THEN /\ sb' = [sb EXCEPT ![s] = ceil[s]]
+          THEN /\ sb' = [sb EXCEPT ![s] = IF Variant = "refusal_keeps_narrowed" THEN p ELSE Deny]
                /\ held' = [held EXCEPT ![s] = h1]
                /\ step' = Sent(a, "exec refused: a writable root cannot be opened", [session |-> s, policy |-> r, command |-> c])
                /\ UNCHANGED <<run, execs, viol>>
