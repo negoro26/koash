@@ -394,11 +394,11 @@ struct Touched {
 }
 
 impl Touched {
-    fn take(session: &mut Session) -> Self {
+    fn take(session: &mut Session, landlock: LandlockStatus) -> Self {
         Self {
             mutated: std::mem::take(&mut session.mutated_files),
             read: std::mem::take(&mut session.read_files),
-            landlock: session.sandbox.landlock_status(),
+            landlock,
         }
     }
 
@@ -1109,6 +1109,7 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
+    let landlock = session.sandbox.landlock_status();
     let env_before = session.vars.environment();
     let secrets_before = redactor_over(&session.seen_secrets, &env_before, std::iter::empty());
     let ran = run_captured(
@@ -1131,7 +1132,7 @@ fn run_job(
             return Err(err);
         }
     };
-    let mut touched = Touched::take(&mut session);
+    let mut touched = Touched::take(&mut session, landlock);
     touched.redact(&redactor);
     let exit_code = match lease.finish(session) {
         Phase::Abandoned => return Ok(()),
