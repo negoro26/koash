@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
 use crate::ast::{Name, WordPart};
-use crate::lexer::{Lexer, TokenKind};
+use crate::lexer::TokenKind;
+use crate::parser::Parser;
 use crate::reserved;
 
 struct Expander<L> {
@@ -36,13 +37,13 @@ fn assignment_shaped(text: &str) -> bool {
 
 impl<L: Fn(&str) -> Option<String>> Expander<L> {
     fn scan(&mut self, src: &str) -> (String, bool) {
-        let mut lexer = Lexer::new(src);
+        let mut parser = Parser::new(src);
         let mut text = String::with_capacity(src.len());
         let mut copied = 0;
         let mut eligible = true;
         let mut cases: Vec<CaseState> = Vec::new();
         loop {
-            let Ok(token) = lexer.next_token() else {
+            let Ok(token) = parser.next_token() else {
                 eligible = false;
                 break;
             };

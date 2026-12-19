@@ -19,7 +19,7 @@ pub use ast::{
     SimpleCommand, Word, WordPart,
 };
 pub use code::Code;
-pub use lexer::{Lexer, SyntaxError, Token, TokenKind};
+pub use lexer::{SyntaxError, Token, TokenKind};
 pub use parser::Parser;
 pub use span::Span;
 pub use status::Status;
@@ -29,5 +29,5 @@ pub fn parse(input: &str) -> Result<Program, SyntaxError> {
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Token>, SyntaxError> {
-    Lexer::new(input).tokenize_all()
+    Parser::tokenize(input)
 }

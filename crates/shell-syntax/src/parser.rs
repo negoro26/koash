@@ -4,7 +4,7 @@ use crate::ast::{
     Redirection, SimpleCommand, Timing, Word, WordPart,
 };
 use crate::code::Code;
-use crate::lexer::{AssignHead, PResult, SyntaxError, Tok, TokenKind};
+use crate::lexer::{AssignHead, NextWordRole, PResult, SyntaxError, Token, TokenKind};
 use crate::reserved::{self, Role};
 use crate::span::Span;
 use crate::word::{merge_literals, plain_text};
@@ -69,7 +69,8 @@ pub struct Parser<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) pos: usize,
     pub(crate) coords: Coords,
-    pub(crate) ahead: Option<Tok>,
+    pub(crate) ahead: Option<Token>,
+    pub(crate) next_role: NextWordRole,
     pub(crate) resume: Option<usize>,
     pub(crate) depth: usize,
     pub(crate) in_test: bool,
@@ -85,6 +86,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             coords: Coords::Offset(0),
             ahead: None,
+            next_role: NextWordRole::Plain,
             resume: None,
             depth: 0,
             in_test: false,
@@ -186,18 +188,18 @@ impl<'a> Parser<'a> {
         Ok(self.front_op())
     }
 
-    pub(crate) fn bump(&mut self) -> Tok {
+    pub(crate) fn bump(&mut self) -> Token {
         let tok = self
             .ahead
             .take()
-            .unwrap_or_else(|| Tok::plain(TokenKind::Eof, self.pos, self.pos));
+            .unwrap_or_else(|| self.token(TokenKind::Eof, self.pos, self.pos));
         self.last_end = tok.end;
         tok
     }
 
     fn front_text(&self) -> Option<&str> {
         match &self.ahead {
-            Some(Tok {
+            Some(Token {
                 kind: TokenKind::Word(word),
                 ..
             }) => plain_text(word),
@@ -220,7 +222,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn take_word(&mut self, what: &str) -> PResult<Word> {
         self.look()?;
         match self.ahead.take() {
-            Some(Tok {
+            Some(Token {
                 kind: TokenKind::Word(mut word),
                 end,
                 ..
@@ -498,7 +500,7 @@ impl<'a> Parser<'a> {
         self.look()?;
         let named = matches!(
             &self.ahead,
-            Some(Tok {
+            Some(Token {
                 kind: TokenKind::Word(word),
                 ..
             }) if plain_text(word).is_some_and(|text| Name::parse(text).is_some())
@@ -827,11 +829,12 @@ impl<'a> Parser<'a> {
         loop {
             match self.look()? {
                 Op::Word => {
-                    let Tok {
+                    let Token {
                         kind: TokenKind::Word(mut word),
                         head,
                         start: tok_start,
                         end: tok_end,
+                        ..
                     } = self.bump()
                     else {
                         break;
