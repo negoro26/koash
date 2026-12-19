@@ -1,9 +1,10 @@
-use shell_kernel::Session;
-use shell_value::{Code, Status, Value};
+use shell_core::Session;
+use shell_core::value::{Code, Status, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::builtin::{Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "shift",

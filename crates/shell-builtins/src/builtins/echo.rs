@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::Value;
+use shell_core::Session;
+use shell_core::value::Value;
 
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "echo",
@@ -27,7 +28,7 @@ fn run_echo(session: &mut Session, args: &[String]) -> Run {
             out.push(b' ');
         }
         if expand {
-            let (bytes, halted) = shell_kernel::printf::decode_escapes(arg, true);
+            let (bytes, halted) = shell_core::sys::printf::decode_escapes(arg, true);
             out.extend_from_slice(&bytes);
             if halted {
                 stop = true;

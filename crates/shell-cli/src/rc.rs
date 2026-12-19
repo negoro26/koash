@@ -1,9 +1,9 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use shell_builtins::Base;
-use shell_kernel::Session;
-use shell_value::Status;
+use shell_core::Session;
+use shell_core::exec::Base;
+use shell_core::value::Status;
 
 use crate::run::{OnSyntaxError, run_lines};
 

@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{Record, Rows, Value, record};
+use shell_core::Session;
+use shell_core::value::{Record, Rows, Value, record};
 
 use super::catalog;
-use crate::builtin::{Run, Signature, flag_spellings, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Run, Signature, flag_spellings};
 
 record! {
     struct HelpRow<'a> {

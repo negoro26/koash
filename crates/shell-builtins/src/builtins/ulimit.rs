@@ -1,9 +1,10 @@
 use nix::sys::resource::{Resource, getrlimit};
-use shell_kernel::Session;
-use shell_value::{StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{StructuredDiagnostic, Value};
 
 use super::common::usage_error;
-use crate::builtin::{Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 const PIPE_BUF: u64 = 4096;
 const USAGE: &str = "ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]";

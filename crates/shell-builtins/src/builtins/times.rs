@@ -1,8 +1,9 @@
 use nix::sys::resource::{UsageWho, getrusage};
-use shell_kernel::Session;
-use shell_value::Value;
+use shell_core::Session;
+use shell_core::value::Value;
 
-use crate::builtin::{Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "times",

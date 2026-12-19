@@ -1,10 +1,11 @@
-use shell_kernel::{GetoptsCursor, Session};
+use shell_core::value::{Code, Status, StructuredDiagnostic, Value};
+use shell_core::{GetoptsCursor, Session};
 use shell_syntax::ast::Name;
-use shell_value::{Code, Status, StructuredDiagnostic, Value};
 
 use super::common::usage_error;
 use super::fs_ops::fail;
-use crate::builtin::{Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "getopts",

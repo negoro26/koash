@@ -1,12 +1,13 @@
 use std::os::unix::fs::PermissionsExt;
 
-use shell_kernel::Session;
-use shell_value::{Code, FileMode, OrBlank, Record, Rows, UnixTime, Value, record};
+use shell_core::Session;
+use shell_core::value::{Code, FileMode, OrBlank, Record, Rows, UnixTime, Value, record};
 
 use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
-use crate::args::Args;
-use crate::builtin::{Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Run, Signature};
 
 record! {
     struct StatRow<'a> {

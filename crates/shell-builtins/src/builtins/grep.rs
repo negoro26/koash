@@ -9,8 +9,8 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_matcher::Matcher;
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch, sinks::Bytes};
 use rustc_hash::FxHashSet;
-use shell_kernel::Session;
-use shell_value::{
+use shell_core::Session;
+use shell_core::value::{
     Code, Column, Datum, Line, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic,
     Value, record,
 };
@@ -21,8 +21,9 @@ use super::common::{
 };
 use super::fs_ops::{describe, fail, fail_io};
 use super::line_matcher::LineMatcher;
-use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
 record! { struct FileRow<'a> { file: &'a str } }
 record! { struct CountRow<'a> { file: &'a str, count: u64 } }

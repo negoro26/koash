@@ -5,11 +5,12 @@ use nix::errno::Errno;
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
-use shell_kernel::{JobState, KillSwitch, Session};
-use shell_value::Status;
+use shell_core::value::Status;
+use shell_core::{JobState, KillSwitch, Session};
 
-use crate::builtin::{Placement, Signature, alone};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature};
+use shell_core::exec::sink::Sink;
 
 const POLL_MIN: Duration = Duration::from_millis(1);
 const POLL_MAX: Duration = Duration::from_millis(20);

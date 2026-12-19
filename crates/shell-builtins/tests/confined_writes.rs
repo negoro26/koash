@@ -7,8 +7,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
-use shell_builtins::{Base, run_program};
-use shell_kernel::{SandboxPolicy, Session};
+use shell_builtins::BUILTINS;
+use shell_core::exec::{Base, run_program};
+use shell_core::{SandboxPolicy, Session};
 
 type Test = Result<(), Box<dyn Error>>;
 
@@ -50,7 +51,12 @@ impl Drop for World {
 
 fn run(session: &mut Session, script: &str) -> Result<(), Box<dyn Error>> {
     let (tx, rx) = channel();
-    run_program(session, &shell_syntax::parse(script)?, &Base::capture(tx));
+    run_program(
+        session,
+        &shell_syntax::parse(script)?,
+        &Base::capture(tx),
+        &BUILTINS,
+    );
     drop(rx);
     Ok(())
 }

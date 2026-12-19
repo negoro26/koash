@@ -2,11 +2,14 @@ use std::io::Write;
 use std::ops::Range;
 
 use nix::fcntl::OFlag;
-use shell_kernel::Session;
-use shell_value::{Code, Line, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record};
+use shell_core::Session;
+use shell_core::value::{
+    Code, Line, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record,
+};
 
 use super::common::{resolve_path, what_if};
-use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
 record! {
     struct PatchRow<'a> {

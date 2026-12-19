@@ -1,7 +1,8 @@
-use shell_kernel::Session;
-use shell_value::{Code, Datum, StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{Code, Datum, StructuredDiagnostic, Value};
 
-use crate::builtin::{InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{InputMode, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "where",

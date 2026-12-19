@@ -2,19 +2,20 @@ use std::fs::File;
 use std::io::Read;
 use std::process::ExitCode;
 
-use shell_builtins::diagnostics::{syntax_error_line, syntax_error_line_from};
-use shell_builtins::{Base, STATE_FD, finish, run_program};
-use shell_kernel::{Session, SessionSnapshot};
-use shell_surface::SurfaceMode;
+use shell_builtins::BUILTINS;
+use shell_core::exec::diagnostics::{syntax_error_line, syntax_error_line_from};
+use shell_core::exec::{Base, STATE_FD, finish, run_program};
+use shell_core::{Session, SessionSnapshot};
 use shell_syntax::{Status, SyntaxError, parse};
 
 use crate::attach;
 use crate::invocation::{Input, Run};
+use crate::surface::{self, SurfaceMode};
 
 fn load_state(fd: i32) -> Result<SessionSnapshot, String> {
     let file = File::open(format!("/proc/self/fd/{fd}")).map_err(|e| format!("state: {e}"))?;
     let state = SessionSnapshot::read_from(file).map_err(|d| d.to_string());
-    shell_kernel::close_inherited(fd);
+    shell_core::close_inherited(fd);
     state
 }
 
@@ -44,7 +45,7 @@ fn read_input(input: &Input) -> Result<(String, String), String> {
 fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Base) -> Option<Status> {
     match session.parse(text) {
         Ok(program) => {
-            run_program(session, &program, sink);
+            run_program(session, &program, sink, &BUILTINS);
             None
         }
         Err(err) => {
@@ -87,7 +88,7 @@ pub(crate) fn run_lines(
         match session.parse(&chunk) {
             Ok(_) if continues_on_next_line(&chunk) => {}
             Ok(program) => {
-                run_program(session, &program, sink);
+                run_program(session, &program, sink, &BUILTINS);
                 chunk.clear();
                 if session.exit_requested().is_some() {
                     return None;
@@ -108,7 +109,7 @@ pub(crate) fn run_lines(
     }
     match session.parse(&chunk) {
         Ok(program) => {
-            run_program(session, &program, sink);
+            run_program(session, &program, sink, &BUILTINS);
             None
         }
         Err(err) => {
@@ -128,7 +129,7 @@ pub(crate) fn invoked_path(session: &Session) -> String {
     let path = if invoked.as_encoded_bytes().contains(&b'/') {
         Some(std::path::PathBuf::from(invoked))
     } else {
-        shell_kernel::find_executable(session, &invoked.to_string_lossy())
+        shell_core::find_executable(session, &invoked.to_string_lossy())
     };
     path.or_else(|| std::env::current_exe().ok())
         .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
@@ -164,7 +165,7 @@ pub fn execute(run: Run) -> ExitCode {
         eprintln!("koa: {diag}");
         std::process::exit(1);
     });
-    shell_kernel::forward_to_jobs(false);
+    shell_core::forward_to_jobs(false);
     session.owns_process = true;
     if matches!(run.input, Input::Command(_)) {
         session.options.unbound_status = Status::NOT_FOUND;
@@ -183,7 +184,7 @@ pub fn execute(run: Run) -> ExitCode {
         }
         None => {
             if let Ok(cwd) = std::env::current_dir() {
-                shell_kernel::sweep_orphans(&cwd);
+                shell_core::sweep_orphans(&cwd);
             }
         }
     }
@@ -199,7 +200,7 @@ pub fn execute(run: Run) -> ExitCode {
     for id in run.flags {
         session.options.set(id, true);
     }
-    let sink = Base::tty(SurfaceMode::detect(run.tsp));
+    let sink = Base::tty(surface::terminal(SurfaceMode::detect(run.tsp)));
     let failed = match run.input {
         Input::Stdin => run_lines(&mut session, &text, &label, &sink, OnSyntaxError::Stop),
         _ => run_whole(&mut session, &text, &label, &sink),
@@ -207,6 +208,6 @@ pub fn execute(run: Run) -> ExitCode {
     if let Some(code) = failed {
         return ExitCode::from(code);
     }
-    let code = finish(&mut session, &sink);
+    let code = finish(&mut session, &sink, &BUILTINS);
     ExitCode::from(code)
 }

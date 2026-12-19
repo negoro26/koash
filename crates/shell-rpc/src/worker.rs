@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::exec::Registry;
+use shell_core::value::{Code, StructuredDiagnostic};
 
 use crate::limits;
 use crate::link::{self, Order};
@@ -65,14 +66,14 @@ fn serve_channel(server: &RpcServer, stream: UnixStream) {
 
 fn janitor() -> Result<(), StructuredDiagnostic> {
     if let Ok(cwd) = std::env::current_dir() {
-        let _ = shell_kernel::sweep_orphans(&cwd);
+        let _ = shell_core::sweep_orphans(&cwd);
     }
-    let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
+    let _ = shell_core::state::spill::sweep_stale(SPILL_MAX_AGE);
     thread::Builder::new()
         .spawn(|| {
             loop {
                 thread::sleep(SPILL_INTERVAL);
-                let _ = shell_kernel::spill::sweep_stale(SPILL_MAX_AGE);
+                let _ = shell_core::state::spill::sweep_stale(SPILL_MAX_AGE);
             }
         })
         .map(drop)
@@ -164,7 +165,10 @@ fn kill_own_children() {
     }
 }
 
-pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
+pub fn run(
+    self_cap: Option<u64>,
+    registry: &'static dyn Registry,
+) -> Result<(), StructuredDiagnostic> {
     nix::sys::prctl::set_dumpable(false).map_err(|e| {
         StructuredDiagnostic::new(
             Code::Param,
@@ -180,7 +184,7 @@ pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
     let replies: Replies = Arc::new(Mutex::new(
         control.try_clone().map_err(io_err(Code::Stdin))?,
     ));
-    let server = RpcServer::new();
+    let server = RpcServer::new(registry);
     let served = serve_orders(&server, &control, &replies);
     server.shutdown(kill_own_children);
     served
@@ -268,7 +272,7 @@ mod tests {
     #[test]
     fn the_janitor_sweeps_spills_that_went_stale_after_startup() {
         janitor().unwrap();
-        let path = shell_kernel::spill::write(b"old", "log").unwrap();
+        let path = shell_core::state::spill::write(b"old", "log").unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
             .unwrap();

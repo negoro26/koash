@@ -8,7 +8,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "allow_network: ceiling.allow_network && wanted.allow_network,",
     "new": "allow_network: wanted.allow_network,"
    }
@@ -26,7 +26,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "dry_run: ceiling.dry_run || wanted.dry_run,",
     "new": "dry_run: wanted.dry_run,"
    }
@@ -44,7 +44,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();",
     "new": "let bounded = false;"
    }
@@ -62,7 +62,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "            writable_paths: if wanted.writable_paths.is_empty() {\n                ceiling.writable_paths.clone()\n            } else {\n                wanted.writable_paths\n            },\n",
     "new": "            writable_paths: wanted.writable_paths,\n"
    }
@@ -80,7 +80,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "        let wanted = self.rooted(request)?;\n        let ceiling = &self.ceiling;",
     "new": "        let wanted = self.rooted(request)?;\n        if wanted.allow_network || !wanted.allow_network {\n            self.release_sandbox();\n            return Ok(());\n        }\n        let ceiling = &self.ceiling;"
    }
@@ -98,7 +98,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "        child.sandbox = image.ceiling.clone();\n        child.ceiling = image.ceiling;\n",
     "new": ""
    }
@@ -117,7 +117,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "            ceiling: self.ceiling.clone(),\n",
     "new": "            ceiling: SandboxPolicy::default(),\n"
    }
@@ -137,7 +137,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/landlock.rs",
+    "file": "crates/shell-core/src/policy/landlock.rs",
     "old": "        self.dry_run || !self.writable_paths.is_empty()\n",
     "new": "        !self.writable_paths.is_empty()\n"
    }
@@ -155,7 +155,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/landlock.rs",
+    "file": "crates/shell-core/src/policy/landlock.rs",
     "old": "        if self.dry_run {\n            return false;\n        }\n        if self.writable_paths.is_empty() {",
     "new": "        if self.writable_paths.is_empty() {"
    }
@@ -170,7 +170,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "        if self.sandbox.dry_run {\n            return Ok(Gate::Dry);\n        }\n",
     "new": ""
    }
@@ -262,8 +262,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n    if let Some(reason) = check_policy(session, &program, &sandbox) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n",
-    "new": "    let stale = session.sandbox.clone();\n    if let Some(reason) = check_policy(session, &program, &stale) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n"
+    "old": "    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n    if let Some(reason) = check_policy(session, &program, &sandbox, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n",
+    "new": "    let stale = session.sandbox.clone();\n    if let Some(reason) = check_policy(session, &program, &stale, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .narrow_sandbox(params.policy.as_ref())\n        .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;\n    let sandbox = session.sandbox.clone();\n    session.reconcile_descriptors(&sandbox);\n"
    }
   ],
   "variant": "check_before_narrow",
@@ -280,7 +280,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "        let wanted = self.rooted(request)?;\n        let ceiling = &self.ceiling;",
     "new": "        let wanted = self.rooted(request)?;\n        self.sandbox = wanted.clone();\n        let ceiling = &self.ceiling;"
    },
@@ -336,7 +336,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "    pub fn release_sandbox(&mut self) {\n        self.sandbox = self.ceiling.clone();\n",
     "new": "    pub fn release_sandbox(&mut self) {\n        self.ceiling = self.sandbox.clone();\n"
    }
@@ -355,7 +355,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/session.rs",
+    "file": "crates/shell-core/src/state/session.rs",
     "old": "            self.fds.drop_files();\n",
     "new": ""
    }
@@ -375,7 +375,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-kernel/src/landlock.rs",
+    "file": "crates/shell-core/src/policy/landlock.rs",
     "old": "        self.enforceable_at(abi).map_err(refuse)?;\n",
     "new": ""
    },
@@ -400,7 +400,7 @@
    ],
    "edits": [
     {
-     "file": "crates/shell-kernel/src/landlock.rs",
+     "file": "crates/shell-core/src/policy/landlock.rs",
      "old": "        if abi >= ABI_RESOLVE_UNIX {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
      "new": ""
     }

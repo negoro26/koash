@@ -428,37 +428,37 @@ dependencies = [
  "regex-syntax",
  "rustc-hash",
  "serde_json",
- "shell-kernel",
- "shell-surface",
+ "shell-core",
  "shell-syntax",
- "shell-value",
 ]
 
 [[package]]
 name = "shell-cli"
 version = "0.6.0"
 dependencies = [
+ "crossterm",
+ "nix",
+ "serde",
  "serde_json",
  "shell-builtins",
- "shell-kernel",
+ "shell-core",
  "shell-rpc",
- "shell-surface",
  "shell-syntax",
- "shell-tui",
- "shell-value",
  "syn",
 ]
 
 [[package]]
-name = "shell-kernel"
+name = "shell-core"
 version = "0.6.0"
 dependencies = [
+ "memchr",
  "nix",
+ "regex-automata",
  "rustc-hash",
  "serde",
  "serde_json",
  "shell-syntax",
- "shell-value",
+ "unicode-width",
 ]
 
 [[package]]
@@ -468,20 +468,8 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
- "shell-builtins",
- "shell-kernel",
+ "shell-core",
  "shell-syntax",
- "shell-value",
-]
-
-[[package]]
-name = "shell-surface"
-version = "0.6.0"
-dependencies = [
- "nix",
- "serde",
- "serde_json",
- "shell-value",
 ]
 
 [[package]]
@@ -489,28 +477,6 @@ name = "shell-syntax"
 version = "0.6.0"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "shell-tui"
-version = "0.6.0"
-dependencies = [
- "crossterm",
- "nix",
- "shell-builtins",
- "shell-kernel",
- "shell-syntax",
- "shell-value",
-]
-
-[[package]]
-name = "shell-value"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
- "shell-syntax",
- "unicode-width",
 ]
 
 [[package]]

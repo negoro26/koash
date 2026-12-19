@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 
 use nix::sys::resource::Resource;
-use shell_value::{Code, StructuredDiagnostic};
+use shell_core::value::{Code, StructuredDiagnostic};
 
 const MEMORY_VARIABLE: &str = "KOA_SESSION_MEMORY_MB";
 const SESSIONS_VARIABLE: &str = "KOA_MAX_SESSIONS";
@@ -254,7 +254,7 @@ pub(crate) fn cap_worker(memory_mb: u64) -> Result<(), StructuredDiagnostic> {
             None,
         )
     })?;
-    shell_kernel::cap_process(&[(Resource::RLIMIT_DATA, data)])
+    shell_core::cap_process(&[(Resource::RLIMIT_DATA, data)])
 }
 
 #[cfg(test)]

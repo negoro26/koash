@@ -1,10 +1,11 @@
-use shell_kernel::{Session, find_executable};
-use shell_value::{Code, Value};
+use shell_core::value::{Code, Value};
+use shell_core::{Session, find_executable};
 
 use super::fs_ops::fail;
 use super::lookup;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "hash",

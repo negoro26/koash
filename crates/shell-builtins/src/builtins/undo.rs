@@ -1,9 +1,10 @@
-use shell_kernel::Session;
-use shell_value::{Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::Session;
+use shell_core::value::{Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::common::usage_error;
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 record! { pub(super) struct TxRow<'a> { restored_files: u64, tx_id: &'a str } }
 

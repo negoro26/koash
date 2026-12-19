@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "umask",

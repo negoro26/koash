@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 
-use shell_kernel::Session;
-use shell_value::{Datum, Value};
+use shell_core::Session;
+use shell_core::value::{Datum, Value};
 
 use super::common::usage_error;
-use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "sort-by",

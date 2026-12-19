@@ -556,7 +556,7 @@ fn help_lists_the_columns_each_table_builtin_actually_produces() -> Test {
         &history,
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
-    let tag = shell_value::hashline_tag("a");
+    let tag = shell_core::value::hashline_tag("a");
     let help: Vec<Value> = serde_json::from_str(&koa(&dir, "help | to json")?.stdout)?;
     let mut found = Vec::new();
     for row in &help {
@@ -630,7 +630,7 @@ fn every_implementation_of_the_line_hash_tag_computes_the_same_tag() -> Test {
     assert_eq!(cat.len(), TAG_LINES.len(), "{cat:?}");
 
     for (i, line) in TAG_LINES.iter().enumerate() {
-        let rust = shell_value::hashline_tag(line);
+        let rust = shell_core::value::hashline_tag(line);
         let patch = koa(
             &dir,
             &format!("patch --what-if f {}:{} {}", i + 1, cat[i], ansi_c(line)),
@@ -640,7 +640,7 @@ fn every_implementation_of_the_line_hash_tag_computes_the_same_tag() -> Test {
             ("head", head.get(i).map_or("", String::as_str)),
             ("tail", tail.get(i).map_or("", String::as_str)),
             ("grep", grep.get(i).map_or("", String::as_str)),
-            ("shell_value::hashline_tag", rust.as_str()),
+            ("shell_core::value::hashline_tag", rust.as_str()),
         ];
         for (who, tag) in tags {
             if tag != cat[i] {

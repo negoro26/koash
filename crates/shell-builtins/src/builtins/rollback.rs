@@ -1,10 +1,11 @@
-use shell_kernel::Session;
-use shell_value::{Record, Value};
+use shell_core::Session;
+use shell_core::value::{Record, Value};
 
 use super::common::usage_error;
 use super::undo::{TxRow, tx_result};
-use crate::args::Args;
-use crate::builtin::{Run, Signature, TxPolicy, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "rollback",

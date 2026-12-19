@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{Column, Datum, RecordBatch, Rows, Schema, Value};
+use shell_core::Session;
+use shell_core::value::{Column, Datum, RecordBatch, Rows, Schema, Value};
 
-use crate::args::Args;
-use crate::builtin::{InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{InputMode, Run, Signature};
 
 const COLUMNS: &[Column] = &[
     Column::new("column").text(),

@@ -1,13 +1,13 @@
+use shell_core::exec::Stage;
+
 use super::{Fused, absorb, is_plain_cat, window_of};
 use crate::builtins::common::{GrepPlan, Pattern, Window};
-use crate::pipeline::{Kind, Stage};
 
 fn is_plain_grep(stage: &Stage<'_>) -> bool {
-    matches!(&stage.kind, Kind::Builtin(b) if b.signature().name == "grep")
-        && stage.redirs.is_empty()
-        && stage.env.is_empty()
-        && stage.assigns.is_empty()
-        && stage.arrays.is_empty()
+    stage
+        .builtin()
+        .is_some_and(|b| b.signature().name == "grep")
+        && stage.is_plain_command()
 }
 
 fn plan(args: &[String]) -> Option<GrepPlan> {
@@ -66,7 +66,7 @@ pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
     if !is_plain_cat(cat) || !is_plain_grep(grep) {
         return false;
     }
-    let (Some(mut plan), Kind::Builtin(identity)) = (plan(&grep.argv[1..]), &cat.kind) else {
+    let (Some(mut plan), Some(identity)) = (plan(&grep.argv()[1..]), cat.builtin()) else {
         return false;
     };
     if plan.pattern.matcher().is_err() {
@@ -79,25 +79,31 @@ pub(super) fn apply(stages: &mut [Stage<'_>]) -> bool {
     {
         plan.window = window;
     }
-    grep.kind = Kind::Builtin(*identity);
-    grep.argv = vec![cat.argv[0].clone()];
-    cat.fused = Some(Fused::Grep(plan));
+    grep.replace_builtin(identity, vec![cat.argv()[0].clone()]);
+    cat.set_fused(Box::new(Fused::Grep(plan)));
     true
 }
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use super::*;
     use crate::builtins::lookup;
 
     fn stage(words: &[&str]) -> Option<Stage<'static>> {
         let argv: Vec<String> = words.iter().map(|w| (*w).to_string()).collect();
-        Some(Stage::new(Kind::Builtin(lookup(words[0])?), argv))
+        Some(Stage::for_builtin(lookup(words[0])?, argv))
     }
 
     fn fuses(grep: &[&str]) -> Option<bool> {
         let mut stages = [stage(&["cat", "a"])?, stage(grep)?];
-        Some(apply(&mut stages) && matches!(stages[0].fused, Some(Fused::Grep(_))))
+        let applied = apply(&mut stages);
+        let is_grep = stages[0]
+            .fused()
+            .and_then(|f| (f as &dyn Any).downcast_ref::<Fused>())
+            .is_some_and(|f| matches!(f, Fused::Grep(_)));
+        Some(applied && is_grep)
     }
 
     fn window(words: &[&str]) -> Option<Window> {
@@ -107,7 +113,8 @@ mod tests {
             stage(&words[1..])?,
         ];
         apply(&mut stages);
-        match stages[0].fused.as_ref()? {
+        let fused = (stages[0].fused()? as &dyn Any).downcast_ref::<Fused>()?;
+        match fused {
             Fused::Grep(plan) => Some(plan.window),
             _ => None,
         }

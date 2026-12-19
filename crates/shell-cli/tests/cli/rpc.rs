@@ -1264,7 +1264,7 @@ fn the_writable_root_itself_and_dotdot_inside_it_resolve_under_confinement() -> 
 
 #[test]
 fn a_confined_external_cannot_issue_ioctls_on_a_device_it_opens() -> Test {
-    if !shell_kernel::probe_landlock_abi().is_some_and(|abi| abi >= 5) {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 5) {
         return Ok(());
     }
     let dir = Scratch::new("rpc-ioctl-dev")?;
@@ -1285,7 +1285,7 @@ fn a_confined_external_cannot_issue_ioctls_on_a_device_it_opens() -> Test {
 
 #[test]
 fn a_confined_external_gets_enotty_on_dev_null_not_eacces() -> Test {
-    if !shell_kernel::probe_landlock_abi().is_some_and(|abi| abi >= 5) {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 5) {
         return Ok(());
     }
     let dir = Scratch::new("rpc-ioctl-null")?;

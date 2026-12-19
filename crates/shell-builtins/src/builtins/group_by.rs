@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use shell_kernel::Session;
-use shell_value::{Record, RecordBatch, Rows, Value, record};
+use shell_core::Session;
+use shell_core::value::{Record, RecordBatch, Rows, Value, record};
 
 use super::common::usage_error;
-use crate::args::Args;
-use crate::builtin::{Flag, InputMode, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
 record! {
     struct GroupRow<'a> {

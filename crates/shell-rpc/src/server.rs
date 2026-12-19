@@ -11,19 +11,18 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use shell_builtins::walk::{Node, walk_items};
-use shell_builtins::{
-    Base, Chunk, InputMode, NETWORK_COMMANDS, Signature, catalog, dry_run_read_refusal,
-    expand_words_without_effects, flag_spellings, lookup, run_program, runs_system_program_on_text,
-    would_defer, writes_file,
+use shell_core::exec::walk::{Node, walk_items};
+use shell_core::exec::{
+    Base, InputMode, NETWORK_COMMANDS, Registry as BuiltinRegistry, Signature, catalog,
+    expand_words_without_effects, flag_spellings, run_program, writes_file,
 };
-use shell_kernel::{KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
-use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
-use shell_syntax::{Program, SyntaxError};
-use shell_value::{
+use shell_core::value::{
     Code, RecordBatch, Records, Redactor, SeenSecrets, Status, StructuredDiagnostic, TaintLevel,
     Value, batch_to_compact_sigil,
 };
+use shell_core::{Chunk, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
+use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
+use shell_syntax::{Program, SyntaxError};
 
 use crate::frame;
 use crate::handoff::{self, Handoffs, MAX_FORK_IMAGE};
@@ -37,7 +36,8 @@ pub(crate) const FRONT_STACK: usize = 32 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
 const KILL_GRACE: Duration = Duration::from_millis(500);
-const CAPTURE_MAX: usize = shell_kernel::spill::MAX_BYTES - shell_kernel::spill::TRUNCATED.len();
+const CAPTURE_MAX: usize =
+    shell_core::state::spill::MAX_BYTES - shell_core::state::spill::TRUNCATED.len();
 
 enum Slot {
     Ready(Box<Session>),
@@ -85,6 +85,7 @@ struct Table {
 struct Registry {
     slots: Mutex<Table>,
     freed: Condvar,
+    builtins: &'static dyn BuiltinRegistry,
 }
 
 impl Registry {
@@ -154,6 +155,7 @@ enum Incoming {
 struct Call<'a> {
     writer: &'a Writer,
     id: Option<&'a serde_json::Value>,
+    builtins: &'static dyn BuiltinRegistry,
 }
 
 impl<'a> Call<'a> {
@@ -514,7 +516,7 @@ fn remember_secrets(
 }
 
 fn write_spill_file(bytes: &[u8], ext: &str) -> Option<String> {
-    let path = shell_kernel::spill::write(bytes, ext).ok()?;
+    let path = shell_core::state::spill::write(bytes, ext).ok()?;
     Some(format!("spill://{}", path.display()))
 }
 
@@ -526,12 +528,13 @@ pub(crate) struct RpcServer {
 }
 
 impl RpcServer {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(builtins: &'static dyn BuiltinRegistry) -> Self {
         LazyLock::force(&PROCESS_SECRETS);
         Self {
             sessions: Arc::new(Registry {
                 slots: Mutex::new(Table::default()),
                 freed: Condvar::new(),
+                builtins,
             }),
             orphaned: Arc::new(AtomicBool::new(false)),
             handoffs: Arc::new(Handoffs::default()),
@@ -626,7 +629,9 @@ impl RpcServer {
             "session.snapshot" => self.params_call(req, writer, Self::snapshot),
             "worker.fork" => self.params_call(req, writer, Self::deliver_copy),
             "session.schemas" => {
-                let schemas = catalog().map(schema_json).collect::<Vec<_>>();
+                let schemas = catalog(self.sessions.builtins)
+                    .map(schema_json)
+                    .collect::<Vec<_>>();
                 respond(
                     writer,
                     req.id.as_ref(),
@@ -927,6 +932,7 @@ fn vet(
     session: &mut Session,
     params: &ExecParams,
     parsed: Result<Program, SyntaxError>,
+    builtins: &'static dyn BuiltinRegistry,
 ) -> Result<Program, Admission> {
     session.touch();
     session.mutated_files.clear();
@@ -944,7 +950,7 @@ fn vet(
         .map_err(|diag| Admission::Blocked(diag.message, held_secrets(session)))?;
     let sandbox = session.sandbox.clone();
     session.reconcile_descriptors(&sandbox);
-    if let Some(reason) = check_policy(session, &program, &sandbox) {
+    if let Some(reason) = check_policy(session, &program, &sandbox, builtins) {
         return Err(Admission::Blocked(reason, held_secrets(session)));
     }
     session
@@ -962,7 +968,7 @@ fn admit(
         Ok(taken) => taken,
         Err(diag) => return Admission::Reject(diag),
     };
-    match vet(&mut session, params, parsed) {
+    match vet(&mut session, params, parsed, sessions.builtins) {
         Ok(program) => Admission::Run {
             kill: session.kill.clone(),
             session,
@@ -1069,6 +1075,7 @@ fn run_job(
     let call = Call {
         writer,
         id: id.as_ref(),
+        builtins: sessions.builtins,
     };
     let (mut session, program, kill, lease) = match admission {
         Admission::Run {
@@ -1174,7 +1181,7 @@ fn run_captured(
     let (chunks_tx, chunks_rx) = mpsc::channel::<Chunk>();
     let code = {
         let sink = Base::capture(chunks_tx);
-        run_program(session, program, &sink)
+        run_program(session, program, &sink, call.builtins)
     };
     Ok((code, collect_chunks(chunks_rx)))
 }
@@ -1202,6 +1209,7 @@ fn check_policy(
     session: &mut Session,
     program: &Program,
     policy: &SandboxPolicy,
+    builtins: &'static dyn BuiltinRegistry,
 ) -> Option<String> {
     if !policy.restricted() {
         return None;
@@ -1211,7 +1219,7 @@ fn check_policy(
     }
     let defined = defined_functions(program);
     walk_items(&program.items, &mut |node| match node {
-        Node::Command(simple) => check_command(session, simple, policy, &defined),
+        Node::Command(simple) => check_command(session, simple, policy, &defined, builtins),
         Node::Redirections(redirs) => check_redirections(session, redirs, policy),
     })
     .break_value()
@@ -1276,6 +1284,7 @@ fn unvouched_command(
     session: &Session,
     simple: &SimpleCommand,
     defined: &HashSet<String>,
+    builtins: &'static dyn BuiltinRegistry,
 ) -> Option<String> {
     let mut words = simple.words.iter();
     loop {
@@ -1286,7 +1295,7 @@ fn unvouched_command(
         match name.as_str() {
             "command" | "builtin" | "exec" | "-p" => continue,
             _ => {
-                let known = lookup(&name).is_some()
+                let known = builtins.lookup(&name).is_some()
                     || defined.contains(&name)
                     || session.function(&name).is_some();
                 if !known {
@@ -1295,7 +1304,7 @@ fn unvouched_command(
                 let rest: Option<Vec<String>> = words.map(static_text).collect();
                 let runs_programs = RUNS_PROGRAMS.contains(&name.as_str());
                 return match rest {
-                    Some(args) if would_defer(&name, &args) => Some(format!(
+                    Some(args) if builtins.would_defer(&name, &args) => Some(format!(
                         "`{name}` with an option koa leaves to the real program"
                     )),
                     None if runs_programs => {
@@ -1313,9 +1322,10 @@ fn check_command(
     simple: &SimpleCommand,
     policy: &SandboxPolicy,
     defined: &HashSet<String>,
+    builtins: &'static dyn BuiltinRegistry,
 ) -> ControlFlow<String> {
     if policy.dry_run
-        && let Some(what) = unvouched_command(session, simple, defined)
+        && let Some(what) = unvouched_command(session, simple, defined, builtins)
     {
         return ControlFlow::Break(format!(
             "{what} cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
@@ -1335,15 +1345,15 @@ fn check_command(
 
     if policy.dry_run {
         let operands = rest.get(1..).unwrap_or_default();
-        if would_defer(prog, operands) {
+        if builtins.would_defer(prog, operands) {
             return ControlFlow::Break(format!(
                 "`{prog}` with an option koa leaves to the real program cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
             ));
         }
-        if let Some(refusal) = dry_run_read_refusal(session, prog, operands) {
+        if let Some(refusal) = builtins.dry_run_read_refusal(session, prog, operands) {
             return ControlFlow::Break(format!("{refusal}; blocked by dry_run"));
         }
-        if runs_system_program_on_text(prog, operands) {
+        if builtins.runs_system_program_on_text(prog, operands) {
             return ControlFlow::Break(format!(
                 "`{prog}` runs the real program on text input and cannot be vouched for in dry_run mode; only koa builtins and shell functions run"
             ));
@@ -1415,7 +1425,7 @@ impl Captured {
             let kept = self.bytes.len().saturating_sub(redactor.overhang());
             self.bytes.truncate(kept);
             self.bytes
-                .extend_from_slice(shell_kernel::spill::TRUNCATED.as_bytes());
+                .extend_from_slice(shell_core::state::spill::TRUNCATED.as_bytes());
         }
     }
 }
@@ -1503,7 +1513,7 @@ impl Budget {
         }
         if buf.len() + line.len() + 1 > CAPTURE_MAX {
             *full = true;
-            buf.push_str(shell_kernel::spill::TRUNCATED);
+            buf.push_str(shell_core::state::spill::TRUNCATED);
             return;
         }
         buf.push_str(line);
@@ -1644,7 +1654,7 @@ mod tests {
 
     #[test]
     fn dropping_a_queued_job_releases_its_session() {
-        let server = RpcServer::new();
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
         let sid = session_in(&server);
         let ticket = server.reserve(&exec_params(&sid)).unwrap();
         assert!(!reaches_ready_within(
@@ -1658,7 +1668,7 @@ mod tests {
 
     #[test]
     fn a_queued_job_only_holds_its_own_session() {
-        let server = RpcServer::new();
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
         let (queued, other) = (session_in(&server), session_in(&server));
         let _ticket = server.reserve(&exec_params(&queued)).unwrap();
         assert!(reaches_ready_within(
@@ -1679,7 +1689,7 @@ mod tests {
 
     #[test]
     fn a_worker_that_is_shutting_down_takes_no_more_work_and_creates_no_session() {
-        let server = RpcServer::new();
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
         let sid = session_in(&server);
         let (running, lease) = admit_run(&server, &sid);
         let kill = running.kill.clone();
@@ -1713,7 +1723,7 @@ mod tests {
 
     #[test]
     fn a_watchdog_that_wakes_after_its_run_ended_cannot_kill_the_next_run() {
-        let server = RpcServer::new();
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
         let sid = session_in(&server);
         let (first, stale) = admit_run(&server, &sid);
         assert_eq!(stale.finish(first), Phase::Running);
@@ -1728,7 +1738,7 @@ mod tests {
 
     #[test]
     fn a_run_that_ends_in_the_grace_period_finishes_as_killed_and_is_not_abandoned() {
-        let server = RpcServer::new();
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
         let sid = session_in(&server);
         let (session, lease) = admit_run(&server, &sid);
         let (done_tx, done_rx) = mpsc::channel();
@@ -1738,7 +1748,7 @@ mod tests {
 
     #[test]
     fn a_run_that_outlives_the_grace_period_is_abandoned_and_its_session_reusable() {
-        let server = RpcServer::new();
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
         let sid = session_in(&server);
         let (session, lease) = admit_run(&server, &sid);
         let (_done_tx, done_rx) = mpsc::channel();

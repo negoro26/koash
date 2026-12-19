@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 
-use shell_kernel::{CaseAttr, Key, Session, VarValue, Variable};
-use shell_surface::SurfaceMode;
+use shell_core::exec::sink::Terminal;
+use shell_core::value::{Code, Value};
+use shell_core::{CaseAttr, Key, Session, VarValue, Variable};
 use shell_syntax::ast::Name;
-use shell_value::{Code, Value};
 
 use super::fs_ops::fail;
-use crate::args::Args;
-use crate::builtin::{Builtin, Flag, Run, Signature};
-use crate::expand::{ExpandError, Expander};
-use crate::pipeline::Ctx;
-use crate::quote::{Quote, assignment_rhs};
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Builtin, Flag, Run, Signature};
+use shell_core::exec::expand::{ExpandError, Expander};
+use shell_core::exec::pipeline::Ctx;
+use shell_core::exec::quote::{Quote, assignment_rhs};
 
 enum Listing {
     Nothing,
@@ -518,7 +518,7 @@ fn apply_kind(
 }
 
 fn apply_scalar(session: &mut Session, op: &Operand, text: &str) -> bool {
-    let ctx = Ctx::new(SurfaceMode::Plain, "");
+    let ctx = Ctx::new(Terminal::PLAIN, &crate::BUILTINS, "");
     let mut expander = Expander::new(session, &ctx);
     match expander.assign_scalar(&op.name, text.to_string(), op.append) {
         Ok(()) => true,
@@ -576,7 +576,7 @@ fn apply_element(
 }
 
 fn arith(session: &mut Session, text: &str) -> Result<i64, ExpandError> {
-    let ctx = Ctx::new(SurfaceMode::Plain, "");
+    let ctx = Ctx::new(Terminal::PLAIN, &crate::BUILTINS, "");
     let mut expander = Expander::new(session, &ctx);
     expander.arith_text(text)
 }

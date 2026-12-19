@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
-use shell_builtins::{Base, Chunk, run_program};
-use shell_kernel::Session;
+use shell_builtins::BUILTINS;
+use shell_core::Chunk;
+use shell_core::Session;
+use shell_core::exec::{Base, run_program};
 
 const FILES: [&str; 2] = ["a", "b"];
 
@@ -136,7 +138,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
         });
 
         let program = shell_syntax::parse(&text).map_err(Violation::harness)?;
-        let status = run_program(&mut session, &program, &sink);
+        let status = run_program(&mut session, &program, &sink, &BUILTINS);
         let diags: Vec<String> = rx
             .try_iter()
             .filter_map(|c| match c {

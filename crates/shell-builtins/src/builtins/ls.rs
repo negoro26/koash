@@ -4,8 +4,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use globset::{Glob, GlobMatcher};
-use shell_kernel::Session;
-use shell_value::{
+use shell_core::Session;
+use shell_core::value::{
     Code, Datum, FileMode, OrBlank, Record, RecordBatch, RowOrder, Rows, Status,
     StructuredDiagnostic, UnixTime, Value, record,
 };
@@ -13,8 +13,9 @@ use shell_value::{
 use super::common::{kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
 use super::{sort_by, where_};
-use crate::args::Args;
-use crate::builtin::{Builtin, Flag, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Builtin, Flag, Run, Signature};
 
 record! {
     struct LsRow<'a> {

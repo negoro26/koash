@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{Record, Value};
+use shell_core::Session;
+use shell_core::value::{Record, Value};
 
 use super::undo::{TxRow, ledger_step};
-use crate::builtin::{Run, Signature, TxPolicy, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "redo",

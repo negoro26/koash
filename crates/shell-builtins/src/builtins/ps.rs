@@ -1,7 +1,8 @@
-use shell_kernel::Session;
-use shell_value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::Session;
+use shell_core::value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
-use crate::builtin::{Run, Signature, TxPolicy, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 record! {
     struct PsRow<'a> {

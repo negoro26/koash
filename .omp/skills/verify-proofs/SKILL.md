@@ -1,6 +1,6 @@
 ---
 name: verify-proofs
-description: "Check that koa's Lean proofs and differential tests still describe the code: the glob matcher (shell_kernel::pattern) and the fusion fast paths (cat | first/last/skip, cat | grep, ls late materialization). Use before and after changing a file listed in coverage.tsv or anything under proofs/."
+description: "Check that koa's Lean proofs and differential tests still describe the code: the glob matcher (shell_core::sys::pattern) and the fusion fast paths (cat | first/last/skip, cat | grep, ls late materialization). Use before and after changing a file listed in coverage.tsv or anything under proofs/."
 disable-model-invocation: true
 ---
 

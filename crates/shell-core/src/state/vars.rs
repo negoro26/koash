@@ -1,0 +1,928 @@
+use std::borrow::Cow;
+use std::cell::{Cell, LazyCell, OnceCell};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use shell_syntax::Status;
+use shell_syntax::ast::Name;
+
+use crate::state::options::{Options, Scope};
+
+const DEFAULT_IFS: &str = " \t\n";
+const BASH_VERSION: &str = "5.3.0(1)-release";
+
+type EnvPairs = Arc<[(OsString, OsString)]>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VarValue {
+    #[default]
+    Unset,
+    Scalar(String),
+    Indexed(BTreeMap<u64, String>),
+    Assoc(BTreeMap<String, String>),
+}
+
+impl VarValue {
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Self::Unset)
+    }
+
+    pub fn first(&self) -> Option<&str> {
+        match self {
+            Self::Unset => None,
+            Self::Scalar(s) => Some(s),
+            Self::Indexed(m) => m.get(&0).map(String::as_str),
+            Self::Assoc(m) => m.get("0").map(String::as_str),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Unset => 0,
+            Self::Scalar(_) => 1,
+            Self::Indexed(m) => m.len(),
+            Self::Assoc(m) => m.len(),
+        }
+    }
+
+    pub fn values(&self) -> Vec<&str> {
+        match self {
+            Self::Unset => Vec::new(),
+            Self::Scalar(s) => vec![s],
+            Self::Indexed(m) => m.values().map(String::as_str).collect(),
+            Self::Assoc(m) => m.values().map(String::as_str).collect(),
+        }
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        match self {
+            Self::Unset => Vec::new(),
+            Self::Scalar(_) => vec!["0".to_string()],
+            Self::Indexed(m) => m.keys().map(u64::to_string).collect(),
+            Self::Assoc(m) => m.keys().cloned().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Variable {
+    pub value: VarValue,
+    pub exported: bool,
+    pub readonly: bool,
+    pub integer: bool,
+    #[serde(default)]
+    pub case: CaseAttr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub getopts: Option<GetoptsCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetoptsCursor {
+    pub optind: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaseAttr {
+    #[default]
+    Plain,
+    Upper,
+    Lower,
+}
+
+impl CaseAttr {
+    pub fn apply(self, text: String) -> String {
+        match self {
+            Self::Plain => text,
+            Self::Upper => text.to_ascii_uppercase(),
+            Self::Lower => text.to_ascii_lowercase(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Key {
+    Index(u64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarError {
+    Readonly(String),
+    NotInFunction,
+    WrongArrayKind(String),
+}
+
+impl fmt::Display for VarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Readonly(name) => write!(f, "{name}: readonly variable"),
+            Self::NotInFunction => f.write_str("can only be used in a function"),
+            Self::WrongArrayKind(name) => write!(f, "{name}: not an array of that kind"),
+        }
+    }
+}
+
+impl std::error::Error for VarError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameKind {
+    Function(Box<str>),
+    Isolated,
+}
+
+#[derive(Debug, Clone)]
+enum EnvView {
+    Inherited,
+    Stale,
+    Fresh(EnvPairs),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Computed {
+    Random,
+    Seconds,
+    Lineno,
+    BashPid,
+    Ppid,
+    Uid,
+    Euid,
+    ShellOpts,
+    BashOpts,
+}
+
+impl Computed {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "RANDOM" => Self::Random,
+            "SECONDS" => Self::Seconds,
+            "LINENO" => Self::Lineno,
+            "BASHPID" => Self::BashPid,
+            "PPID" => Self::Ppid,
+            "UID" => Self::Uid,
+            "EUID" => Self::Euid,
+            "SHELLOPTS" => Self::ShellOpts,
+            "BASHOPTS" => Self::BashOpts,
+            _ => return None,
+        })
+    }
+
+    fn readonly(self) -> bool {
+        matches!(
+            self,
+            Self::Ppid | Self::Uid | Self::Euid | Self::ShellOpts | Self::BashOpts
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Frame {
+    kind: FrameKind,
+    saved: FxHashMap<Box<str>, Option<Variable>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VarsSnapshot {
+    pub vars: BTreeMap<String, Variable>,
+    pub positional: Vec<String>,
+    pub script_name: String,
+    #[serde(default)]
+    pub last_background: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Store {
+    table: FxHashMap<Box<str>, Variable>,
+    foreign: Vec<(OsString, OsString)>,
+}
+
+impl Store {
+    fn from_process_env() -> Self {
+        let mut store = Self::default();
+        let env = std::env::vars_os();
+        store.table.reserve(env.size_hint().0);
+        for (key, value) in env {
+            match (key.into_string(), value.into_string()) {
+                (Ok(key), Ok(value)) if is_name(&key) => {
+                    if key != "IFS" {
+                        store.table.insert(
+                            key.into_boxed_str(),
+                            Variable {
+                                value: VarValue::Scalar(value),
+                                exported: true,
+                                ..Variable::default()
+                            },
+                        );
+                    }
+                }
+                (key, value) => store.foreign.push((
+                    key.map_or_else(|raw| raw, OsString::from),
+                    value.map_or_else(|raw| raw, OsString::from),
+                )),
+            }
+        }
+        for (name, value) in [("IFS", DEFAULT_IFS), ("BASH_VERSION", BASH_VERSION)] {
+            store.table.insert(
+                name.into(),
+                Variable {
+                    value: VarValue::Scalar(value.into()),
+                    ..Variable::default()
+                },
+            );
+        }
+        store
+    }
+}
+
+pub fn epoch_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+#[derive(Debug, Clone)]
+struct Dynamic {
+    random: Cell<Option<u64>>,
+    started: Instant,
+    started_epoch: i64,
+    seconds_offset: i64,
+    lineno: u32,
+}
+
+impl Default for Dynamic {
+    fn default() -> Self {
+        Self {
+            random: Cell::new(None),
+            started: Instant::now(),
+            started_epoch: epoch_now(),
+            seconds_offset: 0,
+            lineno: 0,
+        }
+    }
+}
+
+impl Dynamic {
+    fn next_random(&self) -> u64 {
+        let seed = self.random.get().unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            nanos ^ (u64::from(std::process::id()) << 32)
+        });
+        let state = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.random.set(Some(state));
+        (state >> 33) & 0x7fff
+    }
+
+    fn assign(&mut self, var: Computed, text: &str) -> bool {
+        let number = text.trim().parse::<i64>().unwrap_or(0);
+        match var {
+            Computed::Random => self.random.set(Some(number as u64)),
+            Computed::Seconds => {
+                self.started = Instant::now();
+                self.seconds_offset = number;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn read(&self, var: Computed, options: &Options) -> String {
+        match var {
+            Computed::Random => self.next_random().to_string(),
+            Computed::Seconds => {
+                (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
+            }
+            Computed::Lineno => self.lineno.to_string(),
+            Computed::BashPid => std::process::id().to_string(),
+            Computed::Ppid => nix::unistd::getppid().to_string(),
+            Computed::Uid => nix::unistd::getuid().to_string(),
+            Computed::Euid => nix::unistd::geteuid().to_string(),
+            Computed::ShellOpts => options.enabled(Scope::Set),
+            Computed::BashOpts => options.enabled(Scope::Shopt),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Vars {
+    store: LazyCell<Store>,
+    pipestatus: Variable,
+    funcname: OnceCell<Variable>,
+    frames: Vec<Frame>,
+    positional: Vec<String>,
+    script_name: String,
+    last_background: Option<i32>,
+    env: EnvView,
+    dynamic: Dynamic,
+}
+
+impl Clone for Vars {
+    fn clone(&self) -> Self {
+        let mut vars = Self {
+            store: LazyCell::new(Store::default),
+            pipestatus: self.pipestatus.clone(),
+            funcname: OnceCell::new(),
+            frames: self.frames.clone(),
+            positional: self.positional.clone(),
+            script_name: self.script_name.clone(),
+            last_background: self.last_background,
+            env: self.env.clone(),
+            dynamic: self.dynamic.clone(),
+        };
+        *LazyCell::force_mut(&mut vars.store) = Store::clone(&self.store);
+        vars
+    }
+}
+
+impl Default for Vars {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn is_name(text: &str) -> bool {
+    !text.starts_with(|c: char| c.is_ascii_digit())
+        && !text.is_empty()
+        && text.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+impl Vars {
+    pub fn new() -> Self {
+        Self {
+            store: LazyCell::new(Store::default),
+            pipestatus: Variable::default(),
+            funcname: OnceCell::new(),
+            frames: Vec::new(),
+            positional: Vec::new(),
+            script_name: "koa".to_string(),
+            last_background: None,
+            env: EnvView::Stale,
+            dynamic: Dynamic::default(),
+        }
+    }
+
+    pub fn from_process_env() -> Self {
+        Self {
+            store: LazyCell::new(Store::from_process_env),
+            env: EnvView::Inherited,
+            ..Self::new()
+        }
+    }
+
+    fn function_names(&self) -> impl Iterator<Item = &str> {
+        self.frames.iter().rev().filter_map(|f| match &f.kind {
+            FrameKind::Function(name) => Some(&**name),
+            FrameKind::Isolated => None,
+        })
+    }
+
+    fn table_mut(&mut self) -> &mut FxHashMap<Box<str>, Variable> {
+        &mut LazyCell::force_mut(&mut self.store).table
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Variable> {
+        if name == "PIPESTATUS" {
+            return self.pipestatus.value.is_set().then_some(&self.pipestatus);
+        }
+        if name == "FUNCNAME" {
+            let mut names = self.function_names().peekable();
+            return names.peek().is_some().then(|| {
+                self.funcname.get_or_init(|| Variable {
+                    value: VarValue::Indexed(
+                        (0..)
+                            .zip(names.map(str::to_string).chain(["main".to_string()]))
+                            .collect(),
+                    ),
+                    ..Variable::default()
+                })
+            });
+        }
+        self.store.table.get(name)
+    }
+
+    pub fn scalar(&self, name: &str, options: &Options) -> Option<Cow<'_, str>> {
+        Computed::of(name)
+            .map(|computed| self.dynamic.read(computed, options))
+            .map(Cow::Owned)
+            .or_else(|| self.get_scalar(name).map(Cow::Borrowed))
+    }
+
+    pub fn set_last_arg(&mut self, arg: &str) {
+        self.journal_isolated("_");
+        let table = self.table_mut();
+        if let Some(var) = table.get_mut("_") {
+            var.exported = false;
+            match &mut var.value {
+                VarValue::Scalar(text) => {
+                    text.clear();
+                    text.push_str(arg);
+                }
+                other => *other = VarValue::Scalar(arg.to_string()),
+            }
+        } else {
+            table.insert(
+                "_".into(),
+                Variable {
+                    value: VarValue::Scalar(arg.to_string()),
+                    ..Variable::default()
+                },
+            );
+        }
+    }
+
+    pub fn set_lineno(&mut self, line: u32) {
+        self.dynamic.lineno = line;
+    }
+
+    pub fn get_scalar(&self, name: &str) -> Option<&str> {
+        self.get(name)?.value.first()
+    }
+
+    pub fn is_set(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|v| v.value.is_set())
+    }
+
+    pub fn ifs(&self) -> &str {
+        let assigned = LazyCell::get(&self.store).and_then(|s| s.table.get("IFS"));
+        assigned
+            .and_then(|v| v.value.first())
+            .unwrap_or(DEFAULT_IFS)
+    }
+
+    pub fn started_epoch(&self) -> i64 {
+        self.dynamic.started_epoch
+    }
+
+    pub fn script_name(&self) -> &str {
+        &self.script_name
+    }
+
+    pub fn set_script_name(&mut self, name: impl Into<String>) {
+        self.script_name = name.into();
+    }
+
+    pub fn set_bash_source(&mut self, file: &str) {
+        self.table_mut().insert(
+            "BASH_SOURCE".into(),
+            Variable {
+                value: VarValue::Indexed(BTreeMap::from([(0, file.to_string())])),
+                ..Variable::default()
+            },
+        );
+    }
+
+    pub fn positional(&self) -> &[String] {
+        &self.positional
+    }
+
+    pub fn set_positional(&mut self, params: Vec<String>) {
+        self.positional = params;
+    }
+
+    pub fn replace_positional(&mut self, params: Vec<String>) -> Vec<String> {
+        std::mem::replace(&mut self.positional, params)
+    }
+
+    pub fn shift(&mut self, count: usize) -> bool {
+        let fits = count <= self.positional.len();
+        if fits {
+            self.positional.drain(..count);
+        }
+        fits
+    }
+
+    pub fn last_background(&self) -> Option<i32> {
+        self.last_background
+    }
+
+    pub fn set_last_background(&mut self, pid: i32) {
+        self.last_background = Some(pid);
+    }
+
+    pub fn set_pipestatus(&mut self, codes: &[Status]) {
+        match &mut self.pipestatus.value {
+            VarValue::Indexed(map) if map.len() == codes.len() => {
+                for (text, code) in map.values_mut().zip(codes) {
+                    text.clear();
+                    text.push_str(crate::state::io::decimal(
+                        i64::from(code.code()),
+                        &mut [0; 20],
+                    ));
+                }
+            }
+            value => {
+                *value =
+                    VarValue::Indexed((0..).zip(codes).map(|(i, c)| (i, c.to_string())).collect());
+            }
+        }
+    }
+
+    pub fn resolve_index(&self, name: &str, index: i64) -> Option<u64> {
+        if index >= 0 {
+            return Some(index as u64);
+        }
+        let end = match self.get(name).map(|v| &v.value) {
+            Some(VarValue::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+            Some(VarValue::Scalar(_)) => 1,
+            _ => 0,
+        };
+        u64::try_from(i64::try_from(end).ok()?.checked_add(index)?).ok()
+    }
+
+    fn touch_env(&mut self, exported: bool) {
+        if exported {
+            self.env = EnvView::Stale;
+        }
+    }
+
+    fn journal_isolated(&mut self, name: &str) {
+        self.journal(name, |kind| matches!(kind, FrameKind::Isolated));
+    }
+
+    fn journal_function(&mut self, name: &str) -> bool {
+        self.journal(name, |kind| matches!(kind, FrameKind::Function(_)))
+    }
+
+    fn journal(&mut self, name: &str, nearest: impl Fn(&FrameKind) -> bool) -> bool {
+        let Some(frame) = self.frames.iter_mut().rev().find(|f| nearest(&f.kind)) else {
+            return false;
+        };
+        if !frame.saved.contains_key(name) {
+            frame
+                .saved
+                .insert(name.into(), self.store.table.get(name).cloned());
+        }
+        true
+    }
+
+    fn slot(&mut self, name: &str) -> &mut Variable {
+        self.journal_isolated(name);
+        self.touch_env(self.store.table.get(name).is_some_and(|v| v.exported));
+        self.table_mut().entry(name.into()).or_default()
+    }
+
+    fn modify<R>(
+        &mut self,
+        name: &Name,
+        f: impl FnOnce(&mut Variable) -> Result<R, VarError>,
+    ) -> Result<R, VarError> {
+        let key = name.as_str();
+        if Computed::of(key).is_some_and(Computed::readonly) {
+            return Err(VarError::Readonly(name.to_string()));
+        }
+        self.journal_isolated(key);
+        let table = self.table_mut();
+        let (result, exported) = if let Some(var) = table.get_mut(key) {
+            if var.readonly {
+                return Err(VarError::Readonly(name.to_string()));
+            }
+            let exported = var.exported;
+            (f(var), exported)
+        } else {
+            let mut var = Variable::default();
+            let result = f(&mut var);
+            table.insert(key.into(), var);
+            (result, false)
+        };
+        self.touch_env(exported);
+        result
+    }
+
+    fn put(&mut self, name: Box<str>, var: Option<Variable>) {
+        match var {
+            Some(var) => self.table_mut().insert(name, var),
+            None => self.table_mut().remove(&name),
+        };
+    }
+
+    fn drop_var(&mut self, name: &str) {
+        if let Some(old) = self.table_mut().remove(name) {
+            self.touch_env(old.exported);
+        }
+    }
+
+    pub fn assign(&mut self, name: &Name, value: VarValue) -> Result<(), VarError> {
+        self.modify(name, |var| {
+            var.value = value;
+            Ok(())
+        })
+    }
+
+    pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {
+        if let Some(computed) = Computed::of(name.as_str())
+            && self.dynamic.assign(computed, &value)
+        {
+            return Ok(());
+        }
+        self.modify(name, |var| {
+            let case = var.case;
+            match &mut var.value {
+                VarValue::Indexed(map) => {
+                    map.insert(0, case.apply(value));
+                }
+                VarValue::Assoc(map) => {
+                    map.insert("0".to_string(), case.apply(value));
+                }
+                other => *other = VarValue::Scalar(case.apply(value)),
+            }
+            Ok(())
+        })
+    }
+
+    pub fn append_scalar(&mut self, name: &Name, suffix: &str) -> Result<(), VarError> {
+        self.modify(name, |var| {
+            let suffix = var.case.apply(suffix.to_string());
+            match &mut var.value {
+                VarValue::Indexed(map) => map.entry(0).or_default().push_str(&suffix),
+                VarValue::Assoc(map) => map.entry("0".to_string()).or_default().push_str(&suffix),
+                VarValue::Scalar(s) => s.push_str(&suffix),
+                other => *other = VarValue::Scalar(suffix),
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_element(
+        &mut self,
+        name: &Name,
+        key: Key,
+        value: String,
+        append: bool,
+    ) -> Result<(), VarError> {
+        let wrong = || VarError::WrongArrayKind(name.to_string());
+        self.modify(name, |var| {
+            let value = var.case.apply(value);
+            let put = |slot: &mut String| {
+                if append {
+                    slot.push_str(&value);
+                } else {
+                    *slot = value;
+                }
+            };
+            match (&mut var.value, key) {
+                (VarValue::Assoc(map), Key::Text(k)) => put(map.entry(k).or_default()),
+                (VarValue::Indexed(map), Key::Index(i)) => put(map.entry(i).or_default()),
+                (VarValue::Assoc(_), Key::Index(_))
+                | (VarValue::Indexed(_), Key::Text(_))
+                | (_, Key::Text(_)) => return Err(wrong()),
+                (slot, Key::Index(i)) => {
+                    let mut map = BTreeMap::new();
+                    if let VarValue::Scalar(old) = std::mem::take(slot) {
+                        map.insert(0, old);
+                    }
+                    put(map.entry(i).or_default());
+                    *slot = VarValue::Indexed(map);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn unset(&mut self, name: &Name) -> Result<(), VarError> {
+        if self.get(name.as_str()).is_some_and(|v| v.readonly) {
+            return Err(VarError::Readonly(name.to_string()));
+        }
+        self.journal_isolated(name.as_str());
+        self.drop_var(name.as_str());
+        Ok(())
+    }
+
+    pub fn unset_element(&mut self, name: &Name, key: &Key) -> Result<(), VarError> {
+        self.modify(name, |var| {
+            match (&mut var.value, key) {
+                (VarValue::Indexed(map), Key::Index(i)) => {
+                    map.remove(i);
+                }
+                (VarValue::Assoc(map), Key::Text(k)) => {
+                    map.remove(k);
+                }
+                (VarValue::Scalar(_), Key::Index(0)) => var.value = VarValue::Unset,
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    pub fn restore(&mut self, name: &Name, previous: Option<Variable>) {
+        self.put(name.as_str().into(), previous);
+        self.touch_env(true);
+    }
+
+    pub fn set_exported(&mut self, name: &Name, on: bool) {
+        self.slot(name.as_str()).exported = on;
+        self.touch_env(true);
+    }
+
+    pub fn set_readonly(&mut self, name: &Name) {
+        self.slot(name.as_str()).readonly = true;
+    }
+
+    pub fn set_integer(&mut self, name: &Name, on: bool) {
+        self.slot(name.as_str()).integer = on;
+    }
+
+    pub fn getopts_cursor(&self) -> Option<GetoptsCursor> {
+        self.get("OPTIND").and_then(|var| var.getopts)
+    }
+
+    pub fn set_getopts_cursor(&mut self, cursor: Option<GetoptsCursor>) {
+        self.slot("OPTIND").getopts = cursor;
+    }
+
+    pub fn set_case(&mut self, name: &Name, case: CaseAttr) {
+        self.slot(name.as_str()).case = case;
+    }
+
+    pub fn declare_local(&mut self, name: &Name) -> Result<(), VarError> {
+        self.journal_isolated(name.as_str());
+        if !self.journal_function(name.as_str()) {
+            return Err(VarError::NotInFunction);
+        }
+        self.drop_var(name.as_str());
+        Ok(())
+    }
+
+    pub fn in_function(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|frame| matches!(frame.kind, FrameKind::Function(_)))
+    }
+
+    pub fn push_function(&mut self, name: &str) {
+        self.push_frame(FrameKind::Function(name.into()));
+    }
+
+    pub fn push_frame(&mut self, kind: FrameKind) {
+        self.funcname = OnceCell::new();
+        self.frames.push(Frame {
+            kind,
+            saved: FxHashMap::default(),
+        });
+    }
+
+    pub fn pop_frame(&mut self) {
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        self.funcname = OnceCell::new();
+        for (name, old) in frame.saved {
+            let exported = [self.store.table.get(&name), old.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|v| v.exported);
+            self.touch_env(exported);
+            self.put(name, old);
+        }
+    }
+
+    fn exported_scalars(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.store.table.iter().filter_map(|(k, v)| match &v.value {
+            VarValue::Scalar(s) if v.exported => Some((&**k, s.as_str())),
+            _ => None,
+        })
+    }
+
+    pub fn exported_env(&mut self) -> Option<EnvPairs> {
+        match &self.env {
+            EnvView::Inherited => None,
+            EnvView::Fresh(pairs) => Some(pairs.clone()),
+            EnvView::Stale => {
+                let pairs: EnvPairs = self
+                    .exported_scalars()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .chain(self.store.foreign.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .into();
+                self.env = EnvView::Fresh(pairs.clone());
+                Some(pairs)
+            }
+        }
+    }
+
+    pub fn environment(&self) -> BTreeMap<String, String> {
+        self.exported_scalars()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> VarsSnapshot {
+        VarsSnapshot {
+            vars: self
+                .store
+                .table
+                .iter()
+                .filter(|(_, v)| v.value.is_set() || v.exported || v.readonly)
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            positional: self.positional.clone(),
+            script_name: self.script_name.clone(),
+            last_background: self.last_background,
+        }
+    }
+
+    pub fn from_snapshot(snapshot: VarsSnapshot) -> Self {
+        let mut vars = Self::new();
+        *vars.table_mut() = snapshot
+            .vars
+            .into_iter()
+            .filter(|(k, _)| is_name(k))
+            .map(|(k, v)| (k.into_boxed_str(), v))
+            .collect();
+        vars.positional = snapshot.positional;
+        vars.script_name = snapshot.script_name;
+        vars.last_background = snapshot.last_background;
+        vars
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> Name {
+        Name::parse(text).expect("valid name")
+    }
+
+    #[test]
+    fn isolated_frame_restores_every_touched_variable() {
+        let mut vars = Vars::new();
+        vars.set_scalar(&name("a"), "1".into()).expect("set");
+        vars.push_frame(FrameKind::Isolated);
+        vars.set_scalar(&name("a"), "2".into()).expect("set");
+        vars.set_scalar(&name("b"), "new".into()).expect("set");
+        vars.unset(&name("a")).expect("unset");
+        vars.pop_frame();
+        assert_eq!(vars.get_scalar("a"), Some("1"));
+        assert_eq!(vars.get_scalar("b"), None);
+    }
+
+    #[test]
+    fn local_shadows_and_restores_the_outer_value() {
+        let mut vars = Vars::new();
+        vars.set_scalar(&name("x"), "outer".into()).expect("set");
+        vars.push_function("f");
+        vars.declare_local(&name("x")).expect("local");
+        assert_eq!(vars.get_scalar("x"), None);
+        vars.set_scalar(&name("x"), "inner".into()).expect("set");
+        vars.pop_frame();
+        assert_eq!(vars.get_scalar("x"), Some("outer"));
+    }
+
+    #[test]
+    fn readonly_blocks_assignment_and_unset() {
+        let mut vars = Vars::new();
+        vars.set_scalar(&name("r"), "1".into()).expect("set");
+        vars.set_readonly(&name("r"));
+        assert_eq!(
+            vars.set_scalar(&name("r"), "2".into()),
+            Err(VarError::Readonly("r".into()))
+        );
+        assert_eq!(vars.unset(&name("r")), Err(VarError::Readonly("r".into())));
+    }
+
+    #[test]
+    fn only_exported_scalars_reach_children() {
+        let mut vars = Vars::new();
+        vars.set_scalar(&name("hidden"), "1".into()).expect("set");
+        vars.set_scalar(&name("shown"), "2".into()).expect("set");
+        vars.set_exported(&name("shown"), true);
+        let pairs = vars
+            .exported_env()
+            .expect("a modified environment is rebuilt");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, "shown");
+    }
+
+    #[test]
+    fn pipestatus_is_an_indexed_array() {
+        let mut vars = Vars::new();
+        vars.set_pipestatus(&[Status::from_code(3), Status::from_code(2), Status::OK]);
+        let Some(Variable {
+            value: VarValue::Indexed(map),
+            ..
+        }) = vars.get("PIPESTATUS")
+        else {
+            panic!("PIPESTATUS is an array");
+        };
+        assert_eq!(map.values().cloned().collect::<Vec<_>>(), ["3", "2", "0"]);
+    }
+
+    #[test]
+    fn negative_index_counts_from_the_end() {
+        let mut vars = Vars::new();
+        for i in 0..3 {
+            vars.set_element(&name("a"), Key::Index(i), i.to_string(), false)
+                .expect("set element");
+        }
+        assert_eq!(vars.resolve_index("a", -1), Some(2));
+        assert_eq!(vars.resolve_index("a", -4), None);
+    }
+}

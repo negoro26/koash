@@ -1,10 +1,12 @@
 use std::process::ExitCode;
 
-use shell_builtins::{Base, run_program};
-use shell_kernel::{Session, reap_background_jobs};
-use shell_surface::SurfaceMode;
-use shell_tui::{LineEditor, ReadLineResult};
-use shell_value::Status;
+use shell_builtins::BUILTINS;
+use shell_core::exec::{Base, run_program};
+use shell_core::value::Status;
+use shell_core::{Session, reap_background_jobs};
+
+use crate::surface::{self, SurfaceMode};
+use crate::tui::{LineEditor, ReadLineResult};
 
 fn report_finished_jobs(session: &mut Session) {
     for notice in reap_background_jobs(session) {
@@ -14,7 +16,7 @@ fn report_finished_jobs(session: &mut Session) {
 
 fn exec_line(session: &mut Session, sink: &Base, line: &str) -> Status {
     match session.parse(line) {
-        Ok(program) => run_program(session, &program, sink),
+        Ok(program) => run_program(session, &program, sink, &BUILTINS),
         Err(err) => {
             eprintln!("koa: syntax error ({}): {}", err.code, err.message);
             Status::USAGE
@@ -30,13 +32,13 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    shell_kernel::forward_to_jobs(session.interactive());
+    shell_core::forward_to_jobs(session.interactive());
     session
         .vars
         .set_last_arg(&crate::run::invoked_path(&session));
 
     let mut editor = LineEditor::new();
-    let sink = Base::tty(SurfaceMode::detect(force_tsp));
+    let sink = Base::tty(surface::terminal(SurfaceMode::detect(force_tsp)));
     if read_rc && let Some(code) = crate::rc::run_startup_file(&mut session, &sink) {
         return ExitCode::from(code);
     }

@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use shell_kernel::options::{Effect, OptionId, Options, Scope};
+use shell_core::state::options::{Effect, OptionId, Options, Scope};
 
 pub enum Input {
     Command(String),

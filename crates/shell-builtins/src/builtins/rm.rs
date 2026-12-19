@@ -1,12 +1,13 @@
 use std::fs;
 
-use shell_kernel::Session;
-use shell_value::{Code, Value};
+use shell_core::Session;
+use shell_core::value::{Code, Value};
 
 use super::common::{resolve_path, usage_error, what_if};
 use super::fs_ops::{Remover, fail, fail_io, protected_root, writable};
-use crate::args::Args;
-use crate::builtin::{Flag, Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "rm",

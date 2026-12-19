@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-shell-kernel = { path = "../../../../crates/shell-kernel" }
+shell-core = { path = "../../../../crates/shell-core" }
 serde_json = "1"

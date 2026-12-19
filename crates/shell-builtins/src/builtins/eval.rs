@@ -1,9 +1,10 @@
-use shell_kernel::{Flow, Session};
-use shell_value::Status;
+use shell_core::value::Status;
+use shell_core::{Flow, Session};
 
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::pipeline::run_text;
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
+use shell_core::exec::pipeline::run_text;
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "eval",
@@ -13,14 +14,19 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-alone!(Eval, &SIGNATURE, run_eval);
+alone!(Eval, &SIGNATURE, run_eval, registry);
 
-fn run_eval(session: &mut Session, args: &[String], sink: &Sink) -> Status {
+fn run_eval(
+    session: &mut Session,
+    args: &[String],
+    sink: &Sink,
+    registry: &'static dyn Registry,
+) -> Status {
     let text = args.join(" ");
     if text.trim().is_empty() {
         return Status::OK;
     }
-    match run_text(session, &text, sink.mode()) {
+    match run_text(session, &text, sink.terminal(), registry) {
         Ok(flow) => {
             if flow != Flow::Next {
                 session.request_flow(flow);

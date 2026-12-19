@@ -1,12 +1,13 @@
-use shell_kernel::Session;
-use shell_kernel::options::{Effect, OptionId, Scope};
-use shell_value::{
+use shell_core::Session;
+use shell_core::state::options::{Effect, OptionId, Scope};
+use shell_core::value::{
     Code, Datum, Record, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
 };
 
 use super::common::usage_error;
 use super::declare::list_variables;
-use crate::builtin::{Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 record! {
     struct OptionRow<'a> {

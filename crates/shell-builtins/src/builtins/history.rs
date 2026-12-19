@@ -1,9 +1,10 @@
-use shell_kernel::{History, Session};
-use shell_value::{Code, Record, Rows, UnixTime, Value, record};
+use shell_core::value::{Code, Record, Rows, UnixTime, Value, record};
+use shell_core::{History, Session};
 
 use super::fs_ops::fail;
-use crate::args::Args;
-use crate::builtin::{Run, Signature, TxPolicy, simple};
+use crate::simple;
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
 record! {
     struct HistoryRow<'a> {

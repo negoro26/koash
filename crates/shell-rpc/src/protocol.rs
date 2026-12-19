@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use shell_kernel::{LandlockStatus, SandboxPolicy};
-use shell_value::{Code, Records, Status, StructuredDiagnostic};
+use shell_core::value::{Code, Records, Status, StructuredDiagnostic};
+use shell_core::{LandlockStatus, SandboxPolicy};
 
 const MAX_MESSAGE: usize = 2048;
 

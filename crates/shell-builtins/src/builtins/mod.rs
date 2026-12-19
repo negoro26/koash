@@ -80,7 +80,43 @@ use std::sync::LazyLock;
 
 use rustc_hash::FxHashMap;
 
-use crate::builtin::{Builtin, Placement, Signature};
+use shell_core::Session;
+use shell_core::exec::{Builtin, Placement, Registry, Signature, Stage};
+
+pub struct Builtins;
+
+pub static BUILTINS: Builtins = Builtins;
+
+impl Registry for Builtins {
+    fn lookup(&self, name: &str) -> Option<&'static dyn Builtin> {
+        lookup(name)
+    }
+
+    fn all(&self) -> &'static [&'static dyn Builtin] {
+        REGISTRY
+    }
+
+    fn fuse(&self, stages: &mut [Stage<'_>]) {
+        crate::fuse::apply(stages);
+    }
+
+    fn dry_run_read_refusal(
+        &self,
+        session: &Session,
+        name: &str,
+        args: &[String],
+    ) -> Option<String> {
+        dry_run_read_refusal(session, name, args)
+    }
+
+    fn would_defer(&self, name: &str, args: &[String]) -> bool {
+        would_defer(name, args)
+    }
+
+    fn runs_system_program_on_text(&self, name: &str, args: &[String]) -> bool {
+        runs_system_program_on_text(name, args)
+    }
+}
 
 pub static REGISTRY: &[&dyn Builtin] = &[
     &cd::Cd,

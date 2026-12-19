@@ -1,10 +1,11 @@
-use shell_kernel::{Session, find_executable};
-use shell_value::Status;
+use shell_core::value::Status;
+use shell_core::{Session, find_executable};
 
 use super::lookup;
-use crate::builtin::{Placement, Signature, TxPolicy, alone};
-use crate::quote::{Quote, quote};
-use crate::sink::Sink;
+use crate::alone;
+use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
+use shell_core::exec::quote::{Quote, quote};
+use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
     name: "command",
@@ -24,7 +25,7 @@ fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
         )
     } else if session.function(name).is_some() {
         (name.to_string(), format!("{name} is a function"))
-    } else if lookup(name).is_some() || crate::INTERPRETER_BUILTINS.contains(&name) {
+    } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
         (name.to_string(), format!("{name} is a shell builtin"))
     } else {
         let path = find_executable(session, name)?

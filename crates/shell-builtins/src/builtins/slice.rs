@@ -1,16 +1,16 @@
 use std::fs::{self, File};
 use std::io::{self, SeekFrom};
 
-use shell_kernel::Session;
-use shell_value::{Code, StructuredDiagnostic, Value};
+use shell_core::Session;
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     Opened, ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
     raw_lines, resolve_path, skip_lines, usage_error,
 };
 use super::fs_ops::{describe, fail};
-use crate::args::Args;
-use crate::builtin::{Flag, ReadBound, Signature};
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, ReadBound, Signature};
 
 const DEFAULT_LINES: u64 = 10;
 

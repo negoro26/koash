@@ -1,8 +1,9 @@
-use shell_kernel::Session;
-use shell_value::{RecordBatch, Value};
+use shell_core::Session;
+use shell_core::value::{RecordBatch, Value};
 
 use super::first::{run_take, slice_sig};
-use crate::builtin::{Run, Signature, builtin};
+use crate::builtin;
+use shell_core::exec::builtin::{Run, Signature};
 
 static SIGNATURE: Signature = slice_sig("last", "Take last N records", false);
 
