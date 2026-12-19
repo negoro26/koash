@@ -8,7 +8,7 @@ use nix::fcntl::OFlag;
 use crate::value::{Code, StructuredDiagnostic};
 
 use crate::policy::confine::Gate;
-use crate::state::postimage::Postimages;
+use crate::state::postimage::{Fingerprint, Postimages};
 use crate::state::undo_store::{Snapshot, SnapshotError, UndoStore};
 use crate::sys::fs_util::restore_file;
 
@@ -125,6 +125,7 @@ pub struct TxRecord {
     postimages: Postimages,
     index: HashMap<PathBuf, usize>,
     copied_bytes: u64,
+    known_postimages: HashMap<PathBuf, Fingerprint>,
 }
 
 struct CaptureOutcome {
@@ -144,6 +145,7 @@ impl TxRecord {
     fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<CaptureOutcome, String> {
         let meta = stat_for_capture(path)?;
         if let Some(&idx) = self.index.get(path) {
+            self.known_postimages.remove(path);
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
             return Ok(CaptureOutcome {
                 fresh: false,
@@ -280,6 +282,13 @@ impl Ledger {
         self.captured(captured)
     }
 
+    pub(crate) fn record_postimage_hash(&mut self, path: &Path, len: u64, mode: u32, hash: u64) {
+        if let Some(tx) = self.log.last_mut() {
+            tx.known_postimages
+                .insert(path.to_path_buf(), Fingerprint::File { len, mode, hash });
+        }
+    }
+
     pub(crate) fn record_tree(&mut self, path: &Path) -> bool {
         let captured = walk(vec![path.to_path_buf()], |next| self.capture_one(next));
         self.captured(captured)
@@ -361,6 +370,7 @@ impl Ledger {
                 {
                     tx.postimages = Postimages::capture(
                         tx.preimages.iter().map(|(path, _)| path.as_path()),
+                        &tx.known_postimages,
                         TX_CAPTURE_MAX_COPY_BYTES,
                         TX_CAPTURE_MAX_ENTRIES,
                     );

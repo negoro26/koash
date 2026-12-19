@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::Hasher;
@@ -7,16 +8,46 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHasher;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Fingerprint {
     Absent,
     File { len: u64, mode: u32, hash: u64 },
     Dir { mode: u32, entries: Vec<OsString> },
 }
 
+const HASH_CHUNK: usize = 16 * 1024;
+
+pub(crate) fn hash_slices(slices: &[&[u8]]) -> u64 {
+    let mut hasher = FxHasher::default();
+    let mut buf = [0u8; HASH_CHUNK];
+    let mut filled = 0;
+    for mut bytes in slices.iter().copied() {
+        while !bytes.is_empty() {
+            if filled == 0 && bytes.len() >= HASH_CHUNK {
+                let (chunk, rest) = bytes.split_at(HASH_CHUNK);
+                hasher.write(chunk);
+                bytes = rest;
+            } else {
+                let take = bytes.len().min(HASH_CHUNK - filled);
+                buf[filled..filled + take].copy_from_slice(&bytes[..take]);
+                filled += take;
+                bytes = &bytes[take..];
+                if filled == HASH_CHUNK {
+                    hasher.write(&buf);
+                    filled = 0;
+                }
+            }
+        }
+    }
+    if filled > 0 {
+        hasher.write(&buf[..filled]);
+    }
+    hasher.finish()
+}
+
 fn hash_contents(file: &mut File) -> io::Result<u64> {
     let mut hasher = FxHasher::default();
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; HASH_CHUNK];
     loop {
         let mut filled = 0;
         while filled < buf.len() {
@@ -75,13 +106,22 @@ pub(crate) enum Postimages {
 impl Postimages {
     pub(crate) fn capture<'a>(
         paths: impl Iterator<Item = &'a Path>,
+        known: &HashMap<PathBuf, Fingerprint>,
         max_bytes: u64,
         max_entries: usize,
     ) -> Self {
         let mut bytes_left = max_bytes;
         paths
             .map(|path| {
-                fingerprint(path, &mut bytes_left, max_entries).map(|fp| (path.to_path_buf(), fp))
+                let fp = match known.get(path) {
+                    Some(fp @ Fingerprint::File { len, .. }) if *len <= bytes_left => {
+                        bytes_left -= *len;
+                        fp.clone()
+                    }
+                    Some(Fingerprint::File { .. }) => return None,
+                    _ => fingerprint(path, &mut bytes_left, max_entries)?,
+                };
+                Some((path.to_path_buf(), fp))
             })
             .collect::<Option<Vec<_>>>()
             .map_or(Self::Unverifiable, Self::Captured)

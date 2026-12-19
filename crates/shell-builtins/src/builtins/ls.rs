@@ -190,6 +190,14 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     } else {
         args.operands.clone()
     };
+    let plain_names = (session.fds.wants_text() || args.has("name"))
+        && opts.sort == SortBy::Name
+        && !opts.only_files
+        && !opts.only_dirs
+        && !opts.recurse;
+    if plain_names && let Some(lines) = try_plain_names(session, &targets, &opts) {
+        return Ok(Value::from_bytes(lines));
+    }
     let mut listing = Listing {
         rows: Rows::of::<LsRow>(0),
         keys: Vec::new(),
@@ -197,12 +205,15 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     };
     for target in targets {
         let resolved = resolve_path(session, target);
-        if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
-            session.record_read(&resolved);
-            list_dir(session, &resolved, (target, ""), 0, &opts, &mut listing);
-            continue;
-        }
         match std::fs::symlink_metadata(&resolved) {
+            Ok(meta)
+                if meta.is_dir()
+                    || (meta.is_symlink()
+                        && std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir())) =>
+            {
+                session.record_read(&resolved);
+                list_dir(session, &resolved, (target, ""), 0, &opts, &mut listing);
+            }
             Ok(meta) => {
                 session.record_read(&resolved);
                 let base = resolved.file_name().and_then(|n| n.to_str());
@@ -232,6 +243,78 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         return Ok(Value::from_bytes(lines));
     }
     Ok(Value::from_batch(batch))
+}
+
+fn list_dir_names(dir: &Path, opts: &Options, names: &mut Vec<String>) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut probed = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let file_name = entry.file_name();
+        if !opts.show_all && file_name.as_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        if !probed {
+            probed = true;
+            if entry.metadata().is_err() {
+                return false;
+            }
+        }
+        let name = match file_name.into_string() {
+            Ok(s) => s,
+            Err(os) => os.to_string_lossy().into_owned(),
+        };
+        if opts.filter.as_ref().is_some_and(|m| !m.is_match(&name)) {
+            continue;
+        }
+        names.push(name);
+    }
+    true
+}
+
+fn try_plain_names(session: &mut Session, targets: &[&str], opts: &Options) -> Option<Vec<u8>> {
+    let mut names = Vec::new();
+    let mut read_paths = Vec::new();
+    for &target in targets {
+        let resolved = resolve_path(session, target);
+        let meta = std::fs::symlink_metadata(&resolved).ok()?;
+        let is_dir = meta.is_dir()
+            || (meta.is_symlink() && std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()));
+        if is_dir {
+            if !list_dir_names(&resolved, opts, &mut names) {
+                return None;
+            }
+            read_paths.push(resolved);
+        } else {
+            let base = resolved.file_name().and_then(|n| n.to_str());
+            if opts
+                .filter
+                .as_ref()
+                .is_none_or(|m| m.is_match(base.unwrap_or(target)))
+            {
+                names.push(target.to_string());
+            }
+            read_paths.push(resolved);
+        }
+    }
+    for path in read_paths {
+        session.record_read(&path);
+    }
+    names.sort_unstable();
+    if opts.reverse {
+        names.reverse();
+    }
+    let total = names.iter().map(|n| n.len() + 1).sum();
+    let mut out = Vec::with_capacity(total);
+    for name in names {
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'\n');
+    }
+    Some(out)
 }
 
 fn name_order(batch: &RecordBatch) -> RowOrder {
@@ -357,7 +440,18 @@ struct Catalog {
     base: RecordBatch,
 }
 
-fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
+fn sorts_by_name_before_window(plan: &LsPlan) -> bool {
+    for (builtin, args) in &plan.chain {
+        match builtin.signature().name {
+            "sort-by" => return sort_by::sorts_only(args, &["name"]),
+            "first" | "last" | "skip" => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn catalog(session: &mut Session, args: &[String], skip_sort: bool) -> Option<Catalog> {
     let args = Args::parse(&SIGNATURE, args).ok()?;
     let opts = Options::parse(&args).ok()?;
     let dir = resolve_path(session, args.operands.first().copied().unwrap_or("."));
@@ -383,11 +477,13 @@ fn catalog(session: &mut Session, args: &[String]) -> Option<Catalog> {
         entries.push(entry);
     }
     let mut base = rows.finish_or_empty();
-    let mut order = name_order(&base);
-    if opts.reverse {
-        order = order.reverse();
+    if !skip_sort {
+        let mut order = name_order(&base);
+        if opts.reverse {
+            order = order.reverse();
+        }
+        base.take_rows(order);
     }
-    base.take_rows(order);
     Some(Catalog { entries, base })
 }
 
@@ -422,7 +518,7 @@ fn materialize(entries: &[DirEntry], survivors: &RecordBatch) -> Option<Value> {
 }
 
 fn stat_survivors_only(session: &mut Session, args: &[String], plan: &LsPlan) -> Option<Value> {
-    let Catalog { entries, base } = catalog(session, args)?;
+    let Catalog { entries, base } = catalog(session, args, sorts_by_name_before_window(plan))?;
     if base.is_empty() {
         return Some(Value::from_batch(base));
     }

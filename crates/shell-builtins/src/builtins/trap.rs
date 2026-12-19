@@ -37,10 +37,23 @@ fn canonical(spec: &str) -> Option<String> {
     }
 }
 
+fn display_name(name: &str) -> String {
+    if matches!(name, EXIT | "ERR" | "DEBUG" | "RETURN") {
+        name.to_string()
+    } else {
+        format!("SIG{name}")
+    }
+}
+
 fn listing(session: &Session) -> String {
     let mut out = String::new();
     for (name, command) in &session.traps {
-        let _ = writeln!(out, "trap -- {} {name}", quote(command, Quote::Single));
+        let _ = writeln!(
+            out,
+            "trap -- {} {}",
+            quote(command, Quote::Single),
+            display_name(name)
+        );
     }
     out
 }
@@ -77,7 +90,12 @@ fn print_traps(session: &Session, specs: &[String], sink: &Sink) -> Status {
             continue;
         };
         if let Some(command) = session.traps.get(&name) {
-            let _ = writeln!(out, "trap -- {} {name}", quote(command, Quote::Single));
+            let _ = writeln!(
+                out,
+                "trap -- {} {}",
+                quote(command, Quote::Single),
+                display_name(&name)
+            );
         }
     }
     sink.stdout(out.into_bytes());
@@ -101,6 +119,9 @@ fn set_traps(session: &mut Session, args: &[String], sink: &Sink) -> Status {
             status = Status::FAILURE;
             continue;
         };
+        if !session.interactive() && session.ignored_on_entry.contains(&name) {
+            continue;
+        }
         match action {
             None | Some("-") => {
                 session.traps.remove(&name);

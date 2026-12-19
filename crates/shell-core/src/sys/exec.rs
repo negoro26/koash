@@ -471,3 +471,22 @@ pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
     session.finished_jobs.drain(..excess);
     notices
 }
+
+pub fn reap_background_jobs_silent(session: &mut Session) {
+    if session.jobs.is_empty() {
+        return;
+    }
+    let done: Vec<(usize, Status)> = session
+        .jobs
+        .iter_mut()
+        .filter_map(|job| Some((job.id, poll_job(job)?)))
+        .collect();
+    for (id, code) in done {
+        session.retire_job(id, code);
+    }
+    let excess = session
+        .finished_jobs
+        .len()
+        .saturating_sub(FINISHED_JOBS_KEPT);
+    session.finished_jobs.drain(..excess);
+}

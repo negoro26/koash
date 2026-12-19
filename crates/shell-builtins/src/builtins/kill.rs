@@ -53,6 +53,9 @@ fn run_kill(session: &mut Session, args: &[String]) -> Run {
 
     let mut delivered = false;
     for (operand, target) in operands.iter().zip(targets) {
+        if sig.is_none() {
+            shell_core::reap_background_jobs_silent(session);
+        }
         match deliver(session, target, sig) {
             Ok(()) => delivered = true,
             Err(what) => {
