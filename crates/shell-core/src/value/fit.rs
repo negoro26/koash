@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{Column, Datum, RecordBatch, Rows, Schema};
+use super::{Column, Datum, RecordBatch, Row};
 
 pub type CellText = for<'s> fn(Datum<'s>, &'s mut String) -> &'s str;
 
@@ -169,23 +169,106 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+const LS_SCHEMA: [&str; 6] = ["ext", "kind", "modified", "name", "permissions", "size"];
+const LS_HEADERS: [&str; 4] = ["mode", "modified", "size", "name"];
+const LS_KIND: usize = 1;
+const LS_MODIFIED: usize = 2;
+const LS_NAME: usize = 3;
+const LS_MODE: usize = 4;
+const LS_SIZE: usize = 5;
+
 #[derive(Clone, Copy)]
 struct Look<'a> {
     color: bool,
     style: &'a TableStyle,
     text: CellText,
-    ls_paints: Option<&'a [Option<&'static [u8]>]>,
+    ls: bool,
 }
 
 impl Look<'_> {
-    fn right_aligned(&self, col: usize) -> bool {
-        self.ls_paints.is_some() && col == LS_SIZE
+    fn ncols(&self, batch: &RecordBatch) -> usize {
+        if self.ls {
+            LS_HEADERS.len()
+        } else {
+            batch.ncols()
+        }
     }
 
-    fn paint(&self, col: usize, row: usize) -> Option<&'static [u8]> {
-        self.ls_paints
-            .filter(|_| col == LS_NAME)
-            .and_then(|paints| paints[row])
+    fn header<'b>(&self, columns: &'b [Column], col: usize) -> &'b str {
+        if self.ls {
+            LS_HEADERS[col]
+        } else {
+            columns[col].name()
+        }
+    }
+
+    fn right_aligned(&self, col: usize) -> bool {
+        self.ls && col == 2
+    }
+
+    fn cell<'s>(&self, row: &Row<'s>, col: usize, scratch: &'s mut String) -> &'s str {
+        if !self.ls {
+            return (self.text)(row.get(col), scratch);
+        }
+        let kind = row.get(LS_KIND).as_str().unwrap_or("file");
+        scratch.clear();
+        match col {
+            0 => match row.get(LS_MODE) {
+                Datum::Mode(m) => {
+                    scratch.push_str(&m.unix_mode(kind));
+                    scratch.as_str()
+                }
+                _ => "----------",
+            },
+            1 => match row.get(LS_MODIFIED) {
+                Datum::Time(t) => {
+                    scratch.push_str(&t.human_datetime());
+                    scratch.as_str()
+                }
+                _ => "",
+            },
+            2 => match row.get(LS_SIZE) {
+                Datum::UInt(n) if kind != "dir" => {
+                    format_human_size(n, scratch);
+                    scratch.as_str()
+                }
+                Datum::Int(n) if kind != "dir" => {
+                    format_human_size(n.max(0) as u64, scratch);
+                    scratch.as_str()
+                }
+                _ => "",
+            },
+            _ => {
+                let name = row.get(LS_NAME).as_str().unwrap_or("");
+                if kind == "dir" && !name.ends_with('/') {
+                    scratch.push_str(name);
+                    scratch.push('/');
+                    scratch.as_str()
+                } else {
+                    name
+                }
+            }
+        }
+    }
+
+    fn paint(&self, row: &Row<'_>, col: usize) -> Option<&'static [u8]> {
+        if !self.ls || !self.color || col != 3 {
+            return None;
+        }
+        let kind = row.get(LS_KIND).as_str().unwrap_or("file");
+        let name = row.get(LS_NAME).as_str().unwrap_or("");
+        let bits = match row.get(LS_MODE) {
+            Datum::Mode(m) => m.0,
+            _ => 0,
+        };
+        let base = name.rsplit('/').next().unwrap_or(name);
+        match (kind, bits & 0o111 != 0, base.starts_with('.')) {
+            ("dir", _, _) => Some(COLOR_DIR),
+            ("symlink", _, _) => Some(COLOR_LINK),
+            (_, true, _) => Some(COLOR_EXEC),
+            (_, _, true) => Some(COLOR_DOT),
+            _ => None,
+        }
     }
 }
 
@@ -225,23 +308,13 @@ pub fn render_fitted(
         color,
         style,
         text,
-        ls_paints: None,
+        ls: style.plain && is_ls_batch(batch),
     };
-    if style.plain && is_ls_batch(batch) {
-        let (view, paints) = ls_view(batch, color);
-        let look = Look {
-            text: plain_cell,
-            ls_paints: Some(&paints),
-            ..look
-        };
-        render_table(&view, writer, width, &look);
-    } else {
-        render_table(batch, writer, width, &look);
-    }
+    render_table(batch, writer, width, &look);
 }
 
 fn render_table(batch: &RecordBatch, writer: &mut dyn Write, width: usize, look: &Look<'_>) {
-    let ncols = batch.ncols();
+    let ncols = look.ncols(batch);
     if ncols == 0 || batch.nrows() == 0 {
         return;
     }
@@ -249,11 +322,13 @@ fn render_table(batch: &RecordBatch, writer: &mut dyn Write, width: usize, look:
     let gap_width = look.style.gap.width();
     let columns = batch.schema().columns();
 
-    let mut natural: Vec<usize> = columns.iter().map(|c| clean(c.name()).width()).collect();
+    let mut natural: Vec<usize> = (0..ncols)
+        .map(|c| clean(look.header(columns, c)).width())
+        .collect();
     let mut scratch = String::new();
     for row in batch.rows() {
-        for (c, cell) in row.iter().enumerate() {
-            natural[c] = natural[c].max(clean((look.text)(cell, &mut scratch)).width());
+        for (c, width) in natural.iter_mut().enumerate() {
+            *width = (*width).max(clean(look.cell(&row, c, &mut scratch)).width());
         }
     }
 
@@ -266,11 +341,11 @@ fn render_table(batch: &RecordBatch, writer: &mut dyn Write, width: usize, look:
         write_record(&mut bw, batch, width, look);
     } else {
         let max_cols = ((width + gap_width) / (1 + gap_width)).max(1);
-        let shown = if look.ls_paints.is_some() {
+        let shown = if look.ls {
             match max_cols {
-                1 => vec![LS_NAME],
-                2 => vec![LS_SIZE, LS_NAME],
-                3 => vec![0, LS_SIZE, LS_NAME],
+                1 => vec![3],
+                2 => vec![2, 3],
+                3 => vec![0, 2, 3],
                 _ => all,
             }
         } else {
@@ -303,7 +378,7 @@ fn write_grid<W: Write>(
         if i > 0 {
             let _ = w.write_all(look.style.gap.as_bytes());
         }
-        let name = columns[c].name();
+        let name = look.header(columns, c);
         if look.right_aligned(c) {
             write_cell(w, name, widths[i], (true, None, false));
         } else {
@@ -319,13 +394,13 @@ fn write_grid<W: Write>(
     }
     let _ = w.write_all(b"\n");
     let mut scratch = String::new();
-    for (r, row) in batch.rows().enumerate() {
+    for row in batch.rows() {
         for (i, &c) in shown.iter().enumerate() {
             if i > 0 {
                 let _ = w.write_all(look.style.gap.as_bytes());
             }
-            let cell = (look.text)(row.get(c), &mut scratch);
-            let decor = (look.right_aligned(c), look.paint(c, r), i != last);
+            let cell = look.cell(&row, c, &mut scratch);
+            let decor = (look.right_aligned(c), look.paint(&row, c), i != last);
             write_cell(w, cell, widths[i], decor);
         }
         let _ = w.write_all(b"\n");
@@ -334,25 +409,26 @@ fn write_grid<W: Write>(
 
 fn write_record<W: Write>(w: &mut W, batch: &RecordBatch, width: usize, look: &Look<'_>) {
     let columns = batch.schema().columns();
+    let ncols = look.ncols(batch);
     let gap_width = look.style.gap.width();
-    let longest = columns
-        .iter()
-        .map(|c| clean(c.name()).width())
+    let longest = (0..ncols)
+        .map(|c| clean(look.header(columns, c)).width())
         .max()
         .unwrap_or(1);
     let key_cap = (width / 3).max(1).min(width.saturating_sub(gap_width + 2));
     let key_width = longest.min(key_cap);
     let value_width = width.saturating_sub(key_width + gap_width);
     let mut scratch = String::new();
-    for (r, row) in batch.rows().enumerate() {
-        for (c, column) in columns.iter().enumerate() {
-            let paint = look.paint(c, r);
-            for (n, line) in wrap((look.text)(row.get(c), &mut scratch), value_width)
+    for row in batch.rows() {
+        for c in 0..ncols {
+            let paint = look.paint(&row, c);
+            let name = look.header(columns, c);
+            for (n, line) in wrap(look.cell(&row, c, &mut scratch), value_width)
                 .iter()
                 .enumerate()
             {
                 if n == 0 {
-                    write_text(w, column.name(), key_width, look.color, true);
+                    write_text(w, name, key_width, look.color, true);
                 } else {
                     write_spaces(w, key_width);
                 }
@@ -374,75 +450,22 @@ pub fn plain_cell<'s>(cell: Datum<'s>, scratch: &'s mut String) -> &'s str {
     cell.text(scratch)
 }
 
-const LS_SCHEMA: [&str; 6] = ["ext", "kind", "modified", "name", "permissions", "size"];
-const LS_SIZE: usize = 2;
-const LS_NAME: usize = 3;
-
 fn is_ls_batch(batch: &RecordBatch) -> bool {
     batch.schema().names().eq(LS_SCHEMA)
 }
 
-fn human_size(bytes: u64) -> String {
+fn format_human_size(bytes: u64, out: &mut String) {
+    use std::fmt::Write as _;
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     if bytes < 1024 {
-        return format!("{bytes}B");
+        let _ = write!(out, "{bytes}B");
+        return;
     }
     let (mut value, mut unit) = (bytes as f64, 0);
     while value >= 1024.0 && unit + 1 < UNITS.len() {
         value /= 1024.0;
         unit += 1;
     }
-    if value >= 10.0 {
-        format!("{value:.0}{}", UNITS[unit])
-    } else {
-        format!("{value:.1}{}", UNITS[unit])
-    }
-}
-
-fn ls_view(batch: &RecordBatch, color: bool) -> (RecordBatch, Vec<Option<&'static [u8]>>) {
-    let schema = ["mode", "modified", "size", "name"].map(Column::new);
-    let mut rows = Rows::new(Schema::from(schema.to_vec()));
-    let mut paints = Vec::with_capacity(batch.nrows());
-    for row in batch.rows() {
-        let kind = row.get(1).as_str().unwrap_or("file");
-        let name = row.get(3).as_str().unwrap_or("");
-        let (mode, bits) = match row.get(4) {
-            Datum::Mode(m) => (m.unix_mode(kind).as_str().to_string(), m.0),
-            _ => ("----------".to_string(), 0),
-        };
-        let modified = match row.get(2) {
-            Datum::Time(t) => t.human_datetime().as_str().to_string(),
-            _ => String::new(),
-        };
-        let size = match row.get(5) {
-            Datum::UInt(n) if kind != "dir" => human_size(n),
-            Datum::Int(n) if kind != "dir" => human_size(n.max(0) as u64),
-            _ => String::new(),
-        };
-        let shown = if kind == "dir" && !name.ends_with('/') {
-            format!("{name}/")
-        } else {
-            name.to_string()
-        };
-        let base = name.rsplit('/').next().unwrap_or(name);
-        paints.push(if !color {
-            None
-        } else if kind == "dir" {
-            Some(COLOR_DIR)
-        } else if kind == "symlink" {
-            Some(COLOR_LINK)
-        } else if bits & 0o111 != 0 {
-            Some(COLOR_EXEC)
-        } else if base.starts_with('.') {
-            Some(COLOR_DOT)
-        } else {
-            None
-        });
-        rows.push_with(|sink| {
-            for cell in [&mode, &modified, &size, &shown] {
-                sink.put(Datum::Str(cell));
-            }
-        });
-    }
-    (rows.finish(), paints)
+    let prec = usize::from(value < 10.0);
+    let _ = write!(out, "{value:.prec$}{}", UNITS[unit]);
 }
