@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use shell_core::Session;
-use shell_core::value::{Code, StructuredDiagnostic, Value};
+use shell_core::value::{Code, Value};
 
-use super::common::{resolve_path, what_if};
+use super::common::{resolve_path, usage_error, what_if};
 use super::fs_ops::{fail, fail_io, writable};
 use crate::builtin;
 use shell_core::exec::args::Args;
@@ -34,11 +34,9 @@ builtin!(Mkdir, &SIGNATURE, run);
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     if args.operands.is_empty() {
-        return Err(StructuredDiagnostic::new(
-            Code::Args,
+        return Err(usage_error(
             "mkdir: missing operand",
-            None,
-            Some("usage: mkdir [-pv] [--what-if] DIRECTORY...".to_string()),
+            "mkdir [-pv] [--what-if] DIRECTORY...",
         ));
     }
     let parents = args.has("p");

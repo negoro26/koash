@@ -178,6 +178,14 @@ pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> Structured
     StructuredDiagnostic::new(Code::Args, message, None, Some(format!("usage: {usage}")))
 }
 
+pub(crate) fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn parse_digits(text: &str) -> Option<u64> {
+    all_digits(text).then(|| text.parse().ok()).flatten()
+}
+
 pub(crate) fn operands_read_stdin(sig: &'static Signature, args: &[String]) -> bool {
     Args::parse(sig, args).is_ok_and(|a| a.operands.is_empty() || a.operands.contains(&"-"))
 }

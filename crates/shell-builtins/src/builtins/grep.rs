@@ -18,7 +18,7 @@ use shell_core::value::{
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, push_hashline_line,
-    resolve_path,
+    resolve_path, usage_error,
 };
 use super::fs_ops::{describe, fail, fail_io};
 use super::line_matcher::LineMatcher;
@@ -872,11 +872,9 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     let includes = build_globset(&globs("include"))?;
     let excludes = build_globset(&globs("exclude"))?;
     let Some((text, paths)) = args.operands.split_first() else {
-        return Err(StructuredDiagnostic::new(
-            Code::Args,
+        return Err(usage_error(
             "grep requires a search pattern",
-            None,
-            Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
+            "grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]",
         ));
     };
     let output = if args.has("quiet") || args.has("silent") {

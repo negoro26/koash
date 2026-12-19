@@ -10,7 +10,7 @@ use shell_core::value::{
     StructuredDiagnostic, UnixTime, Value, record,
 };
 
-use super::common::{kind_of, resolve_path, usage_error};
+use super::common::{all_digits, kind_of, resolve_path, usage_error};
 use super::fs_ops::fail_io;
 use super::{sort_by, where_};
 use crate::builtin;
@@ -413,7 +413,7 @@ pub(crate) fn fuses_args(args: &[String]) -> bool {
 fn digits(args: &[String]) -> bool {
     match args {
         [] => true,
-        [n] => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok(),
+        [n] => all_digits(n) && n.parse::<usize>().is_ok(),
         _ => false,
     }
 }

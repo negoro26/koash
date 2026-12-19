@@ -1,7 +1,7 @@
 use shell_core::Session;
 use shell_core::value::{Code, Status, Value};
 
-use super::common::usage_error;
+use super::common::{all_digits, usage_error};
 use super::fs_ops::fail;
 use crate::simple;
 use shell_core::exec::builtin::{Run, Signature, TxPolicy};
@@ -37,7 +37,7 @@ fn run_shift(session: &mut Session, args: &[String]) -> Run {
                 );
                 return Ok(Value::Empty);
             }
-            Err(_) if numeric(word) => {
+            Err(_) if all_digits(word.strip_prefix(['+', '-']).unwrap_or(word)) => {
                 session.report_status(Status::FAILURE);
                 return Ok(Value::Empty);
             }
@@ -61,9 +61,4 @@ fn run_shift(session: &mut Session, args: &[String]) -> Run {
         }
     }
     Ok(Value::Empty)
-}
-
-fn numeric(word: &str) -> bool {
-    let digits = word.strip_prefix(['+', '-']).unwrap_or(word);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
