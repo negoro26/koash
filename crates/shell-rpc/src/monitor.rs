@@ -31,7 +31,7 @@ use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{
     Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams, answer_id,
-    answer_line, diag, io_err, not_found,
+    answer_line, diag, io_err, line_id, not_found,
 };
 use crate::socket;
 use crate::supervisor;
@@ -51,6 +51,7 @@ const DESCRIPTOR_TABLE: i32 = 4096;
 pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
 const LINE_START: u64 = 64 * 1024;
 const MID_LINE: Duration = Duration::from_secs(30);
+const MAX_ROGUE_LINES: usize = 16;
 const DEFAULT_MAX_SESSIONS: usize = 256;
 const SUPERVISOR_WAIT: Duration = Duration::from_secs(5);
 const SUPERVISOR_MARGIN: Duration = Duration::from_millis(500);
@@ -178,6 +179,7 @@ struct Worker {
     watch: Mutex<Watch>,
     watch_wake: Condvar,
     forks: AtomicUsize,
+    rogue: AtomicUsize,
     exit: Exit,
 }
 
@@ -228,6 +230,22 @@ impl Worker {
         if let Some(dir) = lock(&self.group).as_deref() {
             kill_group(dir);
         }
+    }
+
+    fn rogue_line(&self) -> bool {
+        let seen = self.rogue.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen == 1 {
+            eprintln!(
+                "koa: session `{}`: dropped an unsolicited worker line",
+                self.sid
+            );
+        }
+        if seen >= MAX_ROGUE_LINES {
+            self.dismiss();
+            self.terminate();
+            return true;
+        }
+        false
     }
 
     fn ask(
@@ -448,6 +466,7 @@ impl Monitor {
             watch: Mutex::new(Watch::default()),
             watch_wake: Condvar::new(),
             forks: AtomicUsize::new(0),
+            rogue: AtomicUsize::new(0),
             exit: Exit::default(),
         });
         Ok((worker, theirs))
@@ -947,9 +966,11 @@ impl Slot {
     }
 }
 
+type IdKey = Option<String>;
+
 #[derive(Default)]
 struct Queue {
-    slots: HashMap<Option<String>, (u64, Slot)>,
+    slots: HashMap<IdKey, (u64, Slot)>,
     next: u64,
     closed: bool,
 }
@@ -962,7 +983,7 @@ enum Refused {
     Duplicate(Slot),
 }
 
-fn key(id: &Option<Value>) -> Option<String> {
+fn key(id: &Option<Value>) -> IdKey {
     id.as_ref().map(Value::to_string)
 }
 
@@ -980,6 +1001,10 @@ impl Pending {
         queue.next += 1;
         queue.slots.insert(key, (order, slot));
         Ok(())
+    }
+
+    fn holds(&self, key: &IdKey) -> bool {
+        lock(&self.0).slots.contains_key(key)
     }
 
     fn answered(&self, id: &Option<Value>) -> Option<Slot> {
@@ -1035,7 +1060,26 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
             break;
         }
         let mut complete = chunk.last() == Some(&b'\n');
-        let slot = answer_id(&chunk).and_then(|id| pending.answered(&id));
+        let Some(id) = line_id(&chunk).filter(|id| pending.holds(&key(id))) else {
+            let kill = worker.rogue_line();
+            while !complete {
+                chunk.clear();
+                match read_window(&mut reader, &mut chunk, patience) {
+                    Window::Read => complete = chunk.last() == Some(&b'\n'),
+                    other => {
+                        if matches!(other, Window::Stalled) {
+                            worker.stall();
+                        }
+                        break 'lines;
+                    }
+                }
+            }
+            if kill {
+                break 'lines;
+            }
+            continue;
+        };
+        let slot = answer_id(&chunk).and_then(|_| pending.answered(&id));
         if let Some(Slot {
             capture: Some(capture),
             ..
