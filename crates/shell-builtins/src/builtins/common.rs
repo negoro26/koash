@@ -186,6 +186,14 @@ pub(crate) fn parse_digits(text: &str) -> Option<u64> {
     all_digits(text).then(|| text.parse().ok()).flatten()
 }
 
+pub(crate) fn format_option_line(name: &str, on: bool, width: usize) -> String {
+    format!("{name:<width$}\t{}\n", if on { "on" } else { "off" })
+}
+
+pub(crate) fn format_set_option_cmd(name: &str, on: bool) -> String {
+    format!("set {}o {name}\n", if on { '-' } else { '+' })
+}
+
 pub(crate) fn operands_read_stdin(sig: &'static Signature, args: &[String]) -> bool {
     Args::parse(sig, args).is_ok_and(|a| a.operands.is_empty() || a.operands.contains(&"-"))
 }

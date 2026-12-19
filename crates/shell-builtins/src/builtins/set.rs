@@ -4,7 +4,7 @@ use shell_core::value::{
     Code, Datum, Record, RecordBatch, Rows, Schema, StructuredDiagnostic, Value, record,
 };
 
-use super::common::usage_error;
+use super::common::{format_option_line, format_set_option_cmd, usage_error};
 use super::declare::list_variables;
 use crate::simple;
 use shell_core::exec::builtin::{Run, Signature, TxPolicy};
@@ -28,13 +28,9 @@ simple!(Set, &SIGNATURE, run_set);
 
 fn option_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
     for row in batch.rows() {
-        let state = if row.get(1) == Datum::Bool(true) {
-            "on"
-        } else {
-            "off"
-        };
+        let on = row.get(1) == Datum::Bool(true);
         let name = row.get(0).as_str().unwrap_or_default();
-        out.extend_from_slice(format!("{name:<15}\t{state}\n").as_bytes());
+        out.extend_from_slice(format_option_line(name, on, 15).as_bytes());
     }
 }
 
@@ -85,10 +81,7 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
 
 fn option_script(session: &Session) -> String {
     OptionId::all(Scope::Set)
-        .map(|id| {
-            let sign = if session.options.get(id) { '-' } else { '+' };
-            format!("set {sign}o {}\n", id.def().name)
-        })
+        .map(|id| format_set_option_cmd(id.def().name, session.options.get(id)))
         .collect()
 }
 
