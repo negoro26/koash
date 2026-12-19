@@ -652,7 +652,9 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'`') => break,
                 Some(b'\\')
-                    if next.is_some_and(|c| has(if in_dq { DQ_SPECIAL } else { HEREDOC_SPECIAL }, c)) =>
+                    if next.is_some_and(|c| {
+                        has(if in_dq { DQ_SPECIAL } else { HEREDOC_SPECIAL }, c)
+                    }) =>
                 {
                     text.push(char::from(next.unwrap_or(b'\\')));
                     map.push(self.coords.at(at + 1));
