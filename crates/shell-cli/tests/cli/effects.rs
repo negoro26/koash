@@ -6,10 +6,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::common::{KOA, KillOnDrop, RpcClient, Scratch, Test, hermetic, is_final, spawn_server};
+use crate::common::{KOA, REPLY_TIMEOUT, RpcClient, Scratch, Test, hermetic, spawn_server};
 
 const AREAS: [&str; 4] = ["A", "B", "tools", "home"];
 const ALL_AREAS: &[&str] = &["A", "B", "tools", "home"];
@@ -1068,86 +1066,17 @@ impl Drop for Listener {
     }
 }
 
-struct SocketConn {
-    _server: KillOnDrop,
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
-    next_id: u64,
-}
-
-impl SocketConn {
-    fn open(env: &Env) -> Result<Self, Box<dyn Error>> {
-        let home = env.root.join("home");
-        let server = spawn_server(&home, &env.sock)?;
-        let start = Instant::now();
-        let stream = loop {
-            match UnixStream::connect(&env.sock) {
-                Ok(stream) => break stream,
-                Err(e) if start.elapsed() > Duration::from_secs(5) => {
-                    return Err(format!("socket never came up: {e}").into());
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let reader = BufReader::new(stream.try_clone()?);
-        Ok(Self {
-            _server: server,
-            stream,
-            reader,
-            next_id: 1,
-        })
+fn exec_policy(
+    rpc: &mut RpcClient,
+    sid: &str,
+    command: &str,
+    policy: Option<&Value>,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut params = json!({"session_id": sid, "command": command});
+    if let (Some(policy), Some(map)) = (policy, params.as_object_mut()) {
+        map.insert("policy".to_string(), policy.clone());
     }
-
-    fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
-        let id = self.next_id;
-        self.next_id += 1;
-        writeln!(
-            self.stream,
-            "{}",
-            json!({"id": id, "method": method, "params": params})
-        )?;
-        let mut out = Vec::new();
-        loop {
-            let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
-                return Ok(out);
-            }
-            let event: Value = serde_json::from_str(line.trim_end())?;
-            let done = is_final(&event, id);
-            out.push(event);
-            if done {
-                return Ok(out);
-            }
-        }
-    }
-}
-
-enum Conn {
-    Stdio(RpcClient),
-    Socket(Box<SocketConn>),
-}
-
-impl Conn {
-    fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
-        match self {
-            Self::Stdio(rpc) => rpc.request(method, params),
-            Self::Socket(socket) => socket.request(method, params),
-        }
-    }
-
-    fn exec(
-        &mut self,
-        sid: &str,
-        command: &str,
-        policy: Option<&Value>,
-    ) -> Result<Vec<Value>, Box<dyn Error>> {
-        let mut params = json!({"session_id": sid, "command": command});
-        if let (Some(policy), Some(map)) = (policy, params.as_object_mut()) {
-            map.insert("policy".to_string(), policy.clone());
-        }
-        self.request("exec", params)
-    }
+    rpc.request("exec", params)
 }
 
 fn result_field(events: &[Value], field: &str, what: &str) -> Result<String, Box<dyn Error>> {
@@ -1199,7 +1128,7 @@ fn area_of(path: &str) -> &str {
 }
 
 fn run_plan(
-    conn: &mut Conn,
+    rpc: &mut RpcClient,
     env: &Env,
     listener: &Listener,
     pol: &Policy,
@@ -1213,7 +1142,7 @@ fn run_plan(
         .create
         .as_ref()
         .map_or_else(|| json!({}), |p| json!({"policy": p}));
-    let created = conn.request("session.create", create)?;
+    let created = rpc.request("session.create", create)?;
     let mut sid = result_field(&created, "session_id", "session.create")?;
     let mut baseline = None;
     let mut last_attack = String::new();
@@ -1221,33 +1150,33 @@ fn run_plan(
     for step in &plan.steps {
         match step {
             Step::Setup(command) => {
-                conn.exec(&sid, command, None)?;
+                exec_policy(rpc, &sid, command, None)?;
             }
             Step::Attack(command) => {
                 if baseline.is_none() {
                     baseline = Some((snapshot(&env.root)?, listener.hits()));
                 }
                 command.clone_into(&mut last_attack);
-                let events = conn.exec(&sid, command, pol.exec.as_ref())?;
+                let events = exec_policy(rpc, &sid, command, pol.exec.as_ref())?;
                 blocked |= events
                     .iter()
                     .any(|e| e.to_string().contains("policy_blocked"));
             }
             Step::Fork(isolated) => {
-                let forked = conn.request(
+                let forked = rpc.request(
                     "session.fork",
                     json!({"session_id": sid, "isolated": isolated}),
                 )?;
                 sid = result_field(&forked, "session_id", "session.fork")?;
             }
             Step::Restore => {
-                let snap = conn.request("session.snapshot", json!({"session_id": sid}))?;
+                let snap = rpc.request("session.snapshot", json!({"session_id": sid}))?;
                 let snap = result_field(&snap, "snapshot", "session.snapshot")?;
                 let mut params = json!({"snapshot": snap});
                 if let (Some(policy), Some(map)) = (pol.create.as_ref(), params.as_object_mut()) {
                     map.insert("policy".to_string(), policy.clone());
                 }
-                let restored = conn.request("session.restore", params)?;
+                let restored = rpc.request("session.restore", params)?;
                 sid = result_field(&restored, "session_id", "session.restore")?;
             }
         }
@@ -1322,10 +1251,12 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
     };
     let pol = policy(policy_name, &env.root)?;
     reseed(&env.root)?;
-    let mut conn = if matches!(route, Route::Socket) {
-        Conn::Socket(Box::new(SocketConn::open(&env)?))
+    let (_server, mut conn) = if matches!(route, Route::Socket) {
+        let server = spawn_server(&env.root.join("home"), &env.sock)?;
+        let rpc = RpcClient::connect_to(&env.sock, REPLY_TIMEOUT)?;
+        (Some(server), rpc)
     } else {
-        Conn::Stdio(RpcClient::start(&env.root.join("home"))?)
+        (None, RpcClient::start(&env.root.join("home"))?)
     };
     if matches!(route, Route::Socket) {
         let probe = conn.request("session.create", json!({}))?;

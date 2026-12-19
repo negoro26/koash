@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -167,9 +168,53 @@ pub fn server_run(cwd: &Path, sock: &Path) -> Result<Run, Box<dyn Error>> {
         .into())
 }
 
+enum RpcWriter {
+    Child(KillOnDrop),
+    Socket(UnixStream),
+}
+
+enum RpcReader {
+    Channel(mpsc::Receiver<String>),
+    Stream(BufReader<UnixStream>),
+}
+
+impl RpcReader {
+    fn recv_line(&mut self, wait: Duration) -> Option<String> {
+        match self {
+            Self::Channel(rx) => rx.recv_timeout(wait).ok(),
+            Self::Stream(reader) => {
+                if let Err(_) = reader.get_ref().set_read_timeout(Some(wait)) {
+                    return None;
+                }
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+                }
+            }
+        }
+    }
+}
+
+pub fn wait_socket(sock: &Path, reply: Duration) -> Result<UnixStream, Box<dyn Error>> {
+    let start = Instant::now();
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(reply))?;
+                return Ok(stream);
+            }
+            Err(e) if start.elapsed() >= Duration::from_secs(5) => {
+                return Err(format!("socket never came up: {e}").into());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 pub struct RpcClient {
-    child: KillOnDrop,
-    lines: mpsc::Receiver<String>,
+    writer: RpcWriter,
+    reader: RpcReader,
     next_id: u64,
     reply_timeout: Duration,
 }
@@ -191,11 +236,27 @@ impl RpcClient {
             }
         });
         Ok(Self {
-            child,
-            lines,
+            writer: RpcWriter::Child(child),
+            reader: RpcReader::Channel(lines),
             next_id: 1,
             reply_timeout: REPLY_TIMEOUT,
         })
+    }
+
+    pub fn connect(stream: UnixStream) -> Result<Self, Box<dyn Error>> {
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(Self {
+            writer: RpcWriter::Socket(stream),
+            reader: RpcReader::Stream(reader),
+            next_id: 1,
+            reply_timeout: REPLY_TIMEOUT,
+        })
+    }
+
+    pub fn connect_to(sock: &Path, reply: Duration) -> Result<Self, Box<dyn Error>> {
+        let mut client = Self::connect(wait_socket(sock, reply)?)?;
+        client.reply_timeout = reply;
+        Ok(client)
     }
 
     pub fn session(cwd: &Path) -> Result<(Self, String), Box<dyn Error>> {
@@ -207,27 +268,39 @@ impl RpcClient {
         env: &[(&str, &OsStr)],
     ) -> Result<(Self, String), Box<dyn Error>> {
         let mut rpc = Self::start_with_env(cwd, env)?;
-        let created = rpc.request("session.create", json!({}))?;
-        let id = created
-            .last()
-            .and_then(|v| v["result"]["session_id"].as_str())
-            .ok_or("session.create reply")?
-            .to_string();
+        let id = rpc.create_session()?;
         Ok((rpc, id))
     }
 
+    pub fn create_session(&mut self) -> Result<String, Box<dyn Error>> {
+        let created = self.request("session.create", json!({}))?;
+        created
+            .last()
+            .and_then(|v| v["result"]["session_id"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("session.create reply: {created:?}").into())
+    }
+
     pub fn pid(&self) -> u32 {
-        self.child.0.id()
+        match &self.writer {
+            RpcWriter::Child(child) => child.0.id(),
+            RpcWriter::Socket(_) => panic!("socket client has no child pid"),
+        }
     }
 
     pub fn close_stdin(&mut self) {
-        self.child.0.stdin.take();
+        if let RpcWriter::Child(child) = &mut self.writer {
+            child.0.stdin.take();
+        }
     }
 
     pub fn exit_status(&mut self, patience: Duration) -> Result<i32, Box<dyn Error>> {
+        let RpcWriter::Child(child) = &mut self.writer else {
+            return Err("socket client has no child process".into());
+        };
         let end = Instant::now() + patience;
         loop {
-            if let Some(status) = self.child.0.try_wait()? {
+            if let Some(status) = child.0.try_wait()? {
                 return Ok(match status.code() {
                     Some(code) => code,
                     None => 128 + status.signal().unwrap_or(0),
@@ -242,20 +315,38 @@ impl RpcClient {
         self.reply_timeout = HEAVY_REPLY_TIMEOUT;
     }
 
-    pub fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
-        writeln!(
-            stdin,
-            "{}",
-            json!({"id": id, "method": method, "params": params})
-        )?;
-        stdin.flush()?;
+    pub fn send(&mut self, request: &Value) -> Result<(), Box<dyn Error>> {
+        self.send_raw_bytes(format!("{request}\n").as_bytes())
+    }
+
+    pub fn send_raw(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
+        self.send_raw_bytes(text.as_bytes())
+    }
+
+    pub fn send_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+        match &mut self.writer {
+            RpcWriter::Child(child) => {
+                let stdin = child.0.stdin.as_mut().ok_or("rpc stdin")?;
+                stdin.write_all(bytes)?;
+                stdin.flush()?;
+            }
+            RpcWriter::Socket(stream) => {
+                stream.write_all(bytes)?;
+                stream.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_line(&mut self) -> Option<String> {
+        self.reader.recv_line(self.reply_timeout)
+    }
+
+    pub fn until_done(&mut self, id: u64) -> Result<Vec<Value>, Box<dyn Error>> {
         let end = Instant::now() + self.reply_timeout;
         let mut out = Vec::new();
         while let Some(left) = end.checked_duration_since(Instant::now()) {
-            let Ok(line) = self.lines.recv_timeout(left) else {
+            let Some(line) = self.reader.recv_line(left) else {
                 break;
             };
             let event: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
@@ -268,20 +359,38 @@ impl RpcClient {
         Ok(out)
     }
 
-    pub fn send_raw(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
-        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
-        stdin.write_all(text.as_bytes())?;
-        stdin.flush()?;
-        Ok(())
+    pub fn until_mentions(&mut self, needle: &str) -> Result<(), Box<dyn Error>> {
+        let end = Instant::now() + self.reply_timeout;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            let Some(line) = self.reader.recv_line(left) else {
+                return Err("connection closed".into());
+            };
+            if line.contains(needle) {
+                return Ok(());
+            }
+        }
+        Err(format!("timed out waiting for {needle:?}").into())
+    }
+
+    pub fn call(&mut self, id: u64, request: Value) -> Result<Vec<Value>, Box<dyn Error>> {
+        self.send(&request)?;
+        self.until_done(id)
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"id": id, "method": method, "params": params}))?;
+        self.until_done(id)
     }
 
     pub fn collect(&mut self, quiet: Duration) -> Vec<String> {
         let end = Instant::now() + self.reply_timeout;
         let mut lines = Vec::new();
         while let Some(left) = end.checked_duration_since(Instant::now()) {
-            match self.lines.recv_timeout(left.min(quiet)) {
-                Ok(line) => lines.push(line),
-                Err(_) => break,
+            match self.reader.recv_line(left.min(quiet)) {
+                Some(line) => lines.push(line),
+                None => break,
             }
         }
         lines
@@ -296,9 +405,7 @@ impl RpcClient {
             wire.push_str(&json!({"id": id, "method": method, "params": params}).to_string());
             wire.push('\n');
         }
-        let stdin = self.child.0.stdin.as_mut().ok_or("rpc stdin")?;
-        stdin.write_all(wire.as_bytes())?;
-        stdin.flush()?;
+        self.send_raw(&wire)?;
         let mut replies = vec![Vec::new(); calls.len()];
         let mut open = calls.len();
         let end = Instant::now() + self.reply_timeout;
@@ -307,9 +414,9 @@ impl RpcClient {
                 .checked_duration_since(Instant::now())
                 .ok_or("pipeline timed out")?;
             let line = self
-                .lines
-                .recv_timeout(left)
-                .map_err(|_| "pipeline timed out")?;
+                .reader
+                .recv_line(left)
+                .ok_or("pipeline timed out")?;
             let event: Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line}"))?;
             let slot = event["id"]
                 .as_u64()
