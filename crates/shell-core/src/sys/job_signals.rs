@@ -14,8 +14,20 @@ pub fn queue_signal(sig: i32) {
 }
 
 pub fn take_pending_signals() -> impl Iterator<Item = i32> {
-    let bits = PENDING.swap(0, Ordering::Relaxed);
-    (1..64).filter(move |sig| bits >> sig & 1 == 1)
+    let mut bits = if PENDING.load(Ordering::Relaxed) == 0 {
+        0
+    } else {
+        PENDING.swap(0, Ordering::Relaxed)
+    };
+    bits &= !1;
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let sig = bits.trailing_zeros() as i32;
+        bits &= bits - 1;
+        Some(sig)
+    })
 }
 
 pub(crate) fn publish(pgids: impl Iterator<Item = i32>) {
