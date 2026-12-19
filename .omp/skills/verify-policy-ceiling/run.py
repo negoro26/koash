@@ -41,8 +41,6 @@ KNOWN = {
                        "I1: from ABI 3 a restricted exec runs, and below ABI 9 it can reach the server socket"),
     "landlock-abi-8": ({"Abi": "8"}, {"NoEscalationByReach"},
                        "I1 at the last ABI before the unix socket scope"),
-    "id-rebirth": ({"StableIds": "TRUE"}, {"RebirthKeepsCeiling"},
-                   "a session id re-created after its worker ended gets the ceiling of the new request"),
 }
 
 # name -> (constant overrides, what must hold)
@@ -68,6 +66,8 @@ MUTANTS = {
     "auto_create_skips_ceiling": ({}, {"PinnedOrRefused"}, "birth: the policy of an exec with auto_create is not pinned"),
     "pin_failure_ignored": ({}, {"PinnedOrRefused"}, "confine: a refused pin_ceiling leaves the session without a ceiling"),
     "fork_child_unpinned": ({}, {"ForkNeverWidens"}, "from_fork_image: the child does not keep the parent's ceiling"),
+    "fork_trusts_image": ({}, {"ForkNeverWidens"}, "adopt: the child does not use the monitor's ceiling"),
+    "rebirth_pins_request": ({}, {"RebirthKeepsCeiling"}, "claim: a reborn session id ignores its tombstone and pins the request"),
     "check_before_narrow": ({}, {"AdmissionChecksTheEffectivePolicy"}, "vet: check_policy runs before narrow_sandbox"),
     "install_first_no_release": ({}, {"SandboxWithinCeiling"}, "admit_policy installs before it checks and finish does not release"),
     "refusal_keeps_narrowed": ({}, {"SandboxWithinCeiling"}, "admit_policy leaves a failed policy instead of falling back to deny_all"),
@@ -82,13 +82,13 @@ MUTANTS = {
 }
 
 SENSITIVE = re.compile(
-    r"admit_policy\(|set_ceiling\(|end_exec\(|Ceiling::pin\(|\.narrow\(|deny_all\(|seal_deny_all\(|"
+    r"admit_policy\(|set_ceiling\(|end_exec\(|Ceiling::pin\(|Ceiling::pin_under\(|\.narrow\(|deny_all\(|seal_deny_all\(|"
     r"reconcile_descriptors\(|fork_image\(|from_fork_image\(|adopt_handoff\(|\.handoff\(\)|"
     r"Session::(?:new|restore|blank)\(|\.sandbox\s*=[^=]|\.ceiling\s*=[^=]|ceiling:|sandbox:|"
     r"ruleset(?:_at)?\(|landlock_ruleset\(|\.gate\(\)|enforceable(?:_at)?\(|SandboxPolicy\s*\{|"
     r"\.restricted\(\)|permits_write\(|same_user\(|check_server\(|policy_variable_set\(|"
     r"refuse_unattachable\(|try_attach_socket\(|Order::(?:Birth|Adopt)|\.claim\(|\.retire\(|"
-    r"\.allocate\(|start_worker\("
+    r"\.allocate\(|start_worker\(|CeilingText|tombstone\("
 )
 
 def say(text=""):

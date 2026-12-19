@@ -186,6 +186,10 @@ impl<'de> Deserialize<'de> for OutputFormat {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CeilingText(pub String);
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecParams {

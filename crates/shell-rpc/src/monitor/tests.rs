@@ -154,7 +154,7 @@ fn fake_with_control(
             }
         }
     });
-    assert!(monitor.settle(sid, Some(&worker)));
+    assert!(monitor.settle(sid, Some(&worker)).is_ok());
     Fake { worker, orders }
 }
 
@@ -435,11 +435,11 @@ fn a_worker_that_is_already_gone_is_never_registered_live() {
     let (worker, _control) = monitor
         .worker("late".to_string(), None, monitor.0.limits.defaults())
         .unwrap();
-    assert!(monitor.claim("late").unwrap());
+    assert!(monitor.claim("late").unwrap().0);
     worker.exit.mark_dead();
-    assert!(!monitor.settle("late", Some(&worker)));
+    assert!(monitor.settle("late", Some(&worker)).is_err());
     assert!(monitor.lookup("late").is_none());
-    assert!(monitor.claim("late").unwrap());
+    assert!(monitor.claim("late").unwrap().0);
 }
 
 #[test]
@@ -634,8 +634,8 @@ fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
             monitor.0.limits.defaults(),
         )
         .unwrap();
-    assert!(monitor.claim("c").unwrap());
-    assert!(!monitor.settle("c", Some(&child)));
+    assert!(monitor.claim("c").unwrap().0);
+    assert!(monitor.settle("c", Some(&child)).is_err());
     assert!(monitor.lookup("c").is_none());
     let _parent = mortal_worker(&monitor, "p", None);
     let (child, _control) = monitor
@@ -645,8 +645,8 @@ fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
             monitor.0.limits.defaults(),
         )
         .unwrap();
-    assert!(monitor.claim("c").unwrap());
-    assert!(monitor.settle("c", Some(&child)));
+    assert!(monitor.claim("c").unwrap().0);
+    assert!(monitor.settle("c", Some(&child)).is_ok());
     assert!(monitor.lookup("c").is_some());
 }
 
@@ -1001,19 +1001,21 @@ fn the_session_limit_refuses_create_auto_create_and_fork_by_name() {
 fn a_birth_result_carries_the_limits_the_session_got() {
     let monitor = Monitor::with(2048, MAX_CONTROL_REPLY, None);
     let granted = monitor.0.limits.defaults();
-    let line = monitor.with_limits(
-        r#"{"id":1,"result":{"session_id":"sess-1"}}"#.to_string() + "\n",
+    let (line, ceiling) = monitor.take_ceiling_and_with_limits(
+        r#"{"id":1,"result":{"session_id":"sess-1","ceiling":"opaque-token"}}"#.to_string() + "\n",
         granted,
     );
+    assert_eq!(ceiling, Some(CeilingText("opaque-token".to_string())));
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(
         reply["result"]["limits"],
         serde_json::json!({"memory_mb": 2048, "idle_secs": 900, "cgroup": false})
     );
     assert_eq!(reply["result"]["session_id"], "sess-1");
+    assert!(reply["result"].get("ceiling").is_none(), "{reply}");
     assert_eq!(
-        monitor.with_limits("not json\n".to_string(), granted),
-        "not json\n"
+        monitor.take_ceiling_and_with_limits("not json\n".to_string(), granted),
+        ("not json\n".to_string(), None)
     );
 }
 
@@ -1222,4 +1224,67 @@ fn a_worker_sending_too_many_rogue_lines_is_dismissed_and_killed() {
     assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
     assert_eq!(fake.worker.rogue.load(Ordering::Relaxed), MAX_ROGUE_LINES);
     conn.finish();
+}
+
+#[test]
+fn a_new_create_never_receives_a_dead_clients_id_or_its_floor() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (first, _control) = monitor
+        .worker("sess-1".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    let token = CeilingText(r#"{"allow_network":false,"writable_paths":[],"dry_run":true}"#.into());
+    let _ = first.ceiling.set(token.clone());
+    assert!(monitor.claim("sess-1").unwrap().0);
+    assert!(monitor.settle("sess-1", Some(&first)).is_ok());
+    monitor.retire(&first);
+    let (claimed, floor) = monitor.claim("sess-1").unwrap();
+    assert!(claimed);
+    assert_eq!(floor, Some(token));
+    assert!(monitor.settle("sess-1", None).is_ok());
+    let allocated = monitor.allocate().unwrap();
+    assert_ne!(allocated, "sess-1");
+}
+
+#[test]
+fn a_full_tombstone_table_refuses_a_new_restricted_session() {
+    let monitor = Monitor::with_tombstone_cap(1);
+    let token = CeilingText(r#"{"allow_network":false,"writable_paths":[],"dry_run":true}"#.into());
+    let (one, _control) = monitor
+        .worker("one".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    let _ = one.ceiling.set(token.clone());
+    assert!(monitor.claim("one").unwrap().0);
+    assert!(monitor.settle("one", Some(&one)).is_ok());
+    monitor.retire(&one);
+
+    let (two, _control) = monitor
+        .worker("two".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    let _ = two.ceiling.set(token.clone());
+    assert!(monitor.claim("two").unwrap().0);
+    let refused = monitor.settle("two", Some(&two)).unwrap_err();
+    assert_eq!(refused.code, Code::SessionLimit);
+    assert!(
+        refused.message.contains("tombstone") && refused.message.contains("ceiling"),
+        "{refused:?}"
+    );
+    assert!(monitor.lookup("two").is_none());
+
+    let (free, _control) = monitor
+        .worker("free".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    assert!(monitor.claim("free").unwrap().0);
+    assert!(monitor.settle("free", Some(&free)).is_ok());
+
+    let (claimed, floor) = monitor.claim("one").unwrap();
+    assert!(claimed);
+    assert_eq!(floor, Some(token.clone()));
+    let (reborn, _control) = monitor
+        .worker("one".to_string(), None, monitor.0.limits.defaults())
+        .unwrap();
+    let _ = reborn.ceiling.set(token.clone());
+    assert!(monitor.settle("one", Some(&reborn)).is_ok());
+    monitor.retire(&reborn);
+    assert_eq!(lock(&monitor.0.table).ended.get("one"), Some(&token));
+    assert_eq!(lock(&monitor.0.table).ended.len(), 1);
 }

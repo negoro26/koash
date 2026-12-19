@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, btree_map};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -20,15 +20,18 @@ use shell_core::value::{
     Code, RecordBatch, Records, Redactor, SeenSecrets, Status, StructuredDiagnostic, TaintLevel,
     Value, batch_to_compact_sigil,
 };
-use shell_core::{Chunk, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi};
+use shell_core::{
+    Ceiling, Chunk, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi,
+};
 use shell_syntax::ast::{Command, Name, Redirection, SimpleCommand, Word, WordPart};
 use shell_syntax::{Program, SyntaxError};
 
 use crate::frame;
 use crate::handoff::{self, Handoffs, MAX_FORK_IMAGE};
 use crate::protocol::{
-    CreateParams, ExecParams, ForkOrder, OutputFormat, RestoreParams, RpcEvent, RpcRequest,
-    SessionIdParams, StreamRule, answer_line, diag, io_err, not_found, parse_params, salvage_id,
+    CeilingText, CreateParams, ExecParams, ForkOrder, OutputFormat, RestoreParams, RpcEvent,
+    RpcRequest, SessionIdParams, StreamRule, answer_line, diag, io_err, not_found, parse_params,
+    salvage_id,
 };
 
 pub(crate) const STACK: usize = 256 * 1024 * 1024;
@@ -663,10 +666,16 @@ impl RpcServer {
     }
 
     pub(crate) fn register_as(&self, sid: &str, session: Session) -> serde_json::Value {
+        let ceiling = format_ceiling_text(session.ceiling());
         lock(&self.sessions)
             .entries
             .insert(sid.to_string(), Entry::ready(session));
-        serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() })
+        let mut result =
+            serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() });
+        if let Some(ceiling) = ceiling {
+            result["ceiling"] = serde_json::json!(ceiling);
+        }
+        result
     }
 
     pub(crate) fn birth(
@@ -674,23 +683,24 @@ impl RpcServer {
         sid: &str,
         line: &str,
         idle_secs: u64,
+        floor: Option<&CeilingText>,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
         let request: RpcRequest =
             serde_json::from_str(line).map_err(|e| diag(Code::RpcParse, e.to_string()))?;
         let mut session = match request.method.as_str() {
             "session.create" => {
                 let params: CreateParams = parse_params(request.params)?;
-                new_session(None, params.policy.as_ref())?
+                new_session(None, params.policy.as_ref(), floor)?
             }
             "session.restore" => {
                 let params: RestoreParams = parse_params(request.params)?;
                 let snapshot = serde_json::from_str(&params.snapshot)
                     .map_err(|e| diag(Code::Restore, e.to_string()))?;
-                confine(Session::restore(snapshot), params.policy.as_ref())?
+                confine(Session::restore(snapshot), params.policy.as_ref(), floor)?
             }
             "exec" => {
                 let params: ExecParams = parse_params(request.params)?;
-                new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?
+                new_session(params.initial_cwd.as_deref(), params.policy.as_ref(), floor)?
             }
             other => {
                 return Err(diag(Code::RpcMethod, format!("unknown method `{other}`")));
@@ -705,9 +715,11 @@ impl RpcServer {
         sid: &str,
         pipe: impl Read,
         idle_secs: u64,
+        ceiling: Option<&CeilingText>,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
         let image = handoff::receive(pipe, MAX_FORK_IMAGE)?;
-        let mut session = Session::from_fork_image(image);
+        let pinned = pin_ceiling(ceiling, None, image.origin())?;
+        let mut session = Session::from_fork_image(image, pinned);
         session.idle_ttl = Duration::from_secs(idle_secs);
         Ok(self.register_as(sid, session))
     }
@@ -770,13 +782,9 @@ impl RpcServer {
         if table.closing {
             return Err(ending(key));
         }
-        let entry = match table.entries.entry(key.clone()) {
-            btree_map::Entry::Occupied(occupied) => occupied.into_mut(),
-            btree_map::Entry::Vacant(vacant) if params.auto_create => {
-                let session = new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?;
-                vacant.insert(Entry::ready(session))
-            }
-            btree_map::Entry::Vacant(_) => return Err(not_found(key)),
+        let entry = match table.entries.get_mut(key) {
+            Some(entry) => entry,
+            None => return Err(not_found(key)),
         };
         if entry.pending == 0
             && matches!(&entry.slot, Slot::Running(run) if run.phase == Phase::Abandoned)
@@ -874,26 +882,55 @@ fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
     }
 }
 
+fn format_ceiling_text(ceiling: &Ceiling) -> Option<CeilingText> {
+    let policy = ceiling.policy();
+    if !policy.restricted() {
+        return None;
+    }
+    serde_json::to_string(policy).ok().map(CeilingText)
+}
+
+fn pin_ceiling(
+    floor: Option<&CeilingText>,
+    request: Option<&SandboxPolicy>,
+    origin: &Path,
+) -> Result<Ceiling, StructuredDiagnostic> {
+    match floor {
+        Some(token) => {
+            let floor: SandboxPolicy = serde_json::from_str(&token.0)
+                .map_err(|e| diag(Code::Policy, format!("invalid stored ceiling: {e}")))?;
+            Ceiling::pin_under(&floor, request, origin)
+        }
+        None => match request {
+            Some(policy) => Ceiling::pin(policy, origin),
+            None => Ok(Ceiling::unbounded()),
+        },
+    }
+}
+
 fn new_session(
     cwd: Option<&str>,
     ceiling: Option<&SandboxPolicy>,
+    floor: Option<&CeilingText>,
 ) -> Result<Session, StructuredDiagnostic> {
     let mut session = Session::new(false)?;
     if let Some(dir) = cwd.map(PathBuf::from).filter(|dir| dir.is_dir()) {
         session.start_in(dir);
     }
-    confine(session, ceiling)
+    confine(session, ceiling, floor)
 }
 
 fn confine(
     mut session: Session,
     ceiling: Option<&SandboxPolicy>,
+    floor: Option<&CeilingText>,
 ) -> Result<Session, StructuredDiagnostic> {
     if let Some(name) = Name::parse("KOA_SOCK") {
         let _ = session.vars.unset(&name);
     }
-    if let Some(ceiling) = ceiling {
-        session.set_ceiling(shell_core::Ceiling::pin(ceiling, session.origin())?);
+    let pinned = pin_ceiling(floor, ceiling, session.origin())?;
+    if pinned.policy().restricted() {
+        session.set_ceiling(pinned);
     }
     Ok(session)
 }
@@ -1636,7 +1673,7 @@ mod tests {
     fn session_in(server: &RpcServer) -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let sid = format!("sess-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        server.register_as(&sid, new_session(None, None).unwrap());
+        server.register_as(&sid, new_session(None, None, None).unwrap());
         sid
     }
 
@@ -1756,5 +1793,64 @@ mod tests {
         ));
         assert_eq!(lease.finish(session), Phase::Abandoned);
         assert!(reaches_ready_within(&server, &sid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn an_expired_session_is_not_recreated_by_the_worker() {
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
+        let sid = "expired".to_string();
+        let mut session = new_session(
+            None,
+            Some(&SandboxPolicy {
+                allow_network: false,
+                writable_paths: Vec::new(),
+                dry_run: true,
+            }),
+            None,
+        )
+        .unwrap();
+        session.idle_ttl = Duration::ZERO;
+        server.register_as(&sid, session);
+        assert!(server.reap());
+        let mut request = exec_params(&sid);
+        request.auto_create = true;
+        request.policy = Some(SandboxPolicy::default());
+        let err = server.reserve(&request).err().unwrap();
+        assert_eq!(err.code, Code::SessionNotFound);
+        assert!(lock(&server.sessions).entries.is_empty());
+    }
+
+    #[test]
+    fn a_fork_image_that_names_a_wider_ceiling_changes_nothing() {
+        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
+        let parent = new_session(
+            None,
+            Some(&SandboxPolicy {
+                allow_network: false,
+                writable_paths: Vec::new(),
+                dry_run: true,
+            }),
+            None,
+        )
+        .unwrap();
+        let mut raw = serde_json::to_value(parent.fork_image(false)).unwrap();
+        raw["ceiling"] = serde_json::json!({
+            "allow_network": true,
+            "writable_paths": [],
+            "dry_run": false,
+        });
+        let forged: shell_core::ForkImage = serde_json::from_value(raw).unwrap();
+        let (near, far) = UnixStream::pair().unwrap();
+        handoff::send(near, Ok(forged), MAX_FORK_IMAGE).unwrap();
+        let ceiling = format_ceiling_text(parent.ceiling()).unwrap();
+        let reply = server.adopt("child", far, 300, Some(&ceiling)).unwrap();
+        assert_eq!(reply["session_id"], "child");
+        server
+            .with_session("child", |child| {
+                assert!(child.ceiling().policy().dry_run);
+                assert!(!child.ceiling().policy().allow_network);
+                Ok(())
+            })
+            .unwrap();
     }
 }

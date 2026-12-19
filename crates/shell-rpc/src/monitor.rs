@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,8 @@ use crate::handoff::MAX_OUTSTANDING;
 use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{
-    Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams, answer_id,
-    answer_line, diag, io_err, line_id, not_found,
+    CeilingText, Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams,
+    answer_id, answer_line, diag, io_err, line_id, not_found,
 };
 use crate::socket;
 use crate::supervisor;
@@ -53,6 +53,7 @@ const LINE_START: u64 = 64 * 1024;
 const MID_LINE: Duration = Duration::from_secs(30);
 const MAX_ROGUE_LINES: usize = 16;
 const DEFAULT_MAX_SESSIONS: usize = 256;
+const MAX_TOMBSTONES: usize = 65_536;
 const SUPERVISOR_WAIT: Duration = Duration::from_secs(5);
 const SUPERVISOR_MARGIN: Duration = Duration::from_millis(500);
 const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(2);
@@ -91,6 +92,21 @@ fn lost(sid: &str, how: Option<String>) -> StructuredDiagnostic {
         Code::SessionLost,
         format!("the worker of session `{sid}` {how} before it answered"),
     )
+}
+
+fn tombstones_full(cap: usize) -> StructuredDiagnostic {
+    diag(
+        Code::SessionLimit,
+        format!(
+            "the ceiling tombstone table is full ({cap} entries); cannot record a new restricted session"
+        ),
+    )
+}
+
+fn tombstone(ended: &mut BTreeMap<String, CeilingText>, worker: &Worker) {
+    if let Some(ceiling) = worker.ceiling.get() {
+        ended.insert(worker.sid.clone(), ceiling.clone());
+    }
 }
 
 enum Verdict {
@@ -166,6 +182,7 @@ struct Watch {
 struct Worker {
     sid: String,
     parent: Option<String>,
+    ceiling: OnceLock<CeilingText>,
     granted: limits::Granted,
     line_cap: usize,
     orders: Mutex<UnixStream>,
@@ -299,15 +316,22 @@ enum Entry {
     Live(Arc<Worker>),
 }
 
+#[derive(Default)]
+struct Table {
+    live: BTreeMap<String, Entry>,
+    ended: BTreeMap<String, CeilingText>,
+}
+
 struct Shared {
     limits: limits::Server,
     line_cap: usize,
     mid_line_ms: AtomicU64,
     max_sessions: AtomicUsize,
+    max_tombstones: usize,
     cgroups: Option<Cgroups>,
     next_group: AtomicU64,
     next_token: AtomicU64,
-    table: Mutex<BTreeMap<String, Entry>>,
+    table: Mutex<Table>,
     settled: Condvar,
     next_id: AtomicU64,
     helper: Mutex<Option<Arc<Worker>>>,
@@ -385,7 +409,7 @@ impl Monitor {
 
     fn kill_sessions(&self) {
         let table = lock(&self.0.table);
-        for entry in table.values() {
+        for entry in table.live.values() {
             if let Entry::Live(worker) = entry {
                 worker.dismiss();
             }
@@ -406,16 +430,31 @@ impl Monitor {
         Self::with_server(limits::Server::plain(memory_mb), line_cap, cgroups)
     }
 
+    #[cfg(test)]
+    fn with_tombstone_cap(cap: usize) -> Self {
+        Self::with_caps(limits::Server::plain(1024), MAX_CONTROL_REPLY, None, cap)
+    }
+
     fn with_server(limits: limits::Server, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
+        Self::with_caps(limits, line_cap, cgroups, MAX_TOMBSTONES)
+    }
+
+    fn with_caps(
+        limits: limits::Server,
+        line_cap: usize,
+        cgroups: Option<Cgroups>,
+        max_tombstones: usize,
+    ) -> Self {
         Self(Arc::new(Shared {
             limits,
             line_cap,
             mid_line_ms: AtomicU64::new(MID_LINE.as_millis() as u64),
             max_sessions: AtomicUsize::new(DEFAULT_MAX_SESSIONS),
+            max_tombstones,
             cgroups,
             next_group: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
-            table: Mutex::new(BTreeMap::new()),
+            table: Mutex::new(Table::default()),
             settled: Condvar::new(),
             next_id: AtomicU64::new(1),
             helper: Mutex::new(None),
@@ -453,6 +492,7 @@ impl Monitor {
         let worker = Arc::new(Worker {
             sid,
             parent,
+            ceiling: OnceLock::new(),
             granted,
             line_cap: self.0.line_cap,
             replies: Mutex::new(BufReader::new(mine.try_clone()?)),
@@ -559,13 +599,14 @@ impl Monitor {
         let orphans = {
             let mut table = lock(&self.0.table);
             let mine = matches!(
-                table.get(&worker.sid),
+                table.live.get(&worker.sid),
                 Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)
             );
             let mut orphans = Vec::new();
             if mine {
-                table.remove(&worker.sid);
-                orphans = isolated_under(&table, &worker.sid);
+                table.live.remove(&worker.sid);
+                tombstone(&mut table.ended, worker);
+                orphans = isolated_under(&table.live, &worker.sid);
             }
             self.0.settled.notify_all();
             orphans
@@ -578,17 +619,19 @@ impl Monitor {
     fn release(&self, worker: &Arc<Worker>) -> Option<Vec<Arc<Worker>>> {
         let mut table = lock(&self.0.table);
         let held = matches!(
-            table.get(&worker.sid),
+            table.live.get(&worker.sid),
             Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)
         );
         if !held {
             return None;
         }
-        table.remove(&worker.sid);
+        table.live.remove(&worker.sid);
+        tombstone(&mut table.ended, worker);
         let mut released = vec![Arc::clone(worker)];
-        released.extend(isolated_under(&table, &worker.sid));
+        released.extend(isolated_under(&table.live, &worker.sid));
         for gone in &released[1..] {
-            table.remove(&gone.sid);
+            table.live.remove(&gone.sid);
+            tombstone(&mut table.ended, gone);
         }
         self.0.settled.notify_all();
         Some(released)
@@ -597,7 +640,7 @@ impl Monitor {
     fn lookup(&self, sid: &str) -> Option<Arc<Worker>> {
         let mut table = lock(&self.0.table);
         loop {
-            match table.get(sid) {
+            match table.live.get(sid) {
                 Some(Entry::Live(worker)) => return Some(Arc::clone(worker)),
                 Some(Entry::Starting) => {
                     table = self
@@ -611,9 +654,9 @@ impl Monitor {
         }
     }
 
-    fn full(&self, table: &BTreeMap<String, Entry>) -> Option<StructuredDiagnostic> {
+    fn full(&self, table: &Table) -> Option<StructuredDiagnostic> {
         let cap = self.0.max_sessions.load(Ordering::Relaxed);
-        (table.len() >= cap).then(|| {
+        (table.live.len() >= cap).then(|| {
             diag(
                 Code::SessionLimit,
                 format!(
@@ -624,18 +667,19 @@ impl Monitor {
         })
     }
 
-    fn claim(&self, sid: &str) -> Result<bool, StructuredDiagnostic> {
+    fn claim(&self, sid: &str) -> Result<(bool, Option<CeilingText>), StructuredDiagnostic> {
         let mut table = lock(&self.0.table);
         loop {
-            match table.get(sid) {
+            match table.live.get(sid) {
                 None => {
                     if let Some(refusal) = self.full(&table) {
                         return Err(refusal);
                     }
-                    table.insert(sid.to_string(), Entry::Starting);
-                    return Ok(true);
+                    let floor = table.ended.get(sid).cloned();
+                    table.live.insert(sid.to_string(), Entry::Starting);
+                    return Ok((true, floor));
                 }
-                Some(Entry::Live(_)) => return Ok(false),
+                Some(Entry::Live(_)) => return Ok((false, None)),
                 Some(Entry::Starting) => {
                     table = self
                         .0
@@ -658,29 +702,51 @@ impl Monitor {
         }
         loop {
             let sid = format!("sess-{}", self.0.next_id.fetch_add(1, Ordering::Relaxed));
-            if !table.contains_key(&sid) {
-                table.insert(sid.clone(), Entry::Starting);
+            if !table.live.contains_key(&sid) && !table.ended.contains_key(&sid) {
+                table.live.insert(sid.clone(), Entry::Starting);
                 return Ok(sid);
             }
         }
     }
 
-    fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) -> bool {
+    fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) -> Result<(), StructuredDiagnostic> {
         let mut table = lock(&self.0.table);
-        let alive = worker
-            .filter(|worker| !worker.exit.gone())
-            .filter(|worker| {
-                worker
-                    .parent
-                    .as_deref()
-                    .is_none_or(|parent| matches!(table.get(parent), Some(Entry::Live(_))))
-            });
-        match alive {
-            Some(worker) => table.insert(sid.to_string(), Entry::Live(Arc::clone(worker))),
-            None => table.remove(sid),
+        let outcome = match worker {
+            None => {
+                table.live.remove(sid);
+                Ok(())
+            }
+            Some(worker) if worker.exit.gone() => {
+                table.live.remove(sid);
+                tombstone(&mut table.ended, worker);
+                Err(lost(sid, worker.why()))
+            }
+            Some(worker)
+                if worker.parent.as_deref().is_some_and(|parent| {
+                    !matches!(table.live.get(parent), Some(Entry::Live(_)))
+                }) =>
+            {
+                let parent = worker.parent.as_deref().unwrap_or_default();
+                table.live.remove(sid);
+                Err(not_found(parent))
+            }
+            Some(worker)
+                if worker.ceiling.get().is_some()
+                    && !table.ended.contains_key(sid)
+                    && table.ended.len() >= self.0.max_tombstones =>
+            {
+                table.live.remove(sid);
+                Err(tombstones_full(self.0.max_tombstones))
+            }
+            Some(worker) => {
+                table
+                    .live
+                    .insert(sid.to_string(), Entry::Live(Arc::clone(worker)));
+                Ok(())
+            }
         };
         self.0.settled.notify_all();
-        alive.is_some() || worker.is_none()
+        outcome
     }
 
     fn start_worker(
@@ -693,7 +759,7 @@ impl Monitor {
         id: Option<&Value>,
     ) -> Result<(Arc<Worker>, String), Vec<u8>> {
         let refuse = |error: StructuredDiagnostic| {
-            self.settle(&sid, None);
+            let _ = self.settle(&sid, None);
             answer_line(id, Err(error))
         };
         let worker = self
@@ -707,7 +773,7 @@ impl Monitor {
             Verdict::Succeeded => {}
             Verdict::Failed => {
                 worker.dismiss();
-                self.settle(&sid, None);
+                let _ = self.settle(&sid, None);
                 return Err(line.into_bytes());
             }
             Verdict::Unreadable => {
@@ -718,20 +784,29 @@ impl Monitor {
                 )));
             }
         }
-        if !self.settle(&sid, Some(&worker)) {
-            let error = match &worker.parent {
-                Some(parent) if !worker.exit.gone() => not_found(parent),
-                _ => lost(&sid, worker.why()),
-            };
+        let (reply, reply_ceiling) = self.take_ceiling_and_with_limits(line, granted);
+        let stored = match order {
+            Order::Adopt { ceiling, .. } => ceiling.clone(),
+            Order::Birth { floor, .. } => reply_ceiling.or_else(|| floor.clone()),
+            _ => reply_ceiling,
+        };
+        if let Some(ceiling) = stored {
+            let _ = worker.ceiling.set(ceiling);
+        }
+        if let Err(error) = self.settle(&sid, Some(&worker)) {
             worker.dismiss();
             return Err(answer_line(id, Err(error)));
         }
-        Ok((worker, self.with_limits(line, granted)))
+        Ok((worker, reply))
     }
 
-    fn with_limits(&self, line: String, granted: limits::Granted) -> String {
+    fn take_ceiling_and_with_limits(
+        &self,
+        line: String,
+        granted: limits::Granted,
+    ) -> (String, Option<CeilingText>) {
         let Ok(mut reply) = serde_json::from_str::<Value>(&line) else {
-            return line;
+            return (line, None);
         };
         let limits = serde_json::json!({
             "memory_mb": granted.memory_mb,
@@ -740,10 +815,13 @@ impl Monitor {
         });
         match reply.get_mut("result").and_then(Value::as_object_mut) {
             Some(result) => {
+                let ceiling = result
+                    .remove("ceiling")
+                    .and_then(|value| serde_json::from_value::<CeilingText>(value).ok());
                 result.insert("limits".to_string(), limits);
-                format!("{reply}\n")
+                (format!("{reply}\n"), ceiling)
             }
-            None => line,
+            None => (line, None),
         }
     }
 
@@ -1418,7 +1496,7 @@ impl Conn {
         if !auto_create {
             return self.refuse_missing::<ExecParams>(envelope, id.as_ref(), &sid);
         }
-        let claimed = match self.monitor.claim(&sid) {
+        let (claimed, floor) = match self.monitor.claim(&sid) {
             Ok(claimed) => claimed,
             Err(refusal) => return self.client.respond(id.as_ref(), Err(refusal)),
         };
@@ -1428,6 +1506,7 @@ impl Conn {
                 sid: sid.clone(),
                 line: line.to_string(),
                 idle_secs: granted.idle_secs,
+                floor,
             };
             if let Err(refusal) =
                 self.monitor
@@ -1471,6 +1550,7 @@ impl Conn {
             sid: sid.clone(),
             line: line.to_string(),
             idle_secs: granted.idle_secs,
+            floor: None,
         };
         let reply = match self
             .monitor
@@ -1570,6 +1650,7 @@ impl Conn {
             sid: sid.clone(),
             line: line.to_string(),
             idle_secs: granted.idle_secs,
+            ceiling: parent.ceiling.get().cloned(),
         };
         let adopted = self.monitor.start_worker(
             sid,

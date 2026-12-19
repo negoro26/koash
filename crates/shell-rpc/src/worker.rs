@@ -209,9 +209,10 @@ fn serve_orders(
                 sid,
                 line,
                 idle_secs,
+                floor,
             } => {
                 let id = request_id(&line);
-                let born = server.birth(&sid, &line, idle_secs);
+                let born = server.birth(&sid, &line, idle_secs, floor.as_ref());
                 report_birth(
                     server,
                     control,
@@ -226,10 +227,13 @@ fn serve_orders(
                 sid,
                 line,
                 idle_secs,
+                ceiling,
             } => {
                 let id = request_id(&line);
                 let born = match descriptor {
-                    Some(pipe) => server.adopt(&sid, UnixStream::from(pipe), idle_secs),
+                    Some(pipe) => {
+                        server.adopt(&sid, UnixStream::from(pipe), idle_secs, ceiling.as_ref())
+                    }
                     None => Err(diag(Code::Restore, "the copy's source never arrived")),
                 };
                 report_birth(
