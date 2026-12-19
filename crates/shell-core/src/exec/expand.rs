@@ -11,6 +11,7 @@ use shell_syntax::ast::{
     RedirectKind, ReplaceMode, Special, Subscript, Word, WordPart,
 };
 
+use super::diagnostics::diag;
 use super::pipeline::{Ctx, run_list};
 use super::quote::{Quote, quote};
 
@@ -46,7 +47,7 @@ impl From<VarError> for ExpandError {
             Failure::Plain
         };
         Self {
-            diag: StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None),
+            diag: diag(Code::Assign, err.to_string()),
             failure,
         }
     }
@@ -54,7 +55,7 @@ impl From<VarError> for ExpandError {
 
 pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
     ExpandError {
-        diag: StructuredDiagnostic::new(code, message, None, None),
+        diag: diag(code, message),
         failure: Failure::Errexit,
     }
 }
@@ -77,6 +78,16 @@ fn unsupported(what: &str) -> ExpandError {
         Some("run it explicitly with `bash -c` if you need it".to_string()),
     )
     .into()
+}
+
+fn trim_slice<'a>(value: &'a str, pat: &Pattern, longest: bool, prefix: bool) -> &'a str {
+    if prefix {
+        pat.match_prefix(value, longest)
+            .map_or(value, |end| &value[end..])
+    } else {
+        pat.match_suffix(value, longest)
+            .map_or(value, |start| &value[..start])
+    }
 }
 
 fn substitute(out: &mut String, with: &str, matched: &str, patsub: bool) {
@@ -654,7 +665,7 @@ impl<'a> Expander<'a> {
                 }
                 WordPart::ProcessSubst { output, span, .. } => {
                     let name = if self.run {
-                        super::procsubst::spawn(self.session, self.ctx, *output, *span)?
+                        super::wiring::spawn_procsubst(self.session, self.ctx, *output, *span)?
                     } else {
                         "/dev/null".to_string()
                     };
@@ -889,13 +900,8 @@ impl<'a> Expander<'a> {
         {
             let (_, pat) = self.compile(pattern, false)?;
             if let Some(value) = self.session.vars.get_scalar(name.as_str()) {
-                let kept = if matches!(p.op, ParamOp::TrimPrefix { .. }) {
-                    pat.match_prefix(value, *longest)
-                        .map_or(value, |end| &value[end..])
-                } else {
-                    pat.match_suffix(value, *longest)
-                        .map_or(value, |start| &value[..start])
-                };
+                let prefix = matches!(p.op, ParamOp::TrimPrefix { .. });
+                let kept = trim_slice(value, &pat, *longest, prefix);
                 out.text(kept, if quoted { Kind::Quoted } else { Kind::Value });
             }
             return Ok(());
@@ -989,12 +995,7 @@ impl<'a> Expander<'a> {
                             message
                         };
                         return Err(ExpandError {
-                            diag: StructuredDiagnostic::new(
-                                Code::Param,
-                                format!("{}: {message}", param_name(&p.param)),
-                                None,
-                                None,
-                            ),
+                            diag: diag(Code::Param, format!("{}: {message}", param_name(&p.param))),
                             failure: Failure::Abort,
                         });
                     }
@@ -1008,17 +1009,11 @@ impl<'a> Expander<'a> {
             }
             ParamOp::TrimPrefix { longest, pattern } => {
                 let (_, pat) = self.compile(pattern, false)?;
-                val.map(|v| match pat.match_prefix(&v, *longest) {
-                    Some(end) => v[end..].to_string(),
-                    None => v,
-                })
+                val.map(|v| trim_slice(&v, &pat, *longest, true).to_string())
             }
             ParamOp::TrimSuffix { longest, pattern } => {
                 let (_, pat) = self.compile(pattern, false)?;
-                val.map(|v| match pat.match_suffix(&v, *longest) {
-                    Some(start) => v[..start].to_string(),
-                    None => v,
-                })
+                val.map(|v| trim_slice(&v, &pat, *longest, false).to_string())
             }
             ParamOp::Replace {
                 mode,

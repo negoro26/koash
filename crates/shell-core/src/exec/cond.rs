@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::sys::pattern::Pattern;
 use crate::sys::test_eval::{TestContext, binary, unary};
-use crate::value::{Code, Status, StructuredDiagnostic};
+use crate::value::{Code, Status};
 use crate::{Key, Session, VarValue};
 use regex_automata::Input;
 use regex_automata::meta::Regex;
@@ -11,6 +11,7 @@ use rustc_hash::FxHashMap;
 use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
 
 use super::arith::plain;
+use super::diagnostics::diag;
 use super::pipeline::{Ctx, Outcome, Run, expand, report};
 
 pub fn regex_error(written: &str, message: &str) -> String {
@@ -46,11 +47,7 @@ fn number(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<i64> {
 }
 
 fn failed(session: &Session, ctx: &Ctx<'_>, code: Code, message: String) -> Outcome {
-    report(
-        session,
-        ctx,
-        &StructuredDiagnostic::new(code, message, None, None),
-    );
+    report(session, ctx, &diag(code, message));
     Outcome::of(Status::USAGE)
 }
 

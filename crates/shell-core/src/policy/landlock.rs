@@ -112,7 +112,7 @@ fn components_of(path: &Path) -> impl DoubleEndedIterator<Item = OsString> {
     path.components().map(|c| c.as_os_str().to_os_string())
 }
 
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     let mut pending: VecDeque<OsString> = components_of(path).collect();
     let mut current = PathBuf::new();
     let mut links = 0;

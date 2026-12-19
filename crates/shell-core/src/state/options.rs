@@ -1,24 +1,46 @@
 use crate::value::Status;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Opt {
-    Errexit,
-    Pipefail,
-    Noglob,
-    Nullglob,
-    Dotglob,
-    Globstar,
-    Nounset,
-    Noclobber,
-    Failglob,
-    Nocaseglob,
-    Nocasematch,
-    PatsubReplacement,
-    XpgEcho,
-    ShiftVerbose,
-    InheritErrexit,
-    CdableVars,
+macro_rules! live_options {
+    ($($variant:ident => $field:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Opt {
+            $($variant,)+
+        }
+
+        impl Options {
+            fn live(&self, opt: Opt) -> bool {
+                match opt {
+                    $(Opt::$variant => self.$field,)+
+                }
+            }
+
+            fn live_mut(&mut self, opt: Opt) -> &mut bool {
+                match opt {
+                    $(Opt::$variant => &mut self.$field,)+
+                }
+            }
+        }
+    };
+}
+
+live_options! {
+    Errexit => errexit,
+    Pipefail => pipefail,
+    Noglob => noglob,
+    Nullglob => nullglob,
+    Dotglob => dotglob,
+    Globstar => globstar,
+    Nounset => nounset,
+    Noclobber => noclobber,
+    Failglob => failglob,
+    Nocaseglob => nocaseglob,
+    Nocasematch => nocasematch,
+    PatsubReplacement => patsub_replacement,
+    XpgEcho => xpg_echo,
+    ShiftVerbose => shift_verbose,
+    InheritErrexit => inherit_errexit,
+    CdableVars => cdable_vars,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,48 +267,6 @@ impl Default for Options {
 }
 
 impl Options {
-    fn live(&self, opt: Opt) -> bool {
-        match opt {
-            Opt::Errexit => self.errexit,
-            Opt::Pipefail => self.pipefail,
-            Opt::Noglob => self.noglob,
-            Opt::Nullglob => self.nullglob,
-            Opt::Dotglob => self.dotglob,
-            Opt::Globstar => self.globstar,
-            Opt::Nounset => self.nounset,
-            Opt::Noclobber => self.noclobber,
-            Opt::Failglob => self.failglob,
-            Opt::Nocaseglob => self.nocaseglob,
-            Opt::Nocasematch => self.nocasematch,
-            Opt::PatsubReplacement => self.patsub_replacement,
-            Opt::XpgEcho => self.xpg_echo,
-            Opt::ShiftVerbose => self.shift_verbose,
-            Opt::InheritErrexit => self.inherit_errexit,
-            Opt::CdableVars => self.cdable_vars,
-        }
-    }
-
-    fn live_mut(&mut self, opt: Opt) -> &mut bool {
-        match opt {
-            Opt::Errexit => &mut self.errexit,
-            Opt::Pipefail => &mut self.pipefail,
-            Opt::Noglob => &mut self.noglob,
-            Opt::Nullglob => &mut self.nullglob,
-            Opt::Dotglob => &mut self.dotglob,
-            Opt::Globstar => &mut self.globstar,
-            Opt::Nounset => &mut self.nounset,
-            Opt::Noclobber => &mut self.noclobber,
-            Opt::Failglob => &mut self.failglob,
-            Opt::Nocaseglob => &mut self.nocaseglob,
-            Opt::Nocasematch => &mut self.nocasematch,
-            Opt::PatsubReplacement => &mut self.patsub_replacement,
-            Opt::XpgEcho => &mut self.xpg_echo,
-            Opt::ShiftVerbose => &mut self.shift_verbose,
-            Opt::InheritErrexit => &mut self.inherit_errexit,
-            Opt::CdableVars => &mut self.cdable_vars,
-        }
-    }
-
     fn flip(&mut self, id: OptionId) -> &mut u64 {
         &mut self.flipped[usize::from(id.0 / 64)]
     }

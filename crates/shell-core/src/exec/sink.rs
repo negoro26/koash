@@ -5,6 +5,8 @@ use std::sync::mpsc::Sender;
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
 use crate::{Chunk, Endpoint, Fds, Stream, WriteFaults};
 
+use super::diagnostics::diag;
+
 pub type TerminalRender = fn(Value, &mut dyn Write, Option<&str>);
 
 #[derive(Clone, Copy)]
@@ -349,12 +351,7 @@ impl Sink {
         let Some(why) = self.faults.take_failure() else {
             return status;
         };
-        self.diag(&StructuredDiagnostic::new(
-            Code::Stdout,
-            format!("{name}: write error: {why}"),
-            None,
-            None,
-        ));
+        self.diag(&diag(Code::Stdout, format!("{name}: write error: {why}")));
         status.max(write_error)
     }
 

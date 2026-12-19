@@ -4,6 +4,7 @@ use crate::value::{Code, StructuredDiagnostic};
 use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
 use shell_syntax::parse_arith;
 
+use super::diagnostics::diag;
 use super::expand::{ExpandError, Expanded, Expander, Failure, unbound};
 
 const MAX_DEPTH: u32 = 64;
@@ -21,7 +22,7 @@ pub fn parse_int(text: &str) -> Option<i64> {
 
 fn fail(message: impl Into<String>) -> ExpandError {
     ExpandError {
-        diag: StructuredDiagnostic::new(Code::Arith, message, None, None),
+        diag: diag(Code::Arith, message),
         failure: Failure::Line,
     }
 }
