@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use shell_syntax::{expand_aliases, needs_more_input, parse, tokenize};
+use shell_syntax::{expand_aliases, parse, tokenize};
 
 struct Rng(u64);
 
@@ -46,7 +46,6 @@ fn check_input(src: &str) {
         ),
     }
     check_spans(src, &format!("{:?}", tokenize(src)));
-    let _ = needs_more_input(src);
     let _ = expand_aliases(src, |name| {
         (name.len() == 1).then(|| "echo a; ".to_string())
     });
@@ -193,7 +192,6 @@ fn adversarial_inputs_stay_linear_enough() {
         let start = Instant::now();
         let _ = parse(&input);
         let _ = tokenize(&input);
-        let _ = needs_more_input(&input);
         assert!(
             start.elapsed().as_secs() < 5,
             "{:?}... took {:?}",
