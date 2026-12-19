@@ -1,7 +1,7 @@
+use shell_core::Session;
 use shell_core::value::Status;
-use shell_core::{Session, find_executable};
 
-use super::lookup;
+use super::type_::{Resolved, resolve};
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
 use shell_core::exec::quote::{Quote, quote};
@@ -18,20 +18,17 @@ static SIGNATURE: Signature = Signature {
 alone!(Command, &SIGNATURE, run_command);
 
 fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
-    let (terse, long) = if let Some(value) = session.aliases.get(name) {
-        (
+    let (terse, long) = match resolve(session, name)? {
+        Resolved::Alias(value) => (
             format!("alias {name}={}", quote(value, Quote::Single)),
             format!("{name} is aliased to `{value}'"),
-        )
-    } else if session.function(name).is_some() {
-        (name.to_string(), format!("{name} is a function"))
-    } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
-        (name.to_string(), format!("{name} is a shell builtin"))
-    } else {
-        let path = find_executable(session, name)?
-            .to_string_lossy()
-            .into_owned();
-        (path.clone(), format!("{name} is {path}"))
+        ),
+        Resolved::Function(_) => (name.to_string(), format!("{name} is a function")),
+        Resolved::Builtin => (name.to_string(), format!("{name} is a shell builtin")),
+        Resolved::External(path) => {
+            let path = path.to_string_lossy().into_owned();
+            (path.clone(), format!("{name} is {path}"))
+        }
     };
     Some(if verbose { long } else { terse })
 }

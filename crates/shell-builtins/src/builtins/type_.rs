@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::path::PathBuf;
 
 use shell_core::value::{
     Code, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
@@ -68,9 +68,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let mut missing = false;
     for &name in &parsed.operands {
         let found = if mode == Mode::ForcedPath {
-            external(session, name)
+            find_executable(session, name).map(Resolved::External)
         } else {
-            describe(session, name)
+            resolve(session, name)
         };
         match (mode, found) {
             (_, None) => {
@@ -84,21 +84,34 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                     ));
                 }
             }
-            (Mode::Table, Some((kind, detail))) => rows.push(&TypeRow {
-                name,
-                kind,
-                detail: &detail,
-            }),
-            (Mode::Kind, Some((kind, _))) => {
-                text.push_str(if kind == "external" { "file" } else { kind });
+            (Mode::Table, Some(resolved)) => {
+                let path_text;
+                let (kind, detail) = match resolved {
+                    Resolved::Alias(val) => ("alias", val),
+                    Resolved::Function(body) => ("function", body),
+                    Resolved::Builtin => ("builtin", ""),
+                    Resolved::External(path) => {
+                        path_text = path.display().to_string();
+                        ("external", path_text.as_str())
+                    }
+                };
+                rows.push(&TypeRow { name, kind, detail });
+            }
+            (Mode::Kind, Some(resolved)) => {
+                let kind = match resolved {
+                    Resolved::Alias(_) => "alias",
+                    Resolved::Function(_) => "function",
+                    Resolved::Builtin => "builtin",
+                    Resolved::External(_) => "file",
+                };
+                text.push_str(kind);
                 text.push('\n');
             }
-            (Mode::FilePath | Mode::ForcedPath, Some((kind, detail))) => {
-                if kind == "external" {
-                    text.push_str(&detail);
-                    text.push('\n');
-                }
+            (Mode::FilePath | Mode::ForcedPath, Some(Resolved::External(path))) => {
+                text.push_str(&path.display().to_string());
+                text.push('\n');
             }
+            (Mode::FilePath | Mode::ForcedPath, Some(_)) => {}
         }
     }
     if mode == Mode::Table {
@@ -110,23 +123,25 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     Ok(Value::from_bytes(text.into_bytes()))
 }
 
-fn describe<'a>(session: &'a Session, name: &str) -> Option<(&'static str, Cow<'a, str>)> {
-    if let Some(val) = session.aliases.get(name) {
-        Some(("alias", Cow::Borrowed(val.as_str())))
-    } else if let Some(function) = session.function(name) {
-        Some((
-            "function",
-            Cow::Borrowed(function.def.body.span.slice(&function.source)),
-        ))
-    } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
-        Some(("builtin", Cow::Borrowed("")))
-    } else {
-        external(session, name)
-    }
+pub(super) enum Resolved<'a> {
+    Alias(&'a str),
+    Function(&'a str),
+    Builtin,
+    External(PathBuf),
 }
 
-fn external<'a>(session: &Session, name: &str) -> Option<(&'static str, Cow<'a, str>)> {
-    find_executable(session, name).map(|path| ("external", Cow::Owned(path.display().to_string())))
+pub(super) fn resolve<'a>(session: &'a Session, name: &str) -> Option<Resolved<'a>> {
+    if let Some(val) = session.aliases.get(name) {
+        Some(Resolved::Alias(val.as_str()))
+    } else if let Some(function) = session.function(name) {
+        Some(Resolved::Function(
+            function.def.body.span.slice(&function.source),
+        ))
+    } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
+        Some(Resolved::Builtin)
+    } else {
+        find_executable(session, name).map(Resolved::External)
+    }
 }
 
 fn type_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
