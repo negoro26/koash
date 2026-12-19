@@ -120,13 +120,32 @@ struct Attempt {
     out: String,
 }
 
-fn in_session(dir: &Path, set: &str, tail: &str) -> Result<Attempt, Box<dyn std::error::Error>> {
-    let run = koa(dir, &format!("{set}; rc=$?; echo @rc; echo $rc; {tail}"))?;
-    Ok(Attempt {
-        accepted: section(&run.stdout, "rc").trim() == "0",
-        ignored: run.stderr.contains("W_UNSUPPORTED"),
-        out: run.stdout,
-    })
+fn batch(dir: &Path, scripts: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let work = Scratch::new(&format!("drift-batch-{}", scripts.len()))?;
+    let mut combined = String::new();
+    for (i, script) in scripts.iter().enumerate() {
+        let out = work.join(format!("o{i}")).display().to_string();
+        let err = work.join(format!("e{i}")).display().to_string();
+        combined.push_str(&format!("(\n{script}\n) > {out} 2> {err}\n"));
+    }
+    koa(dir, &combined)?;
+    scripts
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let out = String::from_utf8_lossy(&std::fs::read(work.join(format!("o{i}")))?).into_owned();
+            let err = String::from_utf8_lossy(&std::fs::read(work.join(format!("e{i}")))?).into_owned();
+            Ok((out, err))
+        })
+        .collect()
+}
+
+fn attempt_of((out, err): (String, String)) -> Attempt {
+    Attempt {
+        accepted: section(&out, "rc").trim() == "0",
+        ignored: err.contains("W_UNSUPPORTED"),
+        out,
+    }
 }
 
 fn invoked(dir: &Path, flags: &[&str], tail: &str) -> Result<Attempt, Box<dyn std::error::Error>> {
@@ -157,20 +176,32 @@ fn states(got: &Reads) -> [Option<bool>; 6] {
 fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_reports_it() -> Test {
     let dir = Scratch::new("drift-options")?;
     std::fs::write(dir.join("nf"), "")?;
+    let option_names = names(&dir)?;
+    let mut scripts = Vec::new();
+    let mut layout = Vec::new();
+    for name in &option_names {
+        let tail = read_script(name);
+        let l = letter(name);
+        let set_o = scripts.len();
+        scripts.push(format!("set -o {name}; rc=$?; echo @rc; echo $rc; {tail}"));
+        let set_l = l.map(|ch| {
+            let idx = scripts.len();
+            scripts.push(format!("set -{ch}; rc=$?; echo @rc; echo $rc; {tail}"));
+            idx
+        });
+        let off = scripts.len();
+        scripts.push(format!("set -o {name}; set +o {name}; rc=$?; echo @rc; echo $rc; {tail}"));
+        layout.push((name, tail, l, set_o, set_l, off));
+    }
+    let mut results: Vec<Option<(String, String)>> =
+        batch(&dir, &scripts)?.into_iter().map(Some).collect();
+    let mut take = |i: usize| attempt_of(results[i].take().unwrap_or_default());
     let mut found = Vec::new();
-    for name in names(&dir)? {
-        let tail = read_script(&name);
-        let letter = letter(&name);
-        let mut enable = vec![(
-            "set -o".to_string(),
-            in_session(&dir, &format!("set -o {name}"), &tail)?,
-        )];
+    for (name, tail, letter, set_o, set_l, off) in layout {
+        let mut enable = vec![("set -o".to_string(), take(set_o))];
         let probeable = name != "noexec" && name != "onecmd";
-        if let Some(l) = letter {
-            enable.push((
-                format!("set -{l}"),
-                in_session(&dir, &format!("set -{l}"), &tail)?,
-            ));
+        if let (Some(l), Some(idx)) = (letter, set_l) {
+            enable.push((format!("set -{l}"), take(idx)));
             if probeable && l != HELP_LETTER {
                 enable.push((
                     format!("koa -{l}"),
@@ -179,7 +210,7 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
             }
         }
         if probeable {
-            enable.push(("koa -o".to_string(), invoked(&dir, &["-o", &name], &tail)?));
+            enable.push(("koa -o".to_string(), invoked(&dir, &["-o", name], &tail)?));
         }
         let (accepted, ignored) = (enable[0].1.accepted, enable[0].1.ignored);
         for (via, attempt) in &enable {
@@ -192,7 +223,7 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
             if !attempt.accepted {
                 continue;
             }
-            let got = reads(&attempt.out, &name)?;
+            let got = reads(&attempt.out, name)?;
             for (reader, value) in READERS
                 .iter()
                 .zip(states(&got))
@@ -206,8 +237,8 @@ fn every_interface_that_sets_a_shell_option_agrees_with_every_interface_that_rep
             }
         }
         if accepted {
-            let off = in_session(&dir, &format!("set -o {name}; set +o {name}"), &tail)?;
-            let got = reads(&off.out, &name)?;
+            let off = take(off);
+            let got = reads(&off.out, name)?;
             for (reader, value) in READERS
                 .iter()
                 .zip(states(&got))
@@ -299,16 +330,12 @@ fn every_interface_that_sets_a_shopt_option_agrees_with_every_interface_that_rep
     let listing = shopt_rows(&format!("@list\n{}", first.stdout));
     assert!(listing.len() > 40, "{}", first.stdout);
     let set_names = names(&dir)?;
-    let mut found = Vec::new();
+    let mut scripts = Vec::new();
+    let mut layout = Vec::new();
     for (name, default) in listing {
-        let initial = koa(&dir, &shopt_tail(&name))?;
-        for (reader, state) in shopt_state(&initial.stdout, &name) {
-            if state != Some(default) {
-                found.push(format!(
-                    "{name}: initially `shopt` says {default} but {reader} reports {state:?}"
-                ));
-            }
-        }
+        let tail = shopt_tail(&name);
+        let init_idx = scripts.len();
+        scripts.push(tail.clone());
         let twin = name.replace('_', "-");
         let mut setters = vec![
             (format!("shopt -s {name}"), true),
@@ -318,18 +345,37 @@ fn every_interface_that_sets_a_shopt_option_agrees_with_every_interface_that_rep
             setters.push((format!("set -o {twin}"), true));
             setters.push((format!("set +o {twin}"), false));
         }
-        for (setter, want) in setters {
-            let script = format!("{setter}; rc=$?; echo @rc; echo $rc; {}", shopt_tail(&name));
-            let run = koa(&dir, &script)?;
-            let accepted = section(&run.stdout, "rc").trim() == "0";
+        let setter_idxs: Vec<_> = setters
+            .into_iter()
+            .map(|(setter, want)| {
+                let idx = scripts.len();
+                scripts.push(format!("{setter}; rc=$?; echo @rc; echo $rc; {tail}"));
+                (setter, want, idx)
+            })
+            .collect();
+        layout.push((name, default, init_idx, setter_idxs));
+    }
+    let results = batch(&dir, &scripts)?;
+    let mut found = Vec::new();
+    for (name, default, init_idx, setter_idxs) in layout {
+        for (reader, state) in shopt_state(&results[init_idx].0, &name) {
+            if state != Some(default) {
+                found.push(format!(
+                    "{name}: initially `shopt` says {default} but {reader} reports {state:?}"
+                ));
+            }
+        }
+        for (setter, want, idx) in setter_idxs {
+            let (out, err) = &results[idx];
+            let accepted = section(out, "rc").trim() == "0";
             if !accepted && want == default {
                 found.push(format!("{name}: `{setter}` refused its default state"));
             }
-            if !accepted && run.stderr.is_empty() {
+            if !accepted && err.is_empty() {
                 found.push(format!("{name}: `{setter}` refused silently"));
             }
             let expected = if accepted { want } else { default };
-            for (reader, state) in shopt_state(&run.stdout, &name) {
+            for (reader, state) in shopt_state(out, &name) {
                 if state != Some(expected) {
                     found.push(format!(
                         "{name}: after `{setter}` {reader} reports {state:?}"
@@ -454,42 +500,54 @@ const HEX: &str = "printf '%s' \"$qv\" | od -An -tx1";
 #[test]
 fn every_writer_of_shell_syntax_quotes_values_so_that_reading_them_back_restores_them() -> Test {
     let dir = Scratch::new("drift-quoting")?;
-    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let work = Scratch::new("drift-quoting-files")?;
+    let mut first_scripts = Vec::new();
+    let mut second_scripts = Vec::new();
+    let mut cases = Vec::new();
     for value in VALUES {
         let quoted = ansi_c(value);
         for p in PRODUCERS {
+            let i = cases.len();
+            let c1 = work.join(format!("c1_{i}")).display().to_string();
+            let h1 = work.join(format!("h1_{i}")).display().to_string();
+            let c2 = work.join(format!("c2_{i}")).display().to_string();
+            let h2 = work.join(format!("h2_{i}")).display().to_string();
             let assign = p.assign.replace("VALUE", &quoted);
-            let first = koa(&dir, &format!("{assign}; {} > code1; {HEX} > hex1", p.show))?;
-            let second = koa(
-                &dir,
-                &format!("source ./code1; {} > code2; {HEX} > hex2", p.show),
-            )?;
-            let read = |f: &str| {
-                String::from_utf8_lossy(&std::fs::read(dir.join(f)).unwrap_or_default())
-                    .into_owned()
-            };
-            let failure = if !first.stderr.is_empty() {
-                Some(format!(
-                    "cannot write: {}",
-                    first.stderr.lines().next().unwrap_or("")
-                ))
-            } else if !second.stderr.is_empty() {
-                Some(format!(
-                    "cannot read back: {}",
-                    second.stderr.lines().next().unwrap_or("")
-                ))
-            } else if matches!(p.oracle, Oracle::Value) && read("hex1") != read("hex2") {
-                Some("reading it back changes the value".to_string())
-            } else if matches!(p.oracle, Oracle::Stable) && read("code1") != read("code2") {
-                Some("writing it twice gives different text".to_string())
-            } else {
-                None
-            };
-            if let Some(failure) = failure {
-                found
-                    .entry(format!("{}: {failure}", p.name))
-                    .or_insert_with(|| format!("{value:?} wrote {:?}", read("code1")));
-            }
+            first_scripts.push(format!("{assign}; {} > {c1}; {HEX} > {h1}", p.show));
+            second_scripts.push(format!("source {c1}; {} > {c2}; {HEX} > {h2}", p.show));
+            cases.push((value, p, c1, h1, c2, h2));
+        }
+    }
+    let firsts = batch(&dir, &first_scripts)?;
+    let seconds = batch(&dir, &second_scripts)?;
+    let read = |path: &str| {
+        String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+    };
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for (i, (value, p, c1, h1, c2, h2)) in cases.into_iter().enumerate() {
+        let first_err = &firsts[i].1;
+        let second_err = &seconds[i].1;
+        let failure = if !first_err.is_empty() {
+            Some(format!(
+                "cannot write: {}",
+                first_err.lines().next().unwrap_or("")
+            ))
+        } else if !second_err.is_empty() {
+            Some(format!(
+                "cannot read back: {}",
+                second_err.lines().next().unwrap_or("")
+            ))
+        } else if matches!(p.oracle, Oracle::Value) && read(&h1) != read(&h2) {
+            Some("reading it back changes the value".to_string())
+        } else if matches!(p.oracle, Oracle::Stable) && read(&c1) != read(&c2) {
+            Some("writing it twice gives different text".to_string())
+        } else {
+            None
+        };
+        if let Some(failure) = failure {
+            found
+                .entry(format!("{}: {failure}", p.name))
+                .or_insert_with(|| format!("{value:?} wrote {:?}", read(&c1)));
         }
     }
     let keys: Vec<String> = found.keys().cloned().collect();
