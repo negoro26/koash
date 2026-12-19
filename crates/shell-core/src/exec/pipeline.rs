@@ -7,7 +7,7 @@ use crate::state::budget::Lease;
 use crate::value::{Code, Status, StructuredDiagnostic, TaintLevel, Value, is_hashline};
 use crate::{
     ByteSource, Endpoint, Fds, Function, JobState, Last, Session, SpawnError, Stream, Variable,
-    find_executable, reap_background_jobs,
+    find_executable, reap_background_jobs, reap_background_jobs_silent,
 };
 use nix::unistd::Pid;
 use shell_syntax::ast::{
@@ -317,6 +317,9 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
         }
         if killed(session) {
             return Flow::Exit;
+        }
+        if !session.jobs.is_empty() && !session.interactive() {
+            reap_background_jobs_silent(session);
         }
         session
             .vars

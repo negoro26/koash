@@ -302,7 +302,12 @@ fn shell_core_module_layers_hold() -> Test {
     let root = repo().join("crates/shell-core/src");
     let mut offences = Vec::new();
     for (dir, forbidden) in rules {
-        for path in rust_files(&root.join(dir))? {
+        let mut files = rust_files(&root.join(dir))?;
+        let sibling = root.join(format!("{dir}.rs"));
+        if sibling.is_file() {
+            files.push(sibling);
+        }
+        for path in files {
             let mut check = LayerCheck {
                 forbidden,
                 found: BTreeSet::new(),

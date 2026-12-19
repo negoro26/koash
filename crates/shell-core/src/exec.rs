@@ -6,6 +6,7 @@ pub mod cond;
 pub mod detach;
 pub mod diagnostics;
 pub mod expand;
+mod fast_loop;
 pub mod pipeline;
 mod procsubst;
 pub mod quote;
