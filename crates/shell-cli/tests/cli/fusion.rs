@@ -24,36 +24,74 @@ fn numbered(count: usize, newline: &str, width: usize) -> Vec<u8> {
         .into_bytes()
 }
 
-fn fixtures(dir: &Path) -> io::Result<()> {
-    let files: [(&str, Vec<u8>); 12] = [
-        ("empty", Vec::new()),
-        ("nl", b"\n".to_vec()),
-        ("nonl", b"a".to_vec()),
-        ("one", b"a\n".to_vec()),
-        ("blanks", b"a\n\n\n".to_vec()),
-        ("crlf", b"a\r\nb\r\n\r\nc".to_vec()),
-        ("bad", b"ok\n\xff\xfe\nend\xc3".to_vec()),
-        ("big", numbered(3000, "\n", 50)),
-        ("bigcrlf", numbered(2500, "\r\n", 60)),
-        ("bignonl", {
-            let mut bytes = numbered(2000, "\n", 40);
-            bytes.pop();
-            bytes
-        }),
-        ("longhead", {
-            let mut bytes = vec![b'h'; 70_000];
-            bytes.extend_from_slice(b"\nmid\nend\n");
-            bytes
-        }),
-        ("longtail", {
-            let mut bytes = b"top\nmid\n".to_vec();
-            bytes.extend(std::iter::repeat_n(b't', 150_000));
-            bytes
-        }),
-    ];
+fn write_files(dir: &Path, files: &[(&str, Vec<u8>)]) -> io::Result<()> {
     for (name, bytes) in files {
         fs::write(dir.join(name), bytes)?;
     }
+    Ok(())
+}
+
+fn assert_equiv(
+    dir: &Path,
+    flags: &[&str],
+    fused_script: &str,
+    plain_script: &str,
+    label: &str,
+) -> io::Result<()> {
+    let run = |script: &str| {
+        if flags.is_empty() {
+            koa(dir, script)
+        } else {
+            hermetic(KOA, dir).args(flags).args(["-c", script]).output()
+        }
+    };
+    let (fused, plain) = (run(fused_script)?, run(plain_script)?);
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(!plain_out.is_empty(), "{label} printed nothing");
+    assert_eq!(
+        String::from_utf8_lossy(&fused.stdout),
+        plain_out,
+        "stdout differs for {label}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&fused.stderr).replace("KOA_TWIN=1 ", ""),
+        String::from_utf8_lossy(&plain.stderr).replace("KOA_TWIN=1 ", ""),
+        "stderr differs for {label}"
+    );
+    assert_eq!(fused.status.code(), plain.status.code());
+    Ok(())
+}
+
+fn fixtures(dir: &Path) -> io::Result<()> {
+    write_files(
+        dir,
+        &[
+            ("empty", Vec::new()),
+            ("nl", b"\n".to_vec()),
+            ("nonl", b"a".to_vec()),
+            ("one", b"a\n".to_vec()),
+            ("blanks", b"a\n\n\n".to_vec()),
+            ("crlf", b"a\r\nb\r\n\r\nc".to_vec()),
+            ("bad", b"ok\n\xff\xfe\nend\xc3".to_vec()),
+            ("big", numbered(3000, "\n", 50)),
+            ("bigcrlf", numbered(2500, "\r\n", 60)),
+            ("bignonl", {
+                let mut bytes = numbered(2000, "\n", 40);
+                bytes.pop();
+                bytes
+            }),
+            ("longhead", {
+                let mut bytes = vec![b'h'; 70_000];
+                bytes.extend_from_slice(b"\nmid\nend\n");
+                bytes
+            }),
+            ("longtail", {
+                let mut bytes = b"top\nmid\n".to_vec();
+                bytes.extend(std::iter::repeat_n(b't', 150_000));
+                bytes
+            }),
+        ],
+    )?;
     fs::create_dir(dir.join("dir"))
 }
 
@@ -105,30 +143,19 @@ fn script(files: &str, verb: &str, tail: &str, twin: bool) -> String {
         .collect()
 }
 
-fn assert_same(dir: &Path, files: &str, verb: &str, tail: &str) -> io::Result<()> {
-    let fused = koa(dir, &script(files, verb, tail, false))?;
-    let plain = koa(dir, &script(files, verb, tail, true))?;
-    assert_eq!(
-        String::from_utf8_lossy(&fused.stdout),
-        String::from_utf8_lossy(&plain.stdout),
-        "stdout differs for `cat {files} | {verb}{tail}`"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&fused.stderr),
-        String::from_utf8_lossy(&plain.stderr),
-        "stderr differs for `cat {files} | {verb}{tail}`"
-    );
-    assert_eq!(fused.status.code(), plain.status.code());
-    Ok(())
-}
-
 #[test]
 fn fused_windows_match_unfused_pipelines() -> Check {
     let dir = scratch("differential")?;
     fixtures(&dir)?;
     for files in FILE_SETS {
         for verb in ["first", "last", "skip", "head", "tail"] {
-            assert_same(&dir, files, verb, "")?;
+            assert_equiv(
+                &dir,
+                &[],
+                &script(files, verb, "", false),
+                &script(files, verb, "", true),
+                &format!("`cat {files} | {verb}`"),
+            )?;
         }
     }
     Ok(())
@@ -140,7 +167,13 @@ fn fused_windows_match_unfused_json_output() -> Check {
     fixtures(&dir)?;
     for files in ["one crlf big", "bad missing bignonl", "longtail", "big dir"] {
         for verb in ["first", "last", "skip", "head", "tail"] {
-            assert_same(&dir, files, verb, " | to json")?;
+            assert_equiv(
+                &dir,
+                &[],
+                &script(files, verb, " | to json", false),
+                &script(files, verb, " | to json", true),
+                &format!("`cat {files} | {verb} | to json`"),
+            )?;
         }
     }
     Ok(())
@@ -354,28 +387,13 @@ fn ls_script(ls: &str, chains: &[String], tail: &str, twin: bool) -> String {
 }
 
 fn assert_ls_same(dir: &Path, flags: &[&str], ls: &str, chains: &[String], tail: &str) -> Check {
-    let run = |twin: bool| -> io::Result<Output> {
-        hermetic(KOA, dir)
-            .args(flags)
-            .args(["-c", &ls_script(ls, chains, tail, twin)])
-            .output()
-    };
-    let (fused, plain) = (run(false)?, run(true)?);
-    let (fused_out, plain_out) = (
-        String::from_utf8_lossy(&fused.stdout).into_owned(),
-        String::from_utf8_lossy(&plain.stdout).into_owned(),
-    );
-    assert!(
-        !plain_out.is_empty(),
-        "{ls}{tail} {flags:?} printed nothing"
-    );
-    assert_eq!(fused_out, plain_out, "stdout differs for `{ls}` {flags:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&fused.stderr).replace("KOA_TWIN=1 ", ""),
-        String::from_utf8_lossy(&plain.stderr).replace("KOA_TWIN=1 ", ""),
-        "stderr differs for `{ls}` {flags:?}"
-    );
-    assert_eq!(fused.status.code(), plain.status.code());
+    assert_equiv(
+        dir,
+        flags,
+        &ls_script(ls, chains, tail, false),
+        &ls_script(ls, chains, tail, true),
+        &format!("`{ls}{tail}` {flags:?}"),
+    )?;
     Ok(())
 }
 
@@ -453,24 +471,24 @@ fn late_materialized_ls_reports_stat_failures_like_the_unfused_path() -> Check {
 fn grep_fixtures(dir: &Path) -> io::Result<()> {
     let mut big = numbered(4000, "\n", 30);
     big.extend_from_slice(b"needle 99999\nZ\n");
-    let files: [(&str, Vec<u8>); 10] = [
-        ("empty", Vec::new()),
-        (
-            "plain",
-            b"foo bar\nFoo\n\nbar foo\nfoobar\nxa\na\nb\nfoo|bar\nfooo\n(foo)\nfo+\n".to_vec(),
-        ),
-        ("nonl", b"foo\nbar a".to_vec()),
-        ("crlf", b"a\r\nfoo\r\n\r\nb a\r\nlast".to_vec()),
-        ("lone", b"a\rb\nfoo\rbar\nend\r".to_vec()),
-        ("bad", b"foo \xff\xfe\nok foo\nend\xc3".to_vec()),
-        ("bom", b"\xef\xbb\xbffoo\nfoo\n".to_vec()),
-        ("nul", b"fo\0o\nfoo\0\nfoo\n".to_vec()),
-        ("blank", b"\n\n\n".to_vec()),
-        ("big", big),
-    ];
-    for (name, bytes) in files {
-        fs::write(dir.join(name), bytes)?;
-    }
+    write_files(
+        dir,
+        &[
+            ("empty", Vec::new()),
+            (
+                "plain",
+                b"foo bar\nFoo\n\nbar foo\nfoobar\nxa\na\nb\nfoo|bar\nfooo\n(foo)\nfo+\n".to_vec(),
+            ),
+            ("nonl", b"foo\nbar a".to_vec()),
+            ("crlf", b"a\r\nfoo\r\n\r\nb a\r\nlast".to_vec()),
+            ("lone", b"a\rb\nfoo\rbar\nend\r".to_vec()),
+            ("bad", b"foo \xff\xfe\nok foo\nend\xc3".to_vec()),
+            ("bom", b"\xef\xbb\xbffoo\nfoo\n".to_vec()),
+            ("nul", b"fo\0o\nfoo\0\nfoo\n".to_vec()),
+            ("blank", b"\n\n\n".to_vec()),
+            ("big", big),
+        ],
+    )?;
     fs::create_dir(dir.join("dir"))
 }
 
@@ -569,29 +587,6 @@ fn grep_script(combos: &Combos, files: &str, tail: &str, twin: bool) -> String {
         .collect()
 }
 
-fn assert_grep_same(dir: &Path, combos: &Combos, files: &str, tail: &str) -> io::Result<()> {
-    let fused = koa(dir, &grep_script(combos, files, tail, false))?;
-    let plain = koa(dir, &grep_script(combos, files, tail, true))?;
-    let lines = |out: &[u8]| {
-        String::from_utf8_lossy(out)
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        lines(&fused.stdout),
-        lines(&plain.stdout),
-        "stdout differs for `cat {files} | grep ... {tail}`"
-    );
-    assert_eq!(
-        lines(&fused.stderr),
-        lines(&plain.stderr),
-        "stderr differs for `cat {files} | grep ... {tail}`"
-    );
-    assert_eq!(fused.status.code(), plain.status.code());
-    Ok(())
-}
-
 #[test]
 fn fused_grep_matches_unfused_pipelines() -> Check {
     let dir = scratch("grep")?;
@@ -599,7 +594,13 @@ fn fused_grep_matches_unfused_pipelines() -> Check {
     let combos = grep_combos(&GREP_PATTERNS, &GREP_FLAGS);
     for files in GREP_FILE_SETS {
         for tail in GREP_TAILS {
-            assert_grep_same(&dir, &combos, files, tail)?;
+            assert_equiv(
+                &dir,
+                &[],
+                &grep_script(&combos, files, tail, false),
+                &grep_script(&combos, files, tail, true),
+                &format!("`cat {files} | grep ... {tail}`"),
+            )?;
         }
     }
     Ok(())
@@ -612,7 +613,13 @@ fn fused_grep_flag_dialects_match_unfused_pipelines() -> Check {
     let combos = grep_combos(&GREP_DIALECT_PATTERNS, &GREP_DIALECT_FLAGS);
     for files in ["plain", "crlf", "nul bad bom", "missing plain dir"] {
         for tail in ["", "| first 2", "| last 2 | to json"] {
-            assert_grep_same(&dir, &combos, files, tail)?;
+            assert_equiv(
+                &dir,
+                &[],
+                &grep_script(&combos, files, tail, false),
+                &grep_script(&combos, files, tail, true),
+                &format!("`cat {files} | grep ... {tail}`"),
+            )?;
         }
     }
     Ok(())
