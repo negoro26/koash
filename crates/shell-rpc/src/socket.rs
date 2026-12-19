@@ -122,7 +122,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 }
 
 pub(crate) fn same_user(stream: &UnixStream) -> bool {
-    peer_uid(stream) == Some(geteuid().as_raw())
+    check_server(stream).is_ok()
 }
 
 pub fn check_server(stream: &UnixStream) -> Result<(), String> {

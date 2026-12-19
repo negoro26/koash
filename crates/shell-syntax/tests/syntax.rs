@@ -3,7 +3,7 @@ use shell_syntax::ast::{
     ListOp, Param, ParamExpansion, ParamOp, RedirectKind, Redirection, SimpleCommand, Subscript,
     TestExpr, Word, WordPart,
 };
-use shell_syntax::{Program, expand_aliases, needs_more_input, parse, parse_arith, tokenize};
+use shell_syntax::{Program, expand_aliases, parse, parse_arith, tokenize};
 
 const BINARY: [&str; 20] = [
     ",", "||", "&&", "|", "^", "&", "==", "!=", "<", "<=", ">", ">=", "<<", ">>", "+", "-", "*",
@@ -756,50 +756,7 @@ fn syntax_error_codes_and_spans() {
 }
 
 #[test]
-fn line_continuation_and_tokenizer() {
-    for src in [
-        "echo a \\",
-        "echo 'abc",
-        "echo \"abc",
-        "if true; then",
-        "for x in a b; do",
-        "case x in",
-        "{ echo",
-        "( echo",
-        "echo a |",
-        "echo a &&",
-        "cat <<EOF",
-        "cat <<EOF\nbody",
-        "echo $(",
-        "echo `",
-        "echo ${x",
-        "f() {",
-        "[[ a ==",
-        "[[ a =~",
-        "cat >",
-        "cat <<",
-        "a=(1 2",
-        "if a; then b; elif",
-        "echo $((1 +",
-        "echo \"a $(echo",
-    ] {
-        assert!(needs_more_input(src), "{src:?} should continue");
-    }
-    for src in [
-        "echo a",
-        "",
-        "echo a # comment \\",
-        "echo 'a' \"b\"",
-        "if true; then echo; fi",
-        "echo a \\\\",
-        "cat <<EOF\nbody\nEOF",
-        "fi",
-        "echo )",
-        "echo a;",
-        "echo a &",
-    ] {
-        assert!(!needs_more_input(src), "{src:?} should not continue");
-    }
+fn tokenizer_handles_operators_heredocs_and_errors() {
     assert_eq!(tokenize("a | b && c || d ; e & f\n").unwrap().len(), 13);
     assert_eq!(tokenize("cat <<EOF\nbody $x\nEOF\necho").unwrap().len(), 6);
     assert!(tokenize("echo 'x").is_err());

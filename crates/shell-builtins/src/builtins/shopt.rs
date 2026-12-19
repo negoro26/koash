@@ -2,6 +2,7 @@ use shell_core::Session;
 use shell_core::state::options::{OptionId, Options, Scope};
 use shell_core::value::{Code, Status, StructuredDiagnostic};
 
+use super::common::{format_option_line, format_set_option_cmd};
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
 use shell_core::exec::sink::Sink;
@@ -55,11 +56,9 @@ fn line(flags: &Flags, session: &Session, id: OptionId, listing_all: bool) -> St
     let on = session.options.get(id);
     match (flags.print, flags.set_options) {
         (true, false) => format!("shopt -{} {name}\n", if on { 's' } else { 'u' }),
-        (true, true) => format!("set {}o {name}\n", if on { '-' } else { '+' }),
-        (false, true) if listing_all => {
-            format!("{name:<15}\t{}\n", if on { "on" } else { "off" })
-        }
-        (false, _) => format!("{name:<20}\t{}\n", if on { "on" } else { "off" }),
+        (true, true) => format_set_option_cmd(name, on),
+        (false, true) if listing_all => format_option_line(name, on, 15),
+        (false, _) => format_option_line(name, on, 20),
     }
 }
 

@@ -1122,7 +1122,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 }
                 settle(&mut exits, &mut link, Status::OK);
             }
-            Kind::Inline(_) => settle(&mut exits, &mut link, Status::OK),
+            Kind::Inline(_) => unreachable!("inline stages run on the alone path"),
             Kind::Builtin(builtin) if native => {
                 let sink = Sink::from_fds(&fds, plan.ctx.terminal);
                 let piped = marker

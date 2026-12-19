@@ -4,11 +4,13 @@ use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
 use crate::Session;
-use crate::value::{Code, StructuredDiagnostic};
+use crate::value::Code;
+use crate::value::StructuredDiagnostic;
 use nix::sys::memfd::{MemFdCreateFlag, memfd_create};
 use shell_syntax::Span;
 use shell_syntax::ast::{Command, RedirectKind};
 
+use super::diagnostics::diag_cause;
 use super::pipeline::{Ctx, Kind, Stage};
 use super::walk::{Node, command_node};
 
@@ -41,17 +43,13 @@ pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> St
 
 pub const STATE_FD: i32 = 63;
 
-fn handoff_error(what: &str, e: &dyn std::fmt::Display) -> StructuredDiagnostic {
-    StructuredDiagnostic::new(Code::Spawn, format!("{what}: {e}"), None, None)
-}
-
 fn state_file(session: &Session) -> Result<OwnedFd, StructuredDiagnostic> {
     let fd = memfd_create(c"koa-state", MemFdCreateFlag::MFD_CLOEXEC)
-        .map_err(|e| handoff_error("state handoff", &e))?;
+        .map_err(|e| diag_cause(Code::Spawn, "state handoff", e))?;
     let mut file = File::from(fd);
     session.handoff().write_to(&mut file)?;
     file.seek(SeekFrom::Start(0))
-        .map_err(|e| handoff_error("state handoff", &e))?;
+        .map_err(|e| diag_cause(Code::Spawn, "state handoff", e))?;
     Ok(file.into())
 }
 
@@ -60,7 +58,7 @@ pub(crate) fn handoff(
     ctx: &Ctx<'_>,
     text: String,
 ) -> Result<(Vec<String>, OwnedFd), StructuredDiagnostic> {
-    let exe = std::env::current_exe().map_err(|e| handoff_error("current_exe", &e))?;
+    let exe = std::env::current_exe().map_err(|e| diag_cause(Code::Spawn, "current_exe", e))?;
     let mut argv = vec![exe.to_string_lossy().into_owned()];
     for arg in ctx.terminal.child_args() {
         argv.push((*arg).to_string());

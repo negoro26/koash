@@ -7,33 +7,37 @@ use crate::parser::{Coords, Parser};
 use crate::scan;
 use crate::word::Mode;
 
+fn delimiter_from_parts(root: &str, parts: &[WordPart], out: &mut String, quoted: &mut bool) {
+    for part in parts {
+        match part {
+            WordPart::Literal { text, .. } => out.push_str(text),
+            WordPart::Escaped { ch, .. } => {
+                *quoted = true;
+                out.push(*ch);
+            }
+            WordPart::SingleQuoted { text, .. } => {
+                *quoted = true;
+                out.push_str(text);
+            }
+            WordPart::DoubleQuoted { parts, .. } => {
+                *quoted = true;
+                delimiter_from_parts(root, parts, out, quoted);
+            }
+            other => out.push_str(other.span().slice(root)),
+        }
+    }
+}
+
 impl<'a> Parser<'a> {
     pub(crate) fn heredoc_range(
         &mut self,
-        tok_start: usize,
-        tok_end: usize,
+        word: &Word,
+        (tok_start, tok_end): (usize, usize),
         strip_tabs: bool,
     ) -> PResult<(usize, usize, bool)> {
         let mut delimiter = String::new();
         let mut quoted = false;
-        let mut quote = None;
-        let mut chars = self.slice(tok_start, tok_end).chars().peekable();
-        while let Some(c) = chars.next() {
-            match (quote, c) {
-                (None, '\'' | '"') => (quoted, quote) = (true, Some(c)),
-                (Some(q), _) if q == c => quote = None,
-                (Some('\''), _) => delimiter.push(c),
-                (None, '\\') => {
-                    quoted = true;
-                    delimiter.extend(chars.next());
-                }
-                (Some(_), '\\') if chars.peek().is_some_and(|n| "\"\\$`".contains(*n)) => {
-                    delimiter.extend(chars.next());
-                }
-                (None, '$') if chars.peek().is_some_and(|n| matches!(n, '\'' | '"')) => {}
-                _ => delimiter.push(c),
-            }
-        }
+        delimiter_from_parts(self.root, &word.parts, &mut delimiter, &mut quoted);
         let len = self.bytes.len();
         let body_start = self
             .resume

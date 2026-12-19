@@ -1,11 +1,12 @@
 use nix::libc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 const SLOTS: usize = 64;
 
 static GROUPS: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -31,9 +32,17 @@ pub fn take_pending_signals() -> impl Iterator<Item = i32> {
 }
 
 pub(crate) fn publish(pgids: impl Iterator<Item = i32>) {
-    let mut pgids = pgids;
-    for slot in &GROUPS {
-        slot.store(pgids.next().unwrap_or(0), Ordering::Relaxed);
+    let prev = ACTIVE.load(Ordering::Relaxed);
+    let mut len = 0;
+    for pgid in pgids.take(SLOTS) {
+        GROUPS[len].store(pgid, Ordering::Relaxed);
+        len += 1;
+    }
+    ACTIVE.store(len, Ordering::Release);
+    if len < prev {
+        for slot in &GROUPS[len..prev] {
+            slot.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -43,7 +52,8 @@ extern "C" fn forward(sig: libc::c_int) {
     } else {
         sig
     };
-    for slot in &GROUPS {
+    let len = ACTIVE.load(Ordering::Acquire).min(SLOTS);
+    for slot in &GROUPS[..len] {
         let pgid = slot.load(Ordering::Relaxed);
         if pgid > 0 {
             unsafe {

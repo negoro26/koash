@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 use shell_builtins::REGISTRY;
@@ -73,11 +74,16 @@ impl Canary {
         fragments
     }
 
-    fn leaked_in(&self, event: &str, leaves: &[String], strict: bool) -> Option<String> {
+    fn leaked_in(
+        &self,
+        fragments: &[String],
+        event: &str,
+        leaves: &[String],
+        strict: bool,
+    ) -> Option<String> {
         if let Some(leaf) = leaves.iter().find(|leaf| leaf.contains(self.value)) {
             return Some(format!("whole value in {:?}", clip(leaf)));
         }
-        let fragments = self.fragments();
         let needed = fragments.len().min(2);
         let holds = |text: &str| {
             let present: Vec<&String> = fragments
@@ -360,9 +366,9 @@ const DRIVERS: &[(&str, &[&str])] = &[
     (
         "ps",
         &[
-            "/bin/sh -c '/bin/sleep 1' {v} & ps",
-            "/bin/sh -c '/bin/sleep 1' {v} & ps | select cmdline",
-            "/bin/sh -c '/bin/sleep 1' {v} & ps | to json",
+            "/bin/sh -c '/bin/sleep 2; :' {v} & p=$!; i=0; while [ $i -lt 50 ] && kill -0 $p 2>/dev/null && ! grep -qa 'sleep 2; :' \"/proc/$p/cmdline\" 2>/dev/null; do i=$((i+1)); done; ps; kill $p 2>/dev/null; wait $p 2>/dev/null",
+            "/bin/sh -c '/bin/sleep 2; :' {v} & p=$!; i=0; while [ $i -lt 50 ] && kill -0 $p 2>/dev/null && ! grep -qa 'sleep 2; :' \"/proc/$p/cmdline\" 2>/dev/null; do i=$((i+1)); done; ps | select cmdline; kill $p 2>/dev/null; wait $p 2>/dev/null",
+            "/bin/sh -c '/bin/sleep 2; :' {v} & p=$!; i=0; while [ $i -lt 50 ] && kill -0 $p 2>/dev/null && ! grep -qa 'sleep 2; :' \"/proc/$p/cmdline\" 2>/dev/null; do i=$((i+1)); done; ps | to json; kill $p 2>/dev/null; wait $p 2>/dev/null",
         ],
     ),
     (
@@ -985,13 +991,19 @@ fn clip(text: &str) -> String {
     text.chars().take(240).collect()
 }
 
+fn canary_fragments() -> &'static [Vec<String>] {
+    static FRAGMENTS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    FRAGMENTS.get_or_init(|| CANARIES.iter().map(Canary::fragments).collect())
+}
+
 fn first_leak(events: &[Value], strict: bool) -> Option<(&'static str, String)> {
+    let table = canary_fragments();
     for event in events {
         let serialized = event.to_string();
         let mut leaves = Vec::new();
         strings_of(event, &mut leaves);
-        for canary in &CANARIES {
-            if let Some(found) = canary.leaked_in(&serialized, &leaves, strict) {
+        for (canary, fragments) in CANARIES.iter().zip(table) {
+            if let Some(found) = canary.leaked_in(fragments, &serialized, &leaves, strict) {
                 return Some((canary.name, found));
             }
         }
@@ -1019,14 +1031,29 @@ struct Outcome {
     unmasked_controls: Vec<String>,
 }
 
+struct Entry {
+    canary: &'static Canary,
+    label: String,
+    command: String,
+    variant: usize,
+    events: Vec<Value>,
+}
+
+#[derive(Default)]
+struct Sweep {
+    entries: Vec<Entry>,
+    orphan_spills: Vec<(String, Value)>,
+    stalled: Vec<String>,
+    unmasked_controls: Vec<String>,
+}
+
 struct Worker {
     rpc: RpcClient,
     base: String,
     dir: Scratch,
     spill_dir: PathBuf,
-    strict: bool,
     referenced: HashSet<PathBuf>,
-    outcome: Outcome,
+    sweep: Sweep,
 }
 
 fn session_of(events: &[Value]) -> Result<String, Box<dyn std::error::Error>> {
@@ -1042,7 +1069,7 @@ impl Worker {
         clippy::disallowed_methods,
         reason = "test fixtures are built in private temp dirs"
     )]
-    fn start(index: usize, strict: bool) -> Result<Self, Box<dyn std::error::Error>> {
+    fn start(index: usize) -> Result<Self, Box<dyn std::error::Error>> {
         let dir = Scratch::new(&format!("canary-{index}"))?;
         let runtime = dir.join("runtime");
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
@@ -1070,21 +1097,20 @@ impl Worker {
         }
         rpc.exec(&base, "curl --version >/dev/null 2>&1", None)?;
         let control = rpc.exec(&base, "echo \"$CANARY_SRV_SECRET\"", None)?;
-        let outcome = Outcome {
+        let sweep = Sweep {
             unmasked_controls: (!shows_mask(&control))
                 .then(|| format!("{control:?}"))
                 .into_iter()
                 .collect(),
-            ..Outcome::default()
+            ..Sweep::default()
         };
         Ok(Self {
             rpc,
             base,
             spill_dir: runtime.join("koa"),
             dir,
-            strict,
             referenced: HashSet::new(),
-            outcome,
+            sweep,
         })
     }
 
@@ -1114,31 +1140,33 @@ impl Worker {
         Ok(events)
     }
 
-    fn record(&mut self, label: &str, command: &str, variant: usize, events: &[Value]) {
-        if let Some((canary, detail)) = first_leak(events, self.strict) {
-            self.outcome.findings.push(Finding {
-                canary,
-                label: label.to_string(),
-                command: command.to_string(),
-                variant,
-                detail,
-            });
-        }
-        if shows_mask(events) {
-            self.outcome.masked.insert(label.to_string());
-        }
+    fn record(
+        &mut self,
+        canary: &'static Canary,
+        label: &str,
+        command: &str,
+        variant: usize,
+        events: Vec<Value>,
+    ) {
         if !events.iter().any(|e| {
             e["event"] == "completed" || e.get("error").is_some() || e.get("result").is_some()
         }) {
-            self.outcome.stalled.push(format!("{label}: {command}"));
+            self.sweep.stalled.push(format!("{label}: {command}"));
         }
+        self.sweep.entries.push(Entry {
+            canary,
+            label: label.to_string(),
+            command: command.to_string(),
+            variant,
+            events,
+        });
     }
 
     fn drive(
         &mut self,
         label: &str,
         scripts: &[&str],
-        canary: &Canary,
+        canary: &'static Canary,
         isolated: bool,
         rotation: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1151,13 +1179,13 @@ impl Worker {
             for script in scripts {
                 let command = canary.expand(script);
                 let events = self.exec(&sid, &command, variant)?;
-                self.record(label, &command, variant, &events);
+                self.record(canary, label, &command, variant, events);
             }
         }
         let snapshot = self
             .rpc
             .request("session.snapshot", json!({"session_id": sid}))?;
-        self.record(label, "session.snapshot", 0, &snapshot);
+        self.record(canary, label, "session.snapshot", 0, snapshot);
         let closed = self
             .rpc
             .request("session.close", json!({"session_id": sid}))?;
@@ -1183,8 +1211,10 @@ impl Worker {
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
-            let file = json!({"spill_file": String::from_utf8_lossy(&bytes)});
-            self.record("unreferenced spill", &path.to_string_lossy(), 0, &[file]);
+            self.sweep.orphan_spills.push((
+                path.to_string_lossy().into_owned(),
+                json!({"spill_file": String::from_utf8_lossy(&bytes)}),
+            ));
         }
     }
 }
@@ -1207,32 +1237,26 @@ fn jobs() -> Vec<(String, Vec<&'static str>, bool)> {
         .collect()
 }
 
-fn run_everything(
-    selected: &(dyn Fn(&Canary, &str) -> bool + Sync),
-    strict: bool,
-) -> Result<Outcome, Box<dyn std::error::Error>> {
+fn collect_sweep() -> Result<Sweep, String> {
     let all = jobs();
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..WORKERS)
             .map(|index| {
                 let all = &all;
-                scope.spawn(move || -> Result<Outcome, String> {
-                    let mut worker = Worker::start(index, strict).map_err(|e| e.to_string())?;
+                scope.spawn(move || -> Result<Sweep, String> {
+                    let mut worker = Worker::start(index).map_err(|e| e.to_string())?;
                     for (n, (label, scripts, isolated)) in all.iter().enumerate() {
                         if n % WORKERS != index {
                             continue;
                         }
                         for (position, canary) in CANARIES.iter().enumerate() {
-                            if !selected(canary, label) {
-                                continue;
-                            }
                             worker
                                 .drive(label, scripts, canary, *isolated, n + position)
                                 .map_err(|e| format!("{label}: {e}"))?;
                         }
                     }
                     worker.sweep_spills();
-                    Ok(worker.outcome)
+                    Ok(worker.sweep)
                 })
             })
             .collect();
@@ -1241,14 +1265,68 @@ fn run_everything(
             .map(|h| h.join().map_err(|_| "worker panicked".to_string())?)
             .collect::<Result<Vec<_>, String>>()
     })?;
-    let mut merged = Outcome::default();
-    for outcome in results {
-        merged.findings.extend(outcome.findings);
-        merged.masked.extend(outcome.masked);
-        merged.stalled.extend(outcome.stalled);
-        merged.unmasked_controls.extend(outcome.unmasked_controls);
+    let mut merged = Sweep::default();
+    for sweep in results {
+        merged.entries.extend(sweep.entries);
+        merged.orphan_spills.extend(sweep.orphan_spills);
+        merged.stalled.extend(sweep.stalled);
+        merged.unmasked_controls.extend(sweep.unmasked_controls);
     }
     Ok(merged)
+}
+
+fn shared_sweep() -> Result<&'static Sweep, Box<dyn std::error::Error>> {
+    static SWEEP: OnceLock<Result<Sweep, String>> = OnceLock::new();
+    match SWEEP.get_or_init(collect_sweep) {
+        Ok(sweep) => Ok(sweep),
+        Err(err) => Err(err.clone().into()),
+    }
+}
+
+fn evaluate(
+    selected: impl Fn(&Canary, &str) -> bool,
+    strict: bool,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let sweep = shared_sweep()?;
+    let mut outcome = Outcome {
+        stalled: sweep.stalled.clone(),
+        unmasked_controls: sweep.unmasked_controls.clone(),
+        ..Outcome::default()
+    };
+    for entry in &sweep.entries {
+        if !selected(entry.canary, &entry.label) {
+            continue;
+        }
+        if let Some((canary, detail)) = first_leak(&entry.events, strict) {
+            outcome.findings.push(Finding {
+                canary,
+                label: entry.label.clone(),
+                command: entry.command.clone(),
+                variant: entry.variant,
+                detail,
+            });
+        }
+        if shows_mask(&entry.events) {
+            outcome.masked.insert(entry.label.clone());
+        }
+    }
+    for (path, file) in &sweep.orphan_spills {
+        if let Some((canary, detail)) = first_leak(std::slice::from_ref(file), strict)
+            && CANARIES
+                .iter()
+                .find(|c| c.name == canary)
+                .is_some_and(|c| selected(c, "unreferenced spill"))
+        {
+            outcome.findings.push(Finding {
+                canary,
+                label: "unreferenced spill".to_string(),
+                command: path.clone(),
+                variant: 0,
+                detail,
+            });
+        }
+    }
+    Ok(outcome)
 }
 
 fn registry_names() -> BTreeSet<&'static str> {
@@ -1309,15 +1387,15 @@ fn assert_no_leaks(outcome: &Outcome) {
 }
 
 fn assert_open_is_closed(open: &Open) -> Test {
-    let outcome = run_everything(&|canary, label| open.covers(canary, label), false)?;
+    let outcome = evaluate(|canary, label| open.covers(canary, label), false)?;
     assert_no_leaks(&outcome);
     Ok(())
 }
 
 #[test]
 fn no_output_channel_carries_a_secret_of_a_tainted_session() -> Test {
-    let outcome = run_everything(
-        &|canary, label| !OPEN.iter().any(|open| open.covers(canary, label)),
+    let outcome = evaluate(
+        |canary, label| !OPEN.iter().any(|open| open.covers(canary, label)),
         false,
     )?;
     assert_no_leaks(&outcome);
@@ -1335,7 +1413,7 @@ fn no_output_channel_carries_a_secret_of_a_tainted_session() -> Test {
 
 #[test]
 fn a_multi_line_secret_is_redacted_when_a_command_cuts_it_into_records() -> Test {
-    let outcome = run_everything(&|canary, _| canary.name == "CANARY_PEM_KEY", true)?;
+    let outcome = evaluate(|canary, _| canary.name == "CANARY_PEM_KEY", true)?;
     assert_no_leaks(&outcome);
     Ok(())
 }

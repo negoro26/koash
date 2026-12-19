@@ -5,7 +5,7 @@ use ignore::WalkBuilder;
 use shell_core::Session;
 use shell_core::value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
 
-use super::common::{check_killed, resolve_path, usage_error};
+use super::common::{check_killed, metadata_operand, usage_error};
 use super::fs_ops::{child_label, describe, fail};
 use crate::builtin;
 use shell_core::exec::args::Args;
@@ -119,9 +119,8 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let filter = Filter { kind, name };
     let mut rows = Rows::of::<FindRow>(0);
     for &label in roots {
-        let root = resolve_path(session, label);
-        let meta = match std::fs::metadata(&root) {
-            Ok(meta) => meta,
+        let (root, meta) = match metadata_operand(session, label, true) {
+            Ok(pair) => pair,
             Err(err) => {
                 fail(
                     session,
@@ -139,7 +138,6 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         if filter.accepts(root_kind, &root_name) {
             rows.push(&row(label, root_kind, meta.len()));
         }
-        session.record_read(&root);
         let mut builder = WalkBuilder::new(&root);
         builder.hidden(!args.has("hidden"));
         if let Some(d) = max_depth {

@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
 use std::path::PathBuf;
 
 use shell_core::Session;
@@ -24,6 +23,61 @@ pub(crate) fn check_killed(session: &Session) -> Result<(), StructuredDiagnostic
 
 pub(crate) fn resolve_path(session: &Session, raw: &str) -> PathBuf {
     session.resolve_path(raw)
+}
+
+pub(crate) enum OperandRead {
+    Bytes(Vec<u8>),
+    File(File),
+}
+
+pub(crate) fn open_file_operand(session: &mut Session, operand: &str) -> io::Result<File> {
+    let path = resolve_path(session, operand);
+    let file = File::open(&path)?;
+    session.record_read(&path);
+    Ok(file)
+}
+
+pub(crate) fn open_guarded_operand(
+    session: &mut Session,
+    operand: &str,
+) -> io::Result<OperandRead> {
+    let path = resolve_path(session, operand);
+    let opened = match super::dry_read::read_guarded(session, &path)? {
+        Some(bytes) => OperandRead::Bytes(bytes),
+        None => OperandRead::File(File::open(&path)?),
+    };
+    session.record_read(&path);
+    Ok(opened)
+}
+
+pub(crate) fn read_operand(
+    session: &mut Session,
+    operand: &str,
+    guarded: bool,
+) -> io::Result<(PathBuf, Vec<u8>)> {
+    let path = resolve_path(session, operand);
+    let bytes = if guarded && let Some(bytes) = super::dry_read::read_guarded(session, &path)? {
+        bytes
+    } else {
+        std::fs::read(&path)?
+    };
+    session.record_read(&path);
+    Ok((path, bytes))
+}
+
+pub(crate) fn metadata_operand(
+    session: &mut Session,
+    operand: &str,
+    follow: bool,
+) -> io::Result<(PathBuf, std::fs::Metadata)> {
+    let path = resolve_path(session, operand);
+    let meta = if follow {
+        std::fs::metadata(&path)?
+    } else {
+        std::fs::symlink_metadata(&path)?
+    };
+    session.record_read(&path);
+    Ok((path, meta))
 }
 
 record! {
@@ -178,6 +232,22 @@ pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> Structured
     StructuredDiagnostic::new(Code::Args, message, None, Some(format!("usage: {usage}")))
 }
 
+pub(crate) fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn parse_digits(text: &str) -> Option<u64> {
+    all_digits(text).then(|| text.parse().ok()).flatten()
+}
+
+pub(crate) fn format_option_line(name: &str, on: bool, width: usize) -> String {
+    format!("{name:<width$}\t{}\n", if on { "on" } else { "off" })
+}
+
+pub(crate) fn format_set_option_cmd(name: &str, on: bool) -> String {
+    format!("set {}o {name}\n", if on { '-' } else { '+' })
+}
+
 pub(crate) fn operands_read_stdin(sig: &'static Signature, args: &[String]) -> bool {
     Args::parse(sig, args).is_ok_and(|a| a.operands.is_empty() || a.operands.contains(&"-"))
 }
@@ -227,8 +297,7 @@ impl Opened {
         meta.is_file() && meta.len() > 0
     }
 
-    pub(crate) fn new(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
+    pub(crate) fn from_file(mut file: File) -> io::Result<Self> {
         let meta = file.metadata()?;
         if Self::seekable(&meta) {
             return Ok(Self::Seekable(file, meta.len()));

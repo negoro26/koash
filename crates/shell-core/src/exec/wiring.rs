@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::Scope;
 use std::time::Duration;
@@ -12,9 +13,11 @@ use crate::{
     group_stopped, replace_process, resume_group, spawn_external, wait_foreground,
 };
 use nix::unistd::Pid;
+use shell_syntax::Span;
 
 use super::builtin::ReadBound;
-use super::detach::STATE_FD;
+use super::detach::{self, STATE_FD};
+use super::diagnostics::diag_cause;
 use super::pipeline::{Ctx, Kind, Stage};
 use super::sink::{Sink, write_endpoint};
 
@@ -38,7 +41,7 @@ pub(crate) struct Launched {
 fn io_error(code: Code, what: &str, e: &io::Error) -> SpawnError {
     SpawnError {
         status: Status::FAILURE,
-        diag: StructuredDiagnostic::new(code, format!("{what}: {e}"), None, None),
+        diag: diag_cause(code, what, e),
     }
 }
 
@@ -111,25 +114,19 @@ pub(crate) fn read_pipe_watching(
     }
 }
 
-fn drain<'scope, 'env>(
-    scope: &'scope Scope<'scope, 'env>,
-    endpoint: Endpoint,
-    fd: OwnedFd,
-) -> Result<(), SpawnError> {
-    spawn(scope, move || {
-        let mut reader = File::from(fd);
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let _ = write_endpoint(&endpoint, buf[..n].to_vec());
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+fn drain_loop(endpoint: Endpoint, fd: OwnedFd) {
+    let mut reader = File::from(fd);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let _ = write_endpoint(&endpoint, buf[..n].to_vec());
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
         }
-    })
+    }
 }
 
 pub(crate) fn read_bounded(mut reader: impl Read, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
@@ -145,13 +142,14 @@ pub(crate) fn read_bounded(mut reader: impl Read, bound: Option<ReadBound>) -> i
 
 fn child_fd(
     endpoint: &Endpoint,
-    plan: &Plan,
+    plan: Option<&Plan>,
     shared: &mut Vec<(Endpoint, OwnedFd)>,
 ) -> Result<Option<OwnedFd>, SpawnError> {
     let dup_err = |e| io_error(Code::Pipe, "dup", &e);
+    let background = plan.is_some_and(|p| p.background);
     Ok(match endpoint {
         Endpoint::Closed | Endpoint::Null => None,
-        Endpoint::Tty(Stream::In) if plan.background => None,
+        Endpoint::Tty(Stream::In) if plan.is_none() || background => None,
         Endpoint::Tty(Stream::In) => {
             Some(io::stdin().as_fd().try_clone_to_owned().map_err(dup_err)?)
         }
@@ -162,18 +160,90 @@ fn child_fd(
             Some(io::stderr().as_fd().try_clone_to_owned().map_err(dup_err)?)
         }
         Endpoint::File(fd) => Some(fd.try_clone().map_err(dup_err)?),
-        Endpoint::Bytes(source) => feed(plan.scope, source.take_rest())?,
-        Endpoint::Rpc(_) | Endpoint::Buffer(_) if plan.background => None,
+        Endpoint::Bytes(source) => match plan {
+            Some(plan) => feed(plan.scope, source.take_rest())?,
+            None => None,
+        },
+        Endpoint::Rpc(_) | Endpoint::Buffer(_) if background => None,
         Endpoint::Rpc(_) | Endpoint::Buffer(_) => {
             if let Some((_, fd)) = shared.iter().find(|(e, _)| e.same(endpoint)) {
                 return Ok(Some(fd.try_clone().map_err(dup_err)?));
             }
             let (reader, writer) = pipe()?;
-            drain(plan.scope, endpoint.clone(), reader)?;
+            let target = endpoint.clone();
+            match plan {
+                Some(plan) => spawn(plan.scope, move || drain_loop(target, reader))?,
+                None => {
+                    std::thread::spawn(move || drain_loop(target, reader));
+                }
+            }
             shared.push((endpoint.clone(), writer.try_clone().map_err(dup_err)?));
             Some(writer)
         }
     })
+}
+
+pub(crate) fn spawn_procsubst(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    output: bool,
+    span: Span,
+) -> Result<String, StructuredDiagnostic> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| diag_cause(Code::Procsubst, what, e);
+    let whole = span.slice(ctx.source);
+    let body = whole
+        .get(2..)
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| fail("process substitution", &"malformed body"))?;
+    let (argv, state) = detach::handoff(session, ctx, body.to_string())?;
+    let (reader, writer) = pipe().map_err(|e| fail("pipe", &e.diag.message))?;
+    let mut shared = Vec::new();
+    let mut stdio = |fds: &Fds, num: u32| -> Result<Stdio, StructuredDiagnostic> {
+        let Some(endpoint) = fds.get(num) else {
+            return Ok(Stdio::null());
+        };
+        child_fd(endpoint, None, &mut shared)
+            .map(|fd| fd.map_or_else(Stdio::null, Stdio::from))
+            .map_err(|e| fail("process substitution", &e.diag.message))
+    };
+    let (stdin, stdout, kept) = if output {
+        let stdout = stdio(&session.fds, 1)?;
+        (Stdio::from(reader), stdout, writer)
+    } else {
+        (Stdio::null(), Stdio::from(writer), reader)
+    };
+    let stderr = stdio(&session.fds, 2)?;
+    let spec = ExternalSpec {
+        argv: &argv,
+        env: &[],
+        stdin,
+        stdout,
+        stderr,
+        extra_fds: vec![(STATE_FD, state)],
+        group: ChildGroup::Shared,
+        claim_terminal: false,
+        koa_child: true,
+    };
+    let mut child = spawn_external(session, spec).map_err(|e| e.diag)?;
+    drop(shared);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    session.mark_opaque(body.to_string());
+    let mut parked = Vec::new();
+    let number = loop {
+        let copy = kept
+            .try_clone()
+            .map_err(|e| fail("process substitution", &e))?;
+        let number = u32::try_from(copy.as_raw_fd()).unwrap_or(0);
+        if number > 2 && number != STATE_FD as u32 && session.fds.get(number).is_none() {
+            session.fds.set(number, Endpoint::File(Arc::new(copy)));
+            session.procsubst.push(number);
+            break number;
+        }
+        parked.push(copy);
+    };
+    Ok(format!("/dev/fd/{number}"))
 }
 
 pub(crate) fn launch_external(
@@ -190,13 +260,13 @@ pub(crate) fn launch_external(
             Endpoint::Tty(stream) if stream.fd() == number && !(number == 0 && plan.background) => {
                 Stdio::inherit()
             }
-            _ => child_fd(endpoint, plan, &mut shared)?.map_or_else(Stdio::null, Stdio::from),
+            _ => child_fd(endpoint, Some(plan), &mut shared)?.map_or_else(Stdio::null, Stdio::from),
         })
     };
     let (stdin, stdout, stderr) = (std_fd(0)?, std_fd(1)?, std_fd(2)?);
     let mut extra_fds = Vec::new();
     for (number, endpoint) in fds.iter().filter(|(n, _)| *n >= 3) {
-        if let Some(fd) = child_fd(endpoint, plan, &mut shared)? {
+        if let Some(fd) = child_fd(endpoint, Some(plan), &mut shared)? {
             extra_fds.push((number as i32, fd));
         }
     }

@@ -284,7 +284,9 @@ fn open(
         Some(bound) if !Opened::seekable(&meta) => {
             File::open(&path).map(|file| Source::Stream(file, bound))
         }
-        _ => Opened::new(&path).map(Source::Opened),
+        _ => File::open(&path)
+            .and_then(Opened::from_file)
+            .map(Source::Opened),
     };
     match source {
         Ok(source) => {

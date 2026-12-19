@@ -56,6 +56,9 @@ pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
     pub redirect_target: bool,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) head: Option<Box<AssignHead>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,90 +70,14 @@ pub(crate) struct AssignHead {
     pub value_start: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Tok {
-    pub kind: TokenKind,
-    pub start: usize,
-    pub end: usize,
-    pub head: Option<Box<AssignHead>>,
-}
-
-impl Tok {
-    pub(crate) fn plain(kind: TokenKind, start: usize, end: usize) -> Self {
-        Self {
-            kind,
-            start,
-            end,
-            head: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Role {
+#[derive(Clone, Copy, Default)]
+pub(crate) enum NextWordRole {
+    #[default]
     Plain,
     Target,
-    Delimiter { strip_tabs: bool },
-}
-
-pub struct Lexer<'a> {
-    parser: Parser<'a>,
-    next_role: Role,
-}
-
-impl<'a> Lexer<'a> {
-    pub fn new(src: &'a str) -> Self {
-        Self {
-            parser: Parser::new(src),
-            next_role: Role::Plain,
-        }
-    }
-
-    pub fn tokenize_all(&mut self) -> Result<Vec<Token>, SyntaxError> {
-        let mut tokens = Vec::new();
-        loop {
-            let tok = self.next_token()?;
-            let eof = tok.kind == TokenKind::Eof;
-            tokens.push(tok);
-            if eof {
-                return Ok(tokens);
-            }
-        }
-    }
-
-    pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
-        let tok = self.parser.lex().map_err(|e| *e)?;
-        let role = std::mem::replace(&mut self.next_role, Role::Plain);
-        let mut redirect_target = false;
-        match &tok.kind {
-            TokenKind::Redirect {
-                kind: RedirectKind::HereDoc,
-                strip_tabs,
-                ..
-            } => {
-                self.next_role = Role::Delimiter {
-                    strip_tabs: *strip_tabs,
-                }
-            }
-            TokenKind::Redirect { .. } => self.next_role = Role::Target,
-            TokenKind::Word(_) => match role {
-                Role::Plain => {}
-                Role::Target => redirect_target = true,
-                Role::Delimiter { strip_tabs } => {
-                    redirect_target = true;
-                    self.parser
-                        .heredoc_range(tok.start, tok.end, strip_tabs)
-                        .map_err(|e| *e)?;
-                }
-            },
-            _ => {}
-        }
-        Ok(Token {
-            span: self.parser.sp(tok.start, tok.end),
-            kind: tok.kind,
-            redirect_target,
-        })
-    }
+    Delimiter {
+        strip_tabs: bool,
+    },
 }
 
 fn redirect(kind: RedirectKind, strip_tabs: bool) -> TokenKind {
@@ -162,6 +89,57 @@ fn redirect(kind: RedirectKind, strip_tabs: bool) -> TokenKind {
 }
 
 impl<'a> Parser<'a> {
+    pub(crate) fn token(&self, kind: TokenKind, start: usize, end: usize) -> Token {
+        Token {
+            kind,
+            span: self.sp(start, end),
+            redirect_target: false,
+            start,
+            end,
+            head: None,
+        }
+    }
+
+    pub(crate) fn next_token(&mut self) -> Result<Token, SyntaxError> {
+        let mut tok = self.lex().map_err(|e| *e)?;
+        let role = std::mem::take(&mut self.next_role);
+        match &tok.kind {
+            TokenKind::Redirect {
+                kind: RedirectKind::HereDoc,
+                strip_tabs,
+                ..
+            } => {
+                self.next_role = NextWordRole::Delimiter {
+                    strip_tabs: *strip_tabs,
+                };
+            }
+            TokenKind::Redirect { .. } => self.next_role = NextWordRole::Target,
+            TokenKind::Word(word) => match role {
+                NextWordRole::Plain => {}
+                NextWordRole::Target => tok.redirect_target = true,
+                NextWordRole::Delimiter { strip_tabs } => {
+                    tok.redirect_target = true;
+                    self.heredoc_range(word, (tok.start, tok.end), strip_tabs)
+                        .map_err(|e| *e)?;
+                }
+            },
+            _ => {}
+        }
+        Ok(tok)
+    }
+
+    pub fn tokenize(src: &'a str) -> Result<Vec<Token>, SyntaxError> {
+        let mut parser = Self::new(src);
+        let mut tokens = Vec::new();
+        loop {
+            let tok = parser.next_token()?;
+            let eof = tok.kind == TokenKind::Eof;
+            tokens.push(tok);
+            if eof {
+                return Ok(tokens);
+            }
+        }
+    }
     pub(crate) fn blanks(&mut self, newlines: bool, comments: bool) {
         while let Some(b) = self.byte() {
             match b {
@@ -219,12 +197,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn lex(&mut self) -> PResult<Tok> {
+    pub(crate) fn lex(&mut self) -> PResult<Token> {
         let test = self.in_test;
         self.blanks(test, !test);
         let start = self.pos;
         let Some(b) = self.byte() else {
-            return Ok(Tok::plain(TokenKind::Eof, start, start));
+            return Ok(self.token(TokenKind::Eof, start, start));
         };
         if b == b'\n' {
             self.pos += 1;
@@ -232,7 +210,7 @@ impl<'a> Parser<'a> {
             if let Some(resume) = self.resume.take() {
                 self.pos = resume;
             }
-            return Ok(Tok::plain(TokenKind::Newline, start, end));
+            return Ok(self.token(TokenKind::Newline, start, end));
         }
         let at = if b.is_ascii_digit() && !test {
             start
@@ -256,8 +234,10 @@ impl<'a> Parser<'a> {
             let (word, head) = self.word_parts(Mode::Command, !test)?;
             let span = self.sp(start, self.pos);
             let kind = TokenKind::Word(Word { parts: word, span });
-            return Ok(Tok {
+            return Ok(Token {
                 kind,
+                span,
+                redirect_target: false,
                 start,
                 end: self.pos,
                 head: head.map(Box::new),
@@ -301,7 +281,7 @@ impl<'a> Parser<'a> {
             })?);
         }
         self.pos = at + len;
-        Ok(Tok::plain(kind, start, self.pos))
+        Ok(self.token(kind, start, self.pos))
     }
 
     fn reject_named_fd(&mut self, start: usize) -> PResult<()> {
@@ -325,13 +305,5 @@ impl<'a> Parser<'a> {
             (start, start + n + 2),
             "use an explicit descriptor number such as `3>file`, or run it with `bash -c '...'`",
         ))
-    }
-}
-
-pub fn needs_more_input(src: &str) -> bool {
-    let mut parser = Parser::new(src);
-    match parser.parse_program() {
-        Ok(_) => parser.dangling,
-        Err(err) => err.at_eof,
     }
 }

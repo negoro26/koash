@@ -6,7 +6,7 @@ use shell_core::exec::{FusedStage, Run, Stage};
 use shell_core::value::Value;
 
 use crate::builtins::cat;
-use crate::builtins::common::{GrepPlan, Window};
+use crate::builtins::common::{GrepPlan, Window, parse_digits};
 use crate::builtins::ls::{self, LsPlan};
 
 pub(crate) enum Fused {
@@ -27,13 +27,6 @@ impl FusedStage for Fused {
     }
 }
 
-fn count(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
 pub(super) fn is_plain_cat(stage: &Stage<'_>) -> bool {
     stage.builtin().is_some_and(|b| b.signature().name == "cat")
         && stage.is_plain_command()
@@ -51,17 +44,20 @@ fn window_of(stage: &Stage<'_>) -> Option<(Window, Option<&'static [&'static str
     let tail_all: &'static [&'static str] = &["-n", "+1"];
     Some(match (builtin.signature().name, args.as_slice()) {
         ("first", []) => (Window::First(1), None),
-        ("first", [n]) => (Window::First(count(n)?), None),
+        ("first", [n]) => (Window::First(parse_digits(n)?), None),
         ("last", []) => (Window::Last(1), None),
-        ("last", [n]) => (Window::Last(count(n)?), None),
+        ("last", [n]) => (Window::Last(parse_digits(n)?), None),
         ("skip", []) => (Window::From(2), Some(drop_none)),
-        ("skip", [n]) => (Window::From(count(n)?.saturating_add(1)), Some(drop_none)),
+        ("skip", [n]) => (
+            Window::From(parse_digits(n)?.saturating_add(1)),
+            Some(drop_none),
+        ),
         ("head", []) => (Window::First(10), None),
-        ("head", ["-n", n]) => (Window::First(count(n)?), None),
+        ("head", ["-n", n]) => (Window::First(parse_digits(n)?), None),
         ("tail", []) => (Window::Last(10), None),
         ("tail", ["-n", n]) => match n.strip_prefix('+') {
-            Some(from) => (Window::From(count(from)?.max(1)), Some(tail_all)),
-            None => (Window::Last(count(n)?), None),
+            Some(from) => (Window::From(parse_digits(from)?.max(1)), Some(tail_all)),
+            None => (Window::Last(parse_digits(n)?), None),
         },
         _ => return None,
     })

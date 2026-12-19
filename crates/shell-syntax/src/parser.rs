@@ -4,7 +4,7 @@ use crate::ast::{
     Redirection, SimpleCommand, Timing, Word, WordPart,
 };
 use crate::code::Code;
-use crate::lexer::{AssignHead, PResult, SyntaxError, Tok, TokenKind};
+use crate::lexer::{AssignHead, NextWordRole, PResult, SyntaxError, Token, TokenKind};
 use crate::reserved::{self, Role};
 use crate::span::Span;
 use crate::word::{merge_literals, plain_text};
@@ -65,13 +65,14 @@ struct Opener {
 
 pub struct Parser<'a> {
     pub(crate) src: &'a str,
+    pub(crate) root: &'a str,
     pub(crate) bytes: &'a [u8],
     pub(crate) pos: usize,
     pub(crate) coords: Coords,
-    pub(crate) ahead: Option<Tok>,
+    pub(crate) ahead: Option<Token>,
+    pub(crate) next_role: NextWordRole,
     pub(crate) resume: Option<usize>,
     pub(crate) depth: usize,
-    pub(crate) dangling: bool,
     pub(crate) in_test: bool,
     pub(crate) last_end: usize,
 }
@@ -80,13 +81,14 @@ impl<'a> Parser<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
         Self {
             src,
+            root: src,
             bytes: src.as_bytes(),
             pos: 0,
             coords: Coords::Offset(0),
             ahead: None,
+            next_role: NextWordRole::Plain,
             resume: None,
             depth: 0,
-            dangling: false,
             in_test: false,
             last_end: 0,
         }
@@ -96,8 +98,12 @@ impl<'a> Parser<'a> {
         Self::new(src).parse_program().map_err(|e| *e)
     }
 
-    pub(crate) fn child<'b>(&self, text: &'b str, coords: Coords) -> Parser<'b> {
+    pub(crate) fn child<'b>(&self, text: &'b str, coords: Coords) -> Parser<'b>
+    where
+        'a: 'b,
+    {
         let mut child = Parser::new(text);
+        child.root = self.root;
         child.coords = coords;
         child.depth = self.depth;
         child
@@ -182,18 +188,18 @@ impl<'a> Parser<'a> {
         Ok(self.front_op())
     }
 
-    pub(crate) fn bump(&mut self) -> Tok {
+    pub(crate) fn bump(&mut self) -> Token {
         let tok = self
             .ahead
             .take()
-            .unwrap_or_else(|| Tok::plain(TokenKind::Eof, self.pos, self.pos));
+            .unwrap_or_else(|| self.token(TokenKind::Eof, self.pos, self.pos));
         self.last_end = tok.end;
         tok
     }
 
     fn front_text(&self) -> Option<&str> {
         match &self.ahead {
-            Some(Tok {
+            Some(Token {
                 kind: TokenKind::Word(word),
                 ..
             }) => plain_text(word),
@@ -216,7 +222,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn take_word(&mut self, what: &str) -> PResult<Word> {
         self.look()?;
         match self.ahead.take() {
-            Some(Tok {
+            Some(Token {
                 kind: TokenKind::Word(mut word),
                 end,
                 ..
@@ -475,19 +481,17 @@ impl<'a> Parser<'a> {
     }
 
     fn select_loop(&mut self) -> PResult<bool> {
-        let (ahead, pos, last_end, resume, dangling) = (
+        let (ahead, pos, last_end, resume) = (
             self.ahead.take(),
             self.pos,
             self.last_end,
             self.resume.take(),
-            self.dangling,
         );
         let out = self.select_words_in();
         self.ahead = ahead;
         self.pos = pos;
         self.last_end = last_end;
         self.resume = resume;
-        self.dangling = dangling;
         out
     }
 
@@ -496,7 +500,7 @@ impl<'a> Parser<'a> {
         self.look()?;
         let named = matches!(
             &self.ahead,
-            Some(Tok {
+            Some(Token {
                 kind: TokenKind::Word(word),
                 ..
             }) if plain_text(word).is_some_and(|text| Name::parse(text).is_some())
@@ -825,11 +829,12 @@ impl<'a> Parser<'a> {
         loop {
             match self.look()? {
                 Op::Word => {
-                    let Tok {
+                    let Token {
                         kind: TokenKind::Word(mut word),
                         head,
                         start: tok_start,
                         end: tok_end,
+                        ..
                     } = self.bump()
                     else {
                         break;
@@ -953,7 +958,8 @@ impl<'a> Parser<'a> {
         let span = self.sp(op.start, self.last_end);
         let (kind, target) = match kind {
             RedirectKind::HereDoc => {
-                let (start, end, quoted) = self.heredoc_range(tstart, tend, strip_tabs)?;
+                let (start, end, quoted) =
+                    self.heredoc_range(&target, (tstart, tend), strip_tabs)?;
                 (kind, self.heredoc_body(start, end, quoted, strip_tabs)?)
             }
             RedirectKind::DupWrite

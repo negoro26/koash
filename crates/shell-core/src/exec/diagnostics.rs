@@ -1,4 +1,17 @@
+use crate::value::{Code, StructuredDiagnostic};
 use shell_syntax::SyntaxError;
+
+pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(code, message, None, None)
+}
+
+pub(crate) fn diag_cause(
+    code: Code,
+    what: &str,
+    cause: impl std::fmt::Display,
+) -> StructuredDiagnostic {
+    diag(code, format!("{what}: {cause}"))
+}
 
 pub fn line_and_column(source: &str, offset: usize) -> (usize, usize) {
     let before = source.get(..offset).unwrap_or(source);

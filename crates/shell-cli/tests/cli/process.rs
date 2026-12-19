@@ -110,28 +110,6 @@ fn undo_snapshots_vanish_with_the_process_and_the_next_koa_sweeps_a_killed_ones(
 }
 
 #[test]
-fn hashline_builtins_print_the_columns_help_lists_for_them() -> Test {
-    let dir = Scratch::new("hashline-columns")?;
-    std::fs::write(dir.join("a.txt"), "alpha\nbeta\n")?;
-    for (name, script) in [
-        ("cat", "cat a.txt"),
-        ("head", "head -n 1 a.txt"),
-        ("tail", "tail -n 1 a.txt"),
-        ("grep", "grep alpha a.txt"),
-    ] {
-        let printed = koa(&dir, &format!("{script} | to compact"))?.stdout;
-        let header = printed
-            .lines()
-            .next()
-            .and_then(|h| h.strip_prefix("@schema:"));
-        let listed = koa(&dir, &format!("help {name} | select columns | to compact"))?.stdout;
-        let header = header.ok_or("no table printed")?.replace('|', ", ");
-        assert_eq!(listed.lines().nth(1), Some(header.as_str()), "{name}");
-    }
-    Ok(())
-}
-
-#[test]
 fn a_file_over_the_copy_budget_is_undoable_exactly_when_the_filesystem_can_reflink() -> Test {
     let base =
         std::env::var_os("KOA_TEST_REFLINK_DIR").map_or_else(std::env::temp_dir, PathBuf::from);

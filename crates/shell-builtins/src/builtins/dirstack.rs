@@ -2,7 +2,7 @@ use shell_core::Session;
 use shell_core::value::{Code, Column, Record, Rows, StructuredDiagnostic, Value, record};
 
 use super::cd::{enter, resolve};
-use super::common::usage_error;
+use super::common::{all_digits, usage_error};
 use super::fs_ops::describe;
 use crate::simple;
 use shell_core::exec::args::Args;
@@ -140,9 +140,7 @@ fn run_dirs(session: &mut Session, args: &[String]) -> Run {
 }
 
 fn is_rotation(operand: &str) -> bool {
-    operand
-        .strip_prefix('+')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    operand.strip_prefix('+').is_some_and(all_digits)
 }
 
 fn dir_error(message: impl Into<String>) -> StructuredDiagnostic {

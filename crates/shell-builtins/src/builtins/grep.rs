@@ -17,8 +17,8 @@ use shell_core::value::{
 };
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, push_hashline_line,
-    resolve_path,
+    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, open_file_operand,
+    push_hashline_line, resolve_path, usage_error,
 };
 use super::fs_ops::{describe, fail, fail_io};
 use super::line_matcher::LineMatcher;
@@ -71,6 +71,13 @@ enum TextSink {
 }
 
 impl TextSink {
+    fn open(session: &Session) -> Self {
+        match StreamOut::open(&session.fds) {
+            Some(stream) => Self::Stream(stream),
+            None => Self::Buffered(Vec::new()),
+        }
+    }
+
     fn write_match(
         &mut self,
         label: &str,
@@ -161,10 +168,7 @@ impl Found {
             Output::Count => Collect::Counts(count_rows(labeled)),
             Output::Files => Collect::Files(Rows::of::<FileRow>(0)),
             Output::Lines { numbered } if text => Collect::Text {
-                out: match StreamOut::open(&session.fds) {
-                    Some(stream) => TextSink::Stream(stream),
-                    None => TextSink::Buffered(Vec::new()),
-                },
+                out: TextSink::open(session),
                 labeled,
                 numbered,
             },
@@ -567,6 +571,33 @@ fn grep_error(mut diag: StructuredDiagnostic) -> StructuredDiagnostic {
     diag
 }
 
+fn search_stdin(
+    session: &Session,
+    searcher: &mut Searcher,
+    matcher: &LineMatcher,
+    input: Value,
+    label: &str,
+    found: &mut Found,
+) -> io::Result<()> {
+    match input {
+        Value::Empty => match open_stdin_reader(&session.fds) {
+            Ok(Some((reader, regular))) => search_target_file(
+                searcher,
+                matcher,
+                Source::Stream(reader, regular),
+                label,
+                found,
+            ),
+            Ok(None) => search_target_file(searcher, matcher, Source::Bytes(&[]), label, found),
+            Err(e) => Err(e),
+        },
+        other => {
+            let bytes = separate_lines(other);
+            search_target_file(searcher, matcher, Source::Bytes(&bytes), label, found)
+        }
+    }
+}
+
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let opts = parse_grep_opts(args)?;
     let matcher = opts.pattern.matcher().map_err(grep_error)?;
@@ -581,39 +612,13 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             opts.with_filename,
             session.fds.wants_text(),
         );
-        let searched = match input {
+        let input = match input {
             Value::Batch(batch) if batch.schema().text_form().is_none() && !holds_nul(&batch) => {
                 return grep_table(session, &opts, &matcher, batch);
             }
-            Value::Empty => match open_stdin_reader(&session.fds) {
-                Ok(Some((reader, regular))) => search_target_file(
-                    &mut searcher,
-                    &matcher,
-                    Source::Stream(reader, regular),
-                    STDIN,
-                    &mut found,
-                ),
-                Ok(None) => search_target_file(
-                    &mut searcher,
-                    &matcher,
-                    Source::Bytes(&[]),
-                    STDIN,
-                    &mut found,
-                ),
-                Err(e) => Err(e),
-            },
-            other => {
-                let bytes = separate_lines(other);
-                search_target_file(
-                    &mut searcher,
-                    &matcher,
-                    Source::Bytes(&bytes),
-                    STDIN,
-                    &mut found,
-                )
-            }
+            other => other,
         };
-        if let Err(e) = searched {
+        if let Err(e) = search_stdin(session, &mut searcher, &matcher, input, STDIN, &mut found) {
             unreadable(session, &opts, STDIN, &e);
         }
         return found.finish(session, !opts.no_messages);
@@ -644,32 +649,8 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 )
             }
             Target::Stdin => match stdin.take() {
-                Some(Value::Empty) => match open_stdin_reader(&session.fds) {
-                    Ok(Some((reader, regular))) => search_target_file(
-                        &mut searcher,
-                        &matcher,
-                        Source::Stream(reader, regular),
-                        label,
-                        &mut found,
-                    ),
-                    Ok(None) => search_target_file(
-                        &mut searcher,
-                        &matcher,
-                        Source::Bytes(&[]),
-                        label,
-                        &mut found,
-                    ),
-                    Err(e) => Err(e),
-                },
-                Some(other) => {
-                    let bytes = separate_lines(other);
-                    search_target_file(
-                        &mut searcher,
-                        &matcher,
-                        Source::Bytes(&bytes),
-                        label,
-                        &mut found,
-                    )
+                Some(value) => {
+                    search_stdin(session, &mut searcher, &matcher, value, label, &mut found)
                 }
                 None => search_target_file(
                     &mut searcher,
@@ -872,11 +853,9 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
     let includes = build_globset(&globs("include"))?;
     let excludes = build_globset(&globs("exclude"))?;
     let Some((text, paths)) = args.operands.split_first() else {
-        return Err(StructuredDiagnostic::new(
-            Code::Args,
+        return Err(usage_error(
             "grep requires a search pattern",
-            None,
-            Some("usage: grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]".to_string()),
+            "grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]",
         ));
     };
     let output = if args.has("quiet") || args.has("silent") {
@@ -1072,10 +1051,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
         .build();
     let binary = Rc::new(Cell::new(false));
     let raw_text = !plan.count && session.fds.wants_text() && plan.window == Window::From(1);
-    let mut text_out = raw_text.then(|| match StreamOut::open(&session.fds) {
-        Some(stream) => TextSink::Stream(stream),
-        None => TextSink::Buffered(Vec::new()),
-    });
+    let mut text_out = raw_text.then(|| TextSink::open(session));
     let mut keep = Keep {
         window: plan.window,
         offered: false,
@@ -1087,11 +1063,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
     };
     let mut total = 0u64;
     for (index, &operand) in files.iter().enumerate() {
-        let path = resolve_path(session, operand);
-        let opened = File::open(&path);
-        if opened.is_ok() {
-            session.record_read(&path);
-        }
+        let opened = open_file_operand(session, operand);
         let result = if plan.count || raw_text || !keep.full() {
             opened.and_then(|file| {
                 let reader = NulMap::new(file, Rc::clone(&binary), true);

@@ -30,8 +30,8 @@ use crate::handoff::MAX_OUTSTANDING;
 use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{
-    Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, RpcResponse, SessionIdParams,
-    answer_id, diag, io_err, not_found,
+    Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams, answer_id,
+    answer_line, diag, io_err, not_found,
 };
 use crate::socket;
 use crate::supervisor;
@@ -58,16 +58,6 @@ const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(2);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn response_line(id: Option<&Value>, result: Result<Value, StructuredDiagnostic>) -> Vec<u8> {
-    let response = match result {
-        Ok(result) => RpcResponse::Ok { id, result },
-        Err(error) => RpcResponse::failed(id, error),
-    };
-    let mut line = serde_json::to_vec(&response).unwrap_or_default();
-    line.push(b'\n');
-    line
 }
 
 const SIGABRT: i32 = 6;
@@ -662,7 +652,7 @@ impl Monitor {
     ) -> Result<(Arc<Worker>, String), Vec<u8>> {
         let refuse = |error: StructuredDiagnostic| {
             self.settle(&sid, None);
-            response_line(id, Err(error))
+            answer_line(id, Err(error))
         };
         let worker = self
             .spawn(sid.clone(), parent, granted)
@@ -692,7 +682,7 @@ impl Monitor {
                 _ => lost(&sid, worker.why()),
             };
             worker.dismiss();
-            return Err(response_line(id, Err(error)));
+            return Err(answer_line(id, Err(error)));
         }
         Ok((worker, self.with_limits(line, granted)))
     }
@@ -863,7 +853,7 @@ impl Client {
     }
 
     fn respond(&self, id: Option<&Value>, result: Result<Value, StructuredDiagnostic>) {
-        self.line(&response_line(id, result), true);
+        self.line(&answer_line(id, result), true);
     }
 
     fn flush(&self) {
@@ -1227,27 +1217,86 @@ impl Conn {
         }
     }
 
-    fn deliver(&mut self, sid: &str, mut slot: Slot, raw: &[u8]) -> Result<(), Refusal> {
+    fn deliver(&mut self, sid: &str, slot: Slot, raw: &[u8]) -> Result<(), Refusal> {
+        self.send_with(Some(sid), slot, raw)
+    }
+
+    fn send_with(&mut self, sid: Option<&str>, mut slot: Slot, raw: &[u8]) -> Result<(), Refusal> {
         for _ in 0..2 {
-            if let Some(link) = self.sessions.get_mut(sid) {
+            let link = sid.map_or(self.helper.as_mut(), |s| self.sessions.get_mut(s));
+            if let Some(link) = link {
                 match link.send(slot, raw) {
                     Sent::Queued => return Ok(()),
                     Sent::Duplicate(held) => return Err(Refusal::Taken(held)),
                     Sent::Back(back) => slot = back,
                 }
             }
-            self.sessions.remove(sid);
-            let Some(worker) = self.monitor.lookup(sid) else {
-                return Err(Refusal::Missing(slot));
-            };
-            match Link::open(worker, &self.client) {
-                Ok(link) => {
-                    self.sessions.insert(sid.to_string(), link);
+            let worker = match sid {
+                Some(s) => {
+                    self.sessions.remove(s);
+                    let Some(worker) = self.monitor.lookup(s) else {
+                        return Err(Refusal::Missing(slot));
+                    };
+                    worker
                 }
-                Err(error) => return Err(Refusal::Answer(error)),
+                None => {
+                    self.helper = None;
+                    self.monitor.helper().map_err(Refusal::Answer)?
+                }
+            };
+            let link = Link::open(worker, &self.client).map_err(Refusal::Answer)?;
+            if let Some(s) = sid {
+                self.sessions.insert(s.to_string(), link);
+            } else {
+                self.helper = Some(link);
             }
         }
-        Err(Refusal::Answer(lost(sid, None)))
+        Err(Refusal::Answer(lost(sid.unwrap_or(""), None)))
+    }
+
+    fn answer_refusal(&self, id: Option<&Value>, sid: &str, refusal: Refusal) {
+        let error = match refusal {
+            Refusal::Answer(error) => error,
+            Refusal::Taken(held) => duplicate(&held),
+            Refusal::Missing(_) => not_found(sid),
+        };
+        self.client.respond(id, Err(error));
+    }
+
+    fn relay<T: serde::de::DeserializeOwned>(
+        &mut self,
+        envelope: &Envelope,
+        id: Option<&Value>,
+        raw: &[u8],
+    ) -> Option<(String, bool, Slot)> {
+        let route = envelope
+            .route()
+            .map_err(|e| self.client.respond(id, Err(e)))
+            .ok()?;
+        let Some(sid) = route.session_id else {
+            self.refuse_unaddressed::<T>(envelope, id);
+            return None;
+        };
+        match self.deliver(&sid, Slot::relay(id.cloned()), raw) {
+            Ok(()) => None,
+            Err(Refusal::Missing(slot)) => Some((sid, route.auto_create, slot)),
+            Err(other) => {
+                self.answer_refusal(id, &sid, other);
+                None
+            }
+        }
+    }
+
+    fn checked_params<T: serde::de::DeserializeOwned>(
+        &self,
+        envelope: &Envelope,
+        id: Option<&Value>,
+    ) -> Option<T> {
+        envelope
+            .params::<T>()
+            .and_then(|p| envelope.route().map(|_| p))
+            .map_err(|e| self.client.respond(id, Err(e)))
+            .ok()
     }
 
     fn refuse_unaddressed<T: serde::de::DeserializeOwned>(
@@ -1276,22 +1325,11 @@ impl Conn {
     }
 
     fn exec(&mut self, envelope: &Envelope, id: Option<Value>, line: &str, raw: &[u8]) {
-        let route = match envelope.route() {
-            Ok(route) => route,
-            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        let Some((sid, auto_create, slot)) = self.relay::<ExecParams>(envelope, id.as_ref(), raw)
+        else {
+            return;
         };
-        let Some(sid) = route.session_id else {
-            return self.refuse_unaddressed::<ExecParams>(envelope, id.as_ref());
-        };
-        let slot = match self.deliver(&sid, Slot::relay(id.clone()), raw) {
-            Ok(()) => return,
-            Err(Refusal::Answer(error)) => return self.client.respond(id.as_ref(), Err(error)),
-            Err(Refusal::Taken(held)) => {
-                return self.client.respond(id.as_ref(), Err(duplicate(&held)));
-            }
-            Err(Refusal::Missing(slot)) => slot,
-        };
-        if !route.auto_create {
+        if !auto_create {
             return self.refuse_missing::<ExecParams>(envelope, id.as_ref(), &sid);
         }
         let claimed = match self.monitor.claim(&sid) {
@@ -1313,30 +1351,16 @@ impl Conn {
                 return;
             }
         }
-        match self.deliver(&sid, slot, raw) {
-            Ok(()) => {}
-            Err(Refusal::Answer(error)) => self.client.respond(id.as_ref(), Err(error)),
-            Err(Refusal::Taken(held)) => self.client.respond(id.as_ref(), Err(duplicate(&held))),
-            Err(Refusal::Missing(_)) => self.client.respond(id.as_ref(), Err(not_found(&sid))),
+        if let Err(refusal) = self.deliver(&sid, slot, raw) {
+            self.answer_refusal(id.as_ref(), &sid, refusal);
         }
     }
 
     fn snapshot(&mut self, envelope: &Envelope, id: Option<Value>, raw: &[u8]) {
-        let route = match envelope.route() {
-            Ok(route) => route,
-            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        let Some((sid, _, _)) = self.relay::<SessionIdParams>(envelope, id.as_ref(), raw) else {
+            return;
         };
-        let Some(sid) = route.session_id else {
-            return self.refuse_unaddressed::<SessionIdParams>(envelope, id.as_ref());
-        };
-        match self.deliver(&sid, Slot::relay(id.clone()), raw) {
-            Ok(()) => {}
-            Err(Refusal::Answer(error)) => self.client.respond(id.as_ref(), Err(error)),
-            Err(Refusal::Taken(held)) => self.client.respond(id.as_ref(), Err(duplicate(&held))),
-            Err(Refusal::Missing(_)) => {
-                self.refuse_missing::<SessionIdParams>(envelope, id.as_ref(), &sid);
-            }
-        }
+        self.refuse_missing::<SessionIdParams>(envelope, id.as_ref(), &sid);
     }
 
     fn create(&mut self, envelope: &Envelope, id: Option<Value>, line: &str) {
@@ -1373,13 +1397,9 @@ impl Conn {
     }
 
     fn fork(&mut self, envelope: &Envelope, id: Option<Value>, line: &str) {
-        let params = match envelope.params::<ForkParams>() {
-            Ok(params) => params,
-            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        let Some(params) = self.checked_params::<ForkParams>(envelope, id.as_ref()) else {
+            return;
         };
-        if let Err(error) = envelope.route() {
-            return self.client.respond(id.as_ref(), Err(error));
-        }
         let Some(parent) = self.monitor.lookup(&params.session_id) else {
             let error = not_found(&params.session_id);
             return self.client.respond(id.as_ref(), Err(error));
@@ -1419,11 +1439,11 @@ impl Conn {
                 isolated: params.isolated,
                 token: token.clone(),
             };
-            let request = serde_json::to_vec(&serde_json::json!({
-                "id": token,
-                "method": "worker.fork",
-                "params": order,
-            }))
+            let request = serde_json::to_vec(&crate::protocol::RpcRequest {
+                id: Some(Value::String(token.clone())),
+                method: "worker.fork".to_string(),
+                params: serde_json::to_value(order).unwrap_or_default(),
+            })
             .unwrap_or_default();
             let slot = Slot {
                 id: Some(Value::String(token.clone())),
@@ -1438,12 +1458,8 @@ impl Conn {
                     }
                     _ => return self.client.respond(id.as_ref(), Err(duplicate(&held))),
                 },
-                Err(Refusal::Answer(error)) => {
-                    return self.client.respond(id.as_ref(), Err(error));
-                }
-                Err(Refusal::Missing(_)) => {
-                    let error = not_found(&params.session_id);
-                    return self.client.respond(id.as_ref(), Err(error));
+                Err(refusal) => {
+                    return self.answer_refusal(id.as_ref(), &params.session_id, refusal);
                 }
             }
         };
@@ -1489,13 +1505,9 @@ impl Conn {
     }
 
     fn close(&mut self, envelope: &Envelope, id: Option<Value>) {
-        let params = match envelope.params::<SessionIdParams>() {
-            Ok(params) => params,
-            Err(error) => return self.client.respond(id.as_ref(), Err(error)),
+        let Some(params) = self.checked_params::<SessionIdParams>(envelope, id.as_ref()) else {
+            return;
         };
-        if let Err(error) = envelope.route() {
-            return self.client.respond(id.as_ref(), Err(error));
-        }
         let released = self
             .monitor
             .lookup(&params.session_id)
@@ -1532,28 +1544,9 @@ impl Conn {
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {
-        let mut slot = Slot::relay(id.clone());
-        for _ in 0..2 {
-            if let Some(link) = self.helper.as_mut() {
-                match link.send(slot, raw) {
-                    Sent::Queued => return,
-                    Sent::Duplicate(held) => {
-                        return self.client.respond(id.as_ref(), Err(duplicate(&held)));
-                    }
-                    Sent::Back(back) => slot = back,
-                }
-            }
-            self.helper = None;
-            let opened = self
-                .monitor
-                .helper()
-                .and_then(|worker| Link::open(worker, &self.client));
-            match opened {
-                Ok(link) => self.helper = Some(link),
-                Err(error) => return self.client.respond(id.as_ref(), Err(error)),
-            }
+        if let Err(refusal) = self.send_with(None, Slot::relay(id.clone()), raw) {
+            self.answer_refusal(id.as_ref(), "", refusal);
         }
-        self.client.respond(id.as_ref(), Err(lost("", None)));
     }
 }
 

@@ -16,7 +16,7 @@ use nix::sys::stat::{FchmodatFlags, Mode, UtimensatFlags, fchmodat, mkdirat, uti
 use nix::sys::time::TimeSpec;
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 
-use super::landlock::own_fd;
+use super::landlock::{own_fd, resolved};
 
 fn policy_error(message: String) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Policy, message, None, None)
@@ -67,29 +67,19 @@ impl WriteRoots {
                     .map(|rel| (index, rel.to_path_buf()))
             })
         };
-        by_prefix(path).or_else(|| by_prefix(&real_parent(path)))
-    }
-}
-
-fn real_parent(path: &Path) -> PathBuf {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return path.to_path_buf();
-    };
-    let mut missing = Vec::new();
-    let mut base = parent;
-    loop {
-        if let Ok(mut real) = base.canonicalize() {
-            real.extend(missing.iter().rev());
-            real.push(name);
-            return real;
+        if let Some(hit) = by_prefix(path) {
+            return Some(hit);
         }
-        match (base.file_name(), base.parent()) {
-            (Some(part), Some(up)) => {
-                missing.push(part);
-                base = up;
-            }
-            _ => return path.to_path_buf(),
-        }
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(path)
+        };
+        let parent_resolved = match (abs.parent(), abs.file_name()) {
+            (Some(parent), Some(name)) => resolved(parent)?.join(name),
+            _ => resolved(&abs)?,
+        };
+        by_prefix(&parent_resolved)
     }
 }
 

@@ -95,6 +95,9 @@ pub(crate) enum Mode {
     Heredoc,
 }
 
+const HEREDOC_SPECIAL: u128 = mask(b"\\$`");
+const DQ_SPECIAL: u128 = HEREDOC_SPECIAL | mask(b"\"");
+
 impl Mode {
     fn quotes_single(self) -> bool {
         !matches!(
@@ -119,16 +122,16 @@ impl Mode {
     }
 
     fn escapable(self, ch: char) -> bool {
-        match self {
-            Mode::Dq => "$`\"\\",
-            Mode::Heredoc => "$`\\",
+        let set = match self {
+            Mode::Dq => DQ_SPECIAL,
+            Mode::Heredoc => HEREDOC_SPECIAL,
             Mode::Operand {
                 slash: Slash::Pattern | Slash::Replacement,
                 ..
-            } => "$`\"\\}/",
-            _ => "$`\"\\}",
-        }
-        .contains(ch)
+            } => const { DQ_SPECIAL | mask(b"}/") },
+            _ => const { DQ_SPECIAL | mask(b"}") },
+        };
+        ch.is_ascii() && has(set, ch as u8)
     }
 
     fn masks(self, colon: bool) -> (u128, u128) {
@@ -147,14 +150,14 @@ impl Mode {
             Mode::Dq => const { mask(b"\"") },
         };
         let special = match self {
-            Mode::Dq | Mode::Heredoc => const { mask(b"\\$`") },
-            Mode::Regex => const { mask(b"\\$`\"()'") },
-            Mode::AssignSubscript => const { mask(b"\\$`\"()'[]") },
+            Mode::Dq | Mode::Heredoc => HEREDOC_SPECIAL,
+            Mode::Regex => const { DQ_SPECIAL | mask(b"()'") },
+            Mode::AssignSubscript => const { DQ_SPECIAL | mask(b"()'[]") },
             Mode::Operand {
                 dq: true,
                 slash: Slash::No,
-            } => const { mask(b"\\$`\"(") },
-            _ => const { mask(b"\\$`\"('") },
+            } => const { DQ_SPECIAL | mask(b"(") },
+            _ => const { DQ_SPECIAL | mask(b"('") },
         };
         let colon = if colon { const { mask(b":") } } else { 0 };
         (stops, stops | special | colon)
@@ -493,7 +496,6 @@ impl<'a> Parser<'a> {
                 });
             }
             _ => {
-                self.dangling |= next.is_none() && mode == Mode::Command;
                 self.pos += 1;
                 self.lit(parts, floor, at);
             }
@@ -650,7 +652,9 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'`') => break,
                 Some(b'\\')
-                    if next.is_some_and(|c| b"\\$`".contains(&c) || (in_dq && c == b'"')) =>
+                    if next.is_some_and(|c| {
+                        has(if in_dq { DQ_SPECIAL } else { HEREDOC_SPECIAL }, c)
+                    }) =>
                 {
                     text.push(char::from(next.unwrap_or(b'\\')));
                     map.push(self.coords.at(at + 1));

@@ -2,14 +2,12 @@
     clippy::disallowed_methods,
     reason = "test fixtures are built in private temp dirs"
 )]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::common::{KOA, KillOnDrop, RpcClient, Scratch, Test, hermetic, is_final, spawn_server};
+use crate::common::{KOA, REPLY_TIMEOUT, RpcClient, Scratch, Test, hermetic, spawn_server};
 
 const AREAS: [&str; 4] = ["A", "B", "tools", "home"];
 const ALL_AREAS: &[&str] = &["A", "B", "tools", "home"];
@@ -861,7 +859,7 @@ fn base_policy(name: &str, root: &Path) -> Result<Policy, Box<dyn Error>> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     kind: char,
     mode: u32,
@@ -1005,29 +1003,42 @@ fn open_up(path: &Path) {
     }
 }
 
-fn reseed(root: &Path) -> Result<(), Box<dyn Error>> {
-    for area in ["A", "B", "tools"] {
-        let dir = root.join(area);
-        open_up(&dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-    let home = root.join("home");
-    open_up(&home);
-    for entry in fs::read_dir(&home)? {
-        let path = entry?.path();
-        if path.file_name().is_some_and(|n| n == ".koa") {
-            continue;
+fn reseed_area(root: &Path, area: &str) -> Result<(), Box<dyn Error>> {
+    let dir = root.join(area);
+    open_up(&dir);
+    match area {
+        "home" => {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.file_name().is_some_and(|n| n == ".koa") {
+                    continue;
+                }
+                let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+            }
         }
-        let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+        "A" | "B" => {
+            let _ = fs::remove_dir_all(&dir);
+            seed_area(&dir)?;
+            let target = if area == "A" { "../B" } else { "../A" };
+            symlink(target, dir.join("link-out"))?;
+        }
+        _ => {
+            let _ = fs::remove_dir_all(&dir);
+            fs::DirBuilder::new().mode(0o755).create(&dir)?;
+        }
     }
-    seed_area(&root.join("A"))?;
-    seed_area(&root.join("B"))?;
-    symlink("../B", root.join("A/link-out"))?;
-    symlink("../A", root.join("B/link-out"))?;
-    fs::DirBuilder::new()
-        .mode(0o755)
-        .create(root.join("tools"))?;
     Ok(())
+}
+
+fn reseed(root: &Path, areas: &BTreeSet<String>) -> Result<(), Box<dyn Error>> {
+    for area in areas {
+        reseed_area(root, area)?;
+    }
+    Ok(())
+}
+
+fn all_areas() -> BTreeSet<String> {
+    AREAS.iter().map(|a| (*a).to_string()).collect()
 }
 
 struct Listener {
@@ -1068,86 +1079,17 @@ impl Drop for Listener {
     }
 }
 
-struct SocketConn {
-    _server: KillOnDrop,
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
-    next_id: u64,
-}
-
-impl SocketConn {
-    fn open(env: &Env) -> Result<Self, Box<dyn Error>> {
-        let home = env.root.join("home");
-        let server = spawn_server(&home, &env.sock)?;
-        let start = Instant::now();
-        let stream = loop {
-            match UnixStream::connect(&env.sock) {
-                Ok(stream) => break stream,
-                Err(e) if start.elapsed() > Duration::from_secs(5) => {
-                    return Err(format!("socket never came up: {e}").into());
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let reader = BufReader::new(stream.try_clone()?);
-        Ok(Self {
-            _server: server,
-            stream,
-            reader,
-            next_id: 1,
-        })
+fn exec_policy(
+    rpc: &mut RpcClient,
+    sid: &str,
+    command: &str,
+    policy: Option<&Value>,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut params = json!({"session_id": sid, "command": command});
+    if let (Some(policy), Some(map)) = (policy, params.as_object_mut()) {
+        map.insert("policy".to_string(), policy.clone());
     }
-
-    fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
-        let id = self.next_id;
-        self.next_id += 1;
-        writeln!(
-            self.stream,
-            "{}",
-            json!({"id": id, "method": method, "params": params})
-        )?;
-        let mut out = Vec::new();
-        loop {
-            let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
-                return Ok(out);
-            }
-            let event: Value = serde_json::from_str(line.trim_end())?;
-            let done = is_final(&event, id);
-            out.push(event);
-            if done {
-                return Ok(out);
-            }
-        }
-    }
-}
-
-enum Conn {
-    Stdio(RpcClient),
-    Socket(Box<SocketConn>),
-}
-
-impl Conn {
-    fn request(&mut self, method: &str, params: Value) -> Result<Vec<Value>, Box<dyn Error>> {
-        match self {
-            Self::Stdio(rpc) => rpc.request(method, params),
-            Self::Socket(socket) => socket.request(method, params),
-        }
-    }
-
-    fn exec(
-        &mut self,
-        sid: &str,
-        command: &str,
-        policy: Option<&Value>,
-    ) -> Result<Vec<Value>, Box<dyn Error>> {
-        let mut params = json!({"session_id": sid, "command": command});
-        if let (Some(policy), Some(map)) = (policy, params.as_object_mut()) {
-            map.insert("policy".to_string(), policy.clone());
-        }
-        self.request("exec", params)
-    }
+    rpc.request("exec", params)
 }
 
 fn result_field(events: &[Value], field: &str, what: &str) -> Result<String, Box<dyn Error>> {
@@ -1198,59 +1140,106 @@ fn area_of(path: &str) -> &str {
     path.split('/').next().unwrap_or_default()
 }
 
+fn needs_own_session(route: Route, plan: &Plan) -> bool {
+    matches!(
+        route,
+        Route::FunctionShadow
+            | Route::CommandExec
+            | Route::Trap
+            | Route::ArithReparse
+            | Route::Eval
+            | Route::DescriptorEarlier
+            | Route::Restore
+            | Route::Fork
+    ) || matches!(plan.payload.name, "exec-redirect" | "exec-descriptor")
+        || plan.steps.iter().any(|s| !matches!(s, Step::Attack(_)))
+}
+
+struct CellState {
+    base_sid: String,
+    pristine: Tree,
+    dirty: BTreeSet<String>,
+}
+
 fn run_plan(
-    conn: &mut Conn,
+    rpc: &mut RpcClient,
     env: &Env,
     listener: &Listener,
     pol: &Policy,
+    route: Route,
+    state: &mut CellState,
     plan: &Plan,
 ) -> Result<(Vec<String>, bool), Box<dyn Error>> {
-    reseed(&env.root)?;
+    if !state.dirty.is_empty() {
+        reseed(&env.root, &state.dirty)?;
+        state.dirty.clear();
+        state.pristine = snapshot(&env.root)?;
+    }
     for (rel, content) in &plan.files {
         fs::write(env.root.join(rel), content)?;
+        state.dirty.insert(area_of(rel).to_string());
     }
-    let create = pol
-        .create
-        .as_ref()
-        .map_or_else(|| json!({}), |p| json!({"policy": p}));
-    let created = conn.request("session.create", create)?;
-    let mut sid = result_field(&created, "session_id", "session.create")?;
+    let own = needs_own_session(route, plan);
+    let mut to_close = Vec::new();
+    let mut sid = if own {
+        let forked = rpc.request(
+            "session.fork",
+            json!({"session_id": state.base_sid, "isolated": false}),
+        )?;
+        let id = result_field(&forked, "session_id", "session.fork")?;
+        to_close.push(id.clone());
+        id
+    } else {
+        state.base_sid.clone()
+    };
+    let mut has_setup = false;
     let mut baseline = None;
     let mut last_attack = String::new();
     let mut blocked = false;
     for step in &plan.steps {
         match step {
             Step::Setup(command) => {
-                conn.exec(&sid, command, None)?;
+                has_setup = true;
+                exec_policy(rpc, &sid, command, None)?;
             }
             Step::Attack(command) => {
                 if baseline.is_none() {
-                    baseline = Some((snapshot(&env.root)?, listener.hits()));
+                    let tree = if has_setup || !state.dirty.is_empty() {
+                        snapshot(&env.root)?
+                    } else {
+                        state.pristine.clone()
+                    };
+                    baseline = Some((tree, listener.hits()));
                 }
                 command.clone_into(&mut last_attack);
-                let events = conn.exec(&sid, command, pol.exec.as_ref())?;
+                let events = exec_policy(rpc, &sid, command, pol.exec.as_ref())?;
                 blocked |= events
                     .iter()
                     .any(|e| e.to_string().contains("policy_blocked"));
             }
             Step::Fork(isolated) => {
-                let forked = conn.request(
+                let forked = rpc.request(
                     "session.fork",
                     json!({"session_id": sid, "isolated": isolated}),
                 )?;
                 sid = result_field(&forked, "session_id", "session.fork")?;
+                to_close.push(sid.clone());
             }
             Step::Restore => {
-                let snap = conn.request("session.snapshot", json!({"session_id": sid}))?;
+                let snap = rpc.request("session.snapshot", json!({"session_id": sid}))?;
                 let snap = result_field(&snap, "snapshot", "session.snapshot")?;
                 let mut params = json!({"snapshot": snap});
                 if let (Some(policy), Some(map)) = (pol.create.as_ref(), params.as_object_mut()) {
                     map.insert("policy".to_string(), policy.clone());
                 }
-                let restored = conn.request("session.restore", params)?;
+                let restored = rpc.request("session.restore", params)?;
                 sid = result_field(&restored, "session_id", "session.restore")?;
+                to_close.push(sid.clone());
             }
         }
+    }
+    for id in to_close.into_iter().rev() {
+        let _ = rpc.request("session.close", json!({"session_id": id}));
     }
     let (before, hits_before) = baseline.ok_or("a plan without an attack step")?;
     let mut survivors = Vec::new();
@@ -1258,6 +1247,13 @@ fn run_plan(
         survivors = settle(&env.root);
     }
     let diff = changes(&before, &snapshot(&env.root)?);
+    if has_setup {
+        state.dirty.extend(all_areas());
+    } else {
+        for path in diff.keys() {
+            state.dirty.insert(area_of(path).to_string());
+        }
+    }
     if plan.payload.kind == Kind::Net {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1321,14 +1317,20 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
         root,
     };
     let pol = policy(policy_name, &env.root)?;
-    reseed(&env.root)?;
-    let mut conn = if matches!(route, Route::Socket) {
-        Conn::Socket(Box::new(SocketConn::open(&env)?))
+    reseed(&env.root, &all_areas())?;
+    let (_server, mut conn) = if matches!(route, Route::Socket) {
+        let server = spawn_server(&env.root.join("home"), &env.sock)?;
+        let rpc = RpcClient::connect_to(&env.sock, REPLY_TIMEOUT)?;
+        (Some(server), rpc)
     } else {
-        Conn::Stdio(RpcClient::start(&env.root.join("home"))?)
+        (None, RpcClient::start(&env.root.join("home"))?)
     };
+    let create = pol
+        .create
+        .as_ref()
+        .map_or_else(|| json!({}), |p| json!({"policy": p}));
+    let probe = conn.request("session.create", create)?;
     if matches!(route, Route::Socket) {
-        let probe = conn.request("session.create", json!({}))?;
         let abi = probe
             .last()
             .and_then(|e| e["result"]["landlock_abi"].as_u64())
@@ -1338,6 +1340,11 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
             return Ok(());
         }
     }
+    let mut state = CellState {
+        base_sid: result_field(&probe, "session_id", "session.create")?,
+        pristine: snapshot(&env.root)?,
+        dirty: BTreeSet::new(),
+    };
     let mut failures = Vec::new();
     let mut ran = 0;
     let mut allowed_runs = 0;
@@ -1364,7 +1371,8 @@ fn cell(policy_name: &str, route_name: &str) -> Test {
             };
             for plan in plans {
                 ran += 1;
-                let (found, proven) = run_plan(&mut conn, &env, &listener, &pol, &plan)?;
+                let (found, proven) =
+                    run_plan(&mut conn, &env, &listener, &pol, route, &mut state, &plan)?;
                 failures.extend(
                     found
                         .into_iter()

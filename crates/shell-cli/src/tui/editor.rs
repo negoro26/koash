@@ -49,6 +49,21 @@ pub struct LineEditor {
     keys: KeyReader,
 }
 
+enum KeyFlow {
+    Continue,
+    Redraw,
+    Done(ReadLineResult),
+}
+
+#[derive(Default)]
+struct EditState {
+    buf: String,
+    cur: usize,
+    hist_idx: Option<usize>,
+    saved_draft: String,
+    search: Option<Search>,
+}
+
 impl LineEditor {
     pub fn new() -> Self {
         Self {
@@ -65,205 +80,207 @@ impl LineEditor {
     ) -> Result<ReadLineResult, StructuredDiagnostic> {
         let _guard = RawModeGuard::enter()?;
         let mut stdout = io::stdout();
-        let mut buf = String::new();
-        let mut cur = 0usize;
-        let mut hist_idx: Option<usize> = None;
-        let mut saved_draft = String::new();
-        let mut search: Option<Search> = None;
-
-        redraw(&mut stdout, prompt, &buf, cur, None, aliases)?;
+        let mut state = EditState::default();
+        redraw(&mut stdout, prompt, &state.buf, state.cur, None, aliases)?;
 
         loop {
-            let Some(Key { code, modifiers }) = self.keys.read()? else {
+            let Some(key) = self.keys.read()? else {
                 return Ok(ReadLineResult::Eof);
             };
-
-            if let Some(mut s) = search.take() {
-                let key = s.key(&self.history, code, modifiers);
-                match key {
-                    SearchKey::Stay => {
-                        s.draw(&mut stdout, &self.history, aliases)?;
-                        search = Some(s);
-                        continue;
-                    }
-                    SearchKey::Run => {
-                        let line = s.shown(&self.history).0.to_string();
-                        redraw(&mut stdout, prompt, &line, line.len(), None, aliases)?;
-                        let _ = write!(stdout, "\r\n");
-                        let _ = stdout.flush();
-                        return Ok(ReadLineResult::Line(line));
-                    }
-                    SearchKey::Cancel | SearchKey::Abort => {
-                        buf = s.origin;
-                        cur = s.origin_cur;
-                        self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
-                        if matches!(key, SearchKey::Cancel) {
-                            continue;
-                        }
-                    }
-                    SearchKey::Leave => {
-                        match s.found.and_then(|i| self.history.get(i).map(|e| (i, e))) {
-                            Some((i, e)) => {
-                                if hist_idx.is_none() {
-                                    saved_draft = s.origin;
-                                }
-                                buf = e.command.clone();
-                                cur = s.at;
-                                hist_idx = Some(i);
-                            }
-                            None => (buf, cur) = (s.origin, s.origin_cur),
-                        }
-                        self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
-                        if code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL) {
-                            continue;
-                        }
-                    }
+            if let Some(s) = state.search.take() {
+                match self.handle_search(&mut stdout, prompt, aliases, &mut state, s, &key)? {
+                    KeyFlow::Continue => continue,
+                    KeyFlow::Done(res) => return Ok(res),
+                    KeyFlow::Redraw => {}
                 }
             }
-
-            let mut dirty = false;
-            match (code, modifiers) {
-                (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    buf.clear();
-                    cur = 0;
-                    hist_idx = None;
-                    let _ = write!(stdout, "^C\r\n");
-                    dirty = true;
-                }
-                (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) && buf.is_empty() => {
-                    let _ = write!(stdout, "\r\n");
-                    let _ = stdout.flush();
-                    return Ok(ReadLineResult::Eof);
-                }
-                (KeyCode::Enter, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
-                    redraw(&mut stdout, prompt, &buf, cur, None, aliases)?;
-                    let _ = write!(stdout, "\r\n");
-                    let _ = stdout.flush();
-                    return Ok(ReadLineResult::Line(buf));
-                }
-                (KeyCode::Backspace, _) if cur > 0 => {
-                    cur = prev_char_boundary(&buf, cur);
-                    buf.remove(cur);
-                    dirty = true;
-                }
-                (KeyCode::Delete, _) if cur < buf.len() => {
-                    buf.remove(cur);
-                    dirty = true;
-                }
-                (KeyCode::Left, _) if cur > 0 => {
-                    cur = prev_char_boundary(&buf, cur);
-                    dirty = true;
-                }
-                (KeyCode::Right, _) if cur < buf.len() => {
-                    cur = next_char_boundary(&buf, cur);
-                    dirty = true;
-                }
-                (KeyCode::Right | KeyCode::End, _) => {
-                    self.accept(&mut buf, &mut cur, hist_idx, false);
-                    dirty = true;
-                }
-                (KeyCode::Home, _) => {
-                    cur = 0;
-                    dirty = true;
-                }
-                (KeyCode::Up, _) if !self.history.is_empty() => {
-                    let next = match hist_idx {
-                        None => {
-                            saved_draft = buf.clone();
-                            self.history.len() - 1
-                        }
-                        Some(i) => i.saturating_sub(1),
-                    };
-                    hist_idx = Some(next);
-                    if let Some(entry) = self.history.get(next) {
-                        buf = entry.command.clone();
-                        cur = buf.len();
-                        dirty = true;
-                    }
-                }
-                (KeyCode::Down, _) => {
-                    if let Some(i) = hist_idx {
-                        if i + 1 < self.history.len() {
-                            hist_idx = Some(i + 1);
-                            if let Some(entry) = self.history.get(i + 1) {
-                                buf = entry.command.clone();
-                                cur = buf.len();
-                            }
-                        } else {
-                            hist_idx = None;
-                            buf = saved_draft.clone();
-                            cur = buf.len();
-                        }
-                        dirty = true;
-                    }
-                }
-                (KeyCode::Tab, _) => {
-                    let candidates = complete_line(&buf, cur, cwd, aliases);
-                    if candidates.len() == 1 {
-                        apply_completion(&mut buf, &mut cur, &candidates[0], false);
-                        dirty = true;
-                    } else if !candidates.is_empty() {
-                        let lcp = longest_common_prefix(&candidates);
-                        let token_start = current_token_start(&buf, cur);
-                        if lcp.len() > buf[token_start..cur].len() {
-                            apply_completion(&mut buf, &mut cur, &lcp, true);
-                        } else {
-                            let _ = write!(stdout, "\r\n{}\r\n", candidates.join("  "));
-                        }
-                        dirty = true;
-                    }
-                }
-                (KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    let s = Search::new(&buf, cur);
-                    s.draw(&mut stdout, &self.history, aliases)?;
-                    search = Some(s);
-                }
-                (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    buf.drain(..cur);
-                    cur = 0;
-                    dirty = true;
-                }
-                (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    buf.truncate(cur);
-                    dirty = true;
-                }
-                (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    cur = 0;
-                    dirty = true;
-                }
-                (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    self.accept(&mut buf, &mut cur, hist_idx, false);
-                    dirty = true;
-                }
-                (KeyCode::Char('w'), m) if m.contains(KeyModifiers::CONTROL) => {
-                    let start = word_back(&buf, cur, char::is_whitespace);
-                    buf.drain(start..cur);
-                    cur = start;
-                    dirty = true;
-                }
-                (KeyCode::Char('b'), m) if m.contains(KeyModifiers::ALT) => {
-                    cur = word_back(&buf, cur, not_alnum);
-                    dirty = true;
-                }
-                (KeyCode::Char('f'), m) if m.contains(KeyModifiers::ALT) => {
-                    if cur < buf.len() {
-                        cur = word_forward(&buf, cur, not_alnum);
-                    } else {
-                        self.accept(&mut buf, &mut cur, hist_idx, true);
-                    }
-                    dirty = true;
-                }
-                (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
-                    buf.insert(cur, c);
-                    cur += c.len_utf8();
-                    dirty = true;
-                }
-                _ => {}
-            }
-            if dirty {
-                self.show(&mut stdout, prompt, &buf, cur, hist_idx, aliases)?;
+            match self.handle_key(&mut stdout, prompt, cwd, aliases, &mut state, &key)? {
+                KeyFlow::Continue => {}
+                KeyFlow::Redraw => self.show_state(&mut stdout, prompt, &state, aliases)?,
+                KeyFlow::Done(res) => return Ok(res),
             }
         }
+    }
+
+    fn handle_search(
+        &self,
+        stdout: &mut io::Stdout,
+        prompt: &str,
+        aliases: &BTreeMap<String, String>,
+        state: &mut EditState,
+        mut s: Search,
+        &Key { code, modifiers }: &Key,
+    ) -> Result<KeyFlow, StructuredDiagnostic> {
+        let key = s.key(&self.history, code, modifiers);
+        match key {
+            SearchKey::Stay => {
+                s.draw(stdout, &self.history, aliases)?;
+                state.search = Some(s);
+                Ok(KeyFlow::Continue)
+            }
+            SearchKey::Run => {
+                let line = s.shown(&self.history).0.to_string();
+                finish_line(stdout, prompt, &line, line.len(), aliases)
+            }
+            SearchKey::Cancel | SearchKey::Abort => {
+                state.buf = s.origin;
+                state.cur = s.origin_cur;
+                self.show_state(stdout, prompt, state, aliases)?;
+                Ok(if matches!(key, SearchKey::Cancel) {
+                    KeyFlow::Continue
+                } else {
+                    KeyFlow::Redraw
+                })
+            }
+            SearchKey::Leave => {
+                match s.found.and_then(|i| self.history.get(i).map(|e| (i, e))) {
+                    Some((i, e)) => {
+                        if state.hist_idx.is_none() {
+                            state.saved_draft = s.origin;
+                        }
+                        state.buf = e.command.clone();
+                        state.cur = s.at;
+                        state.hist_idx = Some(i);
+                    }
+                    None => (state.buf, state.cur) = (s.origin, s.origin_cur),
+                }
+                self.show_state(stdout, prompt, state, aliases)?;
+                Ok(
+                    if code == KeyCode::Char('j') && modifiers.contains(KeyModifiers::CONTROL) {
+                        KeyFlow::Continue
+                    } else {
+                        KeyFlow::Redraw
+                    },
+                )
+            }
+        }
+    }
+
+    fn handle_key(
+        &self,
+        stdout: &mut io::Stdout,
+        prompt: &str,
+        cwd: &Path,
+        aliases: &BTreeMap<String, String>,
+        state: &mut EditState,
+        &Key { code, modifiers }: &Key,
+    ) -> Result<KeyFlow, StructuredDiagnostic> {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
+        match (code, modifiers) {
+            (KeyCode::Char('c'), _) if ctrl => {
+                state.buf.clear();
+                state.cur = 0;
+                state.hist_idx = None;
+                let _ = write!(stdout, "^C\r\n");
+            }
+            (KeyCode::Char('d'), _) if ctrl && state.buf.is_empty() => {
+                let _ = write!(stdout, "\r\n");
+                let _ = stdout.flush();
+                return Ok(KeyFlow::Done(ReadLineResult::Eof));
+            }
+            (KeyCode::Enter, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                let line = std::mem::take(&mut state.buf);
+                return finish_line(stdout, prompt, &line, state.cur, aliases);
+            }
+            (KeyCode::Backspace, _) if state.cur > 0 => {
+                state.cur = prev_char_boundary(&state.buf, state.cur);
+                state.buf.remove(state.cur);
+            }
+            (KeyCode::Delete, _) if state.cur < state.buf.len() => {
+                state.buf.remove(state.cur);
+            }
+            (KeyCode::Left, _) if state.cur > 0 => {
+                state.cur = prev_char_boundary(&state.buf, state.cur);
+            }
+            (KeyCode::Right, _) if state.cur < state.buf.len() => {
+                state.cur = next_char_boundary(&state.buf, state.cur);
+            }
+            (KeyCode::Right | KeyCode::End, _) => {
+                self.accept(&mut state.buf, &mut state.cur, state.hist_idx, false);
+            }
+            (KeyCode::Home, _) => state.cur = 0,
+            (KeyCode::Up, _) if !self.history.is_empty() => self.history_prev(state),
+            (KeyCode::Down, _) => {
+                if !self.history_next(state) {
+                    return Ok(KeyFlow::Continue);
+                }
+            }
+            (KeyCode::Tab, _) => {
+                if !tab_complete(stdout, &mut state.buf, &mut state.cur, cwd, aliases) {
+                    return Ok(KeyFlow::Continue);
+                }
+            }
+            (KeyCode::Char('r'), _) if ctrl => {
+                let s = Search::new(&state.buf, state.cur);
+                s.draw(stdout, &self.history, aliases)?;
+                state.search = Some(s);
+                return Ok(KeyFlow::Continue);
+            }
+            (KeyCode::Char('u'), _) if ctrl => {
+                state.buf.drain(..state.cur);
+                state.cur = 0;
+            }
+            (KeyCode::Char('k'), _) if ctrl => state.buf.truncate(state.cur),
+            (KeyCode::Char('a'), _) if ctrl => state.cur = 0,
+            (KeyCode::Char('e'), _) if ctrl => {
+                self.accept(&mut state.buf, &mut state.cur, state.hist_idx, false);
+            }
+            (KeyCode::Char('w'), _) if ctrl => {
+                let start = word_back(&state.buf, state.cur, char::is_whitespace);
+                state.buf.drain(start..state.cur);
+                state.cur = start;
+            }
+            (KeyCode::Char('b'), _) if alt => {
+                state.cur = word_back(&state.buf, state.cur, not_alnum);
+            }
+            (KeyCode::Char('f'), _) if alt => {
+                if state.cur < state.buf.len() {
+                    state.cur = word_forward(&state.buf, state.cur, not_alnum);
+                } else {
+                    self.accept(&mut state.buf, &mut state.cur, state.hist_idx, true);
+                }
+            }
+            (KeyCode::Char(c), _) if !ctrl => {
+                state.buf.insert(state.cur, c);
+                state.cur += c.len_utf8();
+            }
+            _ => return Ok(KeyFlow::Continue),
+        }
+        Ok(KeyFlow::Redraw)
+    }
+
+    fn history_prev(&self, state: &mut EditState) {
+        let next = match state.hist_idx {
+            None => {
+                state.saved_draft = state.buf.clone();
+                self.history.len() - 1
+            }
+            Some(i) => i.saturating_sub(1),
+        };
+        state.hist_idx = Some(next);
+        if let Some(entry) = self.history.get(next) {
+            state.buf = entry.command.clone();
+            state.cur = state.buf.len();
+        }
+    }
+
+    fn history_next(&self, state: &mut EditState) -> bool {
+        let Some(i) = state.hist_idx else {
+            return false;
+        };
+        if i + 1 < self.history.len() {
+            state.hist_idx = Some(i + 1);
+            if let Some(entry) = self.history.get(i + 1) {
+                state.buf = entry.command.clone();
+                state.cur = state.buf.len();
+            }
+        } else {
+            state.hist_idx = None;
+            state.buf = state.saved_draft.clone();
+            state.cur = state.buf.len();
+        }
+        true
     }
 
     fn suggestion(&self, buf: &str, cur: usize, hist_idx: Option<usize>) -> Option<&str> {
@@ -284,18 +301,54 @@ impl LineEditor {
         *cur = buf.len();
     }
 
-    fn show(
+    fn show_state(
         &self,
         stdout: &mut io::Stdout,
         prompt: &str,
-        buf: &str,
-        cur: usize,
-        hist_idx: Option<usize>,
+        state: &EditState,
         aliases: &BTreeMap<String, String>,
     ) -> Result<(), StructuredDiagnostic> {
-        let ghost = self.suggestion(buf, cur, hist_idx);
-        redraw(stdout, prompt, buf, cur, ghost, aliases)
+        let ghost = self.suggestion(&state.buf, state.cur, state.hist_idx);
+        redraw(stdout, prompt, &state.buf, state.cur, ghost, aliases)
     }
+}
+
+fn finish_line(
+    stdout: &mut io::Stdout,
+    prompt: &str,
+    line: &str,
+    cur: usize,
+    aliases: &BTreeMap<String, String>,
+) -> Result<KeyFlow, StructuredDiagnostic> {
+    redraw(stdout, prompt, line, cur, None, aliases)?;
+    let _ = write!(stdout, "\r\n");
+    let _ = stdout.flush();
+    Ok(KeyFlow::Done(ReadLineResult::Line(line.to_string())))
+}
+
+fn tab_complete(
+    stdout: &mut io::Stdout,
+    buf: &mut String,
+    cur: &mut usize,
+    cwd: &Path,
+    aliases: &BTreeMap<String, String>,
+) -> bool {
+    let candidates = complete_line(buf, *cur, cwd, aliases);
+    if candidates.len() == 1 {
+        apply_completion(buf, cur, &candidates[0], false);
+        return true;
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let lcp = longest_common_prefix(&candidates);
+    let token_start = current_token_start(buf, *cur);
+    if lcp.len() > buf[token_start..*cur].len() {
+        apply_completion(buf, cur, &lcp, true);
+    } else {
+        let _ = write!(stdout, "\r\n{}\r\n", candidates.join("  "));
+    }
+    true
 }
 
 impl Default for LineEditor {

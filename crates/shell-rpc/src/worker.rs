@@ -11,7 +11,7 @@ use shell_core::value::{Code, StructuredDiagnostic};
 
 use crate::limits;
 use crate::link::{self, Order};
-use crate::protocol::{RpcResponse, diag, io_err, salvage_id};
+use crate::protocol::{answer_line, diag, io_err, salvage_id};
 use crate::server::{FRONT_STACK, RpcServer};
 
 const SPILL_INTERVAL: Duration = if cfg!(test) {
@@ -39,12 +39,7 @@ fn answer(
     id: Option<&serde_json::Value>,
     result: Result<serde_json::Value, StructuredDiagnostic>,
 ) {
-    let response = match result {
-        Ok(result) => RpcResponse::Ok { id, result },
-        Err(error) => RpcResponse::failed(id, error),
-    };
-    let mut line = serde_json::to_vec(&response).unwrap_or_default();
-    line.push(b'\n');
+    let line = answer_line(id, result);
     let socket = replies.lock().unwrap_or_else(PoisonError::into_inner);
     let _ = link::reply(&socket, &line);
 }
