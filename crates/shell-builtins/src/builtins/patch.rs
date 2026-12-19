@@ -8,7 +8,7 @@ use shell_core::value::{
     Code, Line, Record, Rows, StructuredDiagnostic, Value, hashline_tag, record,
 };
 
-use super::common::{read_operand, what_if};
+use super::common::{read_operand, usage_error, what_if};
 use crate::builtin;
 use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
 
@@ -105,6 +105,20 @@ struct Options<'a> {
     text: Option<&'a str>,
 }
 
+fn check_flag(arg: &str) -> Result<(), StructuredDiagnostic> {
+    let Some(rest) = arg.strip_prefix("--").filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let name = rest.split_once('=').map_or(rest, |(n, _)| n);
+    if !SIGNATURE.flags.iter().any(|f| f.long == name) {
+        return Err(usage_error(
+            format!("patch: unknown option `{arg}`"),
+            "patch [--what-if] [--stdin] <file> <line:hash[..line:hash]> [<new_text> | --delete | --stdin]",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_options<'a>(
     args: impl Iterator<Item = &'a String>,
 ) -> Result<Options<'a>, StructuredDiagnostic> {
@@ -114,8 +128,11 @@ fn parse_options<'a>(
             "--what-if" if options.text.is_none() => options.what_if = true,
             "--delete" if options.text.is_none() && !options.stdin => options.delete = true,
             "--stdin" if options.text.is_none() && !options.delete => options.stdin = true,
-            _ if options.text.is_none() => options.text = Some(arg),
+            _ if options.text.is_none() && !options.delete && !options.stdin => {
+                options.text = Some(arg);
+            }
             _ => {
+                check_flag(arg)?;
                 return Err(StructuredDiagnostic::new(
                     Code::Args,
                     format!("patch: unexpected extra argument `{arg}`"),
@@ -217,6 +234,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         .take_while(|arg| matches!(arg.as_str(), "--what-if" | "--stdin"))
         .count();
     let (flags, rest) = args.split_at(leading);
+    if let Some(first) = rest.first() {
+        check_flag(first)?;
+    }
     let [file_arg, anchor, tail @ ..] = rest else {
         return Err(StructuredDiagnostic::new(
             Code::Args,
@@ -321,4 +341,44 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         status: if options.delete { "deleted" } else { "patched" },
     });
     Ok(Value::from_batch(rows.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn unknown_long_flags_return_args_error_naming_the_flag() {
+        let mut session = Session::new(false).unwrap();
+        for case in [
+            &["--bogus", "f.txt", "1:abc"][..],
+            &["--bogus", "f.txt", "1:abc", "new"],
+            &["--what-if", "--bogus", "f.txt", "1:abc", "new"],
+            &["f.txt", "1:abc", "--delete", "--bogus"],
+            &["f.txt", "1:abc", "new", "--bogus"],
+            &["f.txt", "1:abc", "--stdin", "--bogus"],
+            &["--bogus=1", "f.txt", "1:abc", "new"],
+        ] {
+            let Err(err) = run(&mut session, &argv(case), Value::Empty) else {
+                panic!("{case:?}: expected error");
+            };
+            assert_eq!(err.code, Code::Args, "{case:?}: {err}");
+            assert!(
+                err.to_string().contains("--bogus"),
+                "{case:?}: expected --bogus in {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn dash_prefixed_replacement_text_is_preserved() {
+        let args = argv(&["-x"]);
+        let opts = parse_options(args.iter()).unwrap();
+        assert_eq!(opts.text, Some("-x"));
+        assert!(!opts.delete && !opts.stdin && !opts.what_if);
+    }
 }
