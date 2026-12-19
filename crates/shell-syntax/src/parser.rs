@@ -65,6 +65,7 @@ struct Opener {
 
 pub struct Parser<'a> {
     pub(crate) src: &'a str,
+    pub(crate) root: &'a str,
     pub(crate) bytes: &'a [u8],
     pub(crate) pos: usize,
     pub(crate) coords: Coords,
@@ -79,6 +80,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
         Self {
             src,
+            root: src,
             bytes: src.as_bytes(),
             pos: 0,
             coords: Coords::Offset(0),
@@ -94,8 +96,12 @@ impl<'a> Parser<'a> {
         Self::new(src).parse_program().map_err(|e| *e)
     }
 
-    pub(crate) fn child<'b>(&self, text: &'b str, coords: Coords) -> Parser<'b> {
+    pub(crate) fn child<'b>(&self, text: &'b str, coords: Coords) -> Parser<'b>
+    where
+        'a: 'b,
+    {
         let mut child = Parser::new(text);
+        child.root = self.root;
         child.coords = coords;
         child.depth = self.depth;
         child
@@ -949,7 +955,8 @@ impl<'a> Parser<'a> {
         let span = self.sp(op.start, self.last_end);
         let (kind, target) = match kind {
             RedirectKind::HereDoc => {
-                let (start, end, quoted) = self.heredoc_range(tstart, tend, strip_tabs)?;
+                let (start, end, quoted) =
+                    self.heredoc_range(&target, (tstart, tend), strip_tabs)?;
                 (kind, self.heredoc_body(start, end, quoted, strip_tabs)?)
             }
             RedirectKind::DupWrite

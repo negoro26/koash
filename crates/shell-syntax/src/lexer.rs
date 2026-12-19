@@ -133,13 +133,13 @@ impl<'a> Lexer<'a> {
                 }
             }
             TokenKind::Redirect { .. } => self.next_role = Role::Target,
-            TokenKind::Word(_) => match role {
+            TokenKind::Word(word) => match role {
                 Role::Plain => {}
                 Role::Target => redirect_target = true,
                 Role::Delimiter { strip_tabs } => {
                     redirect_target = true;
                     self.parser
-                        .heredoc_range(tok.start, tok.end, strip_tabs)
+                        .heredoc_range(word, (tok.start, tok.end), strip_tabs)
                         .map_err(|e| *e)?;
                 }
             },
