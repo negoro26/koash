@@ -591,7 +591,6 @@ impl Session {
     pub fn fork_image(&self, isolated: bool) -> ForkImage {
         ForkImage {
             snapshot: self.snapshot(),
-            ceiling: self.ceiling.policy().clone(),
             traps: self.traps.clone(),
             taint: self.taint,
             seen_secrets: (*self.seen_secrets).clone(),
@@ -601,26 +600,13 @@ impl Session {
         }
     }
 
-    pub fn from_fork_image(image: ForkImage) -> Self {
+    pub fn from_fork_image(image: ForkImage, ceiling: Ceiling) -> Self {
         let mut child = Self::restore(image.snapshot);
         child.traps = image.traps;
         child.taint = image.taint;
         child.seen_secrets = Arc::new(image.seen_secrets);
         child.origin = image.origin;
-        child.sandbox = image.ceiling.clone();
-        child.ceiling = match Ceiling::pin(&image.ceiling, &child.origin) {
-            Ok(ceiling) => {
-                child.pinned = ceiling.roots().map(|roots| Pinned {
-                    paths: ceiling.policy().writable_paths.clone(),
-                    roots: Arc::clone(roots),
-                });
-                ceiling
-            }
-            Err(_) => {
-                child.sandbox = SandboxPolicy::deny_all();
-                Ceiling::deny_all()
-            }
-        };
+        child.set_ceiling(ceiling);
         child.idle_ttl = Duration::from_secs(300);
         child.ledger.next_id = image.ledger_next_id;
         if image.isolated {
@@ -688,6 +674,10 @@ impl Session {
     pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         let gate = self.gate()?;
         self.ledger.redo_last(&gate)
+    }
+
+    pub fn ceiling(&self) -> &Ceiling {
+        &self.ceiling
     }
 
     pub fn set_ceiling(&mut self, ceiling: Ceiling) {

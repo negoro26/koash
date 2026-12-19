@@ -95,11 +95,11 @@ def run(koa):
         rpc.exec("worker-dies", "true", {"writable_paths": [str(a)]}, auto_create=True)
         check("R14a before its worker ends, the id has the ceiling", rpc.exec("worker-dies", f"touch {b}/w"), "BLOCKED")
         rpc.exec("worker-dies", "kill -9 $$")
-        check("R14b after its worker ended, auto_create gives the id the ceiling of the new request (by design: StableIds)", rpc.exec("worker-dies", f"touch {b}/w", auto_create=True), "ran exit=0")
+        check("R14b after its worker ended, auto_create keeps the ceiling the id died with", rpc.exec("worker-dies", f"touch {b}/w", auto_create=True), "BLOCKED")
         gap = rpc.create(policy={"writable_paths": [str(a)]})
         closed = (rpc.close_session(gap).get("result") or {}).get("closed")
         check("R15a session.close releases the session and names it closed", f"closed={closed}", f"closed=['{gap}']")
-        check("R15b after a close, auto_create rebirths the id with the ceiling of the new request, not the closed one (known gap: an id has no ceiling)", rpc.exec(gap, f"touch {b}/r15", auto_create=True), "ran exit=0")
+        check("R15b after a close, auto_create keeps the closed session's ceiling", rpc.exec(gap, f"touch {b}/r15", auto_create=True), "BLOCKED")
         parent = rpc.create(policy={"writable_paths": [str(a)]})
         iso = rpc.call("session.fork", {"session_id": parent, "isolated": True})[-1]["result"]["session_id"]
         plain = rpc.call("session.fork", {"session_id": parent})[-1]["result"]["session_id"]
@@ -107,7 +107,7 @@ def run(koa):
         check("R16a closing a parent releases its isolated fork and spares a plain fork",
               f"closed={sorted((reply.get('result') or {}).get('closed', []))}", f"closed={sorted([parent, iso])}")
         check("R16b the isolated fork is gone: no request reaches it", rpc.exec(iso, f"touch {b}/r16"), "ERROR")
-        check("R16c and no later request obtains its ceiling: auto_create rebirths the id with the new request's ceiling", rpc.exec(iso, f"touch {b}/r16c", auto_create=True), "ran exit=0")
+        check("R16c and after a parent close, auto_create on the isolated fork keeps its ceiling", rpc.exec(iso, f"touch {b}/r16c", auto_create=True), "BLOCKED")
         check("R16d a plain fork of a closed parent keeps running", rpc.exec(plain, f"touch {a}/r16d"), "ran exit=0")
     finally:
         rpc.close()

@@ -2415,6 +2415,104 @@ fn invalid_utf8_on_stdio_is_a_protocol_error_and_not_an_exit() -> Test {
     Ok(())
 }
 
+#[test]
+fn a_reborn_session_id_keeps_the_ceiling_it_died_with() -> Test {
+    let dir = Scratch::new("rpc-rebirth-ceiling")?;
+    let allowed = dir.join("allowed");
+    let outside = dir.join("outside");
+    std::fs::create_dir(&allowed)?;
+    std::fs::create_dir(&outside)?;
+    let target = outside.join("escaped");
+    let mut rpc = RpcClient::start(&dir)?;
+
+    let created = rpc.request(
+        "exec",
+        json!({
+            "session_id": "job-1",
+            "command": "true",
+            "auto_create": true,
+            "policy": { "writable_paths": [allowed] },
+        }),
+    )?;
+    assert!(
+        !created.iter().any(|v| v.get("error").is_some()),
+        "{created:?}"
+    );
+    let killed = rpc.request(
+        "exec",
+        json!({ "session_id": "job-1", "command": "kill -9 $$" }),
+    )?;
+    assert!(
+        killed.last().and_then(|v| v["error"]["code"].as_str()) == Some("E_SESSION_LOST"),
+        "{killed:?}"
+    );
+
+    let wider = rpc.request(
+        "exec",
+        json!({
+            "session_id": "job-1",
+            "command": "true",
+            "auto_create": true,
+            "policy": { "allow_network": true, "writable_paths": [outside] },
+        }),
+    )?;
+    let wider_msg = wider
+        .last()
+        .and_then(|v| v["error"]["message"].as_str())
+        .unwrap_or_default();
+    assert!(
+        wider_msg.contains("outside the session's policy"),
+        "{wider:?}"
+    );
+
+    let reborn = rpc.request(
+        "exec",
+        json!({
+            "session_id": "job-1",
+            "command": format!("touch {}", target.display()),
+            "auto_create": true,
+        }),
+    )?;
+    assert!(blocked(&reborn), "{reborn:?}");
+    assert!(!target.exists());
+
+    let closed = rpc.request("session.close", json!({ "session_id": "job-1" }))?;
+    assert!(
+        !closed.iter().any(|v| v.get("error").is_some()),
+        "{closed:?}"
+    );
+
+    let after_close_wider = rpc.request(
+        "exec",
+        json!({
+            "session_id": "job-1",
+            "command": "true",
+            "auto_create": true,
+            "policy": { "allow_network": true, "writable_paths": [outside] },
+        }),
+    )?;
+    let after_close_msg = after_close_wider
+        .last()
+        .and_then(|v| v["error"]["message"].as_str())
+        .unwrap_or_default();
+    assert!(
+        after_close_msg.contains("outside the session's policy"),
+        "{after_close_wider:?}"
+    );
+
+    let after_close = rpc.request(
+        "exec",
+        json!({
+            "session_id": "job-1",
+            "command": format!("touch {}", target.display()),
+            "auto_create": true,
+        }),
+    )?;
+    assert!(blocked(&after_close), "{after_close:?}");
+    assert!(!target.exists());
+    Ok(())
+}
+
 mod heavy {
     use super::*;
 

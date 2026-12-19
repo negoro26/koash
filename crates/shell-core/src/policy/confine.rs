@@ -176,6 +176,19 @@ impl Ceiling {
         Ok(Self { policy, roots })
     }
 
+    pub fn pin_under(
+        floor: &SandboxPolicy,
+        request: Option<&SandboxPolicy>,
+        origin: &Path,
+    ) -> Result<Self, StructuredDiagnostic> {
+        let base = Self::pin(floor, origin)?;
+        let narrowed = base.narrow(request, origin)?;
+        Ok(Self {
+            policy: narrowed.policy,
+            roots: narrowed.roots,
+        })
+    }
+
     pub fn narrow(
         &self,
         request: Option<&SandboxPolicy>,

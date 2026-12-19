@@ -129,13 +129,18 @@ impl SessionSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForkImage {
     pub(crate) snapshot: SessionSnapshot,
-    pub(crate) ceiling: SandboxPolicy,
     pub(crate) traps: BTreeMap<String, String>,
     pub(crate) taint: TaintLevel,
     pub(crate) seen_secrets: SeenSecrets,
     pub(crate) origin: std::path::PathBuf,
     pub(crate) ledger_next_id: usize,
     pub(crate) isolated: bool,
+}
+
+impl ForkImage {
+    pub fn origin(&self) -> &std::path::Path {
+        &self.origin
+    }
 }
 
 struct Saved {

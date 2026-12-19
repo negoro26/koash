@@ -99,8 +99,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/state/session.rs",
-    "old": "        child.sandbox = image.ceiling.clone();\n        child.ceiling = match Ceiling::pin(&image.ceiling, &child.origin) {\n            Ok(ceiling) => {\n                child.pinned = ceiling.roots().map(|roots| Pinned {\n                    paths: ceiling.policy().writable_paths.clone(),\n                    roots: Arc::clone(roots),\n                });\n                ceiling\n            }\n            Err(_) => {\n                child.sandbox = SandboxPolicy::deny_all();\n                Ceiling::deny_all()\n            }\n        };\n",
-    "new": ""
+    "old": "        child.set_ceiling(ceiling);\n",
+    "new": "        let _ = ceiling;\n"
    }
   ],
   "replay": [
@@ -109,22 +109,44 @@
   ]
  },
  {
-  "name": "fork_image_drops_ceiling",
-  "says": "the parent worker sends a fork image without its ceiling",
-  "catch": "tables",
+  "name": "fork_trusts_image",
+  "says": "the monitor sends no ceiling on adopt so the child starts unrestricted",
+  "catch": "variant",
   "expect": [
    "ForkNeverWidens"
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
-    "old": "            ceiling: self.ceiling.policy().clone(),\n",
-    "new": "            ceiling: SandboxPolicy::default(),\n"
+    "file": "crates/shell-rpc/src/monitor.rs",
+    "old": "            ceiling: parent.ceiling.get().cloned(),\n",
+    "new": "            ceiling: None,\n"
    }
   ],
+  "variant": "fork_trusts_image",
   "replay": [
    "R3",
    "R3b"
+  ]
+ },
+ {
+  "name": "rebirth_pins_request",
+  "says": "a reborn session id ignores its tombstone and pins the new request instead",
+  "catch": "variant",
+  "expect": [
+   "RebirthKeepsCeiling"
+  ],
+  "edits": [
+   {
+    "file": "crates/shell-rpc/src/monitor.rs",
+    "old": "                    let floor = table.ended.get(sid).cloned();\n",
+    "new": "                    let floor = None;\n"
+   }
+  ],
+  "variant": "rebirth_pins_request",
+  "replay": [
+   "R14b",
+   "R15b",
+   "R16c"
   ]
  },
  {
@@ -186,8 +208,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "confine(Session::restore(snapshot), params.policy.as_ref())?",
-    "new": "confine(Session::restore(snapshot), None)?"
+    "old": "confine(Session::restore(snapshot), params.policy.as_ref(), floor)?",
+    "new": "confine(Session::restore(snapshot), None, floor)?"
    }
   ],
   "variant": "restore_skips_ceiling",
@@ -205,8 +227,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "                new_session(None, params.policy.as_ref())?",
-    "new": "                new_session(None, None)?"
+    "old": "                new_session(None, params.policy.as_ref(), floor)?",
+    "new": "                new_session(None, None, floor)?"
    }
   ],
   "variant": "create_skips_ceiling",
@@ -224,8 +246,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "                new_session(params.initial_cwd.as_deref(), params.policy.as_ref())?\n",
-    "new": "                new_session(params.initial_cwd.as_deref(), None)?\n"
+    "old": "                new_session(params.initial_cwd.as_deref(), params.policy.as_ref(), floor)?\n",
+    "new": "                new_session(params.initial_cwd.as_deref(), None, floor)?\n"
    }
   ],
   "variant": "auto_create_skips_ceiling",
@@ -243,8 +265,8 @@
   "edits": [
    {
     "file": "crates/shell-rpc/src/server.rs",
-    "old": "session.set_ceiling(shell_core::Ceiling::pin(ceiling, session.origin())?);",
-    "new": "if let Ok(pinned) = shell_core::Ceiling::pin(ceiling, session.origin()) { session.set_ceiling(pinned); }"
+    "old": "    let pinned = pin_ceiling(floor, ceiling, session.origin())?;\n    if pinned.policy().restricted() {\n        session.set_ceiling(pinned);\n    }",
+    "new": "    if let Ok(pinned) = pin_ceiling(floor, ceiling, session.origin())\n        && pinned.policy().restricted()\n    {\n        session.set_ceiling(pinned);\n    }"
    }
   ],
   "variant": "pin_failure_ignored",
@@ -420,14 +442,13 @@
    "edits": [
     {
      "file": "crates/shell-rpc/src/monitor.rs",
-     "old": "        table.remove(&worker.sid);\n        let mut released = vec![Arc::clone(worker)];\n        released.extend(isolated_under(&table, &worker.sid));\n        for gone in &released[1..] {\n            table.remove(&gone.sid);\n        }\n",
-     "new": "        table.remove(&worker.sid);\n        let released = vec![Arc::clone(worker)];\n"
+     "old": "        table.live.remove(&worker.sid);\n        tombstone(&mut table.ended, worker);\n        let mut released = vec![Arc::clone(worker)];\n        released.extend(isolated_under(&table.live, &worker.sid));\n        for gone in &released[1..] {\n            table.live.remove(&gone.sid);\n            tombstone(&mut table.ended, gone);\n        }\n",
+     "new": "        table.live.remove(&worker.sid);\n        tombstone(&mut table.ended, worker);\n        let released = vec![Arc::clone(worker)];\n"
     }
    ],
    "replay": [
     "R16a",
-    "R16b",
-    "R16c"
+    "R16b"
    ]
   },
   {
@@ -441,8 +462,8 @@
    "edits": [
     {
      "file": "crates/shell-rpc/src/server.rs",
-     "old": "        let mut table = lock(&self.sessions);\n        if table.closing {\n            return Err(ending(key));\n        }\n        let entry = match table.entries.entry(key.clone()) {",
-     "new": "        let mut table = lock(&self.sessions);\n        let entry = match table.entries.entry(key.clone()) {"
+     "old": "        let mut table = lock(&self.sessions);\n        if table.closing {\n            return Err(ending(key));\n        }\n        let entry = match table.entries.get_mut(key) {",
+     "new": "        let mut table = lock(&self.sessions);\n        let entry = match table.entries.get_mut(key) {"
     },
     {
      "file": "crates/shell-rpc/src/server.rs",

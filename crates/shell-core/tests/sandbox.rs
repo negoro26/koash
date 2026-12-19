@@ -197,7 +197,8 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
 fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
     let root = scratch("fork-image");
     let mut parent = Session::new(false).unwrap();
-    parent.set_ceiling(Ceiling::pin(&confined(&root, false), parent.origin()).unwrap());
+    let ceiling = Ceiling::pin(&confined(&root, false), parent.origin()).unwrap();
+    parent.set_ceiling(ceiling.clone());
     parent.taint = shell_core::value::TaintLevel::UntrustedExternal;
     parent
         .vars
@@ -206,7 +207,7 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
     std::sync::Arc::make_mut(&mut parent.seen_secrets).remember([b"a-departed-secret".as_slice()]);
 
     let wire = serde_json::to_vec(&parent.fork_image(true)).unwrap();
-    let child = Session::from_fork_image(serde_json::from_slice(&wire).unwrap());
+    let child = Session::from_fork_image(serde_json::from_slice(&wire).unwrap(), ceiling.clone());
 
     assert_eq!(child.sandbox.writable_paths, parent.sandbox.writable_paths);
     assert!(!child.sandbox.allow_network);
@@ -221,7 +222,7 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
         vec![b"a-departed-secret".as_slice()]
     );
     assert!(
-        Session::from_fork_image(parent.fork_image(false))
+        Session::from_fork_image(parent.fork_image(false), ceiling)
             .isolation
             .is_none()
     );
@@ -238,6 +239,7 @@ fn a_lowered_soft_limit_survives_a_snapshot_and_a_fork_image() {
         Session::restore(shell_core::SessionSnapshot::read_from(wire.as_slice()).unwrap());
     let forked = Session::from_fork_image(
         serde_json::from_slice(&serde_json::to_vec(&parent.fork_image(false)).unwrap()).unwrap(),
+        Ceiling::unbounded(),
     );
     for session in [restored, forked] {
         assert_eq!(

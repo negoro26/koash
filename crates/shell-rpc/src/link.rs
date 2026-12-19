@@ -5,6 +5,8 @@ use std::os::unix::net::UnixStream;
 use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::CeilingText;
+
 const MAX_ORDER: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,11 +18,15 @@ pub(crate) enum Order {
         sid: String,
         line: String,
         idle_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floor: Option<CeilingText>,
     },
     Adopt {
         sid: String,
         line: String,
         idle_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ceiling: Option<CeilingText>,
     },
     Handoff {
         token: String,
@@ -112,6 +118,7 @@ mod tests {
             sid: "s".to_string(),
             line,
             idle_secs: 900,
+            floor: None,
         }
     }
 

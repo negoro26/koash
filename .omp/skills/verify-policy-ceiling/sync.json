@@ -82,6 +82,10 @@
   ],
   [
    "crates/shell-core/src/policy/confine.rs",
+   "let narrowed = base.narrow(request, origin)?;"
+  ],
+  [
+   "crates/shell-core/src/policy/confine.rs",
    "policy: SandboxPolicy {"
   ],
   [
@@ -178,10 +182,6 @@
   ],
   [
    "crates/shell-core/src/state/scope.rs",
-   "pub(crate) ceiling: SandboxPolicy,"
-  ],
-  [
-   "crates/shell-core/src/state/scope.rs",
    "sandbox: None,"
   ],
   [
@@ -210,10 +210,6 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "Ceiling::deny_all()"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
    "ceiling: Ceiling,"
   ],
   [
@@ -222,19 +218,7 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "ceiling: self.ceiling.policy().clone(),"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "child.ceiling = match Ceiling::pin(&image.ceiling, &child.origin) {"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "child.sandbox = SandboxPolicy::deny_all();"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "child.sandbox = image.ceiling.clone();"
+   "child.set_ceiling(ceiling);"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -274,7 +258,7 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "pub fn from_fork_image(image: ForkImage) -> Self {"
+   "pub fn from_fork_image(image: ForkImage, ceiling: Ceiling) -> Self {"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -365,6 +349,26 @@
    "memory_ceiling: u64,"
   ],
   [
+   "crates/shell-rpc/src/link.rs",
+   "ceiling: Option<CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/link.rs",
+   "floor: Option<CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/link.rs",
+   "use crate::protocol::CeilingText;"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   ") -> (String, Option<CeilingText>) {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   ".and_then(|value| serde_json::from_value::<CeilingText>(value).ok());"
+  ],
+  [
    "crates/shell-rpc/src/monitor.rs",
    ".start_worker(sid, None, granted, &order, None, id.as_ref())"
   ],
@@ -374,11 +378,51 @@
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
+   "CeilingText, Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams,"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "Order::Adopt { ceiling, .. } => ceiling.clone(),"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "Order::Birth { floor, .. } => reply_ceiling.or_else(|| floor.clone()),"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "ceiling: OnceLock::new(),"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "ceiling: OnceLock<CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "ceiling: parent.ceiling.get().cloned(),"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "ended: BTreeMap<String, CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "fn claim(&self, sid: &str) -> Result<(bool, Option<CeilingText>), StructuredDiagnostic> {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
    "fn start_worker("
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
+   "fn tombstone(ended: &mut BTreeMap<String, CeilingText>, worker: &Worker) {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
    "if !socket::same_user(&stream) {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "let (claimed, floor) = match self.monitor.claim(&sid) {"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
@@ -387,10 +431,6 @@
   [
    "crates/shell-rpc/src/monitor.rs",
    "let adopted = self.monitor.start_worker("
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let claimed = match self.monitor.claim(&sid) {"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
@@ -413,8 +453,40 @@
    "monitor.retire(&watcher);"
   ],
   [
+   "crates/shell-rpc/src/monitor.rs",
+   "tombstone(&mut table.ended, gone);"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "tombstone(&mut table.ended, worker);"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "tombstone(&mut table.ended, worker);"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
+   "tombstone(&mut table.ended, worker);"
+  ],
+  [
+   "crates/shell-rpc/src/protocol.rs",
+   "pub struct CeilingText(pub String);"
+  ],
+  [
    "crates/shell-rpc/src/server.rs",
    ".admit_policy(params.policy.as_ref(), |session, policy| {"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   ".map_err(|e| diag(Code::Policy, format!(\"invalid stored ceiling: {e}\")))?;"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "Ceiling::pin_under(&floor, request, origin)"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "CeilingText, CreateParams, ExecParams, ForkOrder, OutputFormat, RestoreParams, RpcEvent,"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -422,7 +494,11 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "ceiling: Option<&SandboxPolicy>,"
+   "Some(policy) => Ceiling::pin(policy, origin),"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "ceiling: Option<&CeilingText>,"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -430,7 +506,35 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "confine(Session::restore(snapshot), params.policy.as_ref())?"
+   "ceiling: Option<&SandboxPolicy>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "confine(Session::restore(snapshot), params.policy.as_ref(), floor)?"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "floor: Option<&CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "floor: Option<&CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "floor: Option<&CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "floor: Option<&CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "fn format_ceiling_text(ceiling: &Ceiling) -> Option<CeilingText> {"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
+   "if !policy.restricted() {"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -442,11 +546,15 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
+   "if pinned.policy().restricted() {"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
    "if policy.permits_write(&target) {"
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "let mut session = Session::from_fork_image(image);"
+   "let mut session = Session::from_fork_image(image, pinned);"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -454,11 +562,15 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
+   "serde_json::to_string(policy).ok().map(CeilingText)"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
    "session.end_exec();"
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "session.set_ceiling(shell_core::Ceiling::pin(ceiling, session.origin())?);"
+   "session.set_ceiling(pinned);"
   ],
   [
    "crates/shell-rpc/src/socket.rs",
@@ -504,6 +616,7 @@
   "crates/shell-core/src/policy/confine.rs": {
    "Ceiling::narrow": "be12f85b1c5bf244",
    "Ceiling::pin": "d989dc0cacfd1a2d",
+   "Ceiling::pin_under": "988de781a24eca3b",
    "Gate::at": "aa8a03d01647de0d",
    "WriteRoots::open": "41e5bf809293a2e0",
    "enum Gate": "482044ba0754365f",
@@ -530,22 +643,24 @@
    "struct SandboxPolicy": "9ff02b25a074ea92"
   },
   "crates/shell-core/src/state/scope.rs": {
+   "ForkImage::origin": "60555ef00fa27fa5",
    "Session::adopt": "bb1876357785eeb8",
    "Session::adopt_handoff": "5b3c9d89b6bbc3f6",
    "Session::handoff": "df4e859feeeca893",
    "Session::restore": "fb1aee8fca192bf5",
    "Session::snapshot": "293838ce1438d7df",
-   "struct ForkImage": "cf3000096d38b06f",
+   "struct ForkImage": "0e54cd563b78c190",
    "struct SessionSnapshot": "8de5e1c2af64cf18",
    "struct SessionState": "4c76e4f699b00db6"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "2f97893ddcb340a1",
    "Session::blank": "07396201c5af1d49",
+   "Session::ceiling": "d792a694764537c1",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "e24b4299c4789452",
-   "Session::fork_image": "c54363b4b700b41f",
-   "Session::from_fork_image": "64fa32e698fd2fb9",
+   "Session::fork_image": "785fe42e0d0ea220",
+   "Session::from_fork_image": "b5dfee7be87589cf",
    "Session::gate": "f29b62f72589a4ac",
    "Session::landlock_ruleset": "82c9d4ec2046f3f4",
    "Session::pinned_roots": "d94b034d0e348045",
@@ -564,30 +679,34 @@
    "fn send": "bf574eefbcb37bd0"
   },
   "crates/shell-rpc/src/link.rs": {
-   "enum Order": "df4d6dc5cf9d8d52"
+   "enum Order": "324a9322e30c6a44"
   },
   "crates/shell-rpc/src/monitor.rs": {
    "Conn::close": "e325c391d7b048d2",
-   "Conn::create": "9734e8a3355d66ce",
+   "Conn::create": "76b5b394a5efd5a3",
    "Conn::deliver": "a9f91859082a3d50",
-   "Conn::exec": "338edc67453bc734",
-   "Conn::fork": "0da614b780d35353",
+   "Conn::exec": "cb836ccc172a2ce9",
+   "Conn::fork": "6f70f246e60d97f0",
    "Conn::route": "13ec36d3a6818fd3",
    "Conn::snapshot": "3e6b82bbcced4e29",
-   "Monitor::allocate": "7159c6667b0e2201",
-   "Monitor::claim": "7d01c62011bfe849",
-   "Monitor::lookup": "8f960e8e12cc42ed",
-   "Monitor::release": "d1f9647be30ec7b8",
-   "Monitor::retire": "08838555af26288d",
-   "Monitor::settle": "392c186912e4c589",
-   "Monitor::start_worker": "f0ca907ac7992682",
+   "Monitor::allocate": "849e8e32c1e42c6b",
+   "Monitor::claim": "671e1485ce1a26b4",
+   "Monitor::full": "17f434a814a083fd",
+   "Monitor::lookup": "c9f2e79bfe9802c5",
+   "Monitor::release": "e91a19f8733428d6",
+   "Monitor::retire": "ea918000cfd5bcdc",
+   "Monitor::settle": "226dfacb4f53fe68",
+   "Monitor::start_worker": "611cc2304532076d",
+   "Monitor::take_ceiling_and_with_limits": "e2cc60b99a62f38a",
    "fn isolated_under": "96a204fab964c4d8",
    "fn serve_socket": "d43029c69aec7f32",
    "fn serve_stdio": "61a2578a97185f91",
-   "fn start_process": "3ce61376ae911fea"
+   "fn start_process": "3ce61376ae911fea",
+   "fn tombstone": "ac32db502eaab637"
   },
   "crates/shell-rpc/src/protocol.rs": {
    "Envelope::route": "ad80aa5d29b7beba",
+   "struct CeilingText": "c694434d57c1c50f",
    "struct CreateParams": "ca3375ffd9d23f80",
    "struct ExecParams": "463fdb4677abedce",
    "struct ForkParams": "c8a2558a9ee41986",
@@ -595,14 +714,14 @@
   },
   "crates/shell-rpc/src/server.rs": {
    "Lease::finish": "1e01445f69ffeef3",
-   "RpcServer::adopt": "016e8bc2f2a1b058",
-   "RpcServer::birth": "90c392df25053fd4",
+   "RpcServer::adopt": "f04b26bed940b61e",
+   "RpcServer::birth": "7f1e14713e110332",
    "RpcServer::deliver_copy": "5ac8c00c4281dd41",
    "RpcServer::handle_exec": "53f0b9ffdf4a00c4",
    "RpcServer::handle_request": "1e272110ead3a308",
    "RpcServer::reap": "7b7100df2145bdbc",
-   "RpcServer::register_as": "5370893340416c1f",
-   "RpcServer::reserve": "9447c8c8100c0fc6",
+   "RpcServer::register_as": "9b26048324168173",
+   "RpcServer::reserve": "d7e133ae03545419",
    "RpcServer::shutdown": "e386b54dddd9bf65",
    "RpcServer::snapshot": "80c642b80b312fd7",
    "RpcServer::with_session": "589ea5409f1a4d9e",
@@ -614,9 +733,11 @@
    "fn check_path": "cb652bf3d62788ea",
    "fn check_policy": "ee327dcba82b0710",
    "fn check_redirections": "ac2a9cb6514291be",
-   "fn confine": "45bc67221ac590be",
+   "fn confine": "2cf2a325a341adf5",
    "fn ending": "9de781d00a29e371",
-   "fn new_session": "0bdb6fa05eb151aa",
+   "fn format_ceiling_text": "bb962d35bb997e0b",
+   "fn new_session": "cca3115c5f878625",
+   "fn pin_ceiling": "49f05daaca1b6cc3",
    "fn take": "da72592a86a1e8a1",
    "fn unvouched_command": "72556de8966586ca",
    "fn vet": "5b5d74a4f8153208"
@@ -632,7 +753,7 @@
    "fn reap_when_done": "b973b4b24ee2e1b9",
    "fn report_birth": "e03295b961407fa7",
    "fn run": "6f45a7d3af7c18c7",
-   "fn serve_orders": "020f6f897c75b688"
+   "fn serve_orders": "8148b278920175f6"
   }
  }
 }

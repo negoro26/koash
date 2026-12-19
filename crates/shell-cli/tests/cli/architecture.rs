@@ -233,6 +233,103 @@ fn the_reach_check_sees_every_way_to_name_shell_code() -> Test {
     Ok(())
 }
 
+const POLICY_TYPES: &[&str] = &["SandboxPolicy", "Ceiling", "Gate", "WriteRoots"];
+
+#[derive(Default)]
+struct PolicyNames {
+    found: BTreeSet<String>,
+}
+
+impl PolicyNames {
+    fn tokens(&mut self, input: ParseStream) -> syn::Result<()> {
+        while !input.is_empty() {
+            if input.peek(token::Paren) {
+                let inner;
+                syn::parenthesized!(inner in input);
+                self.tokens(&inner)?;
+            } else if input.peek(token::Bracket) {
+                let inner;
+                syn::bracketed!(inner in input);
+                self.tokens(&inner)?;
+            } else if input.peek(token::Brace) {
+                let inner;
+                syn::braced!(inner in input);
+                self.tokens(&inner)?;
+            } else {
+                input.step(|cursor| {
+                    if let Some((ident, rest)) = cursor.ident() {
+                        let name = ident.to_string();
+                        if POLICY_TYPES.contains(&name.as_str()) {
+                            self.found.insert(format!("{name} in a macro body"));
+                        }
+                        Ok(((), rest))
+                    } else {
+                        Ok(cursor
+                            .token_tree()
+                            .map_or(((), *cursor), |(_, rest)| ((), rest)))
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'ast> Visit<'ast> for PolicyNames {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        let name = ident.to_string();
+        if POLICY_TYPES.contains(&name.as_str()) {
+            self.found.insert(name);
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let _ = mac.parse_body_with(|input: ParseStream| self.tokens(input));
+        visit::visit_macro(self, mac);
+    }
+}
+
+fn policy_names(file: &syn::File) -> BTreeSet<String> {
+    let mut names = PolicyNames::default();
+    names.visit_file(file);
+    names.found
+}
+
+#[test]
+fn the_monitor_never_names_a_policy_type() -> Test {
+    let planted = [
+        ("use foo::SandboxPolicy;", "SandboxPolicy"),
+        ("fn f(_: Ceiling) {}", "Ceiling"),
+        ("fn f() { let _ = Gate::Dry; }", "Gate"),
+        ("fn f() { WriteRoots::open(&[]); }", "WriteRoots"),
+        (
+            "fn f() { assert!(size_of::<Ceiling>() > 0); }",
+            "Ceiling in a macro body",
+        ),
+    ];
+    for (code, expected) in planted {
+        let found = policy_names(&syn::parse_file(code)?);
+        assert!(
+            found.contains(expected),
+            "{code:?} should be caught as {expected:?}, found {found:?}"
+        );
+    }
+    let clean = "use crate::protocol::CeilingText;\nfn f(c: Option<CeilingText>) -> Option<CeilingText> { c }";
+    assert!(policy_names(&syn::parse_file(clean)?).is_empty());
+
+    let mut offences = Vec::new();
+    for path in monitor_files()? {
+        for found in policy_names(&parse(&path)?) {
+            offences.push(format!("{}: {found}", file_name(&path)));
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "the monitor names policy types {offences:?}; keep only opaque protocol::CeilingText in the monitor"
+    );
+    Ok(())
+}
+
 struct LayerCheck<'a> {
     forbidden: &'a [&'a str],
     found: BTreeSet<String>,

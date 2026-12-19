@@ -124,7 +124,9 @@ fn tables() {
             let bytes = serde_json::to_vec(&image).expect("a fork image serializes");
             let received: ForkImage =
                 serde_json::from_slice(&bytes).expect("a fork image deserializes");
-            let mut child = Session::from_fork_image(received);
+            let ceiling =
+                Ceiling::pin(&policy(&root, c), received.origin()).expect("fork ceiling pins");
+            let mut child = Session::from_fork_image(received, ceiling);
             let sandbox = encode(&root, &child.sandbox);
             let ceiling = ceiling_of(&root, &mut child);
             row([ceiling.to_string(), sandbox.to_string()])
