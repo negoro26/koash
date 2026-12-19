@@ -2709,3 +2709,269 @@ mod heavy {
         Ok(())
     }
 }
+
+fn status_field(pid: u32, key: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .ok_or_else(|| format!("missing {key} in /proc/{pid}/status"))?;
+    Ok(line.trim().to_string())
+}
+
+fn wait_for_worker_body(server: u32) -> Result<u32, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    loop {
+        if let Ok(pid) = newest_worker_of(server) {
+            return Ok(pid);
+        }
+        if Instant::now() >= deadline {
+            return Err("worker body never appeared".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kill_pid(pid: u32) {
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+}
+
+#[test]
+fn a_restricted_workers_process_cannot_gain_privileges() -> Test {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 3) {
+        eprintln!("skipped: Landlock ABI < 3");
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-no-new-privs")?;
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed)?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [allowed]}}),
+    )?;
+    assert!(
+        created[0]["result"]["session_id"].is_string(),
+        "{created:?}"
+    );
+    let worker = wait_for_worker_body(rpc.pid())?;
+    assert_eq!(status_field(worker, "NoNewPrivs:")?, "1");
+    Ok(())
+}
+
+#[test]
+fn a_restricted_session_still_spills_and_keeps_undo() -> Test {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 3) {
+        eprintln!("skipped: Landlock ABI < 3");
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-restricted-spill-undo")?;
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed)?;
+    let file = allowed.join("note.txt");
+    let mut rpc = RpcClient::start_with_env(&dir, &[("XDG_RUNTIME_DIR", "".as_ref())])?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [allowed]}}),
+    )?;
+    let sid = created[0]["result"]["session_id"]
+        .as_str()
+        .ok_or("session_id")?
+        .to_string();
+
+    let spilled = exec_with(
+        &mut rpc,
+        &sid,
+        "echo 01234567890123456789",
+        json!({"max_output_bytes": 4}),
+    )?;
+    let done = completed(&spilled)?;
+    let uri = done["spill_uri"].as_str().ok_or("spill_uri")?;
+    let spill_path = std::path::Path::new(uri.trim_start_matches("spill://"));
+    assert!(spill_path.exists(), "{uri} missing");
+    assert!(
+        spill_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('w')),
+        "expected per-worker spill leaf: {uri}"
+    );
+
+    let wrote = rpc.exec(&sid, &format!("echo hello > {}", file.display()), None)?;
+    assert!(completed(&wrote).is_ok(), "{wrote:?}");
+    let changed = rpc.exec(&sid, &format!("echo world > {}", file.display()), None)?;
+    assert!(completed(&changed).is_ok(), "{changed:?}");
+    let undone = rpc.exec(&sid, "undo", None)?;
+    assert!(completed(&undone).is_ok(), "{undone:?}");
+    assert_eq!(std::fs::read_to_string(&file)?, "hello\n");
+    Ok(())
+}
+
+#[test]
+fn a_restricted_session_cannot_kill_the_monitor() -> Test {
+    let dir = Scratch::new("rpc-scope-monitor")?;
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed)?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [allowed]}}),
+    )?;
+    let abi = created[0]["result"]["landlock_abi"].as_i64().unwrap_or(0);
+    if abi < 6 {
+        eprintln!("skipped: Landlock ABI {abi} < 6");
+        return Ok(());
+    }
+    assert_eq!(created[0]["result"]["signal_scope"], true, "{created:?}");
+    let sid = created[0]["result"]["session_id"]
+        .as_str()
+        .ok_or("session_id")?
+        .to_string();
+    let other = new_session(&mut rpc)?;
+    let _ = rpc.exec(&sid, "kill -9 $PPID", None)?;
+    let alive = rpc.exec(&other, "echo still-here", None)?;
+    assert_eq!(stream(&alive, "stdout"), "still-here\n", "{alive:?}");
+    assert!(std::path::Path::new(&format!("/proc/{}", rpc.pid())).exists());
+    Ok(())
+}
+
+#[test]
+fn a_restricted_session_cannot_signal_another_sessions_worker() -> Test {
+    let dir = Scratch::new("rpc-scope-sibling")?;
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed)?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [allowed]}}),
+    )?;
+    let abi = created[0]["result"]["landlock_abi"].as_i64().unwrap_or(0);
+    if abi < 6 {
+        eprintln!("skipped: Landlock ABI {abi} < 6");
+        return Ok(());
+    }
+    let sid = created[0]["result"]["session_id"]
+        .as_str()
+        .ok_or("session_id")?
+        .to_string();
+    let other = new_session(&mut rpc)?;
+    let other_worker = wait_for_worker_body(rpc.pid())?;
+    let _ = rpc.exec(&sid, &format!("kill -9 {other_worker}"), None)?;
+    let alive = rpc.exec(&other, "echo sibling-alive", None)?;
+    assert_eq!(stream(&alive, "stdout"), "sibling-alive\n", "{alive:?}");
+    Ok(())
+}
+
+#[test]
+fn a_restricted_session_still_signals_its_own_jobs() -> Test {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 3) {
+        eprintln!("skipped: Landlock ABI < 3");
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-scope-own-jobs")?;
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed)?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [allowed]}}),
+    )?;
+    let sid = created[0]["result"]["session_id"]
+        .as_str()
+        .ok_or("session_id")?
+        .to_string();
+    let killed = rpc.exec(&sid, "sleep 100 & kill %1; wait %1; echo done", None)?;
+    assert_eq!(stream(&killed, "stdout"), "done\n", "{killed:?}");
+    Ok(())
+}
+
+#[test]
+fn landlock_abi_max_caps_signal_scope() -> Test {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 3) {
+        eprintln!("skipped: Landlock ABI < 3");
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-abi-max")?;
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed)?;
+    let mut rpc = RpcClient::start_with_env(&dir, &[("KOA_LANDLOCK_ABI_MAX", "5".as_ref())])?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [allowed]}}),
+    )?;
+    assert!(
+        created[0]["result"]["landlock_abi"].as_i64().unwrap_or(99) <= 5,
+        "{created:?}"
+    );
+    assert_eq!(created[0]["result"]["signal_scope"], false, "{created:?}");
+    Ok(())
+}
+
+#[test]
+fn a_client_id_named_helper_does_not_break_the_helper() -> Test {
+    let dir = Scratch::new("rpc-helper-name")?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let helper_pid = wait_for_worker_body(rpc.pid())?;
+    let created = rpc.request(
+        "exec",
+        json!({"session_id": "helper", "command": "echo ok", "auto_create": true}),
+    )?;
+    assert_eq!(stream(&created, "stdout"), "ok\n", "{created:?}");
+    kill_pid(helper_pid);
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    while std::path::Path::new(&format!("/proc/{helper_pid}")).exists() && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let schemas = rpc.request("session.schemas", json!({}))?;
+    assert!(schemas[0]["result"]["schemas"].is_array(), "{schemas:?}");
+    Ok(())
+}
+
+#[test]
+fn stale_spill_leaves_are_swept_while_the_helper_is_dead() -> Test {
+    let dir = Scratch::new("rpc-sweep-dead-helper")?;
+    let xdg = dir.join("xdg");
+    let dead_leaf = xdg.join("koa/w999999-dead");
+    std::fs::create_dir_all(&dead_leaf)?;
+    let rpc = RpcClient::start_with_env(
+        &dir,
+        &[
+            ("KOA_SWEEP_SECS", "1".as_ref()),
+            ("XDG_RUNTIME_DIR", xdg.as_os_str()),
+        ],
+    )?;
+    let helper_pid = wait_for_worker_body(rpc.pid())?;
+    kill_pid(helper_pid);
+    let wait_dead = Instant::now() + REPLY_TIMEOUT;
+    while std::path::Path::new(&format!("/proc/{helper_pid}")).exists()
+        && Instant::now() < wait_dead
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(dead_leaf.join("lease.lock"), b"")?;
+    std::fs::write(dead_leaf.join("spill-old.log"), b"old")?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while dead_leaf.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!dead_leaf.exists(), "{} was not swept", dead_leaf.display());
+    Ok(())
+}
+
+#[test]
+fn the_helper_worker_cannot_gain_privileges() -> Test {
+    if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 3) {
+        eprintln!("skipped: Landlock ABI < 3");
+        return Ok(());
+    }
+    let dir = Scratch::new("rpc-helper-nnp")?;
+    let rpc = RpcClient::start(&dir)?;
+    let helper_pid = wait_for_worker_body(rpc.pid())?;
+    assert_eq!(status_field(helper_pid, "NoNewPrivs:")?, "1");
+    Ok(())
+}

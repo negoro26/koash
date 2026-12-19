@@ -8,18 +8,12 @@ use std::time::Duration;
 
 use shell_core::exec::Registry;
 use shell_core::value::{Code, StructuredDiagnostic};
+use shell_core::{SandboxPolicy, confine_process, probe_landlock_abi};
 
 use crate::limits;
 use crate::link::{self, Order};
 use crate::protocol::{answer_line, diag, io_err, salvage_id};
 use crate::server::{FRONT_STACK, RpcServer};
-
-const SPILL_INTERVAL: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_secs(30)
-};
-const SPILL_MAX_AGE: Duration = Duration::from_secs(3600);
 
 type Replies = Arc<Mutex<UnixStream>>;
 
@@ -59,20 +53,27 @@ fn serve_channel(server: &RpcServer, stream: UnixStream) {
     }
 }
 
-fn janitor() -> Result<(), StructuredDiagnostic> {
-    if let Ok(cwd) = std::env::current_dir() {
-        let _ = shell_core::sweep_orphans(&cwd);
-    }
-    let _ = shell_core::state::spill::sweep_stale(SPILL_MAX_AGE);
-    thread::Builder::new()
-        .spawn(|| {
-            loop {
-                thread::sleep(SPILL_INTERVAL);
-                let _ = shell_core::state::spill::sweep_stale(SPILL_MAX_AGE);
-            }
-        })
-        .map(drop)
-        .map_err(io_err(Code::RpcThread))
+fn confine_helper() -> Result<(), StructuredDiagnostic> {
+    let abi = probe_landlock_abi();
+    let full = SandboxPolicy {
+        dry_run: true,
+        allow_network: false,
+        writable_paths: Vec::new(),
+    };
+    let dry_only = SandboxPolicy {
+        dry_run: true,
+        allow_network: true,
+        writable_paths: Vec::new(),
+    };
+    let policy = if full.enforceable_at(abi).is_ok() {
+        full
+    } else if dry_only.enforceable_at(abi).is_ok() {
+        dry_only
+    } else {
+        return Ok(());
+    };
+    let ruleset = policy.ruleset_with_leaves(abi, None, &[])?;
+    confine_process(ruleset.as_ref()).map(drop)
 }
 
 fn reap_when_done(
@@ -198,12 +199,16 @@ fn serve_orders(
                     serve_channel(server, UnixStream::from(descriptor));
                 }
             }
-            Order::Janitor => {
-                let started = janitor().map(|()| serde_json::json!({}));
-                if let Err(error) = &started {
-                    eprintln!("koa: the janitor did not start: {error}");
+            Order::ConfineHelper => {
+                let confined = confine_helper().map(|()| serde_json::json!({}));
+                let failed = confined.is_err();
+                if let Err(error) = &confined {
+                    eprintln!("koa: the helper worker could not confine itself: {error}");
                 }
-                answer(replies, None, started);
+                answer(replies, None, confined);
+                if failed {
+                    return Ok(());
+                }
             }
             Order::Birth {
                 sid,
@@ -213,6 +218,7 @@ fn serve_orders(
             } => {
                 let id = request_id(&line);
                 let born = server.birth(&sid, &line, idle_secs, floor.as_ref());
+                let failed = born.is_err();
                 report_birth(
                     server,
                     control,
@@ -222,6 +228,9 @@ fn serve_orders(
                     id.as_ref(),
                     born,
                 )?;
+                if failed {
+                    return Ok(());
+                }
             }
             Order::Adopt {
                 sid,
@@ -236,6 +245,7 @@ fn serve_orders(
                     }
                     None => Err(diag(Code::Restore, "the copy's source never arrived")),
                 };
+                let failed = born.is_err();
                 report_birth(
                     server,
                     control,
@@ -245,6 +255,9 @@ fn serve_orders(
                     id.as_ref(),
                     born,
                 )?;
+                if failed {
+                    return Ok(());
+                }
             }
             Order::Handoff { token } => {
                 if let Some(pipe) = descriptor {
@@ -256,30 +269,4 @@ fn serve_orders(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #![expect(
-        clippy::disallowed_methods,
-        reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
-    )]
-    use std::time::{Instant, SystemTime};
-
-    use super::*;
-
-    #[test]
-    fn the_janitor_sweeps_spills_that_went_stale_after_startup() {
-        janitor().unwrap();
-        let path = shell_core::state::spill::write(b"old", "log").unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
-            .unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        while path.exists() && Instant::now() < until {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!path.exists(), "{} survived the janitor", path.display());
-        let _ = std::fs::remove_file(&path);
-    }
 }

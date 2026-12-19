@@ -210,6 +210,10 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
+   ".enforceable_at(abi)"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
    "ceiling: Ceiling,"
   ],
   [
@@ -227,6 +231,14 @@
   [
    "crates/shell-core/src/state/session.rs",
    "fn reconcile_descriptors(&mut self, sandbox: &SandboxPolicy) {"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "if !self.ceiling.policy().restricted() {"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "if !self.ceiling.policy().restricted() {"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -502,6 +514,10 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
+   "ceiling: Option<&CeilingText>,"
+  ],
+  [
+   "crates/shell-rpc/src/server.rs",
    "ceiling: Option<&SandboxPolicy>,"
   ],
   [
@@ -591,6 +607,22 @@
   [
    "crates/shell-rpc/src/worker.rs",
    "Order::Birth {"
+  ],
+  [
+   "crates/shell-rpc/src/worker.rs",
+   "let dry_only = SandboxPolicy {"
+  ],
+  [
+   "crates/shell-rpc/src/worker.rs",
+   "let full = SandboxPolicy {"
+  ],
+  [
+   "crates/shell-rpc/src/worker.rs",
+   "let policy = if full.enforceable_at(abi).is_ok() {"
+  ],
+  [
+   "crates/shell-rpc/src/worker.rs",
+   "} else if dry_only.enforceable_at(abi).is_ok() {"
   ]
  ],
  "items": {
@@ -636,9 +668,13 @@
    "SandboxPolicy::requirements": "0f08b975c2999225",
    "SandboxPolicy::restricted": "d495e67d3bfbacc4",
    "SandboxPolicy::ruleset": "13543abedd7e506a",
-   "SandboxPolicy::ruleset_at": "896c0e7c1c1b9ef5",
+   "SandboxPolicy::ruleset_at": "6d5a8ae7ca1b02df",
+   "SandboxPolicy::ruleset_with_leaves": "e8d3a5b8183caba5",
    "SandboxPolicy::same_write_scope": "fa1aba6c18fb335c",
    "fn add_rule": "0aebb350be0cc4f9",
+   "fn cap_abi": "269b7225115bb09f",
+   "fn confine_process": "7f079adb8b9a0cd2",
+   "fn probe_landlock_abi": "c41c4ff8b5ff5bdf",
    "fn resolved": "dddbe8e9ad22d48f",
    "struct SandboxPolicy": "9ff02b25a074ea92"
   },
@@ -657,6 +693,7 @@
    "Session::admit_policy": "2f97893ddcb340a1",
    "Session::blank": "07396201c5af1d49",
    "Session::ceiling": "d792a694764537c1",
+   "Session::confine_process": "675d1dc251e82c94",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "e24b4299c4789452",
    "Session::fork_image": "785fe42e0d0ea220",
@@ -664,6 +701,7 @@
    "Session::gate": "f29b62f72589a4ac",
    "Session::landlock_ruleset": "82c9d4ec2046f3f4",
    "Session::pinned_roots": "d94b034d0e348045",
+   "Session::prepare_confinement": "e340c3e3127f8ab4",
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "752c776a538aa248",
@@ -679,10 +717,10 @@
    "fn send": "bf574eefbcb37bd0"
   },
   "crates/shell-rpc/src/link.rs": {
-   "enum Order": "324a9322e30c6a44"
+   "enum Order": "58ef0924c32b3dac"
   },
   "crates/shell-rpc/src/monitor.rs": {
-   "Conn::close": "e325c391d7b048d2",
+   "Conn::close": "bce2c1d2ec5a4be0",
    "Conn::create": "76b5b394a5efd5a3",
    "Conn::deliver": "a9f91859082a3d50",
    "Conn::exec": "cb836ccc172a2ce9",
@@ -693,16 +731,20 @@
    "Monitor::claim": "671e1485ce1a26b4",
    "Monitor::full": "17f434a814a083fd",
    "Monitor::lookup": "c9f2e79bfe9802c5",
-   "Monitor::release": "e91a19f8733428d6",
-   "Monitor::retire": "ea918000cfd5bcdc",
-   "Monitor::settle": "226dfacb4f53fe68",
-   "Monitor::start_worker": "611cc2304532076d",
+   "Monitor::release": "83e70f747351a585",
+   "Monitor::retire": "3b843179767c2e19",
+   "Monitor::settle": "6a520b499567a526",
+   "Monitor::start_worker": "0e7cf8c999512f98",
    "Monitor::take_ceiling_and_with_limits": "e2cc60b99a62f38a",
+   "enum Role": "e9521f18863b84b2",
+   "fn group_name": "2e19a68efe47d34d",
    "fn isolated_under": "96a204fab964c4d8",
+   "fn run_sweep": "e4f3d0ee9547e02f",
    "fn serve_socket": "d43029c69aec7f32",
    "fn serve_stdio": "61a2578a97185f91",
-   "fn start_process": "3ce61376ae911fea",
-   "fn tombstone": "ac32db502eaab637"
+   "fn start_process": "0c2f8c12313548c6",
+   "fn start_sweeper": "cae4697cf0848960",
+   "fn tombstone": "ed2625f58f752182"
   },
   "crates/shell-rpc/src/protocol.rs": {
    "Envelope::route": "ad80aa5d29b7beba",
@@ -714,13 +756,13 @@
   },
   "crates/shell-rpc/src/server.rs": {
    "Lease::finish": "1e01445f69ffeef3",
-   "RpcServer::adopt": "f04b26bed940b61e",
-   "RpcServer::birth": "7f1e14713e110332",
+   "RpcServer::adopt": "b51997dec58e8749",
+   "RpcServer::birth": "a2bdf8f0252a1f03",
    "RpcServer::deliver_copy": "5ac8c00c4281dd41",
    "RpcServer::handle_exec": "53f0b9ffdf4a00c4",
    "RpcServer::handle_request": "1e272110ead3a308",
    "RpcServer::reap": "7b7100df2145bdbc",
-   "RpcServer::register_as": "9b26048324168173",
+   "RpcServer::register_as": "513fdbb0c33c6c8e",
    "RpcServer::reserve": "d7e133ae03545419",
    "RpcServer::shutdown": "e386b54dddd9bf65",
    "RpcServer::snapshot": "80c642b80b312fd7",
@@ -749,11 +791,12 @@
    "fn same_user": "8a164126a6b71af8"
   },
   "crates/shell-rpc/src/worker.rs": {
+   "fn confine_helper": "a2bc66048a1204d5",
    "fn kill_own_children": "8397e8729ca72021",
    "fn reap_when_done": "b973b4b24ee2e1b9",
    "fn report_birth": "e03295b961407fa7",
    "fn run": "6f45a7d3af7c18c7",
-   "fn serve_orders": "8148b278920175f6"
+   "fn serve_orders": "df59640b77eee8b2"
   }
  }
 }

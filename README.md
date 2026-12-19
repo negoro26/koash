@@ -249,7 +249,7 @@ Exit codes: 0 success, 1 failure, 2 syntax error or usage error, 124 timeout, 12
 
 `policy` takes `allow_network` (default `true`), `writable_paths` (directories, default none) and `dry_run` (default `false`). A writable path that does not exist is an error. A relative path resolves against the directory where the session started.
 
-The first policy a session gets is its ceiling. That is the `policy` of `session.create`, the `policy` of `session.restore`, or the `policy` of the `exec` that creates it with `auto_create`. A session made without a policy has no ceiling. Forks keep the ceiling of their parent. A restore takes the ceiling in its own request, not the one of the session that made the snapshot.
+The first policy a session gets is its ceiling. That is the `policy` of `session.create`, the `policy` of `session.restore`, or the `policy` of the `exec` that creates it with `auto_create`. A session made without a policy has no ceiling. Forks keep the ceiling of their parent. A restore takes the ceiling in its own request, not the one of the session that made the snapshot. The monitor remembers each restricted session id's ceiling as an opaque tombstone (up to 65,536 entries, never evicted), so recreating the same id after worker death, idle expiry or `session.close` cannot widen it.
 
 An exec can only narrow the ceiling:
 
@@ -286,7 +286,7 @@ The ceiling comes from the first command in a session. Give every `KOA_SESSION` 
 
 Without `max_output_bytes`, koa captures stdout and stderr up to 64 MiB each. It drops the rest, ends the output with `[koa: output truncated]` and sets `truncated: true`.
 
-With `max_output_bytes`, koa cuts the output there, sets `truncated: true` and returns `spill_uri`. It points at a 0600 file that holds the full output, redacted and capped at 64 MiB. The file lives in `$XDG_RUNTIME_DIR/koa`, or in `koa-<uid>` under the temp directory when that variable is unset. The directory is 0700 and owned by you. The server removes spill files older than an hour and sweeps every 30 seconds.
+With `max_output_bytes`, koa cuts the output there, sets `truncated: true` and returns `spill_uri`. It points at a 0600 file that holds the full output, redacted and capped at 64 MiB. The file lives in `$XDG_RUNTIME_DIR/koa`, or in `koa-<uid>` under the temp directory when that variable is unset; restricted workers write inside a per-worker `w<pid>-<nonce>` subdirectory created and leased at birth. The directory is 0700 and owned by you. The monitor runs a periodic `koa --sweep` janitor (every 30 seconds by default, configured by `KOA_SWEEP_SECS`) that removes spill files older than an hour, unleased `w*` spill leaves, and unleased `.koa/undo/*` directories.
 
 ### Redaction
 
@@ -303,19 +303,20 @@ Redaction is a literal match, not a boundary. It matches the raw value and the e
 
 ## Sandbox guarantees and limits
 
-A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: false`) needs Landlock. If the kernel cannot enforce what the policy asks for, koa refuses the exec with `policy_blocked` and the reason, and nothing runs. An exec with no policy runs on any kernel. `session.create` reports the kernel's `landlock_abi`.
+A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: false`) needs Landlock. If the kernel cannot enforce what the policy asks for, koa refuses session birth (`session.create`, `session.restore`, or `auto_create`) with `E_POLICY` and refuses any narrowing exec with `policy_blocked` and the reason, and nothing runs. A session with no policy runs on any kernel. `session.create`, `session.fork` and `session.restore` report the kernel's `landlock_abi` and `signal_scope` (`true` when the worker is confined with `LANDLOCK_SCOPE_SIGNAL`). `KOA_LANDLOCK_ABI_MAX=<n>` can cap the reported ABI downward for testing; it never widens capability.
 
 | Feature | Landlock ABI | Linux | If the kernel is older |
 | --- | --- | --- | --- |
-| Write confinement (`writable_paths`, `dry_run`), including `truncate(2)` | 3 | 6.2 | The exec is refused. |
-| `allow_network: false`, TCP bind and connect | 4 | 6.7 | The exec is refused. |
+| Write confinement (`writable_paths`, `dry_run`), including `truncate(2)` | 3 | 6.2 | Restricted birth / exec is refused. |
+| `allow_network: false`, TCP bind and connect | 4 | 6.7 | Restricted birth / exec is refused. |
 | `ioctl` commands specific to a device file the child opens, except on `/dev/null` and under `writable_paths` | 5 | | Device `ioctl`s are not restricted. |
-| Abstract Unix sockets, and signals to processes outside the exec | 6 | | Not restricted. |
+| Abstract Unix sockets, and signals to processes outside the worker / exec (`signal_scope: true`) | 6 | 6.12 | Worker stays confined, `signal_scope: false`; signals to the monitor and sibling workers are not blocked. |
 | Connecting to pathname Unix sockets | 9 | | Not restricted. See below. |
 
-The kernel enforces this on every child process of a confined exec, background children included:
+The kernel enforces this on the restricted worker process itself (applied on its main thread with `PR_SET_NO_NEW_PRIVS` before any command runs) and on every child process it spawns, background children included. The helper worker serving `session.schemas` confines itself with `dry_run: true` and `allow_network: false` on ABI >= 4 (or `dry_run: true` on ABI 3).
 
-- Writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. Reads are not confined.
+- For a restricted worker, writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories, plus the worker's own leased spill leaf and (when not `dry_run`) its own leased `.koa/undo/<pid>-<uid>` leaf. Its children never receive the undo or spill leaves. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. Reads are not confined.
+- On Landlock ABI >= 6, restricted workers cannot signal the monitor or sibling sessions' workers (`signal_scope: true`), while still signalling their own jobs. Unrestricted sessions have no Landlock domain and can still signal same-uid processes.
 - A file descriptor that `exec 3>file` left open is closed when a later exec has a different `dry_run` or `writable_paths`, so it cannot carry a write across policies.
 
 Inside koa:

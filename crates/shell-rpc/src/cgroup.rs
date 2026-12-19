@@ -86,7 +86,7 @@ fn alone(cgroup: &Path) -> bool {
 
 fn adopt_own(own: &Path) -> io::Result<PathBuf> {
     let me = std::process::id().to_string();
-    let monitor = own.join("monitor");
+    let monitor = own.join("_monitor");
     let made = match fs::create_dir(&monitor) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn a_second_adopter_reuses_an_empty_monitor_leaf() {
         let own = scratch();
-        fs::create_dir(own.join("monitor")).unwrap();
-        fs::write(own.join("monitor").join("cgroup.procs"), "").unwrap();
+        fs::create_dir(own.join("_monitor")).unwrap();
+        fs::write(own.join("_monitor").join("cgroup.procs"), "").unwrap();
         let base = adopt_own(&own).unwrap();
         assert_eq!(base, own);
         fs::remove_dir_all(&own).unwrap();
@@ -435,8 +435,8 @@ mod tests {
     #[test]
     fn a_live_monitor_in_the_leaf_refuses_a_second_adopter() {
         let own = scratch();
-        fs::create_dir(own.join("monitor")).unwrap();
-        fs::write(own.join("monitor").join("cgroup.procs"), "4242\n").unwrap();
+        fs::create_dir(own.join("_monitor")).unwrap();
+        fs::write(own.join("_monitor").join("cgroup.procs"), "4242\n").unwrap();
         assert!(adopt_own(&own).is_err());
         fs::remove_dir_all(&own).unwrap();
     }

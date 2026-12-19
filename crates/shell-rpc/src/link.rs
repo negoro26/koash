@@ -13,7 +13,7 @@ const MAX_ORDER: usize = 512 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Order {
     Channel,
-    Janitor,
+    ConfineHelper,
     Birth {
         sid: String,
         line: String,

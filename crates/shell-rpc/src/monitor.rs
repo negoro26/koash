@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
@@ -86,12 +87,35 @@ fn describe(
     }
 }
 
-fn lost(sid: &str, how: Option<String>) -> StructuredDiagnostic {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Role {
+    Session(String),
+    Helper,
+}
+
+impl Role {
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Session(sid) => Some(sid.as_str()),
+            Self::Helper => None,
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Session(sid) => sid.as_str(),
+            Self::Helper => "helper",
+        }
+    }
+}
+
+fn lost(role: &Role, how: Option<String>) -> StructuredDiagnostic {
     let how = how.unwrap_or_else(|| "closed its connection".to_string());
-    diag(
-        Code::SessionLost,
-        format!("the worker of session `{sid}` {how} before it answered"),
-    )
+    let message = match role {
+        Role::Session(sid) => format!("the worker of session `{sid}` {how} before it answered"),
+        Role::Helper => format!("the helper worker {how} before it answered"),
+    };
+    diag(Code::SessionLost, message)
 }
 
 fn tombstones_full(cap: usize) -> StructuredDiagnostic {
@@ -104,8 +128,8 @@ fn tombstones_full(cap: usize) -> StructuredDiagnostic {
 }
 
 fn tombstone(ended: &mut BTreeMap<String, CeilingText>, worker: &Worker) {
-    if let Some(ceiling) = worker.ceiling.get() {
-        ended.insert(worker.sid.clone(), ceiling.clone());
+    if let (Role::Session(sid), Some(ceiling)) = (&worker.role, worker.ceiling.get()) {
+        ended.insert(sid.clone(), ceiling.clone());
     }
 }
 
@@ -180,7 +204,7 @@ struct Watch {
 }
 
 struct Worker {
-    sid: String,
+    role: Role,
     parent: Option<String>,
     ceiling: OnceLock<CeilingText>,
     granted: limits::Granted,
@@ -254,7 +278,7 @@ impl Worker {
         if seen == 1 {
             eprintln!(
                 "koa: session `{}`: dropped an unsolicited worker line",
-                self.sid
+                self.role.label()
             );
         }
         if seen >= MAX_ROGUE_LINES {
@@ -272,20 +296,20 @@ impl Worker {
     ) -> Result<String, StructuredDiagnostic> {
         let mut replies = lock(&self.replies);
         link::send(&lock(&self.orders), order, descriptor)
-            .map_err(|_| lost(&self.sid, self.why()))?;
+            .map_err(|_| lost(&self.role, self.why()))?;
         match read_capped(&mut *replies, self.line_cap) {
-            Ok(Some(line)) => String::from_utf8(line).map_err(|_| lost(&self.sid, None)),
-            Ok(None) => Err(lost(&self.sid, self.why())),
+            Ok(Some(line)) => String::from_utf8(line).map_err(|_| lost(&self.role, None)),
+            Ok(None) => Err(lost(&self.role, self.why())),
             Err(_) => {
                 self.overrun();
-                Err(lost(&self.sid, self.why()))
+                Err(lost(&self.role, self.why()))
             }
         }
     }
 
     fn hand_over(&self, stream: &UnixStream) -> Result<(), StructuredDiagnostic> {
         link::send(&lock(&self.orders), &Order::Channel, Some(stream.as_fd()))
-            .map_err(|_| lost(&self.sid, self.why()))
+            .map_err(|_| lost(&self.role, self.why()))
     }
 
     fn tell(
@@ -293,7 +317,7 @@ impl Worker {
         order: &Order,
         descriptor: Option<BorrowedFd<'_>>,
     ) -> Result<(), StructuredDiagnostic> {
-        link::send(&lock(&self.orders), order, descriptor).map_err(|_| lost(&self.sid, self.why()))
+        link::send(&lock(&self.orders), order, descriptor).map_err(|_| lost(&self.role, self.why()))
     }
 
     fn dismiss(&self) {
@@ -328,6 +352,8 @@ struct Shared {
     mid_line_ms: AtomicU64,
     max_sessions: AtomicUsize,
     max_tombstones: usize,
+    abi_max: Mutex<Option<OsString>>,
+    stop_sweep: Arc<(Mutex<bool>, Condvar)>,
     cgroups: Option<Cgroups>,
     next_group: AtomicU64,
     next_token: AtomicU64,
@@ -365,6 +391,8 @@ impl Monitor {
         }
         let limits = limits::Server::from_environment()?;
         let max_sessions = limits::max_sessions()?;
+        let sweep_interval = limits::sweep_interval()?;
+        let abi_max = std::env::var_os("KOA_LANDLOCK_ABI_MAX");
         let wanted = limits::cgroups_wanted()?;
         eprintln!(
             "koa: session limits: {} MiB of memory per session, {}",
@@ -396,6 +424,7 @@ impl Monitor {
             .0
             .max_sessions
             .store(max_sessions, Ordering::Relaxed);
+        *lock(&monitor.0.abi_max) = abi_max;
         if let Err(e) = monitor.helper() {
             if monitor.0.cgroups.is_some() {
                 eprintln!(
@@ -404,6 +433,7 @@ impl Monitor {
             }
             return Err(e);
         }
+        start_sweeper(sweep_interval, Arc::clone(&monitor.0.stop_sweep));
         Ok(monitor)
     }
 
@@ -417,6 +447,10 @@ impl Monitor {
     }
 
     fn leave(&self) {
+        {
+            *lock(&self.0.stop_sweep.0) = true;
+            self.0.stop_sweep.1.notify_all();
+        }
         self.kill_sessions();
         let helper = lock(&self.0.helper).as_ref().map(Arc::clone);
         if let Some(helper) = helper {
@@ -451,6 +485,8 @@ impl Monitor {
             mid_line_ms: AtomicU64::new(MID_LINE.as_millis() as u64),
             max_sessions: AtomicUsize::new(DEFAULT_MAX_SESSIONS),
             max_tombstones,
+            abi_max: Mutex::new(None),
+            stop_sweep: Arc::new((Mutex::new(false), Condvar::new())),
             cgroups,
             next_group: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
@@ -468,14 +504,14 @@ impl Monitor {
         }
         let defaults = self.0.limits.defaults();
         let worker = self
-            .spawn(String::new(), None, defaults)
+            .spawn(Role::Helper, None, defaults)
             .map_err(spawn_failure)?;
-        let started = worker.ask(&Order::Janitor, None)?;
+        let started = worker.ask(&Order::ConfineHelper, None)?;
         if !matches!(verdict(started.as_bytes()), Verdict::Succeeded) {
             worker.dismiss();
             return Err(diag(
                 Code::RpcThread,
-                "the helper worker could not start its janitor",
+                "the helper worker could not confine itself",
             ));
         }
         *slot = Some(Arc::clone(&worker));
@@ -484,13 +520,13 @@ impl Monitor {
 
     fn worker(
         &self,
-        sid: String,
+        role: Role,
         parent: Option<String>,
         granted: limits::Granted,
     ) -> std::io::Result<(Arc<Worker>, UnixStream)> {
         let (mine, theirs) = UnixStream::pair()?;
         let worker = Arc::new(Worker {
-            sid,
+            role,
             parent,
             ceiling: OnceLock::new(),
             granted,
@@ -514,11 +550,11 @@ impl Monitor {
 
     fn spawn(
         &self,
-        sid: String,
+        role: Role,
         parent: Option<String>,
         granted: limits::Granted,
     ) -> std::io::Result<Arc<Worker>> {
-        let (worker, theirs) = self.worker(sid.clone(), parent, granted)?;
+        let (worker, theirs) = self.worker(role.clone(), parent, granted)?;
         let self_cap = self.0.cgroups.is_none().then_some(granted.memory_mb);
         let (handoff, arrival) = mpsc::channel::<(i32, Option<Group>)>();
         let watcher = Arc::clone(&worker);
@@ -537,18 +573,20 @@ impl Monitor {
                 watcher.exit.finish(how);
             }
         })?;
-        let (pid, mut gate) = start_process(theirs, self_cap)?;
+        let abi_max = lock(&self.0.abi_max).clone();
+        let (pid, mut gate) = start_process(theirs, self_cap, abi_max.as_ref())?;
         *lock(&worker.pid) = Some(Pid::from_raw(pid));
         let group = match self.0.cgroups.as_ref() {
             None => None,
-            Some(cgroups) => match self.group_for(cgroups, &sid, pid, granted.memory_mb) {
+            Some(cgroups) => match self.group_for(cgroups, &role, pid, granted.memory_mb) {
                 Ok((group, dir)) => {
                     *lock(&worker.group) = Some(dir);
                     Some(group)
                 }
                 Err(e) => {
                     eprintln!(
-                        "koa: session `{sid}`: cgroup under {} refused: {e}",
+                        "koa: session `{}`: cgroup under {} refused: {e}",
+                        role.label(),
                         cgroups.base().display()
                     );
                     let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
@@ -582,11 +620,11 @@ impl Monitor {
     fn group_for(
         &self,
         cgroups: &Cgroups,
-        sid: &str,
+        role: &Role,
         pid: i32,
         memory_mb: u64,
     ) -> std::io::Result<(Group, PathBuf)> {
-        let name = group_name(sid, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
+        let name = group_name(role, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
         let group = cgroups.create(&name, memory_mb)?;
         if let Err(e) = group.admit(pid as u32) {
             group.kill_and_remove();
@@ -596,17 +634,20 @@ impl Monitor {
     }
 
     fn retire(&self, worker: &Arc<Worker>) {
+        let Some(sid) = worker.role.session_id() else {
+            return;
+        };
         let orphans = {
             let mut table = lock(&self.0.table);
             let mine = matches!(
-                table.live.get(&worker.sid),
+                table.live.get(sid),
                 Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)
             );
             let mut orphans = Vec::new();
             if mine {
-                table.live.remove(&worker.sid);
+                table.live.remove(sid);
                 tombstone(&mut table.ended, worker);
-                orphans = isolated_under(&table.live, &worker.sid);
+                orphans = isolated_under(&table.live, sid);
             }
             self.0.settled.notify_all();
             orphans
@@ -617,20 +658,23 @@ impl Monitor {
     }
 
     fn release(&self, worker: &Arc<Worker>) -> Option<Vec<Arc<Worker>>> {
+        let sid = worker.role.session_id()?;
         let mut table = lock(&self.0.table);
         let held = matches!(
-            table.live.get(&worker.sid),
+            table.live.get(sid),
             Some(Entry::Live(held)) if Arc::ptr_eq(held, worker)
         );
         if !held {
             return None;
         }
-        table.live.remove(&worker.sid);
+        table.live.remove(sid);
         tombstone(&mut table.ended, worker);
         let mut released = vec![Arc::clone(worker)];
-        released.extend(isolated_under(&table.live, &worker.sid));
+        released.extend(isolated_under(&table.live, sid));
         for gone in &released[1..] {
-            table.live.remove(&gone.sid);
+            if let Some(child_sid) = gone.role.session_id() {
+                table.live.remove(child_sid);
+            }
             tombstone(&mut table.ended, gone);
         }
         self.0.settled.notify_all();
@@ -719,7 +763,7 @@ impl Monitor {
             Some(worker) if worker.exit.gone() => {
                 table.live.remove(sid);
                 tombstone(&mut table.ended, worker);
-                Err(lost(sid, worker.why()))
+                Err(lost(&Role::Session(sid.to_string()), worker.why()))
             }
             Some(worker)
                 if worker.parent.as_deref().is_some_and(|parent| {
@@ -763,7 +807,7 @@ impl Monitor {
             answer_line(id, Err(error))
         };
         let worker = self
-            .spawn(sid.clone(), parent, granted)
+            .spawn(Role::Session(sid.clone()), parent, granted)
             .map_err(|e| refuse(spawn_failure(e)))?;
         let line = worker.ask(order, descriptor).map_err(|e| {
             worker.dismiss();
@@ -779,7 +823,7 @@ impl Monitor {
             Verdict::Unreadable => {
                 worker.dismiss();
                 return Err(refuse(lost(
-                    &sid,
+                    &Role::Session(sid.clone()),
                     Some("sent an unreadable reply".to_string()),
                 )));
             }
@@ -846,13 +890,11 @@ impl Monitor {
     }
 }
 
-fn group_name(sid: &str, unnamed: impl FnOnce() -> u64) -> String {
-    if sid.is_empty() {
-        "helper".to_string()
-    } else if group_name_is_safe(sid) {
-        format!("s-{sid}")
-    } else {
-        format!("x-{}", unnamed())
+fn group_name(role: &Role, unnamed: impl FnOnce() -> u64) -> String {
+    match role {
+        Role::Helper => "_helper".to_string(),
+        Role::Session(sid) if group_name_is_safe(sid) => format!("s-{sid}"),
+        Role::Session(_) => format!("x-{}", unnamed()),
     }
 }
 
@@ -868,12 +910,19 @@ fn group_name_is_safe(sid: &str) -> bool {
     clippy::disallowed_methods,
     reason = "the monitor starts its own binary as a session worker; there is no session, policy or user command to funnel"
 )]
-fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<(i32, File)> {
+fn start_process(
+    control: UnixStream,
+    self_cap: Option<u64>,
+    abi_max: Option<&OsString>,
+) -> std::io::Result<(i32, File)> {
     let (gate_read, gate_write) = std::io::pipe()?;
     let mut command = Command::new("/proc/self/exe");
     command.arg0("koa").arg("--worker");
     if let Some(memory_mb) = self_cap {
         command.arg("--self-cap").arg(memory_mb.to_string());
+    }
+    if let Some(max) = abi_max {
+        command.env("KOA_LANDLOCK_ABI_MAX", max);
     }
     let child = command
         .stdin(Stdio::from(OwnedFd::from(control)))
@@ -882,6 +931,38 @@ fn start_process(control: UnixStream, self_cap: Option<u64>) -> std::io::Result<
     let pid = child.id() as i32;
     drop(child);
     Ok((pid, File::from(OwnedFd::from(gate_write))))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the monitor runs its own binary as a one-shot janitor; there is no session, policy or user command to funnel"
+)]
+fn run_sweep() {
+    if let Ok(mut child) = Command::new("/proc/self/exe")
+        .arg0("koa")
+        .arg("--sweep")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+    {
+        let _ = child.wait();
+    }
+}
+
+fn start_sweeper(interval: Duration, stop: Arc<(Mutex<bool>, Condvar)>) {
+    let _ = thread::Builder::new().spawn(move || {
+        let (state, wake) = &*stop;
+        loop {
+            run_sweep();
+            let stopped = lock(state);
+            let (next, _) = wake
+                .wait_timeout_while(stopped, interval, |s| !*s)
+                .unwrap_or_else(PoisonError::into_inner);
+            if *next {
+                return;
+            }
+        }
+    });
 }
 
 #[expect(
@@ -1172,7 +1253,7 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
                         if matches!(other, Window::Stalled) {
                             worker.stall();
                         }
-                        capture.finish(Err(lost(&worker.sid, worker.why())));
+                        capture.finish(Err(lost(&worker.role, worker.why())));
                         break 'lines;
                     }
                 }
@@ -1211,7 +1292,7 @@ fn forward(stream: UnixStream, client: &Client, worker: &Worker, pending: &Pendi
     }
     let how = worker.why();
     for slot in unanswered {
-        let error = lost(&worker.sid, how.clone());
+        let error = lost(&worker.role, how.clone());
         match slot.capture {
             Some(capture) => capture.finish(Err(error)),
             None => client.respond(slot.id.as_ref(), Err(error)),
@@ -1415,7 +1496,8 @@ impl Conn {
                 self.helper = Some(link);
             }
         }
-        Err(Refusal::Answer(lost(sid.unwrap_or(""), None)))
+        let role = sid.map_or(Role::Helper, |s| Role::Session(s.to_string()));
+        Err(Refusal::Answer(lost(&role, None)))
     }
 
     fn answer_refusal(&self, id: Option<&Value>, sid: &str, refusal: Refusal) {
@@ -1685,14 +1767,22 @@ impl Conn {
         };
         let mut links: Vec<Link> = released
             .iter()
-            .filter_map(|worker| self.sessions.remove(&worker.sid))
+            .filter_map(|worker| {
+                worker
+                    .role
+                    .session_id()
+                    .and_then(|sid| self.sessions.remove(sid))
+            })
             .collect();
         links.iter_mut().for_each(Link::flush);
         self.flush_links();
         for worker in &released {
             worker.dismiss();
         }
-        let closed: Vec<&str> = released.iter().map(|worker| worker.sid.as_str()).collect();
+        let closed: Vec<&str> = released
+            .iter()
+            .filter_map(|worker| worker.role.session_id())
+            .collect();
         let end = Instant::now() + CLOSE_GRACE;
         let still_running: Vec<&str> = released
             .iter()
@@ -1704,7 +1794,7 @@ impl Conn {
                 }
                 timed_out
             })
-            .map(|worker| worker.sid.as_str())
+            .filter_map(|worker| worker.role.session_id())
             .collect();
         drop(links);
         let mut result = serde_json::json!({ "closed": closed });

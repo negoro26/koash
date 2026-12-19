@@ -85,7 +85,9 @@ impl Default for SandboxPolicy {
     }
 }
 
-pub fn probe_landlock_abi() -> Option<i32> {
+pub const ABI_MAX_ENV: &str = "KOA_LANDLOCK_ABI_MAX";
+
+fn probe_raw_landlock_abi() -> Option<i32> {
     // SAFETY: the version query takes no pointers.
     let version = unsafe {
         libc::syscall(
@@ -96,6 +98,24 @@ pub fn probe_landlock_abi() -> Option<i32> {
         )
     };
     (version >= 1).then_some(version as i32)
+}
+
+fn cap_abi(probed: Option<i32>, raw_max: Option<&std::ffi::OsStr>) -> Option<i32> {
+    let max = raw_max
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.parse::<i32>().ok());
+    match (probed, max) {
+        (Some(_), Some(m)) if m <= 0 => None,
+        (Some(p), Some(m)) => Some(p.min(m)),
+        _ => probed,
+    }
+}
+
+pub fn probe_landlock_abi() -> Option<i32> {
+    cap_abi(
+        probe_raw_landlock_abi(),
+        std::env::var_os(ABI_MAX_ENV).as_deref(),
+    )
 }
 
 pub(crate) fn own_fd(raw: RawFd) -> OwnedFd {
@@ -238,6 +258,15 @@ impl SandboxPolicy {
         abi: Option<i32>,
         roots: Option<&WriteRoots>,
     ) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
+        self.ruleset_with_leaves(abi, roots, &[])
+    }
+
+    pub fn ruleset_with_leaves(
+        &self,
+        abi: Option<i32>,
+        roots: Option<&WriteRoots>,
+        extra_leaves: &[PathBuf],
+    ) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
         if !self.restricted() {
             return Ok(None);
         }
@@ -311,6 +340,10 @@ impl SandboxPolicy {
                     add(fd, Path::new("(writable root)"), grantable)?;
                 }
             }
+            for leaf in extra_leaves {
+                let fd = open_leaf(leaf)?;
+                add(fd.as_fd(), leaf, grantable)?;
+            }
         } else {
             add(open_path("/")?.as_fd(), Path::new("/"), grantable)?;
         }
@@ -334,6 +367,75 @@ fn open_path(path: &str) -> Result<OwnedFd, StructuredDiagnostic> {
             None,
         )
     })
+}
+
+fn open_leaf(path: &Path) -> Result<OwnedFd, StructuredDiagnostic> {
+    nix::fcntl::openat(
+        None,
+        path,
+        nix::fcntl::OFlag::O_PATH
+            | nix::fcntl::OFlag::O_DIRECTORY
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map(own_fd)
+    .map_err(|e| {
+        StructuredDiagnostic::new(
+            Code::Policy,
+            format!("cannot open `{}`: {e}", path.display()),
+            None,
+            None,
+        )
+    })
+}
+
+fn single_threaded() -> Result<(), StructuredDiagnostic> {
+    let count = std::fs::read_dir("/proc/self/task")
+        .map_err(|e| {
+            StructuredDiagnostic::new(
+                Code::Policy,
+                format!("cannot inspect /proc/self/task: {e}"),
+                None,
+                None,
+            )
+        })?
+        .count();
+    if count != 1 {
+        return Err(StructuredDiagnostic::new(
+            Code::Policy,
+            format!("cannot confine a multi-threaded process ({count} threads)"),
+            None,
+            None,
+        ));
+    }
+    Ok(())
+}
+
+pub fn confine_process(ruleset: Option<&OwnedFd>) -> Result<bool, StructuredDiagnostic> {
+    let Some(ruleset) = ruleset else {
+        return Ok(false);
+    };
+    single_threaded()?;
+    let rc = unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            -1
+        } else {
+            libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32)
+        }
+    };
+    if rc != 0 {
+        return Err(StructuredDiagnostic::new(
+            Code::Policy,
+            format!(
+                "landlock_restrict_self: {}",
+                std::io::Error::last_os_error()
+            ),
+            None,
+            None,
+        ));
+    }
+    Ok(probe_landlock_abi().is_some_and(|abi| abi >= ABI_SCOPES))
 }
 
 fn add_rule(
@@ -379,6 +481,18 @@ fn add_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abi_max_caps_down_and_never_widens() {
+        use std::ffi::OsStr;
+        assert_eq!(cap_abi(Some(11), None), Some(11));
+        assert_eq!(cap_abi(Some(11), Some(OsStr::new("5"))), Some(5));
+        assert_eq!(cap_abi(Some(4), Some(OsStr::new("9"))), Some(4));
+        assert_eq!(cap_abi(Some(11), Some(OsStr::new("0"))), None);
+        assert_eq!(cap_abi(Some(11), Some(OsStr::new("-1"))), None);
+        assert_eq!(cap_abi(Some(11), Some(OsStr::new("bad"))), Some(11));
+        assert_eq!(cap_abi(None, Some(OsStr::new("6"))), None);
+    }
 
     #[test]
     #[expect(

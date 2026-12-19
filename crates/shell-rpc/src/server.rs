@@ -665,13 +665,21 @@ impl RpcServer {
         respond(writer, req.id.as_ref(), result)
     }
 
-    pub(crate) fn register_as(&self, sid: &str, session: Session) -> serde_json::Value {
+    pub(crate) fn register_as(
+        &self,
+        sid: &str,
+        session: Session,
+        signal_scope: bool,
+    ) -> serde_json::Value {
         let ceiling = format_ceiling_text(session.ceiling());
         lock(&self.sessions)
             .entries
             .insert(sid.to_string(), Entry::ready(session));
-        let mut result =
-            serde_json::json!({ "session_id": sid, "landlock_abi": probe_landlock_abi() });
+        let mut result = serde_json::json!({
+            "session_id": sid,
+            "landlock_abi": probe_landlock_abi(),
+            "signal_scope": signal_scope,
+        });
         if let Some(ceiling) = ceiling {
             result["ceiling"] = serde_json::json!(ceiling);
         }
@@ -707,7 +715,20 @@ impl RpcServer {
             }
         };
         session.idle_ttl = Duration::from_secs(idle_secs);
-        Ok(self.register_as(sid, session))
+        let signal_scope = session.confine_process()?;
+        Ok(self.register_as(sid, session, signal_scope))
+    }
+
+    fn adopt_session(
+        pipe: impl Read,
+        idle_secs: u64,
+        ceiling: Option<&CeilingText>,
+    ) -> Result<Session, StructuredDiagnostic> {
+        let image = handoff::receive(pipe, MAX_FORK_IMAGE)?;
+        let pinned = pin_ceiling(ceiling, None, image.origin())?;
+        let mut session = Session::from_fork_image(image, pinned);
+        session.idle_ttl = Duration::from_secs(idle_secs);
+        Ok(session)
     }
 
     pub(crate) fn adopt(
@@ -717,11 +738,9 @@ impl RpcServer {
         idle_secs: u64,
         ceiling: Option<&CeilingText>,
     ) -> Result<serde_json::Value, StructuredDiagnostic> {
-        let image = handoff::receive(pipe, MAX_FORK_IMAGE)?;
-        let pinned = pin_ceiling(ceiling, None, image.origin())?;
-        let mut session = Session::from_fork_image(image, pinned);
-        session.idle_ttl = Duration::from_secs(idle_secs);
-        Ok(self.register_as(sid, session))
+        let mut session = Self::adopt_session(pipe, idle_secs, ceiling)?;
+        let signal_scope = session.confine_process()?;
+        Ok(self.register_as(sid, session, signal_scope))
     }
 
     pub(crate) fn hand_off(&self, token: String, pipe: UnixStream) {
@@ -1673,7 +1692,7 @@ mod tests {
     fn session_in(server: &RpcServer) -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let sid = format!("sess-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        server.register_as(&sid, new_session(None, None, None).unwrap());
+        server.register_as(&sid, new_session(None, None, None).unwrap(), false);
         sid
     }
 
@@ -1810,7 +1829,7 @@ mod tests {
         )
         .unwrap();
         session.idle_ttl = Duration::ZERO;
-        server.register_as(&sid, session);
+        server.register_as(&sid, session, false);
         assert!(server.reap());
         let mut request = exec_params(&sid);
         request.auto_create = true;
@@ -1843,7 +1862,8 @@ mod tests {
         let (near, far) = UnixStream::pair().unwrap();
         handoff::send(near, Ok(forged), MAX_FORK_IMAGE).unwrap();
         let ceiling = format_ceiling_text(parent.ceiling()).unwrap();
-        let reply = server.adopt("child", far, 300, Some(&ceiling)).unwrap();
+        let child = RpcServer::adopt_session(far, 300, Some(&ceiling)).unwrap();
+        let reply = server.register_as("child", child, false);
         assert_eq!(reply["session_id"], "child");
         server
             .with_session("child", |child| {
