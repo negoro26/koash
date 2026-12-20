@@ -42,6 +42,10 @@ jobs:
           sudo apt-get install -y --allow-remove-essential "${pkgs[@]}"
           ls --version | head -1
       - run: scripts/check.sh --build-only
+      - name: Static musl build
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --target x86_64-unknown-linux-musl --bin koa
       - name: Mount a btrfs volume
         run: |
           truncate -s 2G "$RUNNER_TEMP/btrfs.img"
