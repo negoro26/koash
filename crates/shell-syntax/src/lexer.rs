@@ -307,3 +307,11 @@ impl<'a> Parser<'a> {
         ))
     }
 }
+
+pub fn needs_more_input(src: &str) -> bool {
+    let mut parser = Parser::new(src);
+    match parser.parse_program() {
+        Ok(_) => parser.dangling,
+        Err(err) => err.at_eof,
+    }
+}

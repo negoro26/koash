@@ -73,6 +73,7 @@ pub struct Parser<'a> {
     pub(crate) next_role: NextWordRole,
     pub(crate) resume: Option<usize>,
     pub(crate) depth: usize,
+    pub(crate) dangling: bool,
     pub(crate) in_test: bool,
     pub(crate) last_end: usize,
 }
@@ -89,6 +90,7 @@ impl<'a> Parser<'a> {
             next_role: NextWordRole::Plain,
             resume: None,
             depth: 0,
+            dangling: false,
             in_test: false,
             last_end: 0,
         }
@@ -481,17 +483,19 @@ impl<'a> Parser<'a> {
     }
 
     fn select_loop(&mut self) -> PResult<bool> {
-        let (ahead, pos, last_end, resume) = (
+        let (ahead, pos, last_end, resume, dangling) = (
             self.ahead.take(),
             self.pos,
             self.last_end,
             self.resume.take(),
+            self.dangling,
         );
         let out = self.select_words_in();
         self.ahead = ahead;
         self.pos = pos;
         self.last_end = last_end;
         self.resume = resume;
+        self.dangling = dangling;
         out
     }
 

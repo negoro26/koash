@@ -41,6 +41,7 @@ impl Drop for RawModeGuard {
 
 pub enum ReadLineResult {
     Line(String),
+    Interrupted,
     Eof,
 }
 
@@ -169,10 +170,9 @@ impl LineEditor {
         let alt = modifiers.contains(KeyModifiers::ALT);
         match (code, modifiers) {
             (KeyCode::Char('c'), _) if ctrl => {
-                state.buf.clear();
-                state.cur = 0;
-                state.hist_idx = None;
                 let _ = write!(stdout, "^C\r\n");
+                let _ = stdout.flush();
+                return Ok(KeyFlow::Done(ReadLineResult::Interrupted));
             }
             (KeyCode::Char('d'), _) if ctrl && state.buf.is_empty() => {
                 let _ = write!(stdout, "\r\n");

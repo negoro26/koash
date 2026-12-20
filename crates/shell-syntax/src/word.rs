@@ -496,6 +496,7 @@ impl<'a> Parser<'a> {
                 });
             }
             _ => {
+                self.dangling |= next.is_none() && mode == Mode::Command;
                 self.pos += 1;
                 self.lit(parts, floor, at);
             }
