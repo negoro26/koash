@@ -5,7 +5,9 @@ pub mod sys;
 pub mod value;
 
 pub use policy::confine::{Ceiling, Gate, Narrowed, Place, Removal};
-pub use policy::landlock::{LandlockStatus, SandboxPolicy, probe_landlock_abi};
+pub use policy::landlock::{
+    ABI_MAX_ENV, LandlockStatus, SandboxPolicy, confine_process, probe_landlock_abi,
+};
 pub use state::history::History;
 pub use state::io::{ByteSource, Chunk, Endpoint, Fds, Stream, WriteFaults};
 pub use state::kill::KillSwitch;

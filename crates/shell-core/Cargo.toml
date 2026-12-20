@@ -17,3 +17,7 @@ rustc-hash.workspace = true
 unicode-width.workspace = true
 memchr.workspace = true
 regex-automata.workspace = true
+
+[[test]]
+name = "self_confine"
+harness = false

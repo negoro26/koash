@@ -55,6 +55,11 @@ impl UndoStore {
         }
     }
 
+    pub(crate) fn prepare(&mut self) -> io::Result<PathBuf> {
+        let _ = self.walked_dir()?;
+        Ok(self.root.join(".koa").join("undo").join(&self.session_id))
+    }
+
     pub(crate) fn snapshot(
         &mut self,
         src: &Path,

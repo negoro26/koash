@@ -45,6 +45,7 @@ pub enum Invocation {
     Version,
     Help,
     Rpc,
+    Sweep,
     Socket(PathBuf),
     Worker { self_cap: Option<u64> },
     WorkerBody { self_cap: Option<u64> },
@@ -81,6 +82,7 @@ impl Invocation {
                 "--version" | "-V" => return Ok(Self::Version),
                 "--help" | "-h" => return Ok(Self::Help),
                 "--rpc" => return Ok(Self::Rpc),
+                "--sweep" => return Ok(Self::Sweep),
                 "--worker" | "--worker-body" => {
                     let self_cap = match args.next().as_deref().and_then(|flag| flag.to_str()) {
                         Some("--self-cap") => {

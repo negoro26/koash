@@ -243,6 +243,10 @@ impl Ledger {
         self.redo.len()
     }
 
+    pub(crate) fn prepare_undo_leaf(&mut self) -> std::io::Result<PathBuf> {
+        self.store.prepare()
+    }
+
     pub(crate) fn begin(&mut self, command: &str) {
         if self.scope == 0 {
             self.close();

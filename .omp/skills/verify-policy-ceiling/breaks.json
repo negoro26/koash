@@ -442,8 +442,8 @@
    "edits": [
     {
      "file": "crates/shell-rpc/src/monitor.rs",
-     "old": "        table.live.remove(&worker.sid);\n        tombstone(&mut table.ended, worker);\n        let mut released = vec![Arc::clone(worker)];\n        released.extend(isolated_under(&table.live, &worker.sid));\n        for gone in &released[1..] {\n            table.live.remove(&gone.sid);\n            tombstone(&mut table.ended, gone);\n        }\n",
-     "new": "        table.live.remove(&worker.sid);\n        tombstone(&mut table.ended, worker);\n        let released = vec![Arc::clone(worker)];\n"
+     "old": "        table.live.remove(sid);\n        tombstone(&mut table.ended, worker);\n        let mut released = vec![Arc::clone(worker)];\n        released.extend(isolated_under(&table.live, sid));\n        for gone in &released[1..] {\n            if let Some(child_sid) = gone.role.session_id() {\n                table.live.remove(child_sid);\n            }\n            tombstone(&mut table.ended, gone);\n        }\n",
+     "new": "        table.live.remove(sid);\n        tombstone(&mut table.ended, worker);\n        let released = vec![Arc::clone(worker)];\n"
     }
    ],
    "replay": [

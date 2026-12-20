@@ -194,12 +194,17 @@ impl DirFd {
     }
 
     fn sweep_unleased(&self) -> usize {
+        self.sweep_unleased_matching(|_| true)
+    }
+
+    pub(crate) fn sweep_unleased_matching(&self, keep: impl Fn(&str) -> bool) -> usize {
         let reapable = |dir: &Self| match dir.file(LEASE_FILE, OFlag::O_RDWR) {
             Ok(lock) => try_lock_exclusive(&lock),
             Err(_) => dir.untouched_for().is_some_and(|age| age > LEASE_GRACE),
         };
         self.names()
             .into_iter()
+            .filter(|name| keep(name))
             .filter(|name| {
                 self.child(name, false).is_ok_and(|dir| {
                     let reap = reapable(&dir);
@@ -224,6 +229,11 @@ fn split(path: &Path) -> io::Result<(DirFd, &Path)> {
 pub(crate) fn private_dir(path: &Path) -> io::Result<DirFd> {
     let (parent, name) = split(path)?;
     parent.child(name, true)
+}
+
+pub(crate) fn existing_private_dir(path: &Path) -> io::Result<DirFd> {
+    let (parent, name) = split(path)?;
+    parent.child(name, false)
 }
 
 fn vet_private_file(path: &Path, file: &File) -> io::Result<()> {

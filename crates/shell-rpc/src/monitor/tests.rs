@@ -114,7 +114,7 @@ fn fake_with_control(
 ) -> Fake {
     let (worker, control) = monitor
         .worker(
-            sid.to_string(),
+            Role::Session(sid.to_string()),
             parent.map(str::to_string),
             monitor.0.limits.defaults(),
         )
@@ -174,10 +174,10 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
     let huge = format!("{}\n", "x".repeat(64 * 1024));
     let fake = fake_with_control(&monitor, "big", None, Some(huge), false, drop);
     let mut gate = gate_pair(&fake.worker);
-    let error = fake.worker.ask(&Order::Janitor, None).unwrap_err();
+    let error = fake.worker.ask(&Order::ConfineHelper, None).unwrap_err();
     assert_eq!(error.code, Code::SessionLost);
     assert!(error.message.contains("byte limit"), "{error:?}");
-    assert_eq!(fake.orders.recv_timeout(PATIENCE).unwrap(), "Janitor");
+    assert_eq!(fake.orders.recv_timeout(PATIENCE).unwrap(), "ConfineHelper");
     assert_eq!(
         fake.orders.recv_timeout(PATIENCE).unwrap(),
         "control closed"
@@ -433,7 +433,11 @@ fn a_channel_the_worker_reopens_serves_the_next_request() {
 fn a_worker_that_is_already_gone_is_never_registered_live() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (worker, _control) = monitor
-        .worker("late".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("late".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     assert!(monitor.claim("late").unwrap().0);
     worker.exit.mark_dead();
@@ -448,7 +452,11 @@ fn retiring_a_worker_that_does_not_hold_the_entry_orphans_nobody() {
     let parent = fake_worker(&monitor, "p", None, drop);
     let child = fake_worker(&monitor, "c", Some("p"), drop);
     let (stranger, _control) = monitor
-        .worker("p".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("p".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     monitor.retire(&stranger);
     assert!(
@@ -629,7 +637,7 @@ fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (child, _control) = monitor
         .worker(
-            "c".to_string(),
+            Role::Session("c".to_string()),
             Some("p".to_string()),
             monitor.0.limits.defaults(),
         )
@@ -640,7 +648,7 @@ fn a_fork_is_not_registered_once_its_isolated_parent_is_gone() {
     let _parent = mortal_worker(&monitor, "p", None);
     let (child, _control) = monitor
         .worker(
-            "c".to_string(),
+            Role::Session("c".to_string()),
             Some("p".to_string()),
             monitor.0.limits.defaults(),
         )
@@ -766,7 +774,7 @@ fn a_copy_that_is_not_acknowledged_is_revoked_by_whoever_resolves_its_slot() {
             .unwrap()
             .contains("Revoke")
     );
-    capture(&fake.worker).finish(Err(lost("p", None)));
+    capture(&fake.worker).finish(Err(lost(&Role::Session("p".to_string()), None)));
     assert!(
         fake.orders
             .recv_timeout(PATIENCE)
@@ -1024,7 +1032,11 @@ fn a_session_whose_cgroup_cannot_be_made_does_not_start_unbounded() {
     let base = std::env::temp_dir().join(format!("koa-no-such-base-{}", std::process::id()));
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(base)));
     let error = monitor
-        .spawn("s".to_string(), None, monitor.0.limits.defaults())
+        .spawn(
+            Role::Session("s".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .err()
         .expect("the worker started without its group");
     assert!(error.to_string().contains("cgroup"), "{error}");
@@ -1054,15 +1066,32 @@ fn client_session_ids_never_name_the_servers_own_groups() {
         next += 1;
         next
     };
-    assert_eq!(group_name("", &mut number), "helper");
-    assert_eq!(group_name("sess-3", &mut number), "s-sess-3");
-    for reserved in ["helper", "monitor", "koash-1-2", "x-1"] {
-        let name = group_name(reserved, &mut number);
-        assert_eq!(name, format!("s-{reserved}"));
+    assert_eq!(group_name(&Role::Helper, &mut number), "_helper");
+    assert_eq!(
+        group_name(&Role::Session("sess-3".to_string()), &mut number),
+        "s-sess-3"
+    );
+    for reserved in [
+        "helper",
+        "monitor",
+        "_helper",
+        "_monitor",
+        "koash-1-2",
+        "x-1",
+    ] {
+        let name = group_name(&Role::Session(reserved.to_string()), &mut number);
+        assert_ne!(name, "_helper");
+        assert_ne!(name, "_monitor");
         assert_ne!(name, reserved);
     }
-    assert_eq!(group_name("../up", &mut number), "x-1");
-    assert_eq!(group_name("a/b", &mut number), "x-2");
+    assert_eq!(
+        group_name(&Role::Session("../up".to_string()), &mut number),
+        "x-3"
+    );
+    assert_eq!(
+        group_name(&Role::Session("a/b".to_string()), &mut number),
+        "x-4"
+    );
 }
 
 #[test]
@@ -1087,7 +1116,7 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
     fs::create_dir(own.join("helper")).unwrap();
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, Some(Cgroups::at(own.clone())));
     let (helper, control) = monitor
-        .worker(String::new(), None, monitor.0.limits.defaults())
+        .worker(Role::Helper, None, monitor.0.limits.defaults())
         .unwrap();
     let watched = Arc::clone(&helper);
     let owner = monitor.clone();
@@ -1125,7 +1154,7 @@ fn a_stalled_worker_process_is_killed_not_only_dismissed() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (worker, _control) = monitor
         .worker(
-            "stalled-proc".to_string(),
+            Role::Session("stalled-proc".to_string()),
             None,
             monitor.0.limits.defaults(),
         )
@@ -1161,7 +1190,11 @@ fn terminating_a_worker_writes_cgroup_kill() {
     fs::write(&kill_file, "0").unwrap();
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (worker, _control) = monitor
-        .worker("grp-term".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("grp-term".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     *lock(&worker.group) = Some(dir.clone());
     worker.terminate();
@@ -1230,7 +1263,11 @@ fn a_worker_sending_too_many_rogue_lines_is_dismissed_and_killed() {
 fn a_new_create_never_receives_a_dead_clients_id_or_its_floor() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (first, _control) = monitor
-        .worker("sess-1".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("sess-1".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     let token = CeilingText(r#"{"allow_network":false,"writable_paths":[],"dry_run":true}"#.into());
     let _ = first.ceiling.set(token.clone());
@@ -1250,7 +1287,11 @@ fn a_full_tombstone_table_refuses_a_new_restricted_session() {
     let monitor = Monitor::with_tombstone_cap(1);
     let token = CeilingText(r#"{"allow_network":false,"writable_paths":[],"dry_run":true}"#.into());
     let (one, _control) = monitor
-        .worker("one".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("one".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     let _ = one.ceiling.set(token.clone());
     assert!(monitor.claim("one").unwrap().0);
@@ -1258,7 +1299,11 @@ fn a_full_tombstone_table_refuses_a_new_restricted_session() {
     monitor.retire(&one);
 
     let (two, _control) = monitor
-        .worker("two".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("two".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     let _ = two.ceiling.set(token.clone());
     assert!(monitor.claim("two").unwrap().0);
@@ -1271,7 +1316,11 @@ fn a_full_tombstone_table_refuses_a_new_restricted_session() {
     assert!(monitor.lookup("two").is_none());
 
     let (free, _control) = monitor
-        .worker("free".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("free".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     assert!(monitor.claim("free").unwrap().0);
     assert!(monitor.settle("free", Some(&free)).is_ok());
@@ -1280,7 +1329,11 @@ fn a_full_tombstone_table_refuses_a_new_restricted_session() {
     assert!(claimed);
     assert_eq!(floor, Some(token.clone()));
     let (reborn, _control) = monitor
-        .worker("one".to_string(), None, monitor.0.limits.defaults())
+        .worker(
+            Role::Session("one".to_string()),
+            None,
+            monitor.0.limits.defaults(),
+        )
         .unwrap();
     let _ = reborn.ceiling.set(token.clone());
     assert!(monitor.settle("one", Some(&reborn)).is_ok());

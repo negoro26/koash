@@ -776,6 +776,52 @@ impl Session {
         self.sandbox.ruleset(roots.as_deref())
     }
 
+    pub fn prepare_confinement(&mut self) -> Result<Vec<PathBuf>, StructuredDiagnostic> {
+        if !self.ceiling.policy().restricted() {
+            return Ok(Vec::new());
+        }
+        let mut leaves = Vec::new();
+        let spill = crate::state::spill::pin_worker_dir().map_err(|e| {
+            StructuredDiagnostic::new(
+                Code::Policy,
+                format!("cannot prepare spill directory: {e}"),
+                None,
+                None,
+            )
+        })?;
+        leaves.push(spill);
+        if !self.ceiling.policy().dry_run {
+            let undo = self.ledger.prepare_undo_leaf().map_err(|e| {
+                StructuredDiagnostic::new(
+                    Code::Policy,
+                    format!("cannot prepare undo directory: {e}"),
+                    None,
+                    None,
+                )
+            })?;
+            leaves.push(undo);
+        }
+        Ok(leaves)
+    }
+
+    pub fn confine_process(&mut self) -> Result<bool, StructuredDiagnostic> {
+        if !self.ceiling.policy().restricted() {
+            return Ok(false);
+        }
+        let abi = crate::policy::landlock::probe_landlock_abi();
+        self.ceiling
+            .policy()
+            .enforceable_at(abi)
+            .map_err(|message| StructuredDiagnostic::new(Code::Policy, message, None, None))?;
+        let leaves = self.prepare_confinement()?;
+        let ruleset = self.ceiling.policy().ruleset_with_leaves(
+            abi,
+            self.ceiling.roots().map(Arc::as_ref),
+            &leaves,
+        )?;
+        crate::policy::landlock::confine_process(ruleset.as_ref())
+    }
+
     fn reconcile_descriptors(&mut self, sandbox: &SandboxPolicy) {
         if !self.fds_opened_under.same_write_scope(sandbox) {
             self.fds.drop_files();

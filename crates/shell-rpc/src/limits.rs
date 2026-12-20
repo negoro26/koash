@@ -7,6 +7,8 @@ const MEMORY_VARIABLE: &str = "KOA_SESSION_MEMORY_MB";
 const SESSIONS_VARIABLE: &str = "KOA_MAX_SESSIONS";
 const CGROUPS_VARIABLE: &str = "KOA_SESSION_CGROUPS";
 const IDLE_VARIABLE: &str = "KOA_SESSION_IDLE_SECS";
+const SWEEP_VARIABLE: &str = "KOA_SWEEP_SECS";
+const DEFAULT_SWEEP_SECS: u64 = 30;
 const UNKNOWN_BUDGET_MB: u64 = 4096;
 const DEFAULT_MEMORY_FLOOR_MB: u64 = 2048;
 const DEFAULT_MEMORY_CEILING_MB: u64 = 16 * 1024;
@@ -241,6 +243,24 @@ fn parse_cgroups(raw: Option<&OsStr>) -> Result<bool, StructuredDiagnostic> {
 
 pub(crate) fn cgroups_wanted() -> Result<bool, StructuredDiagnostic> {
     parse_cgroups(std::env::var_os(CGROUPS_VARIABLE).as_deref())
+}
+
+fn parse_sweep(raw: Option<&OsStr>) -> Result<std::time::Duration, StructuredDiagnostic> {
+    let Some(raw) = raw else {
+        return Ok(std::time::Duration::from_secs(DEFAULT_SWEEP_SECS));
+    };
+    match raw.to_str().and_then(|text| text.parse::<u64>().ok()) {
+        Some(secs) if secs >= 1 => Ok(std::time::Duration::from_secs(secs)),
+        _ => Err(refuse(
+            SWEEP_VARIABLE,
+            raw,
+            "is not a positive number of seconds",
+        )),
+    }
+}
+
+pub(crate) fn sweep_interval() -> Result<std::time::Duration, StructuredDiagnostic> {
+    parse_sweep(std::env::var_os(SWEEP_VARIABLE).as_deref())
 }
 
 pub(crate) const SESSIONS_NAME: &str = SESSIONS_VARIABLE;
