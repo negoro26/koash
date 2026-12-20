@@ -11,6 +11,7 @@ mod supervisor;
 mod worker;
 
 pub use monitor::{serve_socket, serve_stdio};
+pub use server::STACK as INTERPRETER_STACK;
 pub use socket::check_server;
 pub use supervisor::run as run_worker;
 pub use worker::run as run_worker_body;

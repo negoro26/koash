@@ -12,8 +12,6 @@ mod tui;
 
 use invocation::Invocation;
 
-const INTERPRETER_STACK: usize = 256 * 1024 * 1024;
-
 fn print_help() {
     println!(
         "koa {} — agent-native structured shell (koash)
@@ -53,7 +51,7 @@ BASH TRANSITION QUICK GUIDE:
 
 fn on_big_stack(work: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
     std::thread::Builder::new()
-        .stack_size(INTERPRETER_STACK)
+        .stack_size(shell_rpc::INTERPRETER_STACK)
         .spawn(work)
         .map_err(|e| e.to_string())
         .and_then(|handle| {
