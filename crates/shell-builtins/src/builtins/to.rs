@@ -7,7 +7,7 @@ use shell_core::exec::builtin::{InputMode, Run, Signature};
 
 static SIGNATURE: Signature = Signature {
     name: "to",
-    description: "Serialize structured records (to json, compact, csv, tsv, md)",
+    description: "Serialize structured records (to json [-c|--compact], toon, compact, csv, tsv, md)",
     input: InputMode::Table,
     ..Signature::BASE
 };
@@ -16,17 +16,49 @@ builtin!(ToFormat, &SIGNATURE, run);
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
+    let rest = args.get(1..).unwrap_or(&[]);
     let batch = input.into_batch();
     match fmt {
         "json" => {
+            let compact = match rest {
+                [] => false,
+                [flag] if flag == "--compact" || flag == "-c" => true,
+                _ => {
+                    return Err(StructuredDiagnostic::new(
+                        Code::Args,
+                        format!("unsupported `to json` arguments `{}`", rest.join(" ")),
+                        None,
+                        Some("usage: to json [-c|--compact]".to_string()),
+                    ));
+                }
+            };
             if let Some(mut stream) = StreamOut::open(&session.fds) {
-                let _ = batch.write_pretty_json(&mut stream);
+                let _ = if compact {
+                    batch.write_compact_json(&mut stream)
+                } else {
+                    batch.write_pretty_json(&mut stream)
+                };
                 let _ = stream.finish();
                 return Ok(Value::Empty);
             }
             let mut out = Vec::with_capacity(batch.nrows().saturating_mul(64).max(4));
+            let res = if compact {
+                batch.write_compact_json(&mut out)
+            } else {
+                batch.write_pretty_json(&mut out)
+            };
+            res.map_err(|e| StructuredDiagnostic::new(Code::Json, e.to_string(), None, None))?;
+            Ok(Value::from_bytes(out))
+        }
+        "toon" => {
+            if let Some(mut stream) = StreamOut::open(&session.fds) {
+                let _ = batch.write_toon(&mut stream);
+                let _ = stream.finish();
+                return Ok(Value::Empty);
+            }
+            let mut out = Vec::with_capacity(batch.nrows().saturating_mul(48).max(8));
             batch
-                .write_pretty_json(&mut out)
+                .write_toon(&mut out)
                 .map_err(|e| StructuredDiagnostic::new(Code::Json, e.to_string(), None, None))?;
             Ok(Value::from_bytes(out))
         }
@@ -45,7 +77,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             Code::Args,
             format!("unsupported `to` format `{other}`"),
             None,
-            Some("formats: json, compact, csv, tsv, md".to_string()),
+            Some("formats: json, toon, compact, csv, tsv, md".to_string()),
         )),
     }
 }

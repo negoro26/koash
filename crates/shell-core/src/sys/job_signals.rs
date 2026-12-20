@@ -11,7 +11,9 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 pub fn queue_signal(sig: i32) {
-    PENDING.fetch_or(1 << sig, Ordering::Relaxed);
+    if (1..64).contains(&sig) {
+        PENDING.fetch_or(1 << sig, Ordering::Relaxed);
+    }
 }
 
 pub fn take_pending_signals() -> impl Iterator<Item = i32> {
