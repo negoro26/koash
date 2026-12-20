@@ -342,11 +342,19 @@ fn is_executable(candidate: &Path) -> bool {
     std::fs::metadata(candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn find_in_path(path: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
+fn path_matches<'a>(
+    path: &'a str,
+    cwd: &'a Path,
+    name: &'a str,
+) -> impl Iterator<Item = PathBuf> + 'a {
     std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(&cwd.join(candidate)))
+        .map(move |dir| dir.join(name))
+        .filter(move |candidate| is_executable(&cwd.join(candidate)))
+}
+
+fn find_in_path(path: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
+    path_matches(path, cwd, name).next()
 }
 
 pub fn find_executable(session: &Session, name: &str) -> Option<PathBuf> {
@@ -354,6 +362,13 @@ pub fn find_executable(session: &Session, name: &str) -> Option<PathBuf> {
         return is_executable(&session.cwd.join(name)).then(|| PathBuf::from(name));
     }
     find_in_path(session.vars.get_scalar("PATH")?, &session.cwd, name)
+}
+
+pub fn find_executables(session: &Session, name: &str) -> Vec<PathBuf> {
+    match session.vars.get_scalar("PATH") {
+        Some(path) if !name.contains('/') => path_matches(path, &session.cwd, name).collect(),
+        _ => find_executable(session, name).into_iter().collect(),
+    }
 }
 
 #[derive(Debug)]

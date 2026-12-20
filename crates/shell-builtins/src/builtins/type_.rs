@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use shell_core::value::{
     Code, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
 };
-use shell_core::{Session, find_executable};
+use shell_core::{Session, find_executable, find_executables};
 
 use super::common::usage_error;
 use super::lookup;
@@ -28,6 +28,10 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch(
             'P',
             "print the path found by searching PATH, whatever else the name is",
+        ),
+        Flag::short_switch(
+            'a',
+            "list every match: alias, function, builtin and each file on PATH",
         ),
     ],
     columns: <TypeRow<'static> as Record>::COLUMNS,
@@ -60,64 +64,74 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     } else {
         Mode::Table
     };
+    let all = parsed.has("a");
     let mut text = String::new();
     let mut rows = Rows::with_capacity(
         Schema::of(TypeRow::COLUMNS).with_text_form(type_lines),
         parsed.operands.len(),
     );
-    let mut missing = false;
+    let mut missing = Vec::new();
     for &name in &parsed.operands {
-        let found = if mode == Mode::ForcedPath {
-            find_executable(session, name).map(Resolved::External)
-        } else {
-            resolve(session, name)
+        let found: Vec<Resolved<'_>> = match (mode, all) {
+            (Mode::ForcedPath, true) => find_executables(session, name)
+                .into_iter()
+                .map(Resolved::External)
+                .collect(),
+            (Mode::ForcedPath, false) => find_executable(session, name)
+                .map(Resolved::External)
+                .into_iter()
+                .collect(),
+            (_, true) => resolve_all(session, name),
+            (_, false) => resolve(session, name).into_iter().collect(),
         };
-        match (mode, found) {
-            (_, None) => {
-                missing = true;
-                if mode == Mode::Table {
-                    session.report(StructuredDiagnostic::new(
-                        Code::NotFound,
-                        format!("type: {name}: not found"),
-                        None,
-                        None,
-                    ));
+        if found.is_empty() {
+            missing.push(name);
+        }
+        for resolved in found {
+            match (mode, resolved) {
+                (Mode::Table, resolved) => {
+                    let path_text;
+                    let (kind, detail) = match resolved {
+                        Resolved::Alias(val) => ("alias", val),
+                        Resolved::Function(body) => ("function", body),
+                        Resolved::Builtin => ("builtin", ""),
+                        Resolved::External(path) => {
+                            path_text = path.display().to_string();
+                            ("external", path_text.as_str())
+                        }
+                    };
+                    rows.push(&TypeRow { name, kind, detail });
                 }
+                (Mode::Kind, resolved) => {
+                    let kind = match resolved {
+                        Resolved::Alias(_) => "alias",
+                        Resolved::Function(_) => "function",
+                        Resolved::Builtin => "builtin",
+                        Resolved::External(_) => "file",
+                    };
+                    text.push_str(kind);
+                    text.push('\n');
+                }
+                (Mode::FilePath | Mode::ForcedPath, Resolved::External(path)) => {
+                    text.push_str(&path.display().to_string());
+                    text.push('\n');
+                }
+                (Mode::FilePath | Mode::ForcedPath, _) => {}
             }
-            (Mode::Table, Some(resolved)) => {
-                let path_text;
-                let (kind, detail) = match resolved {
-                    Resolved::Alias(val) => ("alias", val),
-                    Resolved::Function(body) => ("function", body),
-                    Resolved::Builtin => ("builtin", ""),
-                    Resolved::External(path) => {
-                        path_text = path.display().to_string();
-                        ("external", path_text.as_str())
-                    }
-                };
-                rows.push(&TypeRow { name, kind, detail });
-            }
-            (Mode::Kind, Some(resolved)) => {
-                let kind = match resolved {
-                    Resolved::Alias(_) => "alias",
-                    Resolved::Function(_) => "function",
-                    Resolved::Builtin => "builtin",
-                    Resolved::External(_) => "file",
-                };
-                text.push_str(kind);
-                text.push('\n');
-            }
-            (Mode::FilePath | Mode::ForcedPath, Some(Resolved::External(path))) => {
-                text.push_str(&path.display().to_string());
-                text.push('\n');
-            }
-            (Mode::FilePath | Mode::ForcedPath, Some(_)) => {}
         }
     }
     if mode == Mode::Table {
+        for name in missing {
+            session.report(StructuredDiagnostic::new(
+                Code::NotFound,
+                format!("type: {name}: not found"),
+                None,
+                None,
+            ));
+        }
         return Ok(Value::from_batch(rows.finish_or_empty()));
     }
-    if missing {
+    if !missing.is_empty() {
         session.report_status(Status::FAILURE);
     }
     Ok(Value::from_bytes(text.into_bytes()))
@@ -142,6 +156,27 @@ pub(super) fn resolve<'a>(session: &'a Session, name: &str) -> Option<Resolved<'
     } else {
         find_executable(session, name).map(Resolved::External)
     }
+}
+
+fn resolve_all<'a>(session: &'a Session, name: &str) -> Vec<Resolved<'a>> {
+    let mut found = Vec::new();
+    if let Some(val) = session.aliases.get(name) {
+        found.push(Resolved::Alias(val.as_str()));
+    }
+    if let Some(function) = session.function(name) {
+        found.push(Resolved::Function(
+            function.def.body.span.slice(&function.source),
+        ));
+    }
+    if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
+        found.push(Resolved::Builtin);
+    }
+    found.extend(
+        find_executables(session, name)
+            .into_iter()
+            .map(Resolved::External),
+    );
+    found
 }
 
 fn type_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
