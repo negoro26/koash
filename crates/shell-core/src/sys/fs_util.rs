@@ -14,7 +14,7 @@ use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 const STRFTIME_BUFFER: usize = 128;
-const FICLONE: nix::libc::c_ulong = 0x4004_9409;
+const FICLONE: nix::libc::Ioctl = 0x4004_9409;
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 const LEASE_FILE: &str = "lease.lock";
