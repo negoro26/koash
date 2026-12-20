@@ -34,7 +34,7 @@ use crate::protocol::{
     salvage_id,
 };
 
-pub(crate) const STACK: usize = 256 * 1024 * 1024;
+pub const STACK: usize = 256 * 1024 * 1024;
 pub(crate) const FRONT_STACK: usize = 32 * 1024 * 1024;
 const FLUSH_AT: usize = 64 * 1024;
 const TRICKLE: Duration = Duration::from_millis(2);
@@ -61,6 +61,7 @@ struct Run {
 }
 
 struct Entry {
+    id: String,
     slot: Slot,
     kill: KillSwitch,
     pending: u32,
@@ -68,8 +69,9 @@ struct Entry {
 }
 
 impl Entry {
-    fn ready(session: Session) -> Self {
+    fn ready(id: String, session: Session) -> Self {
         Self {
+            id,
             kill: session.kill.clone(),
             slot: Slot::Ready(Box::new(session)),
             pending: 0,
@@ -80,9 +82,15 @@ impl Entry {
 
 #[derive(Default)]
 struct Table {
-    entries: BTreeMap<String, Entry>,
+    entry: Option<Entry>,
     waiting: u32,
     closing: bool,
+}
+
+impl Table {
+    fn get_mut(&mut self, id: &str) -> Option<&mut Entry> {
+        self.entry.as_mut().filter(|entry| entry.id == id)
+    }
 }
 
 struct Registry {
@@ -103,13 +111,12 @@ type Sessions = Arc<Registry>;
 
 struct Ticket {
     sessions: Sessions,
-    key: String,
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut table = lock(&self.sessions);
-        if let Some(entry) = table.entries.get_mut(&self.key) {
+        if let Some(entry) = &mut table.entry {
             entry.pending = entry.pending.saturating_sub(1);
             if entry.pending == 0 {
                 self.sessions.wake(&table);
@@ -205,7 +212,7 @@ fn busy(id: &str) -> StructuredDiagnostic {
 }
 
 fn ready<'a>(table: &'a mut Table, id: &str) -> Result<&'a mut Session, StructuredDiagnostic> {
-    match table.entries.get_mut(id) {
+    match table.get_mut(id) {
         Some(Entry {
             slot: Slot::Ready(session),
             ..
@@ -222,9 +229,9 @@ fn lock(sessions: &Registry) -> MutexGuard<'_, Table> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_ready<'a>(sessions: &'a Sessions, key: &str) -> MutexGuard<'a, Table> {
+fn lock_ready(sessions: &Sessions) -> MutexGuard<'_, Table> {
     let mut table = lock(sessions);
-    while table.entries.get(key).is_some_and(|entry| {
+    while table.entry.as_ref().is_some_and(|entry| {
         entry.pending > 0
             || matches!(&entry.slot, Slot::Running(run) if run.phase != Phase::Abandoned)
     }) {
@@ -347,14 +354,13 @@ fn respond(
 #[derive(Clone)]
 struct Lease {
     sessions: Sessions,
-    key: String,
     run: u64,
 }
 
 impl Lease {
     fn advance(&self, from: Phase, to: Phase, effect: impl FnOnce()) -> bool {
         let mut table = lock(&self.sessions);
-        let moved = match table.entries.get_mut(&self.key) {
+        let moved = match &mut table.entry {
             Some(Entry {
                 slot: Slot::Running(run),
                 ..
@@ -374,7 +380,7 @@ impl Lease {
     fn finish(&self, mut session: Box<Session>) -> Phase {
         session.end_exec();
         let mut table = lock(&self.sessions);
-        let Some(entry) = table.entries.get_mut(&self.key) else {
+        let Some(entry) = &mut table.entry else {
             return Phase::Abandoned;
         };
         let Slot::Running(run) = entry.slot else {
@@ -672,9 +678,7 @@ impl RpcServer {
         signal_scope: bool,
     ) -> serde_json::Value {
         let ceiling = format_ceiling_text(session.ceiling());
-        lock(&self.sessions)
-            .entries
-            .insert(sid.to_string(), Entry::ready(session));
+        lock(&self.sessions).entry = Some(Entry::ready(sid.to_string(), session));
         let mut result = serde_json::json!({
             "session_id": sid,
             "landlock_abi": probe_landlock_abi(),
@@ -777,7 +781,7 @@ impl RpcServer {
         id: &str,
         f: impl FnOnce(&mut Session) -> Result<T, StructuredDiagnostic>,
     ) -> Result<T, StructuredDiagnostic> {
-        let mut slots = lock_ready(&self.sessions, id);
+        let mut slots = lock_ready(&self.sessions);
         f(ready(&mut slots, id)?)
     }
 
@@ -801,7 +805,7 @@ impl RpcServer {
         if table.closing {
             return Err(ending(key));
         }
-        let entry = match table.entries.get_mut(key) {
+        let entry = match table.get_mut(key) {
             Some(entry) => entry,
             None => return Err(not_found(key)),
         };
@@ -813,7 +817,6 @@ impl RpcServer {
         entry.pending += 1;
         Ok(Ticket {
             sessions: Arc::clone(&self.sessions),
-            key: key.clone(),
         })
     }
 
@@ -821,20 +824,22 @@ impl RpcServer {
         {
             let mut table = lock(&self.sessions);
             table.closing = true;
-            for entry in table.entries.values() {
-                if matches!(entry.slot, Slot::Running(_)) {
-                    entry.kill.kill();
-                }
+            if let Some(entry) = &table.entry
+                && matches!(entry.slot, Slot::Running(_))
+            {
+                entry.kill.kill();
             }
         }
         sweep_children();
         let end = Instant::now() + KILL_GRACE;
         let mut table = lock(&self.sessions);
-        while table
-            .entries
-            .values()
-            .any(|entry| matches!(entry.slot, Slot::Running(_)))
-        {
+        while matches!(
+            &table.entry,
+            Some(Entry {
+                slot: Slot::Running(_),
+                ..
+            })
+        ) {
             let Some(left) = end.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -847,10 +852,10 @@ impl RpcServer {
                 .0;
             table.waiting -= 1;
         }
-        let sessions = std::mem::take(&mut table.entries);
+        let session = table.entry.take();
         drop(table);
         sweep_children();
-        drop(sessions);
+        drop(session);
     }
 
     pub(crate) fn orphan(&self) {
@@ -860,12 +865,15 @@ impl RpcServer {
     pub(crate) fn reap(&self) -> bool {
         let orphaned = self.orphaned.load(Ordering::Relaxed);
         let mut table = lock(&self.sessions);
-        table.entries.retain(|_, entry| {
-            entry.pending > 0
-                || !matches!(&entry.slot, Slot::Ready(session)
+        let expired = table.entry.as_ref().is_some_and(|entry| {
+            entry.pending == 0
+                && matches!(&entry.slot, Slot::Ready(session)
                     if session.is_expired() || (orphaned && session.isolation.is_some()))
         });
-        table.entries.is_empty()
+        if expired {
+            table.entry = None;
+        }
+        table.entry.is_none()
     }
 }
 
@@ -966,7 +974,7 @@ fn take(sessions: &Sessions, key: &str) -> Result<(Box<Session>, Lease), Structu
     if table.closing {
         return Err(ending(key));
     }
-    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;
+    let entry = table.get_mut(key).ok_or_else(|| not_found(key))?;
     if !matches!(entry.slot, Slot::Ready(_)) {
         return Err(busy(key));
     }
@@ -980,7 +988,6 @@ fn take(sessions: &Sessions, key: &str) -> Result<(Box<Session>, Lease), Structu
     };
     let lease = Lease {
         sessions: Arc::clone(sessions),
-        key: key.to_string(),
         run: run.number,
     };
     Ok((session, lease))
@@ -1515,62 +1522,46 @@ impl OutputSummary {
     }
 }
 
-enum Budget {
-    Within {
-        used: usize,
-        kept: usize,
-    },
-    Spilling {
-        kept: usize,
-        buf: String,
-        full: bool,
-    },
+struct Budget {
+    max: usize,
+    used: usize,
+    kept: usize,
+    spilled: bool,
+    buf: String,
+    full: bool,
 }
 
 impl Budget {
-    fn kept(&self) -> usize {
-        match self {
-            Self::Within { kept, .. } | Self::Spilling { kept, .. } => *kept,
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            used: 0,
+            kept: 0,
+            spilled: false,
+            buf: String::new(),
+            full: false,
         }
     }
 
-    fn admit(&mut self, records: &Records, line: &str, max: usize) {
-        if let Self::Within { used, kept } = *self
-            && used + line.len() + 1 > max
-        {
-            let mut spilling = Self::Spilling {
-                kept,
-                buf: String::new(),
-                full: false,
-            };
-            for earlier in records.json_lines().take(kept) {
-                spilling.spill_line(&earlier);
-            }
-            *self = spilling;
+    fn admit(&mut self, line: &str) {
+        let len = line.len() + 1;
+        if !self.spilled && self.used.saturating_add(len) > self.max {
+            self.spilled = true;
         }
-        match self {
-            Self::Within { used, kept } => {
-                *used += line.len() + 1;
-                *kept += 1;
-            }
-            Self::Spilling { .. } => self.spill_line(line),
+        if !self.spilled {
+            self.used = self.used.saturating_add(len);
+            self.kept += 1;
         }
-    }
-
-    fn spill_line(&mut self, line: &str) {
-        let Self::Spilling { buf, full, .. } = self else {
-            return;
-        };
-        if *full {
+        if self.max == usize::MAX || self.full {
             return;
         }
-        if buf.len() + line.len() + 1 > CAPTURE_MAX {
-            *full = true;
-            buf.push_str(shell_core::state::spill::TRUNCATED);
+        if self.buf.len() + len > CAPTURE_MAX {
+            self.full = true;
+            self.buf.push_str(shell_core::state::spill::TRUNCATED);
             return;
         }
-        buf.push_str(line);
-        buf.push('\n');
+        self.buf.push_str(line);
+        self.buf.push('\n');
     }
 }
 
@@ -1610,17 +1601,17 @@ fn send_records(
     if records.is_empty() {
         return Ok(());
     }
-    let mut budget = Budget::Within { used: 0, kept: 0 };
+    let mut budget = Budget::new(max);
     for line in records.json_lines() {
         if fire_rule(call, &params.stream_rules, &line)? {
             summary.exit_code = Status::FAILURE;
             break;
         }
-        budget.admit(&records, &line, max);
+        budget.admit(&line);
     }
-    let kept = budget.kept();
-    if let Budget::Spilling { buf, .. } = &budget {
-        summary.spill(|| write_spill_file(buf.as_bytes(), "ndjson"));
+    let kept = budget.kept;
+    if budget.spilled {
+        summary.spill(|| write_spill_file(budget.buf.as_bytes(), "ndjson"));
     }
     if kept == 0 {
         return Ok(());
@@ -1717,18 +1708,6 @@ mod tests {
         ));
         drop(ticket);
         assert!(reaches_ready_within(&server, &sid, Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn a_queued_job_only_holds_its_own_session() {
-        let server = RpcServer::new(&shell_core::exec::EMPTY_REGISTRY);
-        let (queued, other) = (session_in(&server), session_in(&server));
-        let _ticket = server.reserve(&exec_params(&queued)).unwrap();
-        assert!(reaches_ready_within(
-            &server,
-            &other,
-            Duration::from_secs(5)
-        ));
     }
 
     fn admit_run(server: &RpcServer, sid: &str) -> (Box<Session>, Lease) {
@@ -1836,7 +1815,7 @@ mod tests {
         request.policy = Some(SandboxPolicy::default());
         let err = server.reserve(&request).err().unwrap();
         assert_eq!(err.code, Code::SessionNotFound);
-        assert!(lock(&server.sessions).entries.is_empty());
+        assert!(lock(&server.sessions).entry.is_none());
     }
 
     #[test]

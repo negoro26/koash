@@ -64,12 +64,14 @@ fn the_ndjson_spill_buffer_stops_at_the_spill_cap() {
             .collect(),
     )];
     let records = Records::of(&batches);
-    let mut budget = Budget::Within { used: 0, kept: 0 };
+    let mut budget = Budget::new(10);
     for line in records.json_lines() {
-        budget.admit(&records, &line, 10);
+        budget.admit(&line);
     }
-    let Budget::Spilling { buf, .. } = &budget else {
-        panic!("the budget never spilled");
-    };
-    assert!(buf.len() <= MAX_BYTES, "{} bytes buffered", buf.len());
+    assert!(budget.spilled, "the budget never spilled");
+    assert!(
+        budget.buf.len() <= MAX_BYTES,
+        "{} bytes buffered",
+        budget.buf.len()
+    );
 }

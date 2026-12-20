@@ -462,13 +462,13 @@
    "edits": [
     {
      "file": "crates/shell-rpc/src/server.rs",
-     "old": "        let mut table = lock(&self.sessions);\n        if table.closing {\n            return Err(ending(key));\n        }\n        let entry = match table.entries.get_mut(key) {",
-     "new": "        let mut table = lock(&self.sessions);\n        let entry = match table.entries.get_mut(key) {"
+     "old": "        let mut table = lock(&self.sessions);\n        if table.closing {\n            return Err(ending(key));\n        }\n        let entry = match table.get_mut(key) {",
+     "new": "        let mut table = lock(&self.sessions);\n        let entry = match table.get_mut(key) {"
     },
     {
      "file": "crates/shell-rpc/src/server.rs",
-     "old": "    let mut table = lock(sessions);\n    if table.closing {\n        return Err(ending(key));\n    }\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;",
-     "new": "    let mut table = lock(sessions);\n    let entry = table.entries.get_mut(key).ok_or_else(|| not_found(key))?;"
+     "old": "    let mut table = lock(sessions);\n    if table.closing {\n        return Err(ending(key));\n    }\n    let entry = table.get_mut(key).ok_or_else(|| not_found(key))?;",
+     "new": "    let mut table = lock(sessions);\n    let entry = table.get_mut(key).ok_or_else(|| not_found(key))?;"
     }
    ]
   },

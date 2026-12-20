@@ -87,18 +87,24 @@ pub(crate) struct Route {
     pub auto_create: bool,
 }
 
+fn parse_id(
+    raw: Option<&serde_json::value::RawValue>,
+) -> Result<Option<serde_json::Value>, StructuredDiagnostic> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.get().len() > MAX_ID {
+        return Err(diag(
+            Code::RpcParse,
+            format!("request id is longer than {MAX_ID} bytes"),
+        ));
+    }
+    serde_json::from_str(raw.get()).map_err(|e| diag(Code::RpcParse, e.to_string()))
+}
+
 impl Envelope {
     pub(crate) fn id(&self) -> Result<Option<serde_json::Value>, StructuredDiagnostic> {
-        let Some(raw) = &self.id else {
-            return Ok(None);
-        };
-        if raw.get().len() > MAX_ID {
-            return Err(diag(
-                Code::RpcParse,
-                format!("request id is longer than {MAX_ID} bytes"),
-            ));
-        }
-        serde_json::from_str(raw.get()).map_err(|e| diag(Code::RpcParse, e.to_string()))
+        parse_id(self.id.as_deref())
     }
 
     pub(crate) fn route(&self) -> Result<Route, StructuredDiagnostic> {
@@ -137,11 +143,9 @@ pub(crate) fn salvage_id(line: &str) -> Option<serde_json::Value> {
     struct Addressed {
         id: Option<Box<serde_json::value::RawValue>>,
     }
-    let raw = serde_json::from_str::<Addressed>(line).ok()?.id?;
-    if raw.get().len() > MAX_ID {
-        return None;
-    }
-    serde_json::from_str(raw.get()).ok()
+    parse_id(serde_json::from_str::<Addressed>(line).ok()?.id.as_deref())
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
