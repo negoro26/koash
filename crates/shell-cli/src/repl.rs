@@ -4,6 +4,7 @@ use shell_builtins::BUILTINS;
 use shell_core::exec::{Base, run_program};
 use shell_core::value::Status;
 use shell_core::{Session, reap_background_jobs};
+use shell_syntax::needs_more_input;
 
 use crate::surface::{self, SurfaceMode};
 use crate::tui::{LineEditor, ReadLineResult};
@@ -42,36 +43,52 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
     if read_rc && let Some(code) = crate::rc::run_startup_file(&mut session, &sink) {
         return ExitCode::from(code);
     }
+    let mut pending = String::new();
     loop {
-        report_finished_jobs(&mut session);
-        let prompt = format!(
-            "{} koa> ",
-            session
+        let prompt = if pending.is_empty() {
+            report_finished_jobs(&mut session);
+            let dir = session
                 .cwd
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("/")
-        );
-        match editor.read_line(&prompt, &session.cwd, &session.aliases) {
-            Ok(ReadLineResult::Eof) => break,
+                .unwrap_or("/");
+            format!("{dir} koa> ")
+        } else {
+            "> ".to_string()
+        };
+        let source = match editor.read_line(&prompt, &session.cwd, &session.aliases) {
+            Ok(ReadLineResult::Eof) if pending.is_empty() => break,
+            Ok(ReadLineResult::Eof) => std::mem::take(&mut pending),
+            Ok(ReadLineResult::Interrupted) => {
+                pending.clear();
+                continue;
+            }
             Ok(ReadLineResult::Line(raw)) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
+                if !pending.is_empty() {
+                    pending.push('\n');
+                }
+                pending.push_str(&raw);
+                if needs_more_input(&pending) {
                     continue;
                 }
-                let code = exec_line(&mut session, &sink, trimmed);
-                session.last_status = code;
-                editor
-                    .history
-                    .append(trimmed, &session.cwd.to_string_lossy(), code.code());
-                if let Some(exit_code) = session.exit_requested() {
-                    return ExitCode::from(exit_code);
-                }
+                std::mem::take(&mut pending)
             }
             Err(diag) => {
                 eprintln!("koa: {diag}");
                 return ExitCode::from(1);
             }
+        };
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let code = exec_line(&mut session, &sink, trimmed);
+        session.last_status = code;
+        editor
+            .history
+            .append(trimmed, &session.cwd.to_string_lossy(), code.code());
+        if let Some(exit_code) = session.exit_requested() {
+            return ExitCode::from(exit_code);
         }
     }
     ExitCode::from(session.last_status)
