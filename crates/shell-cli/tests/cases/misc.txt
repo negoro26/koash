@@ -299,7 +299,7 @@ over
 
 #### pushd popd and type refuse unsupported options with a usage error
 pushd +0 2>/dev/null; echo $?; pushd +1 2>/dev/null; echo $?; pushd -1 2>/dev/null; echo $?; popd +1 2>/dev/null; echo $?; popd -1 2>/dev/null; echo $?
-type -a echo 2>/dev/null; echo $?
+type -x echo 2>/dev/null; echo $?
 ---
 2
 2
