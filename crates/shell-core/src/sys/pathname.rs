@@ -49,10 +49,34 @@ pub fn expand(
     let mut tail_is_literal = false;
     let mut prefix_literal = true;
     let last = segments.len().saturating_sub(1);
-    for (i, segment) in segments.iter().enumerate() {
+    let mut i = 0;
+    while i < segments.len() {
+        let segment = segments[i];
         if options.globstar && is_globstar(segment) {
             if i != last && is_globstar(segments[i + 1]) {
                 prefix_literal = false;
+                i += 1;
+                continue;
+            }
+            if i + 1 == last
+                && let Some(pattern) = compile(segments[i + 1], dotglob, options.nocaseglob)
+            {
+                let mut next = Vec::new();
+                for candidate in &candidates {
+                    let walk = GlobWalk {
+                        cwd,
+                        dir_only,
+                        symlink_leaves: !candidate.is_empty(),
+                        dotglob,
+                    };
+                    globstar_match(&walk, candidate, &pattern, budget, &mut next)?;
+                }
+                candidates = next;
+                prefix_literal = false;
+                if candidates.is_empty() {
+                    return Ok(candidates);
+                }
+                i += 2;
                 continue;
             }
             let mut next = Vec::new();
@@ -83,6 +107,7 @@ pub fn expand(
             if candidates.is_empty() {
                 return Ok(candidates);
             }
+            i += 1;
             continue;
         }
         let Some(pattern) = compile(segment, dotglob, options.nocaseglob) else {
@@ -91,6 +116,7 @@ pub fn expand(
                 *candidate = join(candidate, &literal);
             }
             tail_is_literal = i == last;
+            i += 1;
             continue;
         };
         prefix_literal = false;
@@ -102,7 +128,6 @@ pub fn expand(
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut names: Vec<String> = Vec::new();
             for entry in entries.flatten() {
                 budget.scan(1)?;
                 let name = entry.file_name();
@@ -110,20 +135,20 @@ pub fn expand(
                     continue;
                 };
                 if pattern.matches(name) && (!needs_dir || is_dir(&entry, &dir)) {
-                    let mut name = name.to_owned();
+                    let mut path = join(candidate, name);
                     if dir_only && i == last {
-                        name.push('/');
+                        path.push('/');
                     }
-                    budget.path(candidate.len() + name.len() + 1)?;
-                    names.push(name);
+                    budget.path(path.len())?;
+                    next.push(path);
                 }
             }
-            next.extend(names.iter().map(|name| join(candidate, name)));
         }
         candidates = next;
         if candidates.is_empty() {
             return Ok(candidates);
         }
+        i += 1;
     }
 
     if tail_is_literal {
@@ -193,6 +218,110 @@ fn globstar_dirs(
     Ok(())
 }
 
+struct GlobWalk<'a> {
+    cwd: &'a Path,
+    dir_only: bool,
+    symlink_leaves: bool,
+    dotglob: bool,
+}
+
+fn is_dir_ft(ft: std::io::Result<fs::FileType>, entry: &fs::DirEntry, dir: &Path) -> bool {
+    match ft {
+        Ok(ft) if ft.is_symlink() => {
+            fs::metadata(dir.join(entry.file_name())).is_ok_and(|m| m.is_dir())
+        }
+        Ok(ft) => ft.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn scan_leaf_dir(
+    cwd: &Path,
+    dir: &str,
+    pattern: &Compiled,
+    dir_only: bool,
+    budget: &mut Budget,
+    out: &mut Vec<String>,
+) -> Result<(), Overrun> {
+    let dir_path = cwd.join(if dir.is_empty() { "." } else { dir });
+    budget.scan(1)?;
+    let Ok(entries) = fs::read_dir(&dir_path) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        budget.scan(1)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if pattern.matches(name) && (!dir_only || is_dir(&entry, &dir_path)) {
+            let mut path = join(dir, name);
+            if dir_only {
+                path.push('/');
+            }
+            budget.path(path.len())?;
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn globstar_match(
+    walk: &GlobWalk<'_>,
+    base: &str,
+    pattern: &Compiled,
+    budget: &mut Budget,
+    out: &mut Vec<String>,
+) -> Result<(), Overrun> {
+    let start = walk.cwd.join(if base.is_empty() { "." } else { base });
+    if !fs::metadata(&start).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    budget.path(base.len())?;
+    let mut stack = vec![base.to_string()];
+    while let Some(dir) = stack.pop() {
+        let dir_path = walk.cwd.join(if dir.is_empty() { "." } else { &dir });
+        budget.scan(1)?;
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            budget.scan(1)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let ft = entry.file_type();
+            let is_sub_dir = matches!(&ft, Ok(t) if t.is_dir());
+            let is_symlink = matches!(&ft, Ok(t) if t.is_symlink());
+            if pattern.matches(name)
+                && (!walk.dir_only
+                    || is_sub_dir
+                    || (is_symlink && is_dir_ft(ft, &entry, &dir_path)))
+            {
+                let mut path = join(&dir, name);
+                if walk.dir_only {
+                    path.push('/');
+                }
+                budget.path(path.len())?;
+                out.push(path);
+            }
+            if walk.dotglob || !name.starts_with('.') {
+                if is_sub_dir {
+                    let sub = join(&dir, name);
+                    budget.path(sub.len())?;
+                    stack.push(sub);
+                } else if is_symlink && walk.symlink_leaves && is_dir(&entry, &dir_path) {
+                    let sub = join(&dir, name);
+                    budget.path(sub.len())?;
+                    scan_leaf_dir(walk.cwd, &sub, pattern, walk.dir_only, budget, out)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn globstar_tail(
     cwd: &Path,
     base: &str,
@@ -202,9 +331,9 @@ fn globstar_tail(
     budget: &mut Budget,
     out: &mut Vec<String>,
 ) -> Result<(), Overrun> {
-    let mut dirs = Vec::new();
-    globstar_dirs(cwd, base, dir_only, dotglob, budget, &mut dirs)?;
     if dir_only {
+        let mut dirs = Vec::new();
+        globstar_dirs(cwd, base, true, dotglob, budget, &mut dirs)?;
         out.extend(
             dirs.into_iter()
                 .filter(|dir| !dir.is_empty())
@@ -212,29 +341,40 @@ fn globstar_tail(
         );
         return Ok(());
     }
-    if !dirs.is_empty() && !base.is_empty() {
-        out.push(if prefix_literal && base != "/" {
-            format!("{base}/")
-        } else {
-            base.to_string()
-        });
+    let start = cwd.join(if base.is_empty() { "." } else { base });
+    if !fs::metadata(&start).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
     }
-    for dir in &dirs {
-        let dir_path = cwd.join(if dir.is_empty() { "." } else { dir });
+    budget.path(base.len())?;
+    let mut stack = vec![base.to_string()];
+    let mut first = true;
+    while let Some(dir) = stack.pop() {
+        let dir_path = cwd.join(if dir.is_empty() { "." } else { &dir });
         budget.scan(1)?;
         let Ok(entries) = fs::read_dir(&dir_path) else {
+            first = false;
             continue;
         };
+        if first && !base.is_empty() {
+            out.push(if prefix_literal && base != "/" {
+                format!("{base}/")
+            } else {
+                base.to_string()
+            });
+        }
+        first = false;
         for entry in entries.flatten() {
             budget.scan(1)?;
-            if let Some(name) = entry
-                .file_name()
-                .to_str()
-                .filter(|n| dotglob || !n.starts_with('.'))
-            {
-                budget.path(dir.len() + name.len() + 1)?;
-                out.push(join(dir, name));
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| dotglob || !n.starts_with('.')) else {
+                continue;
+            };
+            let path = join(&dir, name);
+            budget.path(path.len())?;
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(path.clone());
             }
+            out.push(path);
         }
     }
     Ok(())

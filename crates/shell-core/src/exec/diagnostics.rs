@@ -1,10 +1,12 @@
 use crate::value::{Code, StructuredDiagnostic};
 use shell_syntax::SyntaxError;
 
+#[cold]
 pub(crate) fn diag(code: Code, message: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new(code, message, None, None)
 }
 
+#[cold]
 pub(crate) fn diag_cause(
     code: Code,
     what: &str,
