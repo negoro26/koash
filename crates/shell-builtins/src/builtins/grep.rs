@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -18,7 +19,7 @@ use shell_core::value::{
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, open_file_operand,
-    push_hashline_line, resolve_path, usage_error,
+    push_hashline_line, raw_lines, resolve_path, usage_error,
 };
 use super::fs_ops::{describe, fail, fail_io};
 use super::line_matcher::LineMatcher;
@@ -50,6 +51,55 @@ fn bare_counts(batch: &RecordBatch, out: &mut Vec<u8>) {
 
 fn labeled_counts(batch: &RecordBatch, out: &mut Vec<u8>) {
     count_text(batch, out, true);
+}
+
+fn prefixed_lines<const LABELED: bool, const NUMBERED: bool>(
+    batch: &RecordBatch,
+    out: &mut Vec<u8>,
+) {
+    let schema = batch.schema();
+    let file = schema.index_of("file").filter(|_| LABELED);
+    let line = schema.index_of("line").filter(|_| NUMBERED);
+    let Some(text) = schema.text_column() else {
+        return;
+    };
+    let mut scratch = String::new();
+    for row in batch.rows() {
+        for col in [file, line].into_iter().flatten() {
+            out.extend_from_slice(row.get(col).text(&mut scratch).as_bytes());
+            out.push(b':');
+        }
+        row.write_text_line(text, out, &mut scratch);
+        if out.last() != Some(&b'\n') {
+            out.push(b'\n');
+        }
+    }
+}
+
+fn match_rows(labeled: bool, numbered: bool) -> Rows {
+    let form = match (labeled, numbered) {
+        (false, false) => return hashline_rows(64),
+        (true, false) => prefixed_lines::<true, false>,
+        (false, true) => prefixed_lines::<false, true>,
+        (true, true) => prefixed_lines::<true, true>,
+    };
+    Rows::with_capacity(Schema::of(HASHLINE_COLUMNS).with_text_form(form), 64)
+}
+
+enum RowText {
+    Cells,
+    Printed(Vec<u8>),
+}
+
+fn row_text(batch: &RecordBatch) -> Option<RowText> {
+    let schema = batch.schema();
+    let Some(form) = schema.text_form() else {
+        return Some(RowText::Cells);
+    };
+    schema.text_column()?;
+    let mut printed = Vec::new();
+    form(batch, &mut printed);
+    (raw_lines(&printed).count() == batch.nrows()).then_some(RowText::Printed(printed))
 }
 
 pub(super) fn count_rows(labeled: bool) -> Rows {
@@ -172,7 +222,7 @@ impl Found {
                 labeled,
                 numbered,
             },
-            Output::Lines { .. } => Collect::Lines(hashline_rows(64)),
+            Output::Lines { numbered } => Collect::Lines(match_rows(labeled, numbered)),
         };
         Self {
             collect,
@@ -613,9 +663,10 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             session.fds.wants_text(),
         );
         let input = match input {
-            Value::Batch(batch) if batch.schema().text_form().is_none() && !holds_nul(&batch) => {
-                return grep_table(session, &opts, &matcher, batch);
-            }
+            Value::Batch(batch) if !holds_nul(&batch) => match row_text(&batch) {
+                Some(text) => return grep_table(session, &opts, &matcher, batch, &text),
+                None => Value::Batch(batch),
+            },
             other => other,
         };
         if let Err(e) = search_stdin(session, &mut searcher, &matcher, input, STDIN, &mut found) {
@@ -894,7 +945,12 @@ fn grep_table(
     opts: &GrepOpts,
     matcher: &LineMatcher,
     mut batch: RecordBatch,
+    text: &RowText,
 ) -> Result<Value, StructuredDiagnostic> {
+    let mut printed = match text {
+        RowText::Cells => None,
+        RowText::Printed(bytes) => Some(raw_lines(bytes)),
+    };
     let cols = batch
         .schema()
         .text_column()
@@ -905,11 +961,15 @@ fn grep_table(
     let mut scratch = String::new();
     let mut seen = 0u64;
     let mut numbers = Vec::new();
+    let prefixed = numbered || opts.with_filename && matches!(opts.output, Output::Lines { .. });
+    let mut text_out = (prefixed && session.fds.wants_text()).then(Vec::new);
     batch.retain_rows(|row| {
         seen += 1;
-        let exact = (cols.len() == 1)
-            .then(|| row.line_bytes(cols.start))
-            .flatten();
+        let exact = match printed.as_mut().and_then(Iterator::next) {
+            Some(line) => Some(Cow::Borrowed(line.strip_suffix(b"\n").unwrap_or(line))),
+            None if cols.len() == 1 => row.line_bytes(cols.start),
+            None => None,
+        };
         let bytes = match (&exact, cols.len(), row.get(cols.start)) {
             (Some(exact), ..) => exact.as_ref(),
             (None, 1, Datum::Str(text)) => text.as_bytes(),
@@ -922,6 +982,18 @@ fn grep_table(
         let kept = matcher.is_match(bytes).is_ok_and(|hit| hit) != opts.invert;
         if kept && numbered {
             numbers.push(seen);
+        }
+        if kept && let Some(out) = &mut text_out {
+            if opts.with_filename {
+                out.extend_from_slice(STDIN.as_bytes());
+                out.push(b':');
+            }
+            if numbered {
+                let _ = write_u64_ascii(out, seen);
+                out.push(b':');
+            }
+            out.extend_from_slice(bytes);
+            out.push(b'\n');
         }
         kept
     });
@@ -951,10 +1023,15 @@ fn grep_table(
             }
             Ok(Value::from_batch(files.finish()))
         }
+        Output::Lines { .. } if let Some(out) = text_out => Ok(Value::from_bytes(out)),
         Output::Lines { .. } if numbered && batch.col_index("line").is_none() => {
             let mut columns = vec![Column::new("line")];
             columns.extend(batch.schema().columns().iter().cloned());
-            let mut rows = Rows::new(Schema::from(columns));
+            let mut schema = Schema::from(columns);
+            if schema.text_column().is_some() {
+                schema = schema.with_text_form(prefixed_lines::<false, true>);
+            }
+            let mut rows = Rows::new(schema);
             for (row, number) in batch.rows().zip(numbers) {
                 rows.push_with(|out| {
                     out.put(Datum::UInt(number));
@@ -967,6 +1044,16 @@ fn grep_table(
         }
         Output::Lines { .. } => {
             batch.end_lines();
+            let lines = batch.col_index("line").filter(|_| numbered);
+            if let (Some(line), RowText::Cells) = (lines, text)
+                && batch.schema().text_column().is_some()
+                && batch
+                    .rows()
+                    .zip(&numbers)
+                    .all(|(row, &n)| matches!(row.get(line), Datum::UInt(at) if at == n))
+            {
+                batch.set_text_form(prefixed_lines::<false, true>);
+            }
             Ok(Value::from_batch(batch))
         }
     }

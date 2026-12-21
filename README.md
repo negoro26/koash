@@ -92,7 +92,7 @@ Off a terminal, a table becomes text. That covers a pipe into a program, a file 
 
 `cat`, `head`, `tail` and `grep` keep the exact bytes of each line: its `\r\n`, a missing final newline, NUL bytes and invalid UTF-8. Their text is what the GNU program prints, so `cat a > b` copies a file and `cat a | cat > b` does too. The `text` column and the `hash` leave the line ending out, and the `text` column shows an invalid byte as `U+FFFD`. When a program, a file or `$( )` reads the output, these builtins print the bytes and build no table. They then add what GNU adds: `==> name <==` headers for `head` and `tail` with several files, and `name:` and `line:` prefixes for `grep` with several files or `-n`. `$( )` drops NUL bytes, as bash does.
 
-`grep` on a table matches each row's text and keeps the whole row. It matches the line with its `\r`, as GNU grep does, so `a$` does not match `a\r\n`. A file whose first 256 KiB hold a NUL byte is binary: `grep` prints `grep: NAME: binary file matches` on stderr instead of the lines, exits 0 and still counts with `-c`. `tee` and `uniq` on a table pass it through.
+`grep` on a table matches each row's text and keeps the whole row. The prefixes stay with the rows through `head`, `tail`, `cat` and another `grep`, and that `grep` matches them too, so `grep -rn x src | grep -v tests/` drops the matches under `tests/`. It matches the line with its `\r`, as GNU grep does, so `a$` does not match `a\r\n`. A file whose first 256 KiB hold a NUL byte is binary: `grep` prints `grep: NAME: binary file matches` on stderr instead of the lines, exits 0 and still counts with `-c`. `tee` and `uniq` on a table pass it through.
 
 ### Builtins and the system programs
 

@@ -65,6 +65,24 @@ files
 numbered
 counts
 
+#### grep keeps the GNU prefixes through head, tail, cat and a second grep
+## setup: mkdir -p t/sub; printf 'one\ntwo\nthree two' > t/a; printf 'two\n' > t/sub/b; printf 'two\nend\n' > c
+for p in 'grep -n two t/a | head -n 1' 'grep -n two t/a | tail -n 1' 'grep -rn two t | head -n 5' 'grep -r two t | head -n 5' 'grep -H two c | head -n 5' 'grep two t/a c | head -n 5' 'grep -rn two t | cat' 'grep -rn two t | grep -v sub/' 'grep -rn two t | grep sub/' 'grep -n two t/a | grep ^3:' 'grep -rn two t | grep -v sub/ | head -n 1' 'grep -rn two t | grep -c a:' 'cat t/a | grep -n two | head -n 1' 'cat t/a | grep -n two | cat' 'cat c t/a | grep -n two' 'cat t/a | grep -H two' 'cat t/a | grep -Hvn two' 'grep -rn two t | grep -n sub' 'grep two c | head -n 1'; do
+  eval "$p" > o1; /usr/bin/bash -c "$p" | cmp -s - o1 || echo "differs: $p"
+done
+echo done
+---
+done
+
+#### a second grep matches the prefix and still keeps the columns
+## setup: mkdir -p t/sub; printf 'two\n' > t/a; printf 'two\n' > t/sub/b
+grep -rn two t | grep -v sub/ | select file line text | to compact
+grep -rn two t | where file == t/sub/b | count
+---
+@schema:file|line|text
+t/a¦1¦two
+1
+
 #### grep reports a file with NUL bytes as binary instead of printing it
 ## setup: printf 'a\0b\nc\n' > bin; printf 'zzz\n' > text
 ## stderr: bin: binary file matches
