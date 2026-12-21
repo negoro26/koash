@@ -351,7 +351,7 @@ Known gap, called I1: below ABI 9 a confined command can connect to the server s
 ```bash
 python3 scripts/verify-posix.py target/debug/koa
 python3 scripts/fuzz-posix.py target/debug/koa --count 1000
-scripts/verify-undo.sh
+KOA_UNDO_DEPTH=5 cargo test -p shell-builtins --release --locked --test undo_ledger_exhaustive
 ```
 
 ### Proofs and model checks
