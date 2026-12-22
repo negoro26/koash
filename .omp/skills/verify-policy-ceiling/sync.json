@@ -382,18 +382,6 @@
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   ".start_worker(sid, None, granted, &order, None, id.as_ref())"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   ".start_worker(sid.clone(), None, granted, &order, None, id.as_ref())"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "CeilingText, Envelope, ExecParams, ForkOrder, ForkParams, LimitRequest, SessionIdParams,"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
    "Order::Adopt { ceiling, .. } => ceiling.clone(),"
   ],
   [
@@ -407,10 +395,6 @@
   [
    "crates/shell-rpc/src/monitor.rs",
    "ceiling: OnceLock<CeilingText>,"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "ceiling: parent.ceiling.get().cloned(),"
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
@@ -434,34 +418,6 @@
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
-   "let (claimed, floor) = match self.monitor.claim(&sid) {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let adopt = Order::Adopt {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let adopted = self.monitor.start_worker("
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let order = Order::Birth {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let order = Order::Birth {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let sid = match self.monitor.allocate() {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
-   "let sid = match self.monitor.allocate() {"
-  ],
-  [
-   "crates/shell-rpc/src/monitor.rs",
    "monitor.retire(&watcher);"
   ],
   [
@@ -481,6 +437,50 @@
    "tombstone(&mut table.ended, worker);"
   ],
   [
+   "crates/shell-rpc/src/monitor.rs",
+   "use crate::protocol::{CeilingText, answer_line, diag, io_err, not_found};"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   ".start_worker(sid, None, granted, &order, None, id.as_ref())"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   ".start_worker(sid.clone(), None, granted, &order, None, id.as_ref())"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "ceiling: parent.ceiling.get().cloned(),"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let (claimed, floor) = match self.monitor.claim(&sid) {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let adopt = Order::Adopt {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let adopted = self.monitor.start_worker("
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let order = Order::Birth {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let order = Order::Birth {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let sid = match self.monitor.allocate() {"
+  ],
+  [
+   "crates/shell-rpc/src/monitor/connection.rs",
+   "let sid = match self.monitor.allocate() {"
+  ],
+  [
    "crates/shell-rpc/src/protocol.rs",
    "pub struct CeilingText(pub String);"
   ],
@@ -498,7 +498,7 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "CeilingText, CreateParams, ExecParams, ForkOrder, OutputFormat, RestoreParams, RpcEvent,"
+   "CeilingText, CreateParams, ExecParams, ForkOrder, RestoreParams, RpcEvent, RpcRequest,"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -554,19 +554,7 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "if !policy.restricted() {"
-  ],
-  [
-   "crates/shell-rpc/src/server.rs",
-   "if let Err(reason) = policy.enforceable() {"
-  ],
-  [
-   "crates/shell-rpc/src/server.rs",
    "if pinned.policy().restricted() {"
-  ],
-  [
-   "crates/shell-rpc/src/server.rs",
-   "if policy.permits_write(&target) {"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -587,6 +575,18 @@
   [
    "crates/shell-rpc/src/server.rs",
    "session.set_ceiling(pinned);"
+  ],
+  [
+   "crates/shell-rpc/src/server/policy.rs",
+   "if !policy.restricted() {"
+  ],
+  [
+   "crates/shell-rpc/src/server/policy.rs",
+   "if let Err(reason) = policy.enforceable() {"
+  ],
+  [
+   "crates/shell-rpc/src/server/policy.rs",
+   "if policy.permits_write(&target) {"
   ],
   [
    "crates/shell-rpc/src/socket.rs",
@@ -720,13 +720,6 @@
    "enum Order": "58ef0924c32b3dac"
   },
   "crates/shell-rpc/src/monitor.rs": {
-   "Conn::close": "6b1e2757b7e195ab",
-   "Conn::create": "76b5b394a5efd5a3",
-   "Conn::deliver": "a9f91859082a3d50",
-   "Conn::exec": "cb836ccc172a2ce9",
-   "Conn::fork": "6f70f246e60d97f0",
-   "Conn::route": "13ec36d3a6818fd3",
-   "Conn::snapshot": "3e6b82bbcced4e29",
    "Monitor::allocate": "849e8e32c1e42c6b",
    "Monitor::claim": "671e1485ce1a26b4",
    "Monitor::full": "17f434a814a083fd",
@@ -745,6 +738,15 @@
    "fn start_process": "0c2f8c12313548c6",
    "fn start_sweeper": "cae4697cf0848960",
    "fn tombstone": "ed2625f58f752182"
+  },
+  "crates/shell-rpc/src/monitor/connection.rs": {
+   "Conn::close": "6b1e2757b7e195ab",
+   "Conn::create": "76b5b394a5efd5a3",
+   "Conn::deliver": "a9f91859082a3d50",
+   "Conn::exec": "cb836ccc172a2ce9",
+   "Conn::fork": "6f70f246e60d97f0",
+   "Conn::route": "13ec36d3a6818fd3",
+   "Conn::snapshot": "3e6b82bbcced4e29"
   },
   "crates/shell-rpc/src/protocol.rs": {
    "Envelope::route": "ad80aa5d29b7beba",
@@ -767,22 +769,24 @@
    "RpcServer::shutdown": "4b1b1290cc3406b9",
    "RpcServer::snapshot": "80c642b80b312fd7",
    "RpcServer::with_session": "0801afe92e216411",
-   "const DYNAMIC_COMMANDS": "cf4bf758824c62d4",
-   "const MUTATING_COMMANDS": "f2f742f95a2af396",
-   "const RUNS_PROGRAMS": "a93cee59c70f8588",
    "fn admit": "e2da8ed29959a641",
-   "fn check_command": "7bc54c0d5aca73e5",
-   "fn check_path": "cb652bf3d62788ea",
-   "fn check_policy": "ee327dcba82b0710",
-   "fn check_redirections": "ac2a9cb6514291be",
    "fn confine": "2cf2a325a341adf5",
    "fn ending": "9de781d00a29e371",
    "fn format_ceiling_text": "bb962d35bb997e0b",
    "fn new_session": "cca3115c5f878625",
    "fn pin_ceiling": "49f05daaca1b6cc3",
    "fn take": "3fd3f5768e38ac5b",
-   "fn unvouched_command": "72556de8966586ca",
    "fn vet": "5b5d74a4f8153208"
+  },
+  "crates/shell-rpc/src/server/policy.rs": {
+   "const DYNAMIC_COMMANDS": "cf4bf758824c62d4",
+   "const MUTATING_COMMANDS": "f2f742f95a2af396",
+   "const RUNS_PROGRAMS": "a93cee59c70f8588",
+   "fn check_command": "7bc54c0d5aca73e5",
+   "fn check_path": "cb652bf3d62788ea",
+   "fn check_policy": "6c94e2253d95606d",
+   "fn check_redirections": "ac2a9cb6514291be",
+   "fn unvouched_command": "72556de8966586ca"
   },
   "crates/shell-rpc/src/socket.rs": {
    "fn bind_private": "c9fd20abb39a9498",
