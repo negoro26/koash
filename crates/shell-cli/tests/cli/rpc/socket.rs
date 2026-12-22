@@ -105,6 +105,35 @@ fn attach_never_runs_locally_when_a_policy_variable_is_set_and_the_server_is_gon
 }
 
 #[test]
+fn an_attached_command_writes_freely_unless_a_variable_limits_it() -> Test {
+    let dir = Scratch::new("attach-write-access")?;
+    let boxed = dir.join("box");
+    std::fs::create_dir(&boxed)?;
+    let (_server, sock) = serve(&dir)?;
+    wait_socket(&sock, REPLY_TIMEOUT)?;
+    let attached = |session: &str, limit: &[(&str, &std::ffi::OsStr)], script: &str| {
+        let mut env = vec![
+            ("KOA_SOCK", sock.as_os_str()),
+            ("KOA_SESSION", session.as_ref()),
+        ];
+        env.extend_from_slice(limit);
+        koa_with(&dir, script, &env)
+    };
+    let limit = [("KOA_WRITABLE_PATHS", boxed.as_os_str())];
+    attached("free", &[], "MARK=kept; /usr/bin/touch free box/free")?;
+    let limited = attached("limited", &limit, "/usr/bin/touch limited box/limited")?;
+    assert!(dir.join("free").exists() && boxed.join("free").exists());
+    assert!(boxed.join("limited").exists(), "{}", limited.stderr);
+    assert!(!dir.join("limited").exists(), "the limit did not hold");
+    let again = attached("free", &[], "echo $MARK")?;
+    assert_eq!(
+        again.stdout, "kept\n",
+        "the command never reached the server"
+    );
+    Ok(())
+}
+
+#[test]
 fn attach_rejects_unparsable_policy_values_even_with_a_live_server() -> Test {
     let dir = Scratch::new("attach-strict")?;
     let (_server, sock) = serve(&dir)?;

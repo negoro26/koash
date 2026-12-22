@@ -16,6 +16,7 @@ use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 
 use crate::policy::confine::{Ceiling, Gate, WriteRoots};
 use crate::policy::landlock::SandboxPolicy;
+use crate::policy::write_access::WriteAccess;
 use crate::state::budget::Pool;
 use crate::state::io::Fds;
 use crate::state::kill::KillSwitch;
@@ -187,7 +188,7 @@ pub(crate) struct Terminal {
 }
 
 struct Pinned {
-    paths: Vec<PathBuf>,
+    access: WriteAccess,
     roots: Arc<WriteRoots>,
 }
 
@@ -683,7 +684,7 @@ impl Session {
     pub fn set_ceiling(&mut self, ceiling: Ceiling) {
         self.sandbox = ceiling.policy().clone();
         self.pinned = ceiling.roots().map(|roots| Pinned {
-            paths: ceiling.policy().writable_paths.clone(),
+            access: ceiling.policy().write_access.clone(),
             roots: Arc::clone(roots),
         });
         self.ceiling = ceiling;
@@ -718,7 +719,7 @@ impl Session {
             return Err(Refusal::Precheck(reason));
         }
         self.pinned = narrowed.roots.map(|roots| Pinned {
-            paths: narrowed.policy.writable_paths.clone(),
+            access: narrowed.policy.write_access.clone(),
             roots,
         });
         self.sandbox = narrowed.policy;
@@ -740,28 +741,20 @@ impl Session {
         }
     }
 
-    fn pinned_roots(&mut self) -> Result<Arc<WriteRoots>, StructuredDiagnostic> {
-        if let Some(pinned) = self
-            .pinned
-            .as_ref()
-            .filter(|pinned| pinned.paths == self.sandbox.writable_paths)
-        {
-            return Ok(Arc::clone(&pinned.roots));
+    fn write_roots(&mut self) -> Result<Option<Arc<WriteRoots>>, StructuredDiagnostic> {
+        let access = &self.sandbox.write_access;
+        let Some(paths) = access.roots().filter(|_| !self.sandbox.dry_run) else {
+            return Ok(None);
+        };
+        if let Some(pinned) = self.pinned.as_ref().filter(|held| held.access == *access) {
+            return Ok(Some(Arc::clone(&pinned.roots)));
         }
-        let roots = Arc::new(WriteRoots::open(&self.sandbox.writable_paths)?);
+        let roots = Arc::new(WriteRoots::open(paths)?);
         self.pinned = Some(Pinned {
-            paths: self.sandbox.writable_paths.clone(),
+            access: access.clone(),
             roots: Arc::clone(&roots),
         });
-        Ok(roots)
-    }
-
-    fn write_roots(&mut self) -> Result<Option<Arc<WriteRoots>>, StructuredDiagnostic> {
-        if self.sandbox.dry_run || self.sandbox.writable_paths.is_empty() {
-            Ok(None)
-        } else {
-            self.pinned_roots().map(Some)
-        }
+        Ok(Some(roots))
     }
 
     pub fn gate(&mut self) -> Result<Gate, StructuredDiagnostic> {
@@ -832,7 +825,7 @@ impl Session {
     pub fn end_exec(&mut self) {
         self.sandbox = self.ceiling.policy().clone();
         self.pinned = self.ceiling.roots().map(|roots| Pinned {
-            paths: self.ceiling.policy().writable_paths.clone(),
+            access: self.ceiling.policy().write_access.clone(),
             roots: Arc::clone(roots),
         });
     }

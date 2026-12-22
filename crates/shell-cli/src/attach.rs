@@ -44,9 +44,9 @@ fn env_number(key: &str) -> Result<Option<u64>, String> {
         .transpose()
 }
 
-fn writable_paths() -> Result<Vec<String>, String> {
+fn writable_paths() -> Result<Option<Vec<String>>, String> {
     let Some(raw) = policy_text("KOA_WRITABLE_PATHS")? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let paths: Vec<String> = raw
         .split(':')
@@ -56,7 +56,7 @@ fn writable_paths() -> Result<Vec<String>, String> {
     if paths.is_empty() {
         return Err(format!("KOA_WRITABLE_PATHS={raw} names no directory"));
     }
-    Ok(paths)
+    Ok(Some(paths))
 }
 
 const POLICY_VARIABLES: [&str; 5] = [
@@ -82,7 +82,7 @@ pub(crate) fn refuse_unattachable() -> Option<ExitCode> {
 }
 
 struct Settings {
-    writable_paths: Vec<String>,
+    writable_paths: Option<Vec<String>>,
     allow_network: bool,
     dry_run: bool,
     timeout_ms: Option<u64>,
@@ -109,11 +109,13 @@ impl Settings {
             "auto_create": true,
             "format": env_text("KOA_FORMAT").unwrap_or_else(|| "text".to_string()),
             "policy": {
-                "writable_paths": self.writable_paths,
                 "allow_network": self.allow_network,
                 "dry_run": self.dry_run,
             },
         });
+        if let Some(paths) = &self.writable_paths {
+            params["policy"]["writable_paths"] = json!(paths);
+        }
         let optional = [
             (
                 "initial_cwd",

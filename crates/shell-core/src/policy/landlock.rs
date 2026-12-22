@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
+use crate::policy::write_access::WriteAccess;
 use crate::value::{Code, StructuredDiagnostic};
 use nix::libc;
 use serde::{Deserialize, Serialize};
@@ -65,8 +66,8 @@ pub enum LandlockStatus {
 pub struct SandboxPolicy {
     #[serde(default = "allow")]
     pub allow_network: bool,
-    #[serde(default)]
-    pub writable_paths: Vec<PathBuf>,
+    #[serde(default, rename = "writable_paths")]
+    pub write_access: WriteAccess,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -79,7 +80,7 @@ impl Default for SandboxPolicy {
     fn default() -> Self {
         Self {
             allow_network: true,
-            writable_paths: Vec::new(),
+            write_access: WriteAccess::Unrestricted,
             dry_run: false,
         }
     }
@@ -169,7 +170,7 @@ impl SandboxPolicy {
     pub fn deny_all() -> Self {
         Self {
             allow_network: false,
-            writable_paths: Vec::new(),
+            write_access: WriteAccess::ReadOnly,
             dry_run: true,
         }
     }
@@ -179,24 +180,24 @@ impl SandboxPolicy {
     }
 
     pub fn same_write_scope(&self, other: &Self) -> bool {
-        self.dry_run == other.dry_run && self.writable_paths == other.writable_paths
+        self.dry_run == other.dry_run && self.write_access == other.write_access
     }
 
     fn confines_writes(&self) -> bool {
-        self.dry_run || !self.writable_paths.is_empty()
+        self.dry_run || self.write_access.is_restricted()
     }
 
     pub fn permits_write(&self, target: &Path) -> bool {
         if self.dry_run {
             return false;
         }
-        if self.writable_paths.is_empty() {
+        let Some(roots) = self.write_access.roots() else {
             return true;
-        }
+        };
         let Some(target) = resolved(target) else {
             return false;
         };
-        self.writable_paths
+        roots
             .iter()
             .filter_map(|root| resolved(root))
             .any(|root| target.starts_with(root))

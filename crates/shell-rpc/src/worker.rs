@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use shell_core::exec::Registry;
 use shell_core::value::{Code, StructuredDiagnostic};
-use shell_core::{SandboxPolicy, confine_process, probe_landlock_abi};
+use shell_core::{SandboxPolicy, WriteAccess, confine_process, probe_landlock_abi};
 
 use crate::limits;
 use crate::link::{self, Order};
@@ -58,12 +58,12 @@ fn confine_helper() -> Result<(), StructuredDiagnostic> {
     let full = SandboxPolicy {
         dry_run: true,
         allow_network: false,
-        writable_paths: Vec::new(),
+        write_access: WriteAccess::ReadOnly,
     };
     let dry_only = SandboxPolicy {
         dry_run: true,
         allow_network: true,
-        writable_paths: Vec::new(),
+        write_access: WriteAccess::ReadOnly,
     };
     let policy = if full.enforceable_at(abi).is_ok() {
         full

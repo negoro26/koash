@@ -247,7 +247,7 @@ Exit codes: 0 success, 1 failure, 2 syntax error or usage error, 124 timeout, 12
 
 ### Policies
 
-`policy` takes `allow_network` (default `true`), `writable_paths` (directories, default none) and `dry_run` (default `false`). A writable path that does not exist is an error. A relative path resolves against the directory where the session started.
+`policy` takes `allow_network` (default `true`), `writable_paths` and `dry_run` (default `false`). Leave `writable_paths` out, or send `null`, for no write limit. An empty list makes the session read-only. A list of directories limits writes to them. A writable path that does not exist is an error. A relative path resolves against the directory where the session started.
 
 The first policy a session gets is its ceiling. That is the `policy` of `session.create`, the `policy` of `session.restore`, or the `policy` of the `exec` that creates it with `auto_create`. A session made without a policy has no ceiling. Forks keep the ceiling of their parent. A restore takes the ceiling in its own request, not the one of the session that made the snapshot. The monitor remembers each restricted session id's ceiling as an opaque tombstone (up to 65,536 entries, never evicted), so recreating the same id after worker death, idle expiry or `session.close` cannot widen it.
 
@@ -256,7 +256,7 @@ An exec can only narrow the ceiling:
 - An exec with no policy gets the ceiling.
 - `allow_network` is true only if the ceiling and the exec both allow it.
 - `dry_run` is true if the ceiling or the exec sets it.
-- Every `writable_paths` entry of the exec must lie under a ceiling path, or the exec is blocked. The exec's list replaces the ceiling's list.
+- Every `writable_paths` entry of the exec must lie under a ceiling path, or the exec is blocked. The exec's list replaces the ceiling's list, and an empty one makes the exec read-only. An exec that leaves the list out keeps the ceiling's.
 
 koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. Dynamic commands such as `eval` and `source` are blocked under a confining policy. [Sandbox guarantees](#sandbox-guarantees-and-limits) says what the kernel enforces and what it cannot.
 

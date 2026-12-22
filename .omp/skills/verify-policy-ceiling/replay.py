@@ -63,6 +63,10 @@ def run(koa):
         check("R2a a write outside the ceiling's path is blocked", rpc.exec(s, f"touch {b}/f"), "BLOCKED")
         check("R2b a request for a path outside the ceiling is refused", rpc.exec(s, "true", {"writable_paths": [str(b)]}), "outside the session's policy")
         check("R2c a request inside the ceiling runs", rpc.exec(s, f"touch {a}/f", {"writable_paths": [str(a)]}), "ran exit=0")
+        check("R2e an exec with an empty list is read-only inside the ceiling's path", rpc.exec(s, f"/usr/bin/touch {a}/ro", {"writable_paths": []}) + (" and wrote" if (a / "ro").exists() else ""), "ran exit=1")
+        sealed = rpc.create(policy={"writable_paths": []})
+        check("R2f a read-only session cannot write, even through an external program", rpc.exec(sealed, f"/usr/bin/touch {a}/sealed") + (" and wrote" if (a / "sealed").exists() else ""), "ran exit=1")
+        check("R2g a read-only session refuses a request for a path", rpc.exec(sealed, "true", {"writable_paths": [str(a)]}), "outside the session's policy")
         fork = rpc.call("session.fork", {"session_id": s})[-1]["result"]["session_id"]
         check("R3 a fork keeps the ceiling", rpc.exec(fork, f"touch {b}/f"), "BLOCKED")
         snapshot = rpc.call("session.snapshot", {"session_id": s})[-1]["result"]["snapshot"]

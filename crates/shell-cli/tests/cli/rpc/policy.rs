@@ -1,9 +1,10 @@
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
-    blocked, exec_with, exec_with_policy, mentions, new_session, pinned, wait_for_worker_body,
+    blocked, exec_with, exec_with_policy, forked, mentions, new_session, pinned,
+    wait_for_worker_body,
 };
 use crate::common::{RpcClient, Scratch, Test, completed, error_code, hermetic, stream};
 
@@ -521,6 +522,105 @@ fn restoring_a_snapshot_with_a_policy_pins_the_ceiling() -> Test {
     let again = snapshot_of(&mut rpc, &sid)?;
     let unpinned = rpc.request("session.restore", json!({"snapshot": again}))?;
     assert!(mentions(&unpinned, "session_id"), "{unpinned:?}");
+    Ok(())
+}
+
+#[test]
+fn an_empty_writable_list_is_read_only_and_an_absent_one_is_unrestricted() -> Test {
+    let dir = Scratch::new("rpc-read-only")?;
+    let mut rpc = RpcClient::start(&dir)?;
+    for (label, policy, wrote) in [
+        ("empty", json!({"writable_paths": []}), 0),
+        ("absent", json!({"allow_network": true}), 3),
+        ("null", json!({"writable_paths": null}), 3),
+    ] {
+        let here = dir.join(label);
+        std::fs::create_dir(&here)?;
+        std::fs::write(dir.join("readable"), "still readable\n")?;
+        let created = rpc.request("session.create", json!({"policy": policy}))?;
+        let sid = created
+            .last()
+            .and_then(|v| v["result"]["session_id"].as_str())
+            .ok_or_else(|| format!("{label}: {created:?}"))?
+            .to_string();
+        for command in ["echo x > shell", "/usr/bin/touch program", "mkdir made"] {
+            rpc.exec(&sid, &format!("cd {}; {command}", here.display()), None)?;
+        }
+        let read = rpc.exec(
+            &sid,
+            &format!("/usr/bin/cat {}", dir.join("readable").display()),
+            None,
+        )?;
+        assert_eq!(
+            stream(&read, "stdout"),
+            "still readable\n",
+            "{label}: {read:?}"
+        );
+        let made = std::fs::read_dir(&here)?.filter_map(Result::ok).count();
+        assert_eq!(made, wrote, "{label} wrote {made} entries");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_read_only_exec_narrows_and_a_read_only_ceiling_never_widens() -> Test {
+    let dir = Scratch::new("rpc-read-only-narrow")?;
+    let root = dir.join("root");
+    std::fs::create_dir(&root)?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let mut create = |policy: Value| -> Result<String, Box<dyn std::error::Error>> {
+        let created = rpc.request("session.create", json!({"policy": policy}))?;
+        let sid = created
+            .last()
+            .and_then(|v| v["result"]["session_id"].as_str());
+        Ok(sid.ok_or_else(|| format!("{created:?}"))?.to_string())
+    };
+    let rooted = create(json!({"writable_paths": [root]}))?;
+    let sealed = create(json!({"writable_paths": []}))?;
+    let touch = |name: &str| format!("/usr/bin/touch {}", root.join(name).display());
+
+    exec_with(
+        &mut rpc,
+        &rooted,
+        &touch("narrowed"),
+        json!({"policy": {"writable_paths": []}}),
+    )?;
+    assert!(
+        !root.join("narrowed").exists(),
+        "a read-only exec wrote under its root"
+    );
+    exec_with(
+        &mut rpc,
+        &rooted,
+        &touch("kept"),
+        json!({"policy": {"allow_network": false}}),
+    )?;
+    assert!(
+        root.join("kept").exists(),
+        "an exec that names no list lost its ceiling roots"
+    );
+
+    let wider = exec_with(
+        &mut rpc,
+        &sealed,
+        &touch("wider"),
+        json!({"policy": {"writable_paths": [root]}}),
+    )?;
+    assert!(blocked(&wider), "{wider:?}");
+    exec_with(
+        &mut rpc,
+        &sealed,
+        &touch("absent"),
+        json!({"policy": {"allow_network": true}}),
+    )?;
+    let forked = forked(&mut rpc, &sealed, false)?;
+    exec_with(&mut rpc, &forked, &touch("forked"), json!({}))?;
+    for name in ["wider", "absent", "forked"] {
+        assert!(
+            !root.join(name).exists(),
+            "{name} escaped a read-only ceiling"
+        );
+    }
     Ok(())
 }
 

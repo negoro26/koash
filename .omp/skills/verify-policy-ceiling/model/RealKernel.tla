@@ -20,28 +20,36 @@ PinTab == <<
   13,
   14,
   15,
+  16,
+  17,
+  18,
+  19,
   -2,
   -1
 >>
 
 \* Narrow[c+1][r+1]: Session::sandbox after Ceiling::pin(c) then admit_policy(r); -1 = refused.
 NarrowTab == <<
-  <<0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 0, -1>>,
-  <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, -1>>,
-  <<2, 2, 2, 2, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 2, -1>>,
-  <<2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 3, -1>>,
-  <<4, 4, 6, 6, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 4, -1>>,
-  <<4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, -1>>,
-  <<6, 6, 6, 6, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 6, -1>>,
-  <<6, 7, 6, 7, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 7, -1>>,
-  <<8, 8, 10, 10, -1, -1, -1, -1, 8, 8, 10, 10, -1, -1, -1, -1, 8, -1>>,
-  <<8, 9, 10, 11, -1, -1, -1, -1, 8, 9, 10, 11, -1, -1, -1, -1, 9, -1>>,
-  <<10, 10, 10, 10, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 10, -1>>,
-  <<10, 11, 10, 11, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 11, -1>>,
-  <<12, 12, 14, 14, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 12, -1>>,
-  <<12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 13, -1>>,
-  <<14, 14, 14, 14, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 14, -1>>,
-  <<14, 15, 14, 15, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 15, -1>>
+  <<0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16, 18, 18, 0, -1>>,
+  <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1, -1>>,
+  <<2, 2, 2, 2, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 18, 18, 18, 18, 2, -1>>,
+  <<2, 3, 2, 3, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 18, 19, 18, 19, 3, -1>>,
+  <<4, 4, 6, 6, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16, 18, 18, 4, -1>>,
+  <<4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 5, -1>>,
+  <<6, 6, 6, 6, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 18, 18, 18, 18, 6, -1>>,
+  <<6, 7, 6, 7, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 18, 19, 18, 19, 7, -1>>,
+  <<8, 8, 10, 10, -1, -1, -1, -1, 8, 8, 10, 10, -1, -1, -1, -1, 16, 16, 18, 18, 8, -1>>,
+  <<8, 9, 10, 11, -1, -1, -1, -1, 8, 9, 10, 11, -1, -1, -1, -1, 16, 17, 18, 19, 9, -1>>,
+  <<10, 10, 10, 10, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 18, 18, 18, 18, 10, -1>>,
+  <<10, 11, 10, 11, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 18, 19, 18, 19, 11, -1>>,
+  <<12, 12, 14, 14, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16, 18, 18, 12, -1>>,
+  <<12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 13, -1>>,
+  <<14, 14, 14, 14, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 18, 18, 18, 18, 14, -1>>,
+  <<14, 15, 14, 15, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 18, 19, 18, 19, 15, -1>>,
+  <<16, 16, 18, 18, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 16, 16, 18, 18, 16, -1>>,
+  <<16, 17, 18, 19, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 16, 17, 18, 19, 17, -1>>,
+  <<18, 18, 18, 18, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14, 18, 18, 18, 18, 18, -1>>,
+  <<18, 19, 18, 19, 6, 7, 6, 7, 10, 11, 10, 11, 14, 15, 14, 15, 18, 19, 18, 19, 19, -1>>
 >>
 
 \* ForkDetached[c+1] = <<child ceiling, child sandbox>> for Session::fork_image(false) sent through serde and Session::from_fork_image.
@@ -61,7 +69,11 @@ ForkDetachedTab == <<
   <<12, 12>>,
   <<13, 13>>,
   <<14, 14>>,
-  <<15, 15>>
+  <<15, 15>>,
+  <<16, 16>>,
+  <<17, 17>>,
+  <<18, 18>>,
+  <<19, 19>>
 >>
 
 \* ForkIsolated[c+1] likewise for Session::fork_image(true).
@@ -81,11 +93,15 @@ ForkIsolatedTab == <<
   <<12, 12>>,
   <<13, 13>>,
   <<14, 14>>,
-  <<15, 15>>
+  <<15, 15>>,
+  <<16, 16>>,
+  <<17, 17>>,
+  <<18, 18>>,
+  <<19, 19>>
 >>
 
 \* Restricted[p+1]: SandboxPolicy::restricted().
-RestrictedTab == <<TRUE, FALSE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>
+RestrictedTab == <<TRUE, FALSE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>
 
 \* Permits[p+1][t+1]: SandboxPolicy::permits_write for targets a, a/b, o.
 PermitsTab == <<
@@ -103,6 +119,10 @@ PermitsTab == <<
   <<FALSE, FALSE, FALSE>>,
   <<TRUE, TRUE, FALSE>>,
   <<TRUE, TRUE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
   <<FALSE, FALSE, FALSE>>,
   <<FALSE, FALSE, FALSE>>
 >>
@@ -124,23 +144,27 @@ GateTab == <<
   <<TRUE, TRUE, FALSE>>,
   <<TRUE, TRUE, FALSE>>,
   <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
+  <<FALSE, FALSE, FALSE>>,
   <<FALSE, FALSE, FALSE>>
 >>
 
 \* Enforce[abi+1][p+1]: SandboxPolicy::enforceable_at(Some(abi)) is Ok.
 EnforceTab == <<
-  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
-  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
-  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
-  <<FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
-  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>
+  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE>>,
+  <<FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>,
+  <<TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE>>
 >>
 
 ================================================================================

@@ -45,7 +45,7 @@
   "edits": [
    {
     "file": "crates/shell-core/src/policy/confine.rs",
-    "old": "let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();",
+    "old": "let bounded = !ceiling.dry_run && ceiling.write_access.is_restricted();",
     "new": "let bounded = false;"
    }
   ],
@@ -63,8 +63,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/policy/confine.rs",
-    "old": "        if request.writable_paths.is_empty() {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    writable_paths: ceiling.writable_paths.clone(),\n                },\n                roots: if dry_run { None } else { self.roots.clone() },\n            });\n        }",
-    "new": "        if request.writable_paths.is_empty() {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    writable_paths: Vec::new(),\n                },\n                roots: None,\n            });\n        }"
+    "old": "        let Some(wanted) = request.write_access.roots() else {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    write_access: ceiling.write_access.clone(),\n                },\n                roots: if dry_run { None } else { self.roots.clone() },\n            });\n        };",
+    "new": "        let Some(wanted) = request.write_access.roots() else {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    write_access: Default::default(),\n                },\n                roots: None,\n            });\n        };"
    }
   ],
   "replay": [
@@ -160,8 +160,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/policy/landlock.rs",
-    "old": "        self.dry_run || !self.writable_paths.is_empty()\n",
-    "new": "        !self.writable_paths.is_empty()\n"
+    "old": "        self.dry_run || self.write_access.is_restricted()\n",
+    "new": "        self.write_access.is_restricted()\n"
    }
   ],
   "replay": [
@@ -178,8 +178,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/policy/landlock.rs",
-    "old": "        if self.dry_run {\n            return false;\n        }\n        if self.writable_paths.is_empty() {",
-    "new": "        if self.writable_paths.is_empty() {"
+    "old": "        if self.dry_run {\n            return false;\n        }\n        let Some(roots) = self.write_access.roots() else {",
+    "new": "        let Some(roots) = self.write_access.roots() else {"
    }
   ]
  },

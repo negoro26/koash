@@ -28,7 +28,7 @@ fn child_confine(root: PathBuf) -> Res {
     let mut session = Session::new(false)?;
     let policy = SandboxPolicy {
         allow_network: true,
-        writable_paths: vec![inside.clone()],
+        write_access: vec![inside.clone()].into(),
         dry_run: false,
     };
     let ceiling = Ceiling::pin(&policy, &root)?;
@@ -90,7 +90,7 @@ fn test_refuses_multithreaded() -> Res {
     let mut session = Session::new(false)?;
     let policy = SandboxPolicy {
         allow_network: true,
-        writable_paths: vec![root_canon],
+        write_access: vec![root_canon].into(),
         dry_run: false,
     };
     let ceiling = Ceiling::pin(&policy, &root)?;

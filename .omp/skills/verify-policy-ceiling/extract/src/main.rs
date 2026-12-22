@@ -3,14 +3,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use shell_core::sys::exec::{ChildGroup, ExternalSpec, spawn_external};
-use shell_core::{Ceiling, ForkImage, SandboxPolicy, Session, probe_landlock_abi};
+use shell_core::{Ceiling, ForkImage, SandboxPolicy, Session, WriteAccess, probe_landlock_abi};
 
 const DIRS: [&str; 2] = ["a", "a/b"];
 const TARGETS: [&str; 3] = ["a", "a/b", "o"];
-const POLICIES: usize = 16;
-const NO_REQUEST: usize = 16;
-const BAD_REQUEST: usize = 17;
-const REQUESTS: usize = 18;
+const POLICIES: usize = 20;
+const READ_ONLY: usize = 16;
+const NO_REQUEST: usize = 20;
+const BAD_REQUEST: usize = 21;
+const REQUESTS: usize = 22;
 const MAX_ABI: i32 = 11;
 const ERR: i32 = -1;
 const NONE: i32 = -2;
@@ -19,12 +20,17 @@ fn policy(root: &Path, code: usize) -> SandboxPolicy {
     SandboxPolicy {
         allow_network: code & 1 != 0,
         dry_run: code & 2 != 0,
-        writable_paths: DIRS
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| code & (4 << i) != 0)
-            .map(|(_, d)| root.join(d))
-            .collect(),
+        write_access: match code & !3 {
+            0 => WriteAccess::Unrestricted,
+            READ_ONLY => WriteAccess::ReadOnly,
+            _ => WriteAccess::Roots(
+                DIRS.iter()
+                    .enumerate()
+                    .filter(|(i, _)| code & (4 << i) != 0)
+                    .map(|(_, d)| root.join(d))
+                    .collect(),
+            ),
+        },
     }
 }
 
@@ -32,7 +38,7 @@ fn request(root: &Path, code: usize) -> Option<SandboxPolicy> {
     match code {
         NO_REQUEST => None,
         BAD_REQUEST => Some(SandboxPolicy {
-            writable_paths: vec![root.join("gone")],
+            write_access: vec![root.join("gone")].into(),
             ..SandboxPolicy::default()
         }),
         _ => Some(policy(root, code)),
@@ -47,7 +53,10 @@ fn encode(root: &Path, p: &SandboxPolicy) -> i32 {
     if p.dry_run {
         code |= 2;
     }
-    for path in &p.writable_paths {
+    if p.write_access == WriteAccess::ReadOnly {
+        code |= READ_ONLY as i32;
+    }
+    for path in p.write_access.roots().unwrap_or_default() {
         let rel = path
             .strip_prefix(root)
             .unwrap_or_else(|_| panic!("policy path {} escaped the scratch tree", path.display()));
@@ -305,7 +314,7 @@ fn probe() {
     let addr = tcp.local_addr().expect("tcp address").to_string();
     let open = SandboxPolicy::default();
     let writes = SandboxPolicy {
-        writable_paths: vec![root.join("a")],
+        write_access: vec![root.join("a")].into(),
         ..SandboxPolicy::default()
     };
     let no_net = SandboxPolicy {
