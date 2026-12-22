@@ -1061,37 +1061,22 @@ fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
 
 #[test]
 fn client_session_ids_never_name_the_servers_own_groups() {
-    let mut next = 0;
-    let mut number = || {
-        next += 1;
-        next
-    };
-    assert_eq!(group_name(&Role::Helper, &mut number), "_helper");
-    assert_eq!(
-        group_name(&Role::Session("sess-3".to_string()), &mut number),
-        "s-sess-3"
-    );
-    for reserved in [
-        "helper",
-        "monitor",
-        "_helper",
-        "_monitor",
-        "koash-1-2",
-        "x-1",
-    ] {
-        let name = group_name(&Role::Session(reserved.to_string()), &mut number);
-        assert_ne!(name, "_helper");
-        assert_ne!(name, "_monitor");
+    let named = |sid: &str| group_name(&Role::Session(sid.to_string()), 7);
+    assert_eq!(group_name(&Role::Helper, 7), "_helper-7");
+    assert_eq!(named("sess-3"), "s-sess-3-7");
+    for reserved in ["helper", "_helper-7", "_monitor", "koash-1-2", "x-7"] {
+        let name = named(reserved);
+        assert!(!name.starts_with('_'), "{name}");
         assert_ne!(name, reserved);
     }
-    assert_eq!(
-        group_name(&Role::Session("../up".to_string()), &mut number),
-        "x-3"
-    );
-    assert_eq!(
-        group_name(&Role::Session("a/b".to_string()), &mut number),
-        "x-4"
-    );
+    assert_eq!(named("../up"), "x-7");
+    assert_eq!(named("a/b"), "x-7");
+}
+
+#[test]
+fn a_reborn_session_never_shares_the_group_its_dead_worker_is_still_leaving() {
+    let role = Role::Session("job-1".to_string());
+    assert_ne!(group_name(&role, 1), group_name(&role, 2));
 }
 
 #[test]

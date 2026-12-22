@@ -13,3 +13,7 @@ flaky-result = "fail"
 filter = "test(/::heavy::/)"
 test-group = "heavy"
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
+filter = "test(=session_end::closing_an_idle_session_returns_quickly)"
+threads-required = "num-test-threads"
