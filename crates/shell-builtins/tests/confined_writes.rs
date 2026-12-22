@@ -36,7 +36,7 @@ impl World {
         let mut session = Session::new(false)?;
         session.cwd = self.root.join("box");
         session.sandbox = SandboxPolicy {
-            writable_paths: vec![self.root.join("box").canonicalize()?],
+            write_access: vec![self.root.join("box").canonicalize()?].into(),
             ..SandboxPolicy::default()
         };
         Ok(session)

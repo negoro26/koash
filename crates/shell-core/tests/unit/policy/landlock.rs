@@ -28,7 +28,7 @@ fn the_ruleset_ignores_roots_under_dry_run() {
     let roots = WriteRoots::open(std::slice::from_ref(&dir)).unwrap();
     let policy = SandboxPolicy {
         allow_network: true,
-        writable_paths: vec![dir.clone()],
+        write_access: vec![dir.clone()].into(),
         dry_run: true,
     };
     let ruleset = policy

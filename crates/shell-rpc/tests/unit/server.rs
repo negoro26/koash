@@ -1,3 +1,5 @@
+use shell_core::WriteAccess;
+
 use super::*;
 
 fn exec_params(session_id: &str) -> ExecParams {
@@ -126,7 +128,7 @@ fn an_expired_session_is_not_recreated_by_the_worker() {
         None,
         Some(&SandboxPolicy {
             allow_network: false,
-            writable_paths: Vec::new(),
+            write_access: WriteAccess::ReadOnly,
             dry_run: true,
         }),
         None,
@@ -150,7 +152,7 @@ fn a_fork_image_that_names_a_wider_ceiling_changes_nothing() {
         None,
         Some(&SandboxPolicy {
             allow_network: false,
-            writable_paths: Vec::new(),
+            write_access: WriteAccess::ReadOnly,
             dry_run: true,
         }),
         None,
@@ -159,7 +161,7 @@ fn a_fork_image_that_names_a_wider_ceiling_changes_nothing() {
     let mut raw = serde_json::to_value(parent.fork_image(false)).unwrap();
     raw["ceiling"] = serde_json::json!({
         "allow_network": true,
-        "writable_paths": [],
+        "writable_paths": null,
         "dry_run": false,
     });
     let forged: shell_core::ForkImage = serde_json::from_value(raw).unwrap();
@@ -173,6 +175,7 @@ fn a_fork_image_that_names_a_wider_ceiling_changes_nothing() {
         .with_session("child", |child| {
             assert!(child.ceiling().policy().dry_run);
             assert!(!child.ceiling().policy().allow_network);
+            assert_eq!(child.ceiling().policy().write_access, WriteAccess::ReadOnly);
             Ok(())
         })
         .unwrap();

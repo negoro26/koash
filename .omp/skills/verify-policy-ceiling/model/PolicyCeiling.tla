@@ -21,13 +21,15 @@
 (*                   tagged with its function. See SKILL.md for the map.   *)
 (*                                                                         *)
 (* A policy is a record with the field names of SandboxPolicy:             *)
-(*   allow_network, writable_paths, dry_run                                *)
-(* writable_paths = {} means "anywhere", as in the code. The paths are the *)
+(*   allow_network, dry_run, and write_access as limited + writable_paths  *)
+(* limited = FALSE is WriteAccess::Unrestricted; limited with no paths is  *)
+(* WriteAccess::ReadOnly; otherwise WriteAccess::Roots. The paths are the  *)
 (* directories "a" and "a/b" (inside "a"). Write targets are those two    *)
 (* plus "o", a directory outside every path.                               *)
-(* Policy code n in 0..15: bit0 allow_network, bit1 dry_run, bit2 "a",     *)
-(* bit3 "a/b". Request code 16 = no policy, 17 = a writable path that      *)
-(* does not exist. extract/src/main.rs uses the same codes.                *)
+(* Policy code n in 0..19: bit0 allow_network, bit1 dry_run, bit2 "a",     *)
+(* bit3 "a/b", 16..19 read-only. Request code 20 = no policy, 21 = a       *)
+(* writable path that does not exist. extract/src/main.rs uses the same    *)
+(* codes.                                                                  *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, TLC, RealKernel
 
@@ -49,20 +51,22 @@ Under(t, r) == t = r \/ (t = "a/b" /\ r = "a")
 Bit(n, k) == (n \div (2 ^ k)) % 2 = 1
 Policy(n) == [allow_network |-> Bit(n, 0),
               dry_run |-> Bit(n, 1),
+              limited |-> n >= 4,
               writable_paths |-> {d \in Dirs :
                   \/ (d = "a" /\ Bit(n, 2))
                   \/ (d = "a/b" /\ Bit(n, 3))}]
-Pols == {Policy(n) : n \in 0..15}
+Pols == {Policy(n) : n \in 0..19}
 B2N(b) == IF b THEN 1 ELSE 0
 Code(p) == B2N(p.allow_network) + 2 * B2N(p.dry_run)
            + 4 * B2N("a" \in p.writable_paths)
            + 8 * B2N("a/b" \in p.writable_paths)
-Top == Policy(1)    \* SandboxPolicy::default(): network on, no paths, no dry run
-Deny == Policy(2)   \* SandboxPolicy::deny_all(): network off, no paths, dry run
+           + 16 * B2N(p.limited /\ p.writable_paths = {})
+Top == Policy(1)    \* SandboxPolicy::default(): network on, writes unrestricted, no dry run
+Deny == Policy(18)  \* SandboxPolicy::deny_all(): network off, read-only, dry run
 
 Req(kind, p) == [kind |-> kind, pol |-> p]
 Reqs == {Req("policy", p) : p \in Pols} \cup {Req("none", Top), Req("bad", Top)}
-ReqCode(r) == IF r.kind = "none" THEN 16 ELSE IF r.kind = "bad" THEN 17 ELSE Code(r.pol)
+ReqCode(r) == IF r.kind = "none" THEN 20 ELSE IF r.kind = "bad" THEN 21 ELSE Code(r.pol)
 
 Res(ok, p) == [ok |-> ok, pol |-> p]
 Refused == Res(FALSE, Top)
@@ -71,13 +75,13 @@ FromCode(v) == IF v < 0 THEN Refused ELSE Res(TRUE, Policy(v))
 (***************************************************************************)
 (* What a policy means, stated without reference to the code.              *)
 (***************************************************************************)
-SpecPermits(p, t) == ~p.dry_run /\ (p.writable_paths = {} \/ \E r \in p.writable_paths : Under(t, r))
+SpecPermits(p, t) == ~p.dry_run /\ (~p.limited \/ \E r \in p.writable_paths : Under(t, r))
 Leq(p, q) == (p.allow_network => q.allow_network)
              /\ \A t \in Targets : SpecPermits(p, t) => SpecPermits(q, t)
 
 \* The README's table: write confinement needs Landlock ABI 3, allow_network false needs ABI 4.
 SpecEnforceable(p, abi) ==
-    /\ (p.dry_run \/ p.writable_paths /= {}) => abi >= 3
+    /\ (p.dry_run \/ p.limited) => abi >= 3
     /\ ~p.allow_network => abi >= 4
 
 \* Connecting to a pathname unix socket is refused to a restricted exec from ABI 9. SocketsClosed assumes some other fix.
@@ -106,7 +110,8 @@ HandNarrow(c, r, v) ==
     ELSE IF v = "narrow_ignores_request" THEN Res(TRUE, c)
     ELSE
         LET w == r.pol
-            bounded == ~c.dry_run /\ c.writable_paths /= {}
+            bounded == ~c.dry_run /\ c.limited
+            inherits == ~w.limited /\ v /= "narrow_empty_paths_widens"
             outside == bounded /\ v /= "narrow_drops_path_check"
                        /\ \E x \in w.writable_paths : ~SpecPermits(c, x)
         IN IF outside THEN Refused
@@ -114,8 +119,8 @@ HandNarrow(c, r, v) ==
                allow_network |-> IF v = "narrow_drops_net_and" THEN w.allow_network
                                  ELSE c.allow_network /\ w.allow_network,
                dry_run |-> IF v = "narrow_drops_dry_or" THEN w.dry_run ELSE c.dry_run \/ w.dry_run,
-               writable_paths |-> IF w.writable_paths = {} /\ v /= "narrow_empty_paths_widens"
-                                  THEN c.writable_paths ELSE w.writable_paths])
+               limited |-> IF inherits THEN c.limited ELSE w.limited,
+               writable_paths |-> IF inherits THEN c.writable_paths ELSE w.writable_paths])
 
 NarrowVariants == {"narrow_drops_net_and", "narrow_drops_dry_or", "narrow_drops_path_check",
                    "narrow_empty_paths_widens", "narrow_ignores_request"}
@@ -146,7 +151,7 @@ Birth(via, floor, r) ==
 
 \* SandboxPolicy::restricted(): the policy that gets a Landlock ruleset and the static check.
 Restricted(p) == IF Variant = "restricted_ignores_dry_run"
-                 THEN (~p.allow_network \/ p.writable_paths /= {})
+                 THEN (~p.allow_network \/ p.limited)
                  ELSE RealRestricted(p)
 
 (***************************************************************************)
@@ -189,10 +194,10 @@ Rejects(p, c) == Restricted(p)
 (* fds_opened_under. reconcile_descriptors drops them when the write scope *)
 (* (dry_run, writable_paths) of the next exec differs.                     *)
 (***************************************************************************)
-HeldNone == [t |-> "-", dry_run |-> FALSE, writable_paths |-> {}]
-HeldAt(t, p) == [t |-> t, dry_run |-> p.dry_run, writable_paths |-> p.writable_paths]
+HeldNone == [t |-> "-", dry_run |-> FALSE, limited |-> FALSE, writable_paths |-> {}]
+HeldAt(t, p) == [t |-> t, dry_run |-> p.dry_run, limited |-> p.limited, writable_paths |-> p.writable_paths]
 HeldSet == {HeldNone} \cup {HeldAt("a", p) : p \in Pols}
-SameScope(h, p) == h.dry_run = p.dry_run /\ h.writable_paths = p.writable_paths
+SameScope(h, p) == h.dry_run = p.dry_run /\ h.limited = p.limited /\ h.writable_paths = p.writable_paths
 Reconcile(h, p) == IF h.t = "-" \/ Variant = "fds_carried_across_policies" \/ SameScope(h, p)
                    THEN h ELSE HeldNone
 

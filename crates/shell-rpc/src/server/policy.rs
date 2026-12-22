@@ -44,7 +44,7 @@ fn check_redirections(
         if policy.dry_run {
             return ControlFlow::Break("file redirection blocked in dry_run mode".to_string());
         }
-        if !policy.writable_paths.is_empty() {
+        if policy.write_access.is_restricted() {
             let target =
                 match expand_words_without_effects(session, std::slice::from_ref(&redir.target)) {
                     Ok(words) => words.concat(),
@@ -184,7 +184,7 @@ fn check_command(
         ));
     }
     check_redirections(session, &simple.redirections, policy)?;
-    if mutating && !policy.writable_paths.is_empty() {
+    if mutating && policy.write_access.is_restricted() {
         for arg in rest.iter().skip(1).filter(|a| !a.starts_with('-')) {
             check_path(session, arg, "mutation of", policy)?;
         }

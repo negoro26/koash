@@ -36,8 +36,10 @@ fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
 }
 
 fn rooted(policy: &SandboxPolicy, origin: &Path) -> Result<SandboxPolicy, StructuredDiagnostic> {
-    let writable_paths = policy
-        .writable_paths
+    let Some(roots) = policy.write_access.roots() else {
+        return Ok(policy.clone());
+    };
+    let resolved = roots
         .iter()
         .map(|path| {
             let root = origin.join(path);
@@ -48,9 +50,9 @@ fn rooted(policy: &SandboxPolicy, origin: &Path) -> Result<SandboxPolicy, Struct
                 ))
             })
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(SandboxPolicy {
-        writable_paths,
+        write_access: resolved.into(),
         ..policy.clone()
     })
 }
@@ -168,10 +170,9 @@ impl Ceiling {
 
     pub fn pin(request: &SandboxPolicy, origin: &Path) -> Result<Self, StructuredDiagnostic> {
         let policy = rooted(request, origin)?;
-        let roots = if policy.writable_paths.is_empty() {
-            None
-        } else {
-            Some(Arc::new(WriteRoots::open(&policy.writable_paths)?))
+        let roots = match policy.write_access.roots() {
+            Some(paths) => Some(Arc::new(WriteRoots::open(paths)?)),
+            None => None,
         };
         Ok(Self { policy, roots })
     }
@@ -207,43 +208,41 @@ impl Ceiling {
         let ceiling = &self.policy;
         let dry_run = ceiling.dry_run || request.dry_run;
         let allow_network = ceiling.allow_network && request.allow_network;
-        if request.writable_paths.is_empty() {
+        let Some(wanted) = request.write_access.roots() else {
             return Ok(Narrowed {
                 policy: SandboxPolicy {
                     allow_network,
                     dry_run,
-                    writable_paths: ceiling.writable_paths.clone(),
+                    write_access: ceiling.write_access.clone(),
                 },
                 roots: if dry_run { None } else { self.roots.clone() },
             });
-        }
-        let bounded = !ceiling.dry_run && !ceiling.writable_paths.is_empty();
+        };
+        let bounded = !ceiling.dry_run && ceiling.write_access.is_restricted();
         if bounded {
             let ceiling_roots = self.roots.as_ref().ok_or_else(|| {
                 policy_error("session ceiling has no held writable roots".to_string())
             })?;
-            let (writable_paths, roots) =
-                open_beneath_ceiling(ceiling_roots, origin, &request.writable_paths)?;
+            let (paths, roots) = open_beneath_ceiling(ceiling_roots, origin, wanted)?;
             Ok(Narrowed {
                 policy: SandboxPolicy {
                     allow_network,
                     dry_run,
-                    writable_paths,
+                    write_access: paths.into(),
                 },
                 roots: if dry_run { None } else { Some(Arc::new(roots)) },
             })
         } else {
-            let wanted = rooted(request, origin)?;
-            let roots = if dry_run {
-                None
-            } else {
-                Some(Arc::new(WriteRoots::open(&wanted.writable_paths)?))
+            let write_access = rooted(request, origin)?.write_access;
+            let roots = match write_access.roots() {
+                Some(paths) if !dry_run => Some(Arc::new(WriteRoots::open(paths)?)),
+                _ => None,
             };
             Ok(Narrowed {
                 policy: SandboxPolicy {
                     allow_network,
                     dry_run,
-                    writable_paths: wanted.writable_paths,
+                    write_access,
                 },
                 roots,
             })

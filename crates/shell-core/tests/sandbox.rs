@@ -21,7 +21,7 @@ fn scratch(tag: &str) -> PathBuf {
 fn confined(root: &Path, dry_run: bool) -> SandboxPolicy {
     SandboxPolicy {
         allow_network: false,
-        writable_paths: vec![root.to_path_buf()],
+        write_access: vec![root.to_path_buf()].into(),
         dry_run,
     }
 }
@@ -100,7 +100,7 @@ fn a_missing_writable_root_refuses_the_exec_instead_of_being_ignored() {
 #[test]
 fn only_confinement_the_kernel_cannot_give_is_refused() {
     let writes = SandboxPolicy {
-        writable_paths: vec![PathBuf::from("/tmp")],
+        write_access: vec![PathBuf::from("/tmp")].into(),
         ..SandboxPolicy::default()
     };
     let network = SandboxPolicy {
@@ -177,7 +177,7 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
         .adopt_handoff(shell_core::SessionSnapshot::read_from(wire.as_slice()).unwrap())
         .unwrap();
     assert!(child.sandbox.dry_run && !child.sandbox.allow_network);
-    assert_eq!(child.sandbox.writable_paths, vec![root.clone()]);
+    assert_eq!(child.sandbox.write_access, vec![root.clone()].into());
 
     let mut offered = Vec::new();
     parent.snapshot().write_to(&mut offered).unwrap();
@@ -209,7 +209,7 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
     let wire = serde_json::to_vec(&parent.fork_image(true)).unwrap();
     let child = Session::from_fork_image(serde_json::from_slice(&wire).unwrap(), ceiling.clone());
 
-    assert_eq!(child.sandbox.writable_paths, parent.sandbox.writable_paths);
+    assert_eq!(child.sandbox.write_access, parent.sandbox.write_access);
     assert!(!child.sandbox.allow_network);
     assert_eq!(
         child.taint,
