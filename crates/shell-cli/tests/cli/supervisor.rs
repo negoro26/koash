@@ -80,15 +80,14 @@ fn a_supervisor_that_cannot_lead_its_session_exits_with_an_error() -> Test {
     let dir = Scratch::new("supervisor-setsid")?;
     let (control, _control_keep) = UnixStream::pair()?;
     let (gate_read, gate_write) = std::io::pipe()?;
+    let mut gate = File::from(OwnedFd::from(gate_write));
+    gate.write_all(b"1")?;
     let mut supervisor = hermetic(KOA, &dir)
         .arg("--worker")
         .process_group(0)
         .stdin(Stdio::from(OwnedFd::from(control)))
         .stdout(Stdio::from(OwnedFd::from(gate_read)))
         .spawn()?;
-    let mut gate = File::from(OwnedFd::from(gate_write));
-    gate.write_all(b"1").unwrap();
-    gate.flush().unwrap();
     let outcome = refused_before_running(&mut supervisor);
     drop(gate);
     drop(_control_keep);
