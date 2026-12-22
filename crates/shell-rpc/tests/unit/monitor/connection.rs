@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -145,9 +144,9 @@ fn fake_with_control(
                         for channel in &channels {
                             let _ = channel.shutdown(Shutdown::Both);
                         }
-                        watched.exit.mark_dead();
+                        watched.life.exited();
                         owner.retire(&watched);
-                        watched.exit.finish("exited with status 0".to_string());
+                        watched.life.end("exited with status 0".to_string());
                     }
                     return;
                 }
@@ -173,7 +172,7 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
     let monitor = Monitor::with(1024, 4096, None);
     let huge = format!("{}\n", "x".repeat(64 * 1024));
     let fake = fake_with_control(&monitor, "big", None, Some(huge), false, drop);
-    let mut gate = gate_pair(&fake.worker);
+    let (mut stand_in, mut gate) = fake.worker.run_stand_in(None);
     let error = fake.worker.ask(&Order::ConfineHelper, None).unwrap_err();
     assert_eq!(error.code, Code::SessionLost);
     assert!(error.message.contains("byte limit"), "{error:?}");
@@ -183,6 +182,7 @@ fn a_reply_over_the_line_limit_ends_that_worker_and_answers_the_asker() {
         "control closed"
     );
     assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
+    stand_in.wait().unwrap();
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started()
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let fake = fake_worker(&monitor, "gone", None, drop);
     fake.worker.dismiss();
-    fake.worker.exit.mark_dead();
+    fake.worker.life.exited();
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &fork_line(4, "gone"));
     let lines = wire.until("an answer", |l| !l.is_empty());
@@ -480,7 +480,7 @@ fn closing_a_session_ends_its_worker_and_forgets_its_id() {
         fake.orders.recv_timeout(PATIENCE).unwrap(),
         "control closed"
     );
-    assert!(fake.worker.exit.gone());
+    assert!(fake.worker.life.gone());
     assert!(monitor.lookup("gone").is_none());
     for line in [
         exec_line(2, "gone"),
@@ -534,9 +534,9 @@ fn closing_a_parent_ends_its_isolated_descendants_and_spares_plain_forks() {
     let lines = wire.until("an answer", |l| !l.is_empty());
     assert_eq!(closed_ids(&lines[0]), ["g", "i", "p"], "{lines:?}");
     for fake in [&parent, &isolated, &grandchild] {
-        assert!(fake.worker.exit.gone());
+        assert!(fake.worker.life.gone());
     }
-    assert!(!plain.worker.exit.gone());
+    assert!(!plain.worker.life.gone());
     assert!(monitor.lookup("f").is_some());
     for gone in ["p", "i", "g"] {
         assert!(monitor.lookup(gone).is_none(), "{gone}");
@@ -569,7 +569,7 @@ fn a_request_in_flight_when_its_session_is_closed_is_answered_as_lost() {
     );
     let close = lines.iter().find(|l| id_of(l) == 2).unwrap();
     assert_eq!(closed_ids(close), ["busy"], "{lines:?}");
-    assert!(fake.worker.exit.gone());
+    assert!(fake.worker.life.gone());
     conn.finish();
 }
 
@@ -591,7 +591,7 @@ fn closing_a_session_whose_worker_misses_the_grace_says_it_is_still_running() {
         serde_json::json!(["stuck"]),
         "{reply}"
     );
-    assert!(!stuck.worker.exit.gone());
+    assert!(!stuck.worker.life.gone());
     conn.finish();
 }
 
@@ -872,12 +872,6 @@ fn a_worker_that_stops_in_the_middle_of_a_line_is_ended_and_the_client_told() {
     );
 }
 
-fn gate_pair(worker: &Worker) -> File {
-    let (read, write) = std::io::pipe().unwrap();
-    *lock(&worker.gate) = Some(File::from(OwnedFd::from(write)));
-    File::from(OwnedFd::from(read))
-}
-
 fn kill_order(gate: &mut File) -> Option<u8> {
     let mut byte = [0u8; 1];
     (gate.read(&mut byte).unwrap_or(0) == 1).then_some(byte[0])
@@ -897,11 +891,12 @@ fn a_worker_ended_for_stalling_is_told_to_die_not_only_disconnected() {
             thread::sleep(Duration::from_secs(30));
         });
     });
-    let mut gate = gate_pair(&fake.worker);
+    let (mut stand_in, mut gate) = fake.worker.run_stand_in(None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(4, "frozen"));
     wire.until("the loss", |l| l.len() == 2);
     assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
+    stand_in.wait().unwrap();
 }
 
 #[test]
@@ -1016,7 +1011,7 @@ fn a_worker_sending_too_many_rogue_lines_is_dismissed_and_killed() {
             writeln!(out, r#"{{"event":"completed","id":{id},"exit_code":0}}"#).unwrap();
         });
     });
-    let mut gate = gate_pair(&fake.worker);
+    let (mut stand_in, mut gate) = fake.worker.run_stand_in(None);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &exec_line(1, "flood"));
     let lines = wire.until("the loss", |l| !l.is_empty());
@@ -1027,6 +1022,7 @@ fn a_worker_sending_too_many_rogue_lines_is_dismissed_and_killed() {
         "{lines:?}"
     );
     assert_eq!(kill_order(&mut gate), Some(supervisor::KILL));
+    stand_in.wait().unwrap();
     assert_eq!(fake.worker.rogue.load(Ordering::Relaxed), MAX_ROGUE_LINES);
     conn.finish();
 }

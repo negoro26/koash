@@ -1,4 +1,5 @@
 use std::fs;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -28,6 +29,23 @@ impl Monitor {
     }
 }
 
+impl Worker {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a scratch sleep child stands in for the supervisor a running worker holds"
+    )]
+    pub(super) fn run_stand_in(&self, group: Option<PathBuf>) -> (Child, File) {
+        let child = Command::new("sleep").arg("100").spawn().unwrap();
+        let (read, write) = std::io::pipe().unwrap();
+        self.life.start(Process {
+            pid: Pid::from_raw(child.id() as i32),
+            group,
+            gate: File::from(OwnedFd::from(write)),
+        });
+        (child, File::from(OwnedFd::from(read)))
+    }
+}
+
 #[test]
 fn a_worker_that_is_already_gone_is_never_registered_live() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
@@ -39,7 +57,7 @@ fn a_worker_that_is_already_gone_is_never_registered_live() {
         )
         .unwrap();
     assert!(monitor.claim("late").unwrap().0);
-    worker.exit.mark_dead();
+    worker.life.exited();
     assert!(monitor.settle("late", Some(&worker)).is_err());
     assert!(monitor.lookup("late").is_none());
     assert!(monitor.claim("late").unwrap().0);
@@ -164,9 +182,9 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
         while matches!(link::receive(&control), Ok(Some(_))) {}
         thread::sleep(Duration::from_millis(300));
         let _ = fs::remove_dir(helper_dir);
-        watched.exit.mark_dead();
+        watched.life.exited();
         owner.retire(&watched);
-        watched.exit.finish("exited with status 0".to_string());
+        watched.life.end("exited with status 0".to_string());
     });
     *lock(&monitor.0.helper) = Some(Arc::clone(&helper));
     let started = Instant::now();
@@ -176,7 +194,7 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
         elapsed >= Duration::from_millis(300),
         "the exit path returned after {elapsed:?}, before the helper was reaped"
     );
-    assert!(helper.exit.gone());
+    assert!(helper.life.gone());
     assert!(
         !own.join("helper").exists(),
         "the helper group outlived the helper"
@@ -185,10 +203,6 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test spawns a scratch sleep child to verify Worker::terminate kills a real process"
-)]
 fn a_stalled_worker_process_is_killed_not_only_dismissed() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     let (worker, _control) = monitor
@@ -198,8 +212,7 @@ fn a_stalled_worker_process_is_killed_not_only_dismissed() {
             monitor.0.limits.defaults(),
         )
         .unwrap();
-    let mut child = Command::new("sleep").arg("100").spawn().unwrap();
-    *lock(&worker.pid) = Some(Pid::from_raw(child.id() as i32));
+    let (mut child, _gate) = worker.run_stand_in(None);
     worker.stall();
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = loop {
@@ -235,8 +248,9 @@ fn terminating_a_worker_writes_cgroup_kill() {
             monitor.0.limits.defaults(),
         )
         .unwrap();
-    *lock(&worker.group) = Some(dir.clone());
-    worker.terminate();
+    let (mut child, _gate) = worker.run_stand_in(Some(dir.clone()));
+    worker.life.terminate();
+    child.wait().unwrap();
     assert_eq!(fs::read_to_string(&kill_file).unwrap(), "1");
     fs::remove_dir_all(&dir).unwrap();
 }
