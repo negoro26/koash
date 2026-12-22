@@ -1,6 +1,6 @@
 use crate::ast::{Arith, BinaryOp, Name, UnaryOp, WordPart};
 use crate::code::Code;
-use crate::lexer::{PResult, SyntaxError};
+use crate::lexer::{PResult, Skip, SyntaxError};
 use crate::parser::Parser;
 use crate::scan;
 use crate::word::Mode;
@@ -170,7 +170,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn arith_close(&mut self, what: &str) -> PResult<()> {
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if self.eat(b"))") {
             return Ok(());
         }
@@ -203,7 +203,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn arith_or_zero(&mut self) -> PResult<Arith> {
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if matches!(self.byte(), None | Some(b')' | b';' | b':' | b'}' | b']')) {
             return Ok(Arith::Number(0));
         }
@@ -224,7 +224,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn arith_clause(&mut self) -> PResult<Option<Arith>> {
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if matches!(self.byte(), Some(b';' | b')')) {
             return Ok(None);
         }
@@ -232,7 +232,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn expect_arith_byte(&mut self, byte: u8) -> PResult<()> {
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if self.eat(&[byte]) {
             return Ok(());
         }
@@ -243,7 +243,7 @@ impl<'a> Parser<'a> {
         self.guarded(|p| {
             let mut lhs = p.arith_assign()?;
             loop {
-                p.blanks(true, false);
+                p.blanks(Skip::Newlines);
                 if !p.eat(b",") {
                     return Ok(lhs);
                 }
@@ -258,7 +258,7 @@ impl<'a> Parser<'a> {
     fn arith_assign(&mut self) -> PResult<Arith> {
         self.guarded(|p| {
             let lhs = p.arith_ternary()?;
-            p.blanks(true, false);
+            p.blanks(Skip::Newlines);
             let Some((op, len)) = p.assign_op() else {
                 return Ok(lhs);
             };
@@ -294,7 +294,7 @@ impl<'a> Parser<'a> {
 
     fn arith_ternary(&mut self) -> PResult<Arith> {
         let cond = self.arith_bin(1)?;
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if !self.eat(b"?") {
             return Ok(cond);
         }
@@ -308,7 +308,7 @@ impl<'a> Parser<'a> {
         let yes = self
             .arith_expr()
             .effects(|rest| Some(branch(&cond, rest, None)))?;
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if !self.eat(b":") {
             return Err(with_effects(
                 self.arith_error("expected `:` in the conditional expression"),
@@ -336,7 +336,7 @@ impl<'a> Parser<'a> {
     fn arith_bin(&mut self, min: u8) -> PResult<Arith> {
         let mut lhs = self.arith_unary()?;
         loop {
-            self.blanks(true, false);
+            self.blanks(Skip::Newlines);
             let Some((op, prec, len)) = self.binop().filter(|&(_, prec, _)| prec >= min) else {
                 return Ok(lhs);
             };
@@ -357,7 +357,7 @@ impl<'a> Parser<'a> {
 
     fn arith_unary(&mut self) -> PResult<Arith> {
         self.guarded(|p| {
-            p.blanks(true, false);
+            p.blanks(Skip::Newlines);
             let op = match p.byte() {
                 Some(b'+' | b'-')
                     if matches!(p.bytes.get(p.pos..p.pos + 2), Some(b"++" | b"--"))
@@ -409,7 +409,7 @@ impl<'a> Parser<'a> {
                 primary,
             ));
         }
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         let step = if !is_lvalue(&primary) {
             None
         } else if self.eat(b"++") {
@@ -433,7 +433,7 @@ impl<'a> Parser<'a> {
     }
 
     fn arith_primary(&mut self) -> PResult<Arith> {
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         let start = self.pos;
         let Some(b) = self.byte() else {
             return Err(self.arith_error("expected an expression"));
@@ -442,7 +442,7 @@ impl<'a> Parser<'a> {
             b'(' | b'"' => {
                 self.pos += 1;
                 let inner = self.arith_expr()?;
-                self.blanks(true, false);
+                self.blanks(Skip::Newlines);
                 let (close, message) = match b {
                     b'(' => (b')', "expected `)`"),
                     _ => (b'"', "expected a closing `\"`"),
@@ -487,12 +487,12 @@ impl<'a> Parser<'a> {
         if !self.eat(b"[") {
             return Ok(Arith::Var(name));
         }
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if self.byte() == Some(b']') {
             return Err(self.arith_error("expected an index expression"));
         }
         let index = self.arith_expr()?;
-        self.blanks(true, false);
+        self.blanks(Skip::Newlines);
         if !self.eat(b"]") {
             return Err(with_effects(self.arith_error("expected `]`"), index));
         }
@@ -527,7 +527,7 @@ impl<'a> Parser<'a> {
 pub fn parse_arith(text: &str) -> Result<Arith, SyntaxError> {
     let mut parser = Parser::new(text);
     let expr = parser.arith_or_zero().map_err(|e| *e)?;
-    parser.blanks(true, false);
+    parser.blanks(Skip::Newlines);
     if parser.byte().is_some() {
         let mut err = parser.arith_error(TRAILING_INPUT);
         let done = if reads_as_token(&parser.bytes[parser.pos..]) {

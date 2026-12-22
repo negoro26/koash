@@ -124,10 +124,14 @@ fn a_birth_result_carries_the_limits_the_session_got() {
 fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
     use std::os::unix::process::ExitStatusExt;
     let aborted = || Ok(ExitStatus::from_raw(6));
-    assert!(describe(aborted(), Mebibytes(1024), false, true).contains("rlimit"));
-    let plain = describe(aborted(), Mebibytes(1024), false, false);
+    assert!(describe(aborted(), Mebibytes(1024), MemoryCap::Rlimit).contains("rlimit"));
+    let plain = describe(aborted(), Mebibytes(1024), MemoryCap::Group { hit: false });
     assert!(!plain.contains("limit"), "{plain}");
-    let at_limit = describe(Ok(ExitStatus::from_raw(9)), Mebibytes(1024), true, false);
+    let at_limit = describe(
+        Ok(ExitStatus::from_raw(9)),
+        Mebibytes(1024),
+        MemoryCap::Group { hit: true },
+    );
     assert!(at_limit.contains("1024 MiB memory limit"), "{at_limit}");
 }
 
