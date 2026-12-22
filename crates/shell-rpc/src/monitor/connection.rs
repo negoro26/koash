@@ -350,7 +350,7 @@ impl Link {
     }
 
     fn send(&mut self, slot: Slot, raw: &[u8]) -> Sent {
-        if self.worker.exit.gone() {
+        if self.worker.life.gone() {
             return Sent::Back(slot);
         }
         match self.pending.push(slot) {
@@ -779,9 +779,9 @@ impl Conn {
             .iter()
             .filter(|worker| {
                 let left = end.saturating_duration_since(Instant::now());
-                let timed_out = worker.exit.describe(left).is_none();
+                let timed_out = worker.life.describe(left).is_none();
                 if timed_out {
-                    worker.terminate();
+                    worker.life.terminate();
                 }
                 timed_out
             })
