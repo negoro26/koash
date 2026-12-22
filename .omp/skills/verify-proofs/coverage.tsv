@@ -1,5 +1,5 @@
-glob-match	crates/shell-core/src/sys/pattern.rs crates/shell-core/src/sys/pattern	Pattern::compile sys::pattern
-glob-scan	crates/shell-core/src/sys/pattern.rs crates/shell-core/src/sys/pattern	match_prefix match_suffix pat.find
+glob-match	crates/shell-core/src/sys/pattern.rs crates/shell-core/tests/unit/sys/pattern	Pattern::compile sys::pattern
+glob-scan	crates/shell-core/src/sys/pattern.rs crates/shell-core/tests/unit/sys/pattern	match_prefix match_suffix pat.find
 window	crates/shell-builtins/src/fuse.rs crates/shell-builtins/src/builtins/cat.rs crates/shell-builtins/src/builtins/slice.rs crates/shell-builtins/src/builtins/common.rs crates/shell-builtins/src/builtins/first.rs crates/shell-builtins/src/builtins/last.rs crates/shell-builtins/src/builtins/skip.rs crates/shell-builtins/src/builtins/head.rs crates/shell-core/src/exec/builtin.rs	Window:: Fused::Window ReadBound last_lines_start skip_lines fuse::apply
 grep	crates/shell-builtins/src/fuse/grep_rule.rs crates/shell-builtins/src/builtins/grep.rs crates/shell-builtins/src/builtins/cat.rs crates/shell-builtins/src/builtins/common.rs	GrepPlan Fused::Grep grep_files basic_to_extended_regex
 late	crates/shell-builtins/src/fuse/ls_rule.rs crates/shell-builtins/src/builtins/ls.rs crates/shell-builtins/src/builtins/where_.rs crates/shell-builtins/src/builtins/sort_by.rs crates/shell-core/src/value/batch.rs	LsPlan Fused::Ls reads_only sorts_only order_by_index

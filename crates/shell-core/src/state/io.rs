@@ -254,13 +254,5 @@ pub fn decimal(n: i64, buf: &mut [u8; 20]) -> &str {
 }
 
 #[cfg(test)]
-mod decimal_tests {
-    use super::decimal;
-
-    #[test]
-    fn matches_display_at_the_edges() {
-        for n in [0, 1, -1, 9, 10, -10, 12345, i64::MAX, i64::MIN] {
-            assert_eq!(decimal(n, &mut [0; 20]), n.to_string());
-        }
-    }
-}
+#[path = "../../tests/unit/state/io.rs"]
+mod decimal_tests;

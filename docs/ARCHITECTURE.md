@@ -9,6 +9,7 @@ Judgment only: what the code and `scripts/check.sh` cannot say. Layer order, the
 - `shell-builtins` holds leaf commands and pipeline fusion rules. A command is one `Signature` plus a `run`; the executor, `help`, `session.schemas`, completion and highlighting all read the signature, so describe the command there and nowhere else.
 - `shell-rpc` owns the wire protocol and the process model below, depending only on `shell-core` and `shell-syntax`.
 - `shell-cli` owns the `koa` binary, terminal rendering (`surface`) and the line editor (`tui`).
+- Test code lives in `crates/*/tests`, never in `src`. Unit tests of private code are in `tests/unit`, at the path of the file they test, and stay child modules of it through `#[path]`.
 
 ## Process model
 

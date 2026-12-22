@@ -42,11 +42,7 @@ const MAX_TOKEN_SKIPS: usize = 8;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const CHANNEL_BUFFER: usize = 64 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
-const CLOSE_GRACE: Duration = if cfg!(test) {
-    Duration::from_millis(200)
-} else {
-    Duration::from_secs(5)
-};
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const LEAVE_GRACE: Duration = Duration::from_secs(5);
 const DESCRIPTOR_TABLE: i32 = 4096;
 pub(crate) const MAX_CONTROL_REPLY: usize = 64 * 1024;
@@ -350,6 +346,7 @@ struct Shared {
     limits: limits::Server,
     line_cap: usize,
     mid_line_ms: AtomicU64,
+    close_grace_ms: AtomicU64,
     max_sessions: AtomicUsize,
     max_tombstones: usize,
     abi_max: Mutex<Option<OsString>>,
@@ -459,16 +456,6 @@ impl Monitor {
         }
     }
 
-    #[cfg(test)]
-    fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
-        Self::with_server(limits::Server::plain(memory_mb), line_cap, cgroups)
-    }
-
-    #[cfg(test)]
-    fn with_tombstone_cap(cap: usize) -> Self {
-        Self::with_caps(limits::Server::plain(1024), MAX_CONTROL_REPLY, None, cap)
-    }
-
     fn with_server(limits: limits::Server, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
         Self::with_caps(limits, line_cap, cgroups, MAX_TOMBSTONES)
     }
@@ -483,6 +470,7 @@ impl Monitor {
             limits,
             line_cap,
             mid_line_ms: AtomicU64::new(MID_LINE.as_millis() as u64),
+            close_grace_ms: AtomicU64::new(CLOSE_GRACE.as_millis() as u64),
             max_sessions: AtomicUsize::new(DEFAULT_MAX_SESSIONS),
             max_tombstones,
             abi_max: Mutex::new(None),
@@ -1783,7 +1771,8 @@ impl Conn {
             .iter()
             .filter_map(|worker| worker.role.session_id())
             .collect();
-        let end = Instant::now() + CLOSE_GRACE;
+        let grace = Duration::from_millis(self.monitor.0.close_grace_ms.load(Ordering::Relaxed));
+        let end = Instant::now() + grace;
         let still_running: Vec<&str> = released
             .iter()
             .filter(|worker| {
@@ -1918,4 +1907,5 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/monitor.rs"]
 mod tests;

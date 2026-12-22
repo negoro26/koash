@@ -720,7 +720,7 @@
    "enum Order": "58ef0924c32b3dac"
   },
   "crates/shell-rpc/src/monitor.rs": {
-   "Conn::close": "bce2c1d2ec5a4be0",
+   "Conn::close": "6b1e2757b7e195ab",
    "Conn::create": "76b5b394a5efd5a3",
    "Conn::deliver": "a9f91859082a3d50",
    "Conn::exec": "cb836ccc172a2ce9",
