@@ -3,6 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use shell_core::state::options::{Effect, OptionId, Options, Scope};
+use shell_rpc::Mebibytes;
 
 pub enum Input {
     Command(String),
@@ -47,8 +48,8 @@ pub enum Invocation {
     Rpc,
     Sweep,
     Socket(PathBuf),
-    Worker { self_cap: Option<u64> },
-    WorkerBody { self_cap: Option<u64> },
+    Worker { self_cap: Option<Mebibytes> },
+    WorkerBody { self_cap: Option<Mebibytes> },
     Interactive { tsp: bool, read_rc: bool },
     Run(Run),
 }
@@ -89,7 +90,7 @@ impl Invocation {
                             let mb =
                                 utf8(args.next().ok_or("--self-cap requires MiB")?, "--self-cap")?;
                             Some(
-                                mb.parse::<u64>()
+                                mb.parse::<Mebibytes>()
                                     .map_err(|_| format!("--self-cap {mb}: not a number"))?,
                             )
                         }

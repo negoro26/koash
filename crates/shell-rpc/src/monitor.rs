@@ -27,6 +27,7 @@ use crate::cgroup::{Cgroups, Group};
 use crate::handoff::MAX_OUTSTANDING;
 use crate::limits;
 use crate::link::{self, Order};
+use crate::mebibytes::Mebibytes;
 use crate::protocol::{CeilingText, answer_line, diag, io_err, not_found};
 use crate::socket;
 use crate::supervisor;
@@ -59,17 +60,17 @@ const SIGABRT: i32 = 6;
 
 fn describe(
     status: std::io::Result<ExitStatus>,
-    memory_mb: u64,
+    memory: Mebibytes,
     at_limit: bool,
     self_cap: bool,
 ) -> String {
     match status {
         Ok(status) => match (status.signal(), status.code()) {
             (Some(signal), _) if at_limit => {
-                format!("was killed by signal {signal} at its {memory_mb} MiB memory limit")
+                format!("was killed by signal {signal} at its {memory} MiB memory limit")
             }
             (Some(SIGABRT), _) if self_cap => format!(
-                "aborted (signal {SIGABRT}); under its {memory_mb} MiB rlimit cap that is how a failed allocation ends a worker"
+                "aborted (signal {SIGABRT}); under its {memory} MiB rlimit cap that is how a failed allocation ends a worker"
             ),
             (Some(signal), _) => format!("was killed by signal {signal}"),
             (None, Some(code)) => format!("exited with status {code}"),
@@ -536,10 +537,10 @@ impl Monitor {
         cgroups: &Cgroups,
         role: &Role,
         pid: Pid,
-        memory_mb: u64,
+        memory: Mebibytes,
     ) -> std::io::Result<(Group, PathBuf)> {
         let name = group_name(role, self.0.next_group.fetch_add(1, Ordering::Relaxed));
-        let group = cgroups.create(&name, memory_mb)?;
+        let group = cgroups.create(&name, memory)?;
         if let Err(e) = group.admit(pid.as_raw() as u32) {
             group.kill_and_remove();
             return Err(e);
@@ -806,14 +807,14 @@ fn group_name_is_safe(sid: &str) -> bool {
 )]
 fn start_process(
     control: UnixStream,
-    self_cap: Option<u64>,
+    self_cap: Option<Mebibytes>,
     abi_max: Option<&OsString>,
 ) -> std::io::Result<(Pid, File)> {
     let (gate_read, gate_write) = std::io::pipe()?;
     let mut command = Command::new("/proc/self/exe");
     command.arg0("koa").arg("--worker");
-    if let Some(memory_mb) = self_cap {
-        command.arg("--self-cap").arg(memory_mb.to_string());
+    if let Some(memory) = self_cap {
+        command.arg("--self-cap").arg(memory.to_string());
     }
     if let Some(max) = abi_max {
         command.env("KOA_LANDLOCK_ABI_MAX", max);

@@ -1,7 +1,7 @@
 use super::*;
 
 impl Server {
-    pub(crate) fn plain(memory_mb: u64) -> Self {
+    pub(crate) fn plain(memory_mb: Mebibytes) -> Self {
         Self {
             memory_mb,
             memory_source: MemorySource::Variable,
@@ -12,13 +12,13 @@ impl Server {
 
 fn memory(text: &str) -> Result<u64, String> {
     parse_memory(Some(OsStr::new(text)), None)
-        .map(|(mb, _)| mb)
+        .map(|(mb, _)| mb.0)
         .map_err(|e| e.message)
 }
 
 fn server(memory_mb: u64, idle_secs: u64) -> Server {
     Server {
-        memory_mb,
+        memory_mb: Mebibytes(memory_mb),
         memory_source: MemorySource::Variable,
         idle_secs,
     }
@@ -26,22 +26,43 @@ fn server(memory_mb: u64, idle_secs: u64) -> Server {
 
 #[test]
 fn the_default_is_a_quarter_of_the_memory_between_two_and_sixteen_gib() {
-    assert_eq!(default_memory(Some(64 * 1024)), 16 * 1024);
-    assert_eq!(default_memory(Some(32 * 1024)), 8 * 1024);
-    assert_eq!(default_memory(Some(16 * 1024)), 4 * 1024);
-    assert_eq!(default_memory(Some(4 * 1024)), 2 * 1024);
-    assert_eq!(default_memory(Some(512)), 2 * 1024);
-    assert_eq!(default_memory(Some(1024 * 1024)), 16 * 1024);
-    assert_eq!(default_memory(None), 4096);
-    let (mb, source) = parse_memory(None, Some(32 * 1024)).unwrap();
-    assert_eq!((mb, source), (8192, MemorySource::Budget(Some(32 * 1024))));
+    assert_eq!(
+        default_memory(Some(Mebibytes(64 * 1024))),
+        Mebibytes(16 * 1024)
+    );
+    assert_eq!(
+        default_memory(Some(Mebibytes(32 * 1024))),
+        Mebibytes(8 * 1024)
+    );
+    assert_eq!(
+        default_memory(Some(Mebibytes(16 * 1024))),
+        Mebibytes(4 * 1024)
+    );
+    assert_eq!(
+        default_memory(Some(Mebibytes(4 * 1024))),
+        Mebibytes(2 * 1024)
+    );
+    assert_eq!(default_memory(Some(Mebibytes(512))), Mebibytes(2 * 1024));
+    assert_eq!(
+        default_memory(Some(Mebibytes(1024 * 1024))),
+        Mebibytes(16 * 1024)
+    );
+    assert_eq!(default_memory(None), Mebibytes(4096));
+    let (mb, source) = parse_memory(None, Some(Mebibytes(32 * 1024))).unwrap();
+    assert_eq!(
+        (mb, source),
+        (
+            Mebibytes(8192),
+            MemorySource::Budget(Some(Mebibytes(32 * 1024)))
+        )
+    );
     assert!(source.describe().contains("32768 MiB"));
 }
 
 #[test]
 fn the_variable_overrides_the_default_and_says_so() {
-    let (mb, source) = parse_memory(Some(OsStr::new("3000")), Some(64 * 1024)).unwrap();
-    assert_eq!((mb, source), (3000, MemorySource::Variable));
+    let (mb, source) = parse_memory(Some(OsStr::new("3000")), Some(Mebibytes(64 * 1024))).unwrap();
+    assert_eq!((mb, source), (Mebibytes(3000), MemorySource::Variable));
     assert!(source.describe().contains("KOA_SESSION_MEMORY_MB"));
 }
 
@@ -58,14 +79,23 @@ fn the_memory_limit_has_a_floor_and_a_ceiling_when_given() {
 #[test]
 fn a_session_can_ask_for_less_memory_never_more() {
     let server = server(4096, 900);
-    assert_eq!(server.grant_new(None, None).unwrap().memory_mb, 4096);
-    assert_eq!(server.grant_new(Some(2048), None).unwrap().memory_mb, 2048);
-    let more = server.grant_new(Some(4097), None).unwrap_err();
+    assert_eq!(
+        server.grant_new(None, None).unwrap().memory_mb,
+        Mebibytes(4096)
+    );
+    assert_eq!(
+        server
+            .grant_new(Some(Mebibytes(2048)), None)
+            .unwrap()
+            .memory_mb,
+        Mebibytes(2048)
+    );
+    let more = server.grant_new(Some(Mebibytes(4097)), None).unwrap_err();
     assert_eq!(more.code, Code::Param);
     assert!(more.message.contains("4096"), "{}", more.message);
     assert!(
         server
-            .grant_new(Some(10), None)
+            .grant_new(Some(Mebibytes(10)), None)
             .unwrap_err()
             .message
             .contains("1024")
@@ -76,21 +106,23 @@ fn a_session_can_ask_for_less_memory_never_more() {
 fn a_fork_inherits_its_parents_memory_and_cannot_exceed_it() {
     let server = server(8192, 900);
     let parent = Granted {
-        memory_mb: 2048,
+        memory_mb: Mebibytes(2048),
         idle_secs: 60,
     };
     assert_eq!(
         server.grant_fork(parent, None, None).unwrap().memory_mb,
-        2048
+        Mebibytes(2048)
     );
     assert_eq!(
         server
-            .grant_fork(parent, Some(1024), None)
+            .grant_fork(parent, Some(Mebibytes(1024)), None)
             .unwrap()
             .memory_mb,
-        1024
+        Mebibytes(1024)
     );
-    let more = server.grant_fork(parent, Some(4096), None).unwrap_err();
+    let more = server
+        .grant_fork(parent, Some(Mebibytes(4096)), None)
+        .unwrap_err();
     assert!(more.message.contains("2048") && more.message.contains("parent"));
 }
 

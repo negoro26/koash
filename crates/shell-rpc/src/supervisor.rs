@@ -19,6 +19,7 @@ use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, dup2, getpid, setsid};
 use shell_core::value::{Code, StructuredDiagnostic};
 
+use crate::mebibytes::Mebibytes;
 use crate::protocol::io_err;
 
 pub(crate) const GO: u8 = b'1';
@@ -80,11 +81,11 @@ fn clear_session(body: Pid, ended: &mut Option<WaitStatus>) {
     }
 }
 
-fn spawn_body(self_cap: Option<u64>) -> std::io::Result<std::process::Child> {
+fn spawn_body(self_cap: Option<Mebibytes>) -> std::io::Result<std::process::Child> {
     let mut command = Command::new("/proc/self/exe");
     command.arg0("koa").arg("--worker-body");
-    if let Some(memory_mb) = self_cap {
-        command.arg("--self-cap").arg(memory_mb.to_string());
+    if let Some(memory) = self_cap {
+        command.arg("--self-cap").arg(memory.to_string());
     }
     command
         .stdin(Stdio::inherit())
@@ -119,7 +120,7 @@ fn finish(ended: Option<WaitStatus>) -> ! {
     }
 }
 
-pub fn run(self_cap: Option<u64>) -> Result<(), StructuredDiagnostic> {
+pub fn run(self_cap: Option<Mebibytes>) -> Result<(), StructuredDiagnostic> {
     let mut open = SigSet::empty();
     open.add(Signal::SIGTERM);
     open.add(Signal::SIGINT);

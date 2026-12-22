@@ -12,6 +12,7 @@ use shell_core::{SandboxPolicy, WriteAccess, confine_process, probe_landlock_abi
 
 use crate::limits;
 use crate::link::{self, Order};
+use crate::mebibytes::Mebibytes;
 use crate::protocol::{answer_line, diag, io_err, salvage_id};
 use crate::server::{FRONT_STACK, RpcServer};
 
@@ -162,7 +163,7 @@ fn kill_own_children() {
 }
 
 pub fn run(
-    self_cap: Option<u64>,
+    self_cap: Option<Mebibytes>,
     registry: &'static dyn Registry,
 ) -> Result<(), StructuredDiagnostic> {
     nix::sys::prctl::set_dumpable(false).map_err(|e| {
@@ -173,8 +174,8 @@ pub fn run(
             None,
         )
     })?;
-    if let Some(memory_mb) = self_cap {
-        limits::cap_worker(memory_mb)?;
+    if let Some(memory) = self_cap {
+        limits::cap_worker(memory)?;
     }
     let control = take_control()?;
     let replies: Replies = Arc::new(Mutex::new(
