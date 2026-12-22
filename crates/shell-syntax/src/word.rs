@@ -3,7 +3,7 @@ use crate::ast::{
     Special, Subscript, Word, WordPart,
 };
 use crate::code::Code;
-use crate::lexer::{AssignHead, PResult, SyntaxError};
+use crate::lexer::{AssignHead, PResult, Skip, SyntaxError};
 use crate::parser::{Coords, NO_STOP, Op, Parser};
 use crate::scan;
 use crate::span::Span;
@@ -876,13 +876,13 @@ impl<'a> Parser<'a> {
             }
             (b':', _) => {
                 let offset = self.arith_or_zero()?;
-                self.blanks(true, false);
+                self.blanks(Skip::Newlines);
                 let length = if self.eat(b":") {
                     Some(self.arith_or_zero()?)
                 } else {
                     None
                 };
-                self.blanks(true, false);
+                self.blanks(Skip::Newlines);
                 self.expect_close_brace(start)?;
                 ParamOp::Slice { offset, length }
             }
@@ -966,7 +966,7 @@ impl<'a> Parser<'a> {
         let elements = self.nested(|p| {
             let mut elements: Vec<ArrayElement> = Vec::new();
             loop {
-                p.blanks(true, true);
+                p.blanks(Skip::NewlinesAndComments);
                 match p.byte() {
                     None => {
                         return Err(p.err(

@@ -73,9 +73,12 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         }
     };
 
-    let named = matches!(target, Target::Named(_));
+    let search = match target {
+        Target::Named(_) => Search::Cdpath,
+        _ => Search::Direct,
+    };
     let mut variable_value = None;
-    let resolved = match resolve(session, &dir, named, physical) {
+    let resolved = match resolve(session, &dir, search, physical) {
         Ok(resolved) => resolved,
         Err(e) => {
             variable_value = session
@@ -83,9 +86,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                 .cdable_vars
                 .then(|| session.vars.get_scalar(&dir).map(str::to_string))
                 .flatten()
-                .filter(|_| named);
+                .filter(|_| search == Search::Cdpath);
             match &variable_value {
-                Some(value) => resolve(session, value, true, physical),
+                Some(value) => resolve(session, value, Search::Cdpath, physical),
                 None => Err(e),
             }
             .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?
@@ -106,15 +109,21 @@ pub(super) struct Resolved {
     pub(super) from_cdpath: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Search {
+    Cdpath,
+    Direct,
+}
+
 pub(super) fn resolve(
     session: &Session,
     dir: &str,
-    search_cdpath: bool,
+    search: Search,
     physical: bool,
 ) -> io::Result<Resolved> {
     let mut best: Option<io::Error> = None;
     let mut chosen = None;
-    for candidate in candidates(session, dir, search_cdpath) {
+    for candidate in candidates(session, dir, search) {
         let normalized = normalize(&candidate.path);
         match probe(&candidate.path).and_then(|()| probe(&normalized)) {
             Ok(()) => {
@@ -170,7 +179,7 @@ fn probe(path: &Path) -> io::Result<()> {
     access(path, AccessFlags::X_OK).map_err(io::Error::from)
 }
 
-fn candidates(session: &Session, dir: &str, search_cdpath: bool) -> Vec<Candidate> {
+fn candidates(session: &Session, dir: &str, search: Search) -> Vec<Candidate> {
     let cwd = &session.cwd;
     let relative_to_cwd =
         dir == "." || dir == ".." || dir.starts_with("./") || dir.starts_with("../");
@@ -180,7 +189,7 @@ fn candidates(session: &Session, dir: &str, search_cdpath: bool) -> Vec<Candidat
             from_cdpath: false,
         }];
     }
-    if relative_to_cwd || !search_cdpath {
+    if relative_to_cwd || search == Search::Direct {
         return vec![Candidate {
             path: cwd.join(dir),
             from_cdpath: false,

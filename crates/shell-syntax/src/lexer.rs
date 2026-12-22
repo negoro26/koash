@@ -88,6 +88,13 @@ fn redirect(kind: RedirectKind, strip_tabs: bool) -> TokenKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Skip {
+    Newlines,
+    Comments,
+    NewlinesAndComments,
+}
+
 impl<'a> Parser<'a> {
     pub(crate) fn token(&self, kind: TokenKind, start: usize, end: usize) -> Token {
         Token {
@@ -140,13 +147,13 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    pub(crate) fn blanks(&mut self, newlines: bool, comments: bool) {
+    pub(crate) fn blanks(&mut self, skip: Skip) {
         while let Some(b) = self.byte() {
             match b {
                 b' ' | b'\t' | b'\r' => self.pos += 1,
-                b'\n' if newlines => self.pos += 1,
+                b'\n' if skip != Skip::Comments => self.pos += 1,
                 b'\\' if self.byte_at(self.pos + 1) == Some(b'\n') => self.pos += 2,
-                b'#' if comments => {
+                b'#' if skip != Skip::Newlines => {
                     while self.byte().is_some_and(|c| c != b'\n') {
                         self.pos += 1;
                     }
@@ -199,7 +206,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn lex(&mut self) -> PResult<Token> {
         let test = self.in_test;
-        self.blanks(test, !test);
+        self.blanks(if test { Skip::Newlines } else { Skip::Comments });
         let start = self.pos;
         let Some(b) = self.byte() else {
             return Ok(self.token(TokenKind::Eof, start, start));

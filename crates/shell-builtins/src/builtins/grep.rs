@@ -76,8 +76,21 @@ fn prefixed_lines<const LABELED: bool, const NUMBERED: bool>(
     }
 }
 
-fn match_rows(labeled: bool, numbered: bool) -> Rows {
-    let form = match (labeled, numbered) {
+#[derive(Clone, Copy)]
+struct Prefix {
+    file: bool,
+    line: bool,
+}
+
+impl Prefix {
+    const NONE: Self = Self {
+        file: false,
+        line: false,
+    };
+}
+
+fn match_rows(prefix: Prefix) -> Rows {
+    let form = match (prefix.file, prefix.line) {
         (false, false) => return hashline_rows(64),
         (true, false) => prefixed_lines::<true, false>,
         (false, true) => prefixed_lines::<false, true>,
@@ -128,22 +141,15 @@ impl TextSink {
         }
     }
 
-    fn write_match(
-        &mut self,
-        label: &str,
-        labeled: bool,
-        numbered: bool,
-        line_number: u64,
-        raw: &[u8],
-    ) -> bool {
+    fn write_match(&mut self, label: &str, prefix: Prefix, line_number: u64, raw: &[u8]) -> bool {
         let mut scratch = [0u8; 24];
         match self {
             TextSink::Buffered(out) => {
-                if labeled {
+                if prefix.file {
                     out.extend_from_slice(label.as_bytes());
                     out.push(b':');
                 }
-                if numbered {
+                if prefix.line {
                     let _ = write_u64_ascii(out, line_number);
                     out.push(b':');
                 }
@@ -154,13 +160,13 @@ impl TextSink {
                 true
             }
             TextSink::Stream(stream) => {
-                if labeled
+                if prefix.file
                     && (stream.write_bytes(label.as_bytes()).is_err()
                         || stream.write_bytes(b":").is_err())
                 {
                     return false;
                 }
-                if numbered {
+                if prefix.line {
                     let mut cur: &mut [u8] = &mut scratch;
                     let start_len = cur.len();
                     let _ = write_u64_ascii(&mut cur, line_number);
@@ -196,11 +202,7 @@ impl TextSink {
 enum Collect {
     Quiet,
     Lines(Rows),
-    Text {
-        out: TextSink,
-        labeled: bool,
-        numbered: bool,
-    },
+    Text { out: TextSink, prefix: Prefix },
     Files(Rows),
     Counts(Rows),
 }
@@ -219,10 +221,15 @@ impl Found {
             Output::Files => Collect::Files(Rows::of::<FileRow>(0)),
             Output::Lines { numbered } if text => Collect::Text {
                 out: TextSink::open(session),
-                labeled,
-                numbered,
+                prefix: Prefix {
+                    file: labeled,
+                    line: numbered,
+                },
             },
-            Output::Lines { numbered } => Collect::Lines(match_rows(labeled, numbered)),
+            Output::Lines { numbered } => Collect::Lines(match_rows(Prefix {
+                file: labeled,
+                line: numbered,
+            })),
         };
         Self {
             collect,
@@ -518,11 +525,7 @@ fn search_target_file(
             found.selected |= hit;
             result
         }
-        Collect::Text {
-            out,
-            labeled,
-            numbered,
-        } => {
+        Collect::Text { out, prefix } => {
             let mut hit = false;
             let mut binary_hit = false;
             let result = probed.search(searcher, matcher, |line_number, raw| {
@@ -531,7 +534,7 @@ fn search_target_file(
                     binary_hit = true;
                     return Ok(false);
                 }
-                Ok(out.write_match(label, *labeled, *numbered, line_number, raw))
+                Ok(out.write_match(label, *prefix, line_number, raw))
             });
             if binary_hit {
                 found.binary.push(label.to_string());
@@ -1173,7 +1176,7 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
                                 return Ok(keep.found_binary());
                             }
                             keep.offered = true;
-                            Ok(sink.write_match(operand, false, false, line, raw))
+                            Ok(sink.write_match(operand, Prefix::NONE, line, raw))
                         }),
                     )
                 } else {

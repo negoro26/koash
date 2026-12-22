@@ -80,13 +80,19 @@ fn unsupported(what: &str) -> ExpandError {
     .into()
 }
 
-fn trim_slice<'a>(value: &'a str, pat: &Pattern, longest: bool, prefix: bool) -> &'a str {
-    if prefix {
-        pat.match_prefix(value, longest)
-            .map_or(value, |end| &value[end..])
-    } else {
-        pat.match_suffix(value, longest)
-            .map_or(value, |start| &value[..start])
+enum End {
+    Prefix,
+    Suffix,
+}
+
+fn trim_slice<'a>(value: &'a str, pat: &Pattern, longest: bool, end: End) -> &'a str {
+    match end {
+        End::Prefix => pat
+            .match_prefix(value, longest)
+            .map_or(value, |end| &value[end..]),
+        End::Suffix => pat
+            .match_suffix(value, longest)
+            .map_or(value, |start| &value[..start]),
     }
 }
 
@@ -900,8 +906,11 @@ impl<'a> Expander<'a> {
         {
             let (_, pat) = self.compile(pattern, false)?;
             if let Some(value) = self.session.vars.get_scalar(name.as_str()) {
-                let prefix = matches!(p.op, ParamOp::TrimPrefix { .. });
-                let kept = trim_slice(value, &pat, *longest, prefix);
+                let end = match p.op {
+                    ParamOp::TrimPrefix { .. } => End::Prefix,
+                    _ => End::Suffix,
+                };
+                let kept = trim_slice(value, &pat, *longest, end);
                 out.text(kept, if quoted { Kind::Quoted } else { Kind::Value });
             }
             return Ok(());
@@ -1009,11 +1018,11 @@ impl<'a> Expander<'a> {
             }
             ParamOp::TrimPrefix { longest, pattern } => {
                 let (_, pat) = self.compile(pattern, false)?;
-                val.map(|v| trim_slice(&v, &pat, *longest, true).to_string())
+                val.map(|v| trim_slice(&v, &pat, *longest, End::Prefix).to_string())
             }
             ParamOp::TrimSuffix { longest, pattern } => {
                 let (_, pat) = self.compile(pattern, false)?;
-                val.map(|v| trim_slice(&v, &pat, *longest, false).to_string())
+                val.map(|v| trim_slice(&v, &pat, *longest, End::Suffix).to_string())
             }
             ParamOp::Replace {
                 mode,

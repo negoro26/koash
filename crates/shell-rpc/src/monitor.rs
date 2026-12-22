@@ -58,18 +58,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 const SIGABRT: i32 = 6;
 
-fn describe(
-    status: std::io::Result<ExitStatus>,
-    memory: Mebibytes,
-    at_limit: bool,
-    self_cap: bool,
-) -> String {
+enum MemoryCap {
+    Group { hit: bool },
+    Rlimit,
+}
+
+fn describe(status: std::io::Result<ExitStatus>, memory: Mebibytes, cap: MemoryCap) -> String {
     match status {
         Ok(status) => match (status.signal(), status.code()) {
-            (Some(signal), _) if at_limit => {
+            (Some(signal), _) if matches!(cap, MemoryCap::Group { hit: true }) => {
                 format!("was killed by signal {signal} at its {memory} MiB memory limit")
             }
-            (Some(SIGABRT), _) if self_cap => format!(
+            (Some(SIGABRT), _) if matches!(cap, MemoryCap::Rlimit) => format!(
                 "aborted (signal {SIGABRT}); under its {memory} MiB rlimit cap that is how a failed allocation ends a worker"
             ),
             (Some(signal), _) => format!("was killed by signal {signal}"),
@@ -479,8 +479,13 @@ impl Monitor {
         thread::Builder::new().spawn(move || {
             if let Ok((pid, group)) = arrival.recv() {
                 let status = watcher.life.reap(pid);
-                let at_limit = group.as_ref().is_some_and(Group::hit_memory_limit);
-                let how = describe(status, granted.memory_mb, at_limit, self_cap.is_some());
+                let cap = match self_cap {
+                    Some(_) => MemoryCap::Rlimit,
+                    None => MemoryCap::Group {
+                        hit: group.as_ref().is_some_and(Group::hit_memory_limit),
+                    },
+                };
+                let how = describe(status, granted.memory_mb, cap);
                 if let Some(group) = &group {
                     group.kill_and_remove();
                 }

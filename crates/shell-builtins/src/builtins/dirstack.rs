@@ -1,7 +1,7 @@
 use shell_core::Session;
 use shell_core::value::{Code, Column, Record, Rows, StructuredDiagnostic, Value, record};
 
-use super::cd::{enter, resolve};
+use super::cd::{Search, enter, resolve};
 use super::common::{all_digits, usage_error};
 use super::fs_ops::describe;
 use crate::simple;
@@ -148,7 +148,7 @@ fn dir_error(message: impl Into<String>) -> StructuredDiagnostic {
 }
 
 fn change_dir(session: &mut Session, who: &str, dir: &str) -> Result<(), StructuredDiagnostic> {
-    let resolved = resolve(session, dir, true, false)
+    let resolved = resolve(session, dir, Search::Cdpath, false)
         .map_err(|e| dir_error(format!("{who}: {dir}: {}", describe(&e))))?;
     enter(session, resolved.path);
     Ok(())

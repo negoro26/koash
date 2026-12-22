@@ -1,6 +1,6 @@
 use crate::ast::{BinaryTest, CompoundKind, RedirectKind, TestExpr, UnaryTest, Word};
 use crate::code::Code;
-use crate::lexer::{PResult, TokenKind};
+use crate::lexer::{PResult, Skip, TokenKind};
 use crate::parser::{Op, Parser};
 use crate::word::{Mode, plain_text};
 
@@ -126,7 +126,7 @@ impl<'a> Parser<'a> {
                     pattern: self.take_operand()?,
                 },
                 Relation::Regex => {
-                    self.blanks(true, false);
+                    self.blanks(Skip::Newlines);
                     let start = self.pos;
                     let pattern = self.word(Mode::Regex)?;
                     if pattern.parts.is_empty() {
