@@ -671,6 +671,16 @@ fn status_field(pid: u32, key: &str) -> Result<String, Box<dyn std::error::Error
     Ok(line.trim().to_string())
 }
 
+fn already_locked(server: u32) -> Result<bool, Box<dyn std::error::Error>> {
+    let locked = status_field(server, "NoNewPrivs:")? == "1";
+    if locked {
+        eprintln!(
+            "skipped: the server inherited no_new_privs, so a worker cannot show it set its own"
+        );
+    }
+    Ok(locked)
+}
+
 #[test]
 fn a_restricted_workers_process_cannot_gain_privileges() -> Test {
     if !shell_core::probe_landlock_abi().is_some_and(|abi| abi >= 3) {
