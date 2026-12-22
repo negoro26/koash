@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use shell_core::value::{Code, Records, Status, StructuredDiagnostic};
 use shell_core::{LandlockStatus, SandboxPolicy};
 
+use crate::mebibytes::Mebibytes;
+
 const MAX_MESSAGE: usize = 2048;
 
 fn clip(mut message: String) -> String {
@@ -221,7 +223,7 @@ pub struct CreateParams {
     #[serde(default)]
     pub policy: Option<SandboxPolicy>,
     #[serde(default)]
-    pub memory_mb: Option<u64>,
+    pub memory_mb: Option<Mebibytes>,
     #[serde(default)]
     pub idle_secs: Option<u64>,
 }
@@ -229,7 +231,7 @@ pub struct CreateParams {
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub(crate) struct LimitRequest {
     #[serde(default)]
-    pub memory_mb: Option<u64>,
+    pub memory_mb: Option<Mebibytes>,
     #[serde(default)]
     pub idle_secs: Option<u64>,
 }
@@ -247,7 +249,7 @@ pub struct ForkParams {
     #[serde(default)]
     pub isolated: bool,
     #[serde(default)]
-    pub memory_mb: Option<u64>,
+    pub memory_mb: Option<Mebibytes>,
     #[serde(default)]
     pub idle_secs: Option<u64>,
 }
@@ -267,7 +269,7 @@ pub struct RestoreParams {
     #[serde(default)]
     pub policy: Option<SandboxPolicy>,
     #[serde(default)]
-    pub memory_mb: Option<u64>,
+    pub memory_mb: Option<Mebibytes>,
     #[serde(default)]
     pub idle_secs: Option<u64>,
 }

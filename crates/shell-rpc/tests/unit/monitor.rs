@@ -8,7 +8,7 @@ use crate::protocol::Envelope;
 impl Monitor {
     pub(super) fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
         Self::quick_to_close(Self::with_server(
-            limits::Server::plain(memory_mb),
+            limits::Server::plain(Mebibytes(memory_mb)),
             line_cap,
             cgroups,
         ))
@@ -16,7 +16,7 @@ impl Monitor {
 
     pub(super) fn with_tombstone_cap(cap: usize) -> Self {
         Self::quick_to_close(Self::with_caps(
-            limits::Server::plain(1024),
+            limits::Server::plain(Mebibytes(1024)),
             MAX_CONTROL_REPLY,
             None,
             cap,
@@ -124,10 +124,10 @@ fn a_birth_result_carries_the_limits_the_session_got() {
 fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
     use std::os::unix::process::ExitStatusExt;
     let aborted = || Ok(ExitStatus::from_raw(6));
-    assert!(describe(aborted(), 1024, false, true).contains("rlimit"));
-    let plain = describe(aborted(), 1024, false, false);
+    assert!(describe(aborted(), Mebibytes(1024), false, true).contains("rlimit"));
+    let plain = describe(aborted(), Mebibytes(1024), false, false);
     assert!(!plain.contains("limit"), "{plain}");
-    let at_limit = describe(Ok(ExitStatus::from_raw(9)), 1024, true, false);
+    let at_limit = describe(Ok(ExitStatus::from_raw(9)), Mebibytes(1024), true, false);
     assert!(at_limit.contains("1024 MiB memory limit"), "{at_limit}");
 }
 

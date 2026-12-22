@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::limits::PIDS_MAX;
+use crate::mebibytes::Mebibytes;
 
 const ROOT: &str = "/sys/fs/cgroup";
 const CONTROLLERS: [&str; 2] = ["+memory +pids +cpu", "+memory +pids"];
@@ -35,7 +36,7 @@ fn own_path() -> Option<PathBuf> {
     Some(Path::new(ROOT).join(line.trim_start_matches('/')))
 }
 
-fn meminfo_mb(text: &str) -> Option<u64> {
+fn meminfo_total(text: &str) -> Option<Mebibytes> {
     let line = text
         .lines()
         .find_map(|line| line.strip_prefix("MemTotal:"))?;
@@ -45,23 +46,23 @@ fn meminfo_mb(text: &str) -> Option<u64> {
         .trim()
         .parse::<u64>()
         .ok()?;
-    Some(kib / 1024)
+    Some(Mebibytes::from_kib(kib))
 }
 
-fn smallest_memory_max_mb(own: &Path, root: &Path) -> Option<u64> {
+fn smallest_memory_max(own: &Path, root: &Path) -> Option<Mebibytes> {
     own.ancestors()
         .take_while(|dir| dir.starts_with(root))
         .filter_map(|dir| fs::read_to_string(dir.join("memory.max")).ok())
         .filter_map(|text| text.trim().parse::<u64>().ok())
         .min()
-        .map(|bytes| bytes >> 20)
+        .map(Mebibytes::from_bytes)
 }
 
-pub(crate) fn memory_budget_mb() -> Option<u64> {
+pub(crate) fn memory_budget() -> Option<Mebibytes> {
     let total = fs::read_to_string("/proc/meminfo")
         .ok()
-        .and_then(|text| meminfo_mb(&text));
-    let capped = own_path().and_then(|own| smallest_memory_max_mb(&own, Path::new(ROOT)));
+        .and_then(|text| meminfo_total(&text));
+    let capped = own_path().and_then(|own| smallest_memory_max(&own, Path::new(ROOT)));
     [total, capped].into_iter().flatten().min()
 }
 
@@ -208,7 +209,10 @@ impl Cgroups {
         &self.base
     }
 
-    pub(crate) fn create(&self, name: &str, memory_mb: u64) -> io::Result<Group> {
+    pub(crate) fn create(&self, name: &str, memory: Mebibytes) -> io::Result<Group> {
+        let bytes = memory
+            .bytes()
+            .ok_or_else(|| io::Error::other("the memory limit does not fit in bytes"))?;
         let dir = self.base.join(name);
         if dir.exists() {
             Group { dir: dir.clone() }.kill_and_remove();
@@ -216,10 +220,7 @@ impl Cgroups {
         fs::create_dir(&dir)?;
         let group = Group { dir };
         let configured = (|| {
-            fs::write(
-                group.file("memory.max"),
-                group_bytes(memory_mb)?.to_string(),
-            )?;
+            fs::write(group.file("memory.max"), bytes.to_string())?;
             match fs::write(group.file("memory.swap.max"), "0") {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -235,12 +236,6 @@ impl Cgroups {
         }
         Ok(group)
     }
-}
-
-fn group_bytes(memory_mb: u64) -> io::Result<u64> {
-    memory_mb
-        .checked_mul(1 << 20)
-        .ok_or_else(|| io::Error::other("the memory limit does not fit in bytes"))
 }
 
 impl Group {

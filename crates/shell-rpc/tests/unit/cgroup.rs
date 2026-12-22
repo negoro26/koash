@@ -52,7 +52,7 @@ fn a_stale_group_of_the_same_name_is_removed_before_the_new_one_is_made() {
     let base = scratch();
     fs::create_dir(base.join("s-again")).unwrap();
     let cgroups = Cgroups::at(base.clone());
-    let group = cgroups.create("s-again", 2048).unwrap();
+    let group = cgroups.create("s-again", Mebibytes(2048)).unwrap();
     let limit = fs::read_to_string(base.join("s-again").join("memory.max")).unwrap();
     assert_eq!(limit, (2048u64 << 20).to_string());
     drop(group);
@@ -75,20 +75,20 @@ fn kill_and_remove_deletes_an_empty_group_and_tolerates_a_missing_one() {
 #[test]
 fn the_memory_budget_is_the_smaller_of_ram_and_the_tightest_cgroup_above_us() {
     assert_eq!(
-        meminfo_mb("MemFree: 1 kB\nMemTotal:       16384000 kB\n"),
-        Some(16000)
+        meminfo_total("MemFree: 1 kB\nMemTotal:       16384000 kB\n"),
+        Some(Mebibytes(16000))
     );
-    assert_eq!(meminfo_mb("nothing"), None);
+    assert_eq!(meminfo_total("nothing"), None);
     let root = scratch();
     let leaf = root.join("a").join("b");
     fs::create_dir_all(&leaf).unwrap();
-    assert_eq!(smallest_memory_max_mb(&leaf, &root), None);
+    assert_eq!(smallest_memory_max(&leaf, &root), None);
     fs::write(root.join("a").join("memory.max"), "max\n").unwrap();
     fs::write(leaf.join("memory.max"), (6u64 << 30).to_string()).unwrap();
     fs::write(root.join("memory.max"), (2u64 << 30).to_string()).unwrap();
-    assert_eq!(smallest_memory_max_mb(&leaf, &root), Some(2048));
+    assert_eq!(smallest_memory_max(&leaf, &root), Some(Mebibytes(2048)));
     fs::remove_dir_all(&root).unwrap();
-    assert!(memory_budget_mb().is_some_and(|mb| mb > 0));
+    assert!(memory_budget().is_some_and(|total| total.0 > 0));
 }
 
 #[test]
