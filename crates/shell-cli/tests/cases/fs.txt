@@ -193,6 +193,23 @@ cp missing a dst; echo $?; mv missing a2 dst2; echo $?; cat --raw dst/a dst2/a2
 A
 A2
 
+#### cp and mv refuse to put a file over a directory or a directory over a file
+## setup: printf F > f; mkdir -p d e into/f; printf D > d/x; printf I > into/f/x
+## stderr: E_CP: cannot overwrite non-directory 'f' with directory 'd'
+## stderr: E_CP: cannot overwrite non-directory 'f' with directory 'e'
+## stderr: E_CP: cannot overwrite directory 'into/f' with non-directory
+## stderr: E_MV: cannot overwrite non-directory 'f' with directory 'd'
+## stderr: E_MV: cannot overwrite directory 'into/f' with non-directory
+for c in 'cp -r d f' 'cp -r e f' 'cp f into' 'mv d f' 'mv f into'; do eval "$c"; echo "$? $c"; done
+cat --raw f d/x into/f/x; echo
+---
+1 cp -r d f
+1 cp -r e f
+1 cp f into
+1 mv d f
+1 mv f into
+FDI
+
 #### cp and mv need the right operand count
 ## setup: echo A > a
 cp a; echo $?; cp; echo $?

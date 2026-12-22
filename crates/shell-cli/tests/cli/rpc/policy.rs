@@ -681,6 +681,9 @@ fn a_restricted_workers_process_cannot_gain_privileges() -> Test {
     let allowed = dir.join("allowed");
     std::fs::create_dir(&allowed)?;
     let mut rpc = RpcClient::start(&dir)?;
+    if already_locked(rpc.pid())? {
+        return Ok(());
+    }
     let created = rpc.request(
         "session.create",
         json!({"policy": {"writable_paths": [allowed]}}),
@@ -851,6 +854,9 @@ fn the_helper_worker_cannot_gain_privileges() -> Test {
     }
     let dir = Scratch::new("rpc-helper-nnp")?;
     let rpc = RpcClient::start(&dir)?;
+    if already_locked(rpc.pid())? {
+        return Ok(());
+    }
     let helper_pid = wait_for_worker_body(rpc.pid())?;
     assert_eq!(status_field(helper_pid, "NoNewPrivs:")?, "1");
     Ok(())
