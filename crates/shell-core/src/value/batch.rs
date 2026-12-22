@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use super::cell::{Cell, span};
 use super::line::{End, Verbatim};
-use super::{Column, Datum, Redactor, Rows, Schema, StructuredRecord, json};
+use super::{Column, Datum, Redactor, Rows, Schema, StructuredRecord, TextForm, json};
 
 #[derive(Debug, Clone)]
 pub struct RecordBatch {
@@ -125,6 +125,10 @@ impl RecordBatch {
             text,
             verbatim,
         }
+    }
+
+    pub fn set_text_form(&mut self, form: TextForm) {
+        self.schema = std::mem::replace(&mut self.schema, Schema::empty()).with_text_form(form);
     }
 
     pub fn schema(&self) -> &Schema {

@@ -36,7 +36,6 @@ fn plan(args: &[String]) -> Option<GrepPlan> {
             Some("invert-match") => plan.invert = true,
             Some("extended-regexp" | "perl-regexp") => plan.pattern.extended = true,
             Some("basic-regexp") => plan.pattern.extended = false,
-            Some("line-number" | "with-filename") => {}
             Some(_) => return None,
             None => {
                 let shorts = flag.strip_prefix('-').filter(|s| !s.is_empty())?;
@@ -49,7 +48,6 @@ fn plan(args: &[String]) -> Option<GrepPlan> {
                         'v' => plan.invert = true,
                         'E' | 'P' => plan.pattern.extended = true,
                         'G' => plan.pattern.extended = false,
-                        'n' | 'H' => {}
                         _ => return None,
                     }
                 }
