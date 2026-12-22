@@ -624,7 +624,7 @@ impl Monitor {
         pid: i32,
         memory_mb: u64,
     ) -> std::io::Result<(Group, PathBuf)> {
-        let name = group_name(role, || self.0.next_group.fetch_add(1, Ordering::Relaxed));
+        let name = group_name(role, self.0.next_group.fetch_add(1, Ordering::Relaxed));
         let group = cgroups.create(&name, memory_mb)?;
         if let Err(e) = group.admit(pid as u32) {
             group.kill_and_remove();
@@ -890,11 +890,11 @@ impl Monitor {
     }
 }
 
-fn group_name(role: &Role, unnamed: impl FnOnce() -> u64) -> String {
+fn group_name(role: &Role, birth: u64) -> String {
     match role {
-        Role::Helper => "_helper".to_string(),
-        Role::Session(sid) if group_name_is_safe(sid) => format!("s-{sid}"),
-        Role::Session(_) => format!("x-{}", unnamed()),
+        Role::Helper => format!("_helper-{birth}"),
+        Role::Session(sid) if group_name_is_safe(sid) => format!("s-{sid}-{birth}"),
+        Role::Session(_) => format!("x-{birth}"),
     }
 }
 

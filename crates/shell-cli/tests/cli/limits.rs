@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::common::{
     RpcClient, Scratch, Test, children_of, completed, error_code, kill, newest_supervisor_of,
-    newest_worker_of, stream,
+    stream,
 };
 
 fn memory() -> (&'static str, &'static OsStr) {
@@ -176,7 +176,7 @@ fn the_rlimit_cap_is_the_fallback_and_a_cgroup_is_the_limit_where_there_is_one()
         let made = created(&mut rpc)?;
         let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
         let has_cgroup = made["limits"]["cgroup"] == true;
-        let worker = newest_worker_of(rpc.pid())?;
+        let worker = worker_of(&mut rpc, &sid)?;
         let data = limits_line(worker, "Max data size")?;
         let capped = data == "1073741824";
         if mode == "off" {
@@ -402,14 +402,14 @@ fn a_session_group_is_ours_lightly_weighted_and_gone_with_its_worker() -> Test {
     let mut rpc = RpcClient::start_with_env(&dir, &[memory()])?;
     let made = created(&mut rpc)?;
     let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
-    let Some(group) = SessionGroup::of(newest_worker_of(rpc.pid())?, rpc.pid()) else {
+    let Some(group) = SessionGroup::of(worker_of(&mut rpc, &sid)?, rpc.pid()) else {
         eprintln!("skipped: no per-session cgroup was created for this worker");
         return Ok(());
     };
-    assert_eq!(
-        group.leaf(),
-        format!("s-{sid}"),
-        "the group is not named after its session"
+    assert!(
+        group.leaf().starts_with(&format!("s-{sid}-")),
+        "the group is not named after its session: {}",
+        group.leaf()
     );
     assert_eq!(group.read("memory.max").trim(), "1073741824");
     assert_eq!(group.read("memory.swap.max").trim(), "0");
@@ -430,6 +430,11 @@ fn a_session_group_is_ours_lightly_weighted_and_gone_with_its_worker() -> Test {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+fn worker_of(rpc: &mut RpcClient, sid: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    let events = rpc.exec(sid, "echo $$", None)?;
+    Ok(stream(&events, "stdout").trim().parse()?)
 }
 
 struct SessionGroup(PathBuf);
@@ -517,14 +522,14 @@ mod heavy {
         let dir = Scratch::new("limits-forks")?;
         let (mut rpc, storm) = RpcClient::session_with_env(&dir, &[memory()])?;
         rpc.patient();
-        let Some(cgroup) = SessionGroup::of(newest_worker_of(rpc.pid())?, rpc.pid()) else {
+        let Some(cgroup) = SessionGroup::of(worker_of(&mut rpc, &storm)?, rpc.pid()) else {
             eprintln!("skipped: no per-session cgroup was created for this worker");
             return Ok(());
         };
         let witness = new_session(&mut rpc)?;
         let events = rpc.exec(
             &storm,
-            "for i in $(seq 3000); do /usr/bin/sleep 5 & done; wait",
+            "for i in $(seq 3000); do /usr/bin/sleep 20 & done; wait",
             None,
         )?;
         assert!(completed(&events).is_ok(), "{:.400?}", events.last());
