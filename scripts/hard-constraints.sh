@@ -6,7 +6,7 @@ printf '\n== hard constraints\n'
 bad=0
 fail() { printf 'FAIL %s\n' "$*" >&2; bad=1; }
 exec_allow=(
-  "crates/shell-core/src/sys/test_eval.rs:#!/bin/sh"
+  "crates/shell-core/tests/unit/sys/test_eval.rs:#!/bin/sh"
 )
 while IFS= read -r hit; do
   file=${hit%%:*}
@@ -24,7 +24,7 @@ while IFS= read -r hit; do
   fail "implicit shell exec at $hit; spawn the program directly instead of forking a shell, or allowlist the exact file:pattern in exec_allow when it is user-facing hint text"
 done < <(grep -rn -F -e /bin/bash -e /bin/sh -e '"bash"' -e '"sh"' crates/*/src || true)
 
-root_allow=" .config .github .gitignore .omp Cargo.lock Cargo.toml LICENSE PKGBUILD README.md clippy.toml crates deny.toml docs proofs rust-toolchain.toml scripts "
+root_allow=" .config .github .gitignore .omp Cargo.lock Cargo.toml LICENSE PKGBUILD README.md clippy.toml crates deny.toml proofs rust-toolchain.toml scripts "
 while IFS= read -r entry; do
   [[ "$root_allow" == *" $entry "* ]] || fail "unexpected tracked entry at the repository root: $entry; move it under a directory or add it to root_allow with the tool that reads it"
 done < <(git ls-files | cut -d/ -f1 | sort -u)
@@ -46,10 +46,18 @@ while IFS= read -r hit; do
   fail "process-global environment or time-zone mutation at $hit; the environment and TZ belong to the session and are passed per spawn - clippy cannot see raw extern declarations, so this check bans the names outright"
 done < <(grep -rnwE -e setenv -e unsetenv -e putenv -e clearenv -e tzset crates/*/src || true)
 
+while IFS= read -r hit; do
+  fail "test code in a production file at $hit; put it in crates/<crate>/tests/unit/ and point to it with #[cfg(test)] #[path = \"...\"] mod tests;"
+done < <(
+  grep -rnE '#\[test\]|cfg!\(test\)|cfg\((any|all|not)\(.*\btest\b' crates/*/src || true
+  grep -rn -A1 --no-group-separator '^ *#\[cfg(test)\]' crates/*/src | grep -vE '#\[cfg\(test\)\]$|-#\[path = "(\.\./)+tests/unit/[a-z_/]+\.rs"\]$' || true
+)
+
 unsafe_allow=(
   crates/shell-builtins/src/builtins/wait.rs
   crates/shell-cli/src/surface.rs
   crates/shell-core/src/policy/landlock.rs
+  crates/shell-core/tests/unit/policy/landlock.rs
   crates/shell-core/src/state/session.rs
   crates/shell-core/src/sys/exec.rs
   crates/shell-core/src/sys/fs_util.rs

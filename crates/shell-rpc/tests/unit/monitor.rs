@@ -7,6 +7,30 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+impl Monitor {
+    fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
+        Self::quick_to_close(Self::with_server(
+            limits::Server::plain(memory_mb),
+            line_cap,
+            cgroups,
+        ))
+    }
+
+    fn with_tombstone_cap(cap: usize) -> Self {
+        Self::quick_to_close(Self::with_caps(
+            limits::Server::plain(1024),
+            MAX_CONTROL_REPLY,
+            None,
+            cap,
+        ))
+    }
+
+    fn quick_to_close(self) -> Self {
+        self.0.close_grace_ms.store(200, Ordering::Relaxed);
+        self
+    }
+}
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
