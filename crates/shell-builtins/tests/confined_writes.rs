@@ -9,7 +9,7 @@ use std::sync::mpsc::channel;
 
 use shell_builtins::BUILTINS;
 use shell_core::exec::{Base, run_program};
-use shell_core::{SandboxPolicy, Session};
+use shell_core::{Ceiling, SandboxPolicy, Session};
 
 type Test = Result<(), Box<dyn Error>>;
 
@@ -35,10 +35,11 @@ impl World {
     fn session(&self) -> Result<Session, Box<dyn Error>> {
         let mut session = Session::new(false)?;
         session.cwd = self.root.join("box");
-        session.sandbox = SandboxPolicy {
-            write_access: vec![self.root.join("box").canonicalize()?].into(),
+        let policy = SandboxPolicy {
+            write_access: vec![self.root.join("box")].into(),
             ..SandboxPolicy::default()
         };
+        session.set_ceiling(Ceiling::pin(&policy, &self.root)?);
         Ok(session)
     }
 }

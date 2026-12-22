@@ -285,7 +285,7 @@
    {
     "file": "crates/shell-rpc/src/server.rs",
     "old": "    session\n        .admit_policy(params.policy.as_ref(), |session, policy| {\n            check_policy(session, &program, policy, builtins)\n        })\n        .map_err(|refusal| Admission::Blocked(refusal.message(), held_secrets(session)))?;\n",
-    "new": "    let stale = session.sandbox.clone();\n    if let Some(reason) = check_policy(session, &program, &stale, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .admit_policy(params.policy.as_ref(), |_, _| None)\n        .map_err(|refusal| Admission::Blocked(refusal.message(), held_secrets(session)))?;\n"
+    "new": "    let stale = session.sandbox().clone();\n    if let Some(reason) = check_policy(session, &program, &stale, builtins) {\n        return Err(Admission::Blocked(reason, held_secrets(session)));\n    }\n    session\n        .admit_policy(params.policy.as_ref(), |_, _| None)\n        .map_err(|refusal| Admission::Blocked(refusal.message(), held_secrets(session)))?;\n"
    }
   ],
   "variant": "check_before_narrow",

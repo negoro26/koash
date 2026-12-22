@@ -229,7 +229,7 @@ impl Session {
 
     pub fn handoff(&self) -> SessionSnapshot {
         SessionSnapshot {
-            sandbox: Some(self.sandbox.clone()),
+            sandbox: Some(self.sandbox().clone()),
             ..self.snapshot()
         }
     }

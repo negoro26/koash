@@ -16,7 +16,6 @@ use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 
 use crate::policy::confine::{Ceiling, Gate, WriteRoots};
 use crate::policy::landlock::SandboxPolicy;
-use crate::policy::write_access::WriteAccess;
 use crate::state::budget::Pool;
 use crate::state::io::Fds;
 use crate::state::kill::KillSwitch;
@@ -187,11 +186,6 @@ pub(crate) struct Terminal {
     saved: Option<Termios>,
 }
 
-struct Pinned {
-    access: WriteAccess,
-    roots: Arc<WriteRoots>,
-}
-
 #[derive(Debug, Clone)]
 pub enum Refusal {
     Policy(StructuredDiagnostic),
@@ -242,9 +236,9 @@ pub struct Session {
     pub owns_process: bool,
     pub mutated_files: Vec<String>,
     pub read_files: Vec<String>,
-    pub sandbox: SandboxPolicy,
+    sandbox: SandboxPolicy,
     ceiling: Ceiling,
-    pinned: Option<Pinned>,
+    pinned: Option<Arc<WriteRoots>>,
     fds_opened_under: SandboxPolicy,
     pub ledger: Ledger,
     pub taint: TaintLevel,
@@ -677,16 +671,17 @@ impl Session {
         self.ledger.redo_last(&gate)
     }
 
+    pub fn sandbox(&self) -> &SandboxPolicy {
+        &self.sandbox
+    }
+
     pub fn ceiling(&self) -> &Ceiling {
         &self.ceiling
     }
 
     pub fn set_ceiling(&mut self, ceiling: Ceiling) {
         self.sandbox = ceiling.policy().clone();
-        self.pinned = ceiling.roots().map(|roots| Pinned {
-            access: ceiling.policy().write_access.clone(),
-            roots: Arc::clone(roots),
-        });
+        self.pinned = ceiling.roots().cloned();
         self.ceiling = ceiling;
     }
 
@@ -718,10 +713,7 @@ impl Session {
             self.deny_all();
             return Err(Refusal::Precheck(reason));
         }
-        self.pinned = narrowed.roots.map(|roots| Pinned {
-            access: narrowed.policy.write_access.clone(),
-            roots,
-        });
+        self.pinned = narrowed.roots;
         self.sandbox = narrowed.policy;
         Ok(())
     }
@@ -741,30 +733,28 @@ impl Session {
         }
     }
 
-    fn write_roots(&mut self) -> Result<Option<Arc<WriteRoots>>, StructuredDiagnostic> {
-        let access = &self.sandbox.write_access;
-        let Some(paths) = access.roots().filter(|_| !self.sandbox.dry_run) else {
+    fn write_roots(&self) -> Result<Option<Arc<WriteRoots>>, StructuredDiagnostic> {
+        if self.sandbox.dry_run || !self.sandbox.write_access.is_restricted() {
             return Ok(None);
-        };
-        if let Some(pinned) = self.pinned.as_ref().filter(|held| held.access == *access) {
-            return Ok(Some(Arc::clone(&pinned.roots)));
         }
-        let roots = Arc::new(WriteRoots::open(paths)?);
-        self.pinned = Some(Pinned {
-            access: access.clone(),
-            roots: Arc::clone(&roots),
-        });
-        Ok(Some(roots))
+        self.pinned.clone().map(Some).ok_or_else(|| {
+            StructuredDiagnostic::new(
+                Code::Policy,
+                "session policy has no held writable roots".to_string(),
+                None,
+                None,
+            )
+        })
     }
 
-    pub fn gate(&mut self) -> Result<Gate, StructuredDiagnostic> {
+    pub fn gate(&self) -> Result<Gate, StructuredDiagnostic> {
         if self.sandbox.dry_run {
             return Ok(Gate::Dry);
         }
         Ok(self.write_roots()?.map_or(Gate::Open, Gate::Roots))
     }
 
-    pub(crate) fn landlock_ruleset(&mut self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
+    pub(crate) fn landlock_ruleset(&self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
         let roots = self.write_roots()?;
         self.sandbox.ruleset(roots.as_deref())
     }
@@ -824,10 +814,7 @@ impl Session {
 
     pub fn end_exec(&mut self) {
         self.sandbox = self.ceiling.policy().clone();
-        self.pinned = self.ceiling.roots().map(|roots| Pinned {
-            access: self.ceiling.policy().write_access.clone(),
-            roots: Arc::clone(roots),
-        });
+        self.pinned = self.ceiling.roots().cloned();
     }
 
     pub fn record_mutation(&mut self, path: impl Into<String>) {

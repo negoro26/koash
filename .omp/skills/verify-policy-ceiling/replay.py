@@ -89,7 +89,7 @@ def run(koa):
         if abi >= 3:
             confined = rpc.create(policy={"writable_paths": [str(a)]})
             wrote = rpc.exec(confined, f"sh -c 'echo x > {b}/h'")
-            check("R8b an external program cannot write outside writable_paths (the kernel confines it)", wrote + (" and wrote" if (b / "h").exists() else ""), "ran exit=1")
+            check("R8b an external program cannot write outside writable_paths (the kernel confines it)", ("wrote: " if (b / "h").exists() else "kept out: ") + wrote, "kept out: ran exit=")
         kept = rpc.create()
         rpc.exec(kept, f"exec 3>{a}/fd", {"writable_paths": [str(a)]})
         rpc.exec(kept, "echo leaked >&3", {"writable_paths": [str(b)]})

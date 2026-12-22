@@ -237,7 +237,7 @@ fn prepare(
             "empty command".to_string(),
         ));
     };
-    if session.sandbox.dry_run && !spec.koa_child {
+    if session.sandbox().dry_run && !spec.koa_child {
         return Err(failure(
             Status::NOT_EXECUTABLE,
             Code::Policy,
@@ -279,7 +279,7 @@ fn prepare(
     command.envs(spec.env.iter().map(|(k, v)| (k, v)));
     let program_path = command.get_program().to_owned();
     command.env("_", program_path);
-    if session.sandbox.restricted() {
+    if session.sandbox().restricted() {
         command.env_remove("KOA_SOCK");
     }
     let sandbox = session.landlock_ruleset().map_err(|diag| SpawnError {

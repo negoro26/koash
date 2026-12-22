@@ -26,6 +26,14 @@ fn confined(root: &Path, dry_run: bool) -> SandboxPolicy {
     }
 }
 
+fn confine(
+    session: &mut Session,
+    policy: &SandboxPolicy,
+) -> Result<(), shell_core::value::StructuredDiagnostic> {
+    session.set_ceiling(Ceiling::pin(policy, session.origin())?);
+    Ok(())
+}
+
 fn create(session: &mut Session, path: &Path) -> bool {
     session
         .gate()
@@ -49,7 +57,7 @@ fn writes_cannot_escape_the_writable_root_through_links_or_dotdot() {
     symlink(inside.join("loop_b"), inside.join("loop_a")).unwrap();
     symlink(inside.join("loop_a"), inside.join("loop_b")).unwrap();
     let mut session = Session::new(false).unwrap();
-    session.sandbox = confined(&inside, false);
+    confine(&mut session, &confined(&inside, false)).unwrap();
 
     assert!(!create(&mut session, &inside.join("link_out/pwned")));
     assert!(!create(&mut session, &inside.join("dangling")));
@@ -65,7 +73,7 @@ fn writes_cannot_escape_the_writable_root_through_links_or_dotdot() {
     assert!(create(&mut session, &inside.join("sub/../fresh.txt")));
     assert!(sub.join("ok.txt").exists() && inside.join("fresh.txt").exists());
 
-    session.sandbox = confined(&inside, true);
+    confine(&mut session, &confined(&inside, true)).unwrap();
     assert!(!create(&mut session, &sub.join("again.txt")));
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -77,7 +85,7 @@ fn a_root_held_open_for_the_exec_keeps_pointing_at_the_same_directory() {
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&other).unwrap();
     let mut session = Session::new(false).unwrap();
-    session.sandbox = confined(&first, false);
+    confine(&mut session, &confined(&first, false)).unwrap();
     let gate = session.gate().unwrap();
     std::fs::rename(&first, root.join("moved")).unwrap();
     symlink(&other, &first).unwrap();
@@ -91,9 +99,8 @@ fn a_root_held_open_for_the_exec_keeps_pointing_at_the_same_directory() {
 #[test]
 fn a_missing_writable_root_refuses_the_exec_instead_of_being_ignored() {
     let root = scratch("missing");
-    let mut session = Session::new(false).unwrap();
-    session.sandbox = confined(&root.join("nope"), false);
-    assert!(session.gate().is_err());
+    let session = Session::new(false).unwrap();
+    assert!(Ceiling::pin(&confined(&root.join("nope"), false), session.origin()).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -147,18 +154,18 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1\n");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "external\n");
 
-    session.sandbox = confined(&root, true);
+    confine(&mut session, &confined(&root, true)).unwrap();
     assert!(session.undo_last(true).is_err());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1\n");
 
-    session.sandbox = confined(&root, false);
+    confine(&mut session, &confined(&root, false)).unwrap();
     assert!(session.undo_last(true).is_ok());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v0\n");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "b0\n");
 
-    session.sandbox = confined(&root, true);
+    confine(&mut session, &confined(&root, true)).unwrap();
     assert!(session.redo_last().is_err());
-    session.sandbox = confined(&root, false);
+    confine(&mut session, &confined(&root, false)).unwrap();
     assert!(session.redo_last().is_ok());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1\n");
     std::fs::remove_dir_all(&root).unwrap();
@@ -168,7 +175,7 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
 fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
     let root = scratch("handoff");
     let mut parent = Session::new(false).unwrap();
-    parent.sandbox = confined(&root, true);
+    confine(&mut parent, &confined(&root, true)).unwrap();
 
     let mut wire = Vec::new();
     parent.handoff().write_to(&mut wire).unwrap();
@@ -176,8 +183,8 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
     child
         .adopt_handoff(shell_core::SessionSnapshot::read_from(wire.as_slice()).unwrap())
         .unwrap();
-    assert!(child.sandbox.dry_run && !child.sandbox.allow_network);
-    assert_eq!(child.sandbox.write_access, vec![root.clone()].into());
+    assert!(child.sandbox().dry_run && !child.sandbox().allow_network);
+    assert_eq!(child.sandbox().write_access, vec![root.clone()].into());
 
     let mut offered = Vec::new();
     parent.snapshot().write_to(&mut offered).unwrap();
@@ -190,7 +197,7 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
     parent.handoff().write_to(&mut forged).unwrap();
     let restored =
         Session::restore(shell_core::SessionSnapshot::read_from(forged.as_slice()).unwrap());
-    assert!(!restored.sandbox.restricted());
+    assert!(!restored.sandbox().restricted());
     std::fs::remove_dir_all(&root).unwrap();
 }
 #[test]
@@ -209,8 +216,8 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
     let wire = serde_json::to_vec(&parent.fork_image(true)).unwrap();
     let child = Session::from_fork_image(serde_json::from_slice(&wire).unwrap(), ceiling.clone());
 
-    assert_eq!(child.sandbox.write_access, parent.sandbox.write_access);
-    assert!(!child.sandbox.allow_network);
+    assert_eq!(child.sandbox().write_access, parent.sandbox().write_access);
+    assert!(!child.sandbox().allow_network);
     assert_eq!(
         child.taint,
         shell_core::value::TaintLevel::UntrustedExternal
@@ -295,7 +302,7 @@ fn dry_run_refuses_every_external_where_it_would_be_spawned() {
             ..SandboxPolicy::default()
         },
     ] {
-        session.sandbox = policy;
+        confine(&mut session, &policy).unwrap();
         let refused = touch_through_external(&mut session, &root.join("made"), false);
         assert_eq!(
             refused.unwrap_err().diag.code,
@@ -303,7 +310,7 @@ fn dry_run_refuses_every_external_where_it_would_be_spawned() {
         );
         assert!(!root.join("made").exists());
     }
-    session.sandbox = confined(&root, false);
+    confine(&mut session, &confined(&root, false)).unwrap();
     touch_through_external(&mut session, &root.join("made"), false).unwrap();
     assert!(root.join("made").exists());
     std::fs::remove_dir_all(&root).unwrap();
@@ -313,7 +320,7 @@ fn dry_run_refuses_every_external_where_it_would_be_spawned() {
 fn dry_run_never_grants_the_writable_roots_to_the_koa_child_it_still_spawns() {
     let root = scratch("dry-root");
     let mut session = Session::new(false).unwrap();
-    session.sandbox = confined(&root, true);
+    confine(&mut session, &confined(&root, true)).unwrap();
     touch_through_external(&mut session, &root.join("made"), true).unwrap();
     assert!(!root.join("made").exists());
     std::fs::remove_dir_all(&root).unwrap();
@@ -344,13 +351,13 @@ fn roots_are_opened_when_the_policy_is_installed_and_dropped_when_it_is_cleared(
     assert!(first.join("g").exists());
 
     session.end_exec();
-    assert!(!session.sandbox.restricted());
+    assert!(!session.sandbox().restricted());
     assert!(
         session
             .admit_policy(Some(&confined(&root.join("nope"), false)), |_, _| None)
             .is_err()
     );
-    assert_eq!(session.sandbox, SandboxPolicy::deny_all());
+    assert_eq!(*session.sandbox(), SandboxPolicy::deny_all());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -406,7 +413,7 @@ fn a_refused_admission_leaves_deny_all_not_the_ceiling() {
         session.admit_policy(Some(&confined(&d, false)), |_, _| None),
         Err(Refusal::Policy(_))
     ));
-    assert_eq!(session.sandbox, SandboxPolicy::deny_all());
+    assert_eq!(*session.sandbox(), SandboxPolicy::deny_all());
     assert!(!create(&mut session, &r.join("f")));
 
     session.end_exec();
@@ -416,7 +423,7 @@ fn a_refused_admission_leaves_deny_all_not_the_ceiling() {
         )),
         Err(Refusal::Precheck(_))
     ));
-    assert_eq!(session.sandbox, SandboxPolicy::deny_all());
+    assert_eq!(*session.sandbox(), SandboxPolicy::deny_all());
     assert!(!create(&mut session, &r.join("f")));
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -425,7 +432,10 @@ fn a_refused_admission_leaves_deny_all_not_the_ceiling() {
 fn a_failed_install_in_a_handoff_child_is_deny_all() {
     let root = scratch("handoff-fail").canonicalize().unwrap();
     let mut parent = Session::new(false).unwrap();
-    parent.sandbox = confined(&root.join("gone"), false);
+    let gone = root.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    confine(&mut parent, &confined(&gone, false)).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
 
     let mut wire = Vec::new();
     parent.handoff().write_to(&mut wire).unwrap();
@@ -435,10 +445,10 @@ fn a_failed_install_in_a_handoff_child_is_deny_all() {
             .adopt_handoff(shell_core::SessionSnapshot::read_from(wire.as_slice()).unwrap())
             .is_err()
     );
-    assert_eq!(child.sandbox, SandboxPolicy::deny_all());
+    assert_eq!(*child.sandbox(), SandboxPolicy::deny_all());
     assert!(!create(&mut child, &root.join("f")));
     child.end_exec();
-    assert_eq!(child.sandbox, SandboxPolicy::deny_all());
+    assert_eq!(*child.sandbox(), SandboxPolicy::deny_all());
 
     let mut empty_wire = Vec::new();
     Session::new(false)
@@ -452,7 +462,7 @@ fn a_failed_install_in_a_handoff_child_is_deny_all() {
             .adopt_handoff(shell_core::SessionSnapshot::read_from(empty_wire.as_slice()).unwrap())
             .is_err()
     );
-    assert_eq!(missing.sandbox, SandboxPolicy::deny_all());
+    assert_eq!(*missing.sandbox(), SandboxPolicy::deny_all());
     assert!(!create(&mut missing, &root.join("g")));
     std::fs::remove_dir_all(&root).unwrap();
 }

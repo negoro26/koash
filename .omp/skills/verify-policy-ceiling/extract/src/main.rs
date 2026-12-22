@@ -80,7 +80,7 @@ fn pinned(root: &Path, ceiling: usize) -> Session {
 
 fn ceiling_of(root: &Path, session: &mut Session) -> i32 {
     session.end_exec();
-    encode(root, &session.sandbox)
+    encode(root, session.sandbox())
 }
 
 fn row(values: impl IntoIterator<Item = String>) -> String {
@@ -110,7 +110,7 @@ fn tables() {
         match Ceiling::pin(&wanted, session.origin()) {
             Ok(ceiling) => {
                 session.set_ceiling(ceiling);
-                encode(&root, &session.sandbox).to_string()
+                encode(&root, session.sandbox()).to_string()
             }
             Err(_) => ERR.to_string(),
         }
@@ -121,7 +121,7 @@ fn tables() {
             let mut session = pinned(&root, c);
             let wanted = request(&root, r);
             match session.admit_policy(wanted.as_ref(), |_, _| None) {
-                Ok(()) => encode(&root, &session.sandbox).to_string(),
+                Ok(()) => encode(&root, session.sandbox()).to_string(),
                 Err(_) => ERR.to_string(),
             }
         }))
@@ -136,7 +136,7 @@ fn tables() {
             let ceiling =
                 Ceiling::pin(&policy(&root, c), received.origin()).expect("fork ceiling pins");
             let mut child = Session::from_fork_image(received, ceiling);
-            let sandbox = encode(&root, &child.sandbox);
+            let sandbox = encode(&root, child.sandbox());
             let ceiling = ceiling_of(&root, &mut child);
             row([ceiling.to_string(), sandbox.to_string()])
         }))
@@ -144,7 +144,7 @@ fn tables() {
 
     let restricted = row((0..POLICIES).map(|p| {
         pinned(&root, p)
-            .sandbox
+            .sandbox()
             .restricted()
             .to_string()
             .to_uppercase()
@@ -154,7 +154,7 @@ fn tables() {
         let session = pinned(&root, p);
         row(TARGETS.iter().map(|t| {
             session
-                .sandbox
+                .sandbox()
                 .permits_write(&root.join(t).join("file"))
                 .to_string()
                 .to_uppercase()

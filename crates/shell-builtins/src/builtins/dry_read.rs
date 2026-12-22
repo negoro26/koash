@@ -76,7 +76,7 @@ fn refused() -> io::Error {
 }
 
 pub(crate) fn read_guarded(session: &Session, path: &Path) -> io::Result<Option<Vec<u8>>> {
-    if !session.sandbox.dry_run {
+    if !session.sandbox().dry_run {
         return Ok(None);
     }
     match classify(session, path)? {
