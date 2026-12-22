@@ -162,7 +162,7 @@ static SIGNATURE: Signature = Signature {
         Flag::long_switch("name", "emit only entry names as plain lines"),
         Flag::short_switch(
             'l',
-            "long listing; every record already carries size, time, and mode",
+            "long listing; as text, what GNU ls -l prints; a table always has size, time and mode",
         ),
         Flag::short_switch('1', "one entry per line; every record is already one row"),
         Flag::short_switch('t', "newest modification time first, ties by name"),
@@ -180,7 +180,16 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(Ls, &SIGNATURE, run);
+builtin!(Ls, &SIGNATURE, run, system_text = system_text);
+
+const GNU_LONG_OPTIONS: [&str; 4] = ["--all", "--almost-all", "--reverse", "--human-readable"];
+
+fn system_text(args: &[String]) -> bool {
+    Args::parse(&SIGNATURE, args).is_ok_and(|args| args.has("l"))
+        && args
+            .iter()
+            .all(|arg| !arg.starts_with("--") || GNU_LONG_OPTIONS.contains(&arg.as_str()))
+}
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;

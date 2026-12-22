@@ -27,6 +27,11 @@ macro_rules! builtin {
             $hook(args)
         }
     };
+    (@system_text $hook:path) => {
+        fn system_text(&self, args: &[String]) -> bool {
+            $hook(args)
+        }
+    };
     (@unsupported_option $hook:path) => {
         fn unsupported_option(&self, args: &[String]) -> Option<String> {
             $hook(self.signature(), args)

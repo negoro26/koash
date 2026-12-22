@@ -122,6 +122,7 @@ pub struct Signature {
     pub tx: TxPolicy,
     pub strict_options: bool,
     pub takes_arguments: bool,
+    pub text_tool: bool,
     pub write_error: Status,
 }
 
@@ -137,6 +138,7 @@ impl Signature {
         tx: TxPolicy::Track,
         strict_options: false,
         takes_arguments: true,
+        text_tool: false,
         write_error: Status::FAILURE,
     };
 
@@ -188,6 +190,10 @@ pub trait Builtin: Sync {
 
     fn text_writes(&self, _args: &[String]) -> Option<Vec<String>> {
         None
+    }
+
+    fn system_text(&self, _args: &[String]) -> bool {
+        false
     }
 
     fn unsupported_option(&self, args: &[String]) -> Option<String> {

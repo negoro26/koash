@@ -133,7 +133,7 @@ CASES = {
     ],
     "ls": [
         ("ls", SORTED), ("ls d", SORTED), ("ls missing", STATUS), ("ls f missing", STATUS), ("ls -a", SORTED),
-        ("ls -1 d", SORTED), ("ls f", LIST), ("ls -A d", SORTED), ("ls -R d", STATUS), ("ls -l d", STATUS),
+        ("ls -1 d", SORTED), ("ls f", LIST), ("ls -A d", SORTED), ("ls -R d", STATUS), ("ls -l d", LIST),
         ("ls -l missing", STATUS), ("ls d/sub", SORTED), ("ls empty", SORTED), ("ls -a empty", SORTED),
         ("ls f g", SORTED), ("ls d f", STATUS), ("ls locked", STATUS), ("ls locked/x", STATUS),
         ("ls -d d", LIST), ("ls --bogus", STATUS), ("ls -X d", SORTED), ("ls d/*", SORTED),
@@ -296,7 +296,6 @@ KOA_ONLY = [
 
 HIDDEN = "find skips hidden entries and honours ignore files unless --hidden is given"
 ALLOW = {
-    "cat -n g": "the line number lives in the line column; the text column is the line itself",
     "cat -r g": "-r, --raw and -L are koa options that GNU cat rejects",
     "cat --raw nonl": "-r, --raw and -L are koa options that GNU cat rejects",
     "cat -L 2:3 g": "-r, --raw and -L are koa options that GNU cat rejects",

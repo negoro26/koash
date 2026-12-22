@@ -83,6 +83,30 @@ grep -rn two t | where file == t/sub/b | count
 t/a¦1¦two
 1
 
+#### ls -l and cat -n print the GNU text when a program, a file or a text tool reads them
+## setup: mkdir -p t/sub; printf 'one\ntwo\nthree' > t/a; printf 'two\n' > t/b; ln -s a t/l; touch t/.h
+for p in 'ls -l t' 'ls -la t' 'ls -lh t' 'ls -lt t' 'ls -l t/a' 'ls -l t t/sub' 'ls -la t | head -n 3' 'ls -l t | tail -n +2' 'ls -l t | grep a' 'ls -l t | cat' 'ls -l t | awk "{print \$5}"' 'x=$(ls -l t/a); echo "$x"' 'ls -l t | while read -r m n o g s r; do echo "$s"; done' 'cat -n t/a' 'cat -n t/a t/b' 'cat -n t/a | head -n 2' 'cat -n t/a | grep two' 'cat t/a | cat -n' 'cat -n < t/a' 'x=$(cat -n t/a); echo "$x"'; do
+  eval "$p" > o1; /usr/bin/bash -c "$p" | cmp -s - o1 || echo "differs: $p"
+done
+ls -l missing 2> /dev/null; echo $?
+---
+2
+
+#### ls -l and cat -n stay tables for a table command
+## setup: mkdir t; printf 'one\ntwo\n' > t/a; printf 'x' > t/b
+ls -l t | where size > 2 | select name size | to compact
+ls -l t | grep b | select name | to compact
+ls -l t | count
+cat -n t/a | where line == 2 | select line text | to compact
+---
+@schema:name|size
+a¦8
+@schema:name
+b
+2
+@schema:line|text
+2¦two
+
 #### grep reports a file with NUL bytes as binary instead of printing it
 ## setup: printf 'a\0b\nc\n' > bin; printf 'zzz\n' > text
 ## stderr: bin: binary file matches

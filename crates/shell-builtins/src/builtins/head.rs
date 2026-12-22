@@ -13,6 +13,7 @@ static SIGNATURE: Signature = Signature {
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
     strict_options: true,
+    text_tool: true,
     ..Signature::BASE
 };
 
