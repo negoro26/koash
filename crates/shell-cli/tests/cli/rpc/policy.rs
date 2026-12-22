@@ -625,6 +625,50 @@ fn a_read_only_exec_narrows_and_a_read_only_ceiling_never_widens() -> Test {
 }
 
 #[test]
+fn a_write_limited_session_may_discard_output_but_not_touch_the_device() -> Test {
+    let dir = Scratch::new("rpc-dev-null")?;
+    let root = dir.join("root");
+    std::fs::create_dir(&root)?;
+    let mut rpc = RpcClient::start(&dir)?;
+    for paths in [json!([root]), json!([])] {
+        let sid = rpc.request(
+            "session.create",
+            json!({"policy": {"writable_paths": paths}}),
+        )?[0]["result"]["session_id"]
+            .as_str()
+            .ok_or("session_id")?
+            .to_string();
+        for command in [
+            "echo x > /dev/null && echo kept",
+            "echo x >> /dev/null && echo kept",
+            "echo x &> /dev/null; echo kept",
+            "ls missing 2> /dev/null; echo kept",
+            "/bin/echo x > /dev/null && echo kept",
+            "{ echo x; /bin/echo y; } > /dev/null 2>&1 && echo kept",
+        ] {
+            let events = rpc.exec(&sid, command, None)?;
+            assert_eq!(stream(&events, "stdout"), "kept\n", "{command}: {events:?}");
+        }
+        for command in [
+            "rm /dev/null",
+            "mv /dev/null /dev/gone",
+            "echo x > /dev/nullx",
+        ] {
+            let events = rpc.exec(&sid, command, None)?;
+            assert!(blocked(&events), "{command}: {events:?}");
+        }
+        let dry = exec_with_policy(
+            &mut rpc,
+            &sid,
+            "echo x > /dev/null",
+            json!({"dry_run": true}),
+        )?;
+        assert!(blocked(&dry), "{dry:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_writable_root_that_cannot_be_resolved_is_refused() -> Test {
     let dir = Scratch::new("rpc-unresolved-root")?;
     let inside = dir.join("box");

@@ -5,7 +5,7 @@ use shell_core::exec::walk::{Node, walk_items};
 use shell_core::exec::{
     NETWORK_COMMANDS, Registry as BuiltinRegistry, expand_words_without_effects, writes_file,
 };
-use shell_core::{SandboxPolicy, Session};
+use shell_core::{SandboxPolicy, Session, discards_output};
 use shell_syntax::Program;
 use shell_syntax::ast::{Command, Redirection, SimpleCommand, Word, WordPart};
 
@@ -50,7 +50,9 @@ fn check_redirections(
                     Ok(words) => words.concat(),
                     Err(reason) => return unexpandable(reason),
                 };
-            check_path(session, &target, "write to", policy)?;
+            if !discards_output(&session.cwd.join(&target)) {
+                check_path(session, &target, "write to", policy)?;
+            }
         }
     }
     ControlFlow::Continue(())

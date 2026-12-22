@@ -66,7 +66,7 @@
   ],
   [
    "crates/shell-core/src/exec/redirect.rs",
-   "let place = session.gate()?.at(&path)?;"
+   "let place = session.gate()?.output(&path)?;"
   ],
   [
    "crates/shell-core/src/policy/confine.rs",
@@ -795,7 +795,7 @@
    "fn check_command": "a46ba2aff9c9e8ba",
    "fn check_path": "cb652bf3d62788ea",
    "fn check_policy": "6c94e2253d95606d",
-   "fn check_redirections": "b7106f454e5ff93a",
+   "fn check_redirections": "bb9382ac4c0f0dd0",
    "fn unvouched_command": "72556de8966586ca"
   },
   "crates/shell-rpc/src/socket.rs": {
