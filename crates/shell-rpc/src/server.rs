@@ -1174,7 +1174,7 @@ fn run_job(
             return Err(io_err(Code::RpcThread)(e));
         }
     };
-    let landlock = session.sandbox.landlock_status();
+    let landlock = session.sandbox().landlock_status();
     let env_before = session.vars.environment();
     let secrets_before = redactor_over(&session.seen_secrets, &env_before, std::iter::empty());
     let ran = run_captured(

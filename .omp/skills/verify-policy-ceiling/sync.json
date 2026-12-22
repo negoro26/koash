@@ -190,7 +190,7 @@
   ],
   [
    "crates/shell-core/src/state/scope.rs",
-   "sandbox: Some(self.sandbox.clone()),"
+   "sandbox: Some(self.sandbox().clone()),"
   ],
   [
    "crates/shell-core/src/state/scope.rs",
@@ -274,19 +274,23 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
+   "pub fn sandbox(&self) -> &SandboxPolicy {"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
    "pub fn set_ceiling(&mut self, ceiling: Ceiling) {"
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "pub sandbox: SandboxPolicy,"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "pub(crate) fn landlock_ruleset(&mut self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {"
+   "pub(crate) fn landlock_ruleset(&self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {"
   ],
   [
    "crates/shell-core/src/state/session.rs",
    "pub(crate) fn seal_deny_all(&mut self) {"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "sandbox: SandboxPolicy,"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -342,7 +346,7 @@
   ],
   [
    "crates/shell-core/src/sys/exec.rs",
-   "if session.sandbox.restricted() {"
+   "if session.sandbox().restricted() {"
   ],
   [
    "crates/shell-core/src/sys/exec.rs",
@@ -689,7 +693,7 @@
    "ForkImage::origin": "60555ef00fa27fa5",
    "Session::adopt": "bb1876357785eeb8",
    "Session::adopt_handoff": "5b3c9d89b6bbc3f6",
-   "Session::handoff": "df4e859feeeca893",
+   "Session::handoff": "345ab47271ad3a5c",
    "Session::restore": "fb1aee8fca192bf5",
    "Session::snapshot": "293838ce1438d7df",
    "struct ForkImage": "0e54cd563b78c190",
@@ -697,25 +701,25 @@
    "struct SessionState": "4c76e4f699b00db6"
   },
   "crates/shell-core/src/state/session.rs": {
-   "Session::admit_policy": "62b13484c66377f6",
+   "Session::admit_policy": "5da303154a9b4027",
    "Session::blank": "07396201c5af1d49",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "675d1dc251e82c94",
    "Session::deny_all": "3cb662ea56f9927a",
-   "Session::end_exec": "b8350edd080ee06f",
+   "Session::end_exec": "dc8a58a67590d40d",
    "Session::fork_image": "785fe42e0d0ea220",
    "Session::from_fork_image": "b5dfee7be87589cf",
-   "Session::gate": "f29b62f72589a4ac",
-   "Session::landlock_ruleset": "82c9d4ec2046f3f4",
+   "Session::gate": "84f98267bfc75356",
+   "Session::landlock_ruleset": "f921438a67316c41",
    "Session::prepare_confinement": "e340c3e3127f8ab4",
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
    "Session::seal_deny_all": "8da3c35f322818f1",
-   "Session::set_ceiling": "fcda95e9b292f72e",
-   "Session::write_roots": "db53253c1d55154c",
-   "struct Session": "bd6bd790bd9d7416"
+   "Session::set_ceiling": "77745cf185846c2a",
+   "Session::write_roots": "edcb83b1bbc37582",
+   "struct Session": "7701a7b72b6d52f3"
   },
   "crates/shell-core/src/sys/exec.rs": {
-   "fn prepare": "4616b0ef3a66e48d",
+   "fn prepare": "451cafabbe8f622d",
    "fn prepare_child": "c8c68af299264ed8"
   },
   "crates/shell-rpc/src/handoff.rs": {

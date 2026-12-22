@@ -504,7 +504,7 @@ fn run_pipeline(
         return end;
     }
 
-    if !session.sandbox.dry_run {
+    if !session.sandbox().dry_run {
         use_system_text(session, stages.as_mut_slice(), ctx.terminal);
     }
     if stages.as_slice().len() >= 2 {
@@ -627,7 +627,7 @@ fn defers_to_executable(
         return None;
     }
     if streams_non_regular(session, sig, argv) {
-        if session.sandbox.dry_run {
+        if session.sandbox().dry_run {
             argv.insert(1, "--raw".to_string());
             return None;
         }
