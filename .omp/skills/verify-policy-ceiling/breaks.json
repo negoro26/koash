@@ -117,7 +117,7 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-rpc/src/monitor.rs",
+    "file": "crates/shell-rpc/src/monitor/connection.rs",
     "old": "            ceiling: parent.ceiling.get().cloned(),\n",
     "new": "            ceiling: None,\n"
    }
@@ -402,7 +402,7 @@
     "new": ""
    },
    {
-    "file": "crates/shell-rpc/src/server.rs",
+    "file": "crates/shell-rpc/src/server/policy.rs",
     "old": "    if let Err(reason) = policy.enforceable() {\n        return Some(reason);\n    }\n",
     "new": ""
    }
