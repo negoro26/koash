@@ -315,7 +315,7 @@ A policy that confines anything (`writable_paths`, `dry_run` or `allow_network: 
 
 The kernel enforces this on the restricted worker process itself (applied on its main thread with `PR_SET_NO_NEW_PRIVS` before any command runs) and on every child process it spawns, background children included. The helper worker serving `session.schemas` confines itself with `dry_run: true` and `allow_network: false` on ABI >= 4 (or `dry_run: true` on ABI 3).
 
-- For a restricted worker, writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories, plus the worker's own leased spill leaf and (when not `dry_run`) its own leased `.koa/undo/<pid>-<uid>` leaf. Its children never receive the undo or spill leaves. `dry_run` allows none, except `/dev/null`, even when `writable_paths` is set. Reads are not confined.
+- For a restricted worker, writes, creation, removal, renames, links and truncation happen only under the `writable_paths` directories, plus the worker's own leased spill leaf and (when not `dry_run`) its own leased `.koa/undo/<pid>-<uid>` leaf. Output redirected to `/dev/null` is allowed too. Its children never receive the undo or spill leaves. `dry_run` allows none, even when `writable_paths` is set, and koa refuses `> /dev/null` under it too. Reads are not confined.
 - On Landlock ABI >= 6, restricted workers cannot signal the monitor or sibling sessions' workers (`signal_scope: true`), while still signalling their own jobs. Unrestricted sessions have no Landlock domain and can still signal same-uid processes.
 - A file descriptor that `exec 3>file` left open is closed when a later exec has a different `dry_run` or `writable_paths`, so it cannot carry a write across policies.
 

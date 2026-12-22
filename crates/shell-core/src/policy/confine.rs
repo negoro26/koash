@@ -18,6 +18,10 @@ use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 
 use super::landlock::{SandboxPolicy, own_fd, resolved};
 
+pub fn discards_output(path: &Path) -> bool {
+    path == Path::new("/dev/null")
+}
+
 fn policy_error(message: String) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Policy, message, None, None)
 }
@@ -319,6 +323,13 @@ pub enum Gate {
 impl Gate {
     pub fn is_confined(&self) -> bool {
         !matches!(self, Self::Open)
+    }
+
+    pub fn output(&self, path: &Path) -> Result<Place, StructuredDiagnostic> {
+        match self {
+            Self::Roots(_) if discards_output(path) => Self::Open.at(path),
+            _ => self.at(path),
+        }
     }
 
     pub fn at(&self, path: &Path) -> Result<Place, StructuredDiagnostic> {

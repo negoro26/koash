@@ -24,7 +24,7 @@ The record of what was confirmed is `sync.json`. `run.py` lists every covered it
 
 ## Findings at the last sync
 
-`run.py` checks 17 properties, 6 known-gap and refusal configs (2 known, 4 that hold), 23 model variants and 26 real-code breaks; `replay.py` runs 32 scenarios against a built `koa`. Every property holds on this machine's kernel (Landlock ABI 11). Two behaviours are known, each reproduced by `run.py --known`:
+`run.py` checks 17 properties, 6 known-gap and refusal configs (2 known, 4 that hold), 23 model variants and 26 real-code breaks; `replay.py` runs 34 scenarios against a built `koa`. Every property holds on this machine's kernel (Landlock ABI 11). Two behaviours are known, each reproduced by `run.py --known`:
 
 - **I1.** From ABI 3 a confining exec runs. Below ABI 9 the kernel does not stop it from connecting to a pathname unix socket, so a confined command can reach the server socket and send `session.create` or `session.restore` with a wider policy. The README states it as known. Below ABI 3 every confining exec is refused, so no confined command exists. `koa --rpc` has no socket.
 - **The ceiling binds execs, not clients.** Any same-user process may create or restore a session with no policy (R4a). A restore takes the ceiling in its request, not the one of the session its snapshot came from.

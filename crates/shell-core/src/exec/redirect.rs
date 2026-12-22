@@ -48,7 +48,7 @@ fn endpoint(
     let mode = session.creation_mode(0o666);
     let writes = kind != RedirectKind::Read;
     let file = if writes {
-        let place = session.gate()?.at(&path)?;
+        let place = session.gate()?.output(&path)?;
         session.record_output_target(&path);
         let flags = match kind {
             RedirectKind::ReadWrite => OFlag::O_RDWR | OFlag::O_CREAT,
