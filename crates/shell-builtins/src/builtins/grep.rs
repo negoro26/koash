@@ -601,6 +601,7 @@ static SIGNATURE: Signature = Signature {
     input: InputMode::Lines,
     strict_options: true,
     write_error: Status::USAGE,
+    text_tool: true,
     ..Signature::BASE
 };
 

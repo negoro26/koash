@@ -42,6 +42,7 @@ static SIGNATURE: Signature = Signature {
     columns: HASHLINE_COLUMNS,
     input: InputMode::Lines,
     strict_options: true,
+    text_tool: true,
     ..Signature::BASE
 };
 
@@ -50,8 +51,14 @@ builtin!(
     &SIGNATURE,
     run,
     reads_input = reads_input,
-    streams_stdin = streams_stdin
+    streams_stdin = streams_stdin,
+    system_text = system_text
 );
+
+fn system_text(args: &[String]) -> bool {
+    Args::parse(&SIGNATURE, args)
+        .is_ok_and(|args| args.has("number") && !args.has("raw") && args.value("lines").is_none())
+}
 
 fn parse_line_range(spec: &str) -> Result<(u64, u64), StructuredDiagnostic> {
     let invalid = || {

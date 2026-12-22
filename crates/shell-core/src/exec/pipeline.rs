@@ -504,6 +504,9 @@ fn run_pipeline(
         return end;
     }
 
+    if !session.sandbox.dry_run {
+        use_system_text(session, stages.as_mut_slice(), ctx.terminal);
+    }
     if stages.as_slice().len() >= 2 {
         ctx.registry.fuse(stages.as_mut_slice());
     }
@@ -1367,6 +1370,32 @@ fn text_twin(
         return None;
     }
     Some(writes.iter().map(|raw| session.resolve_path(raw)).collect())
+}
+
+fn use_system_text(session: &Session, stages: &mut [Stage], terminal: Terminal) {
+    let reads_table = |stage: &Stage| {
+        stage
+            .builtin()
+            .is_some_and(|builtin| !builtin.signature().text_tool)
+    };
+    for at in 0..stages.len() {
+        let (stage, rest) = (&stages[at], &stages[at + 1..]);
+        let Some(builtin) = stage.builtin() else {
+            continue;
+        };
+        if stage.argv[0] != builtin.signature().name || !builtin.system_text(&stage.argv[1..]) {
+            continue;
+        }
+        let as_text = redirects_stdout(stage.redirs)
+            || if rest.is_empty() {
+                Sink::from_fds(&session.fds, terminal).wants_text()
+            } else {
+                !rest.iter().any(reads_table)
+            };
+        if as_text && find_executable(session, &stage.argv[0]).is_some() {
+            stages[at].kind = Kind::External(None);
+        }
+    }
 }
 
 fn is_identity_cat(stage: &Stage) -> bool {

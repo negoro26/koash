@@ -21,6 +21,7 @@ static SIGNATURE: Signature = Signature {
     )],
     input: InputMode::Bytes,
     strict_options: true,
+    text_tool: true,
     ..Signature::BASE
 };
 

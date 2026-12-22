@@ -20,6 +20,7 @@ static SIGNATURE: Signature = Signature {
     )],
     input: InputMode::Table,
     strict_options: true,
+    text_tool: true,
     ..Signature::BASE
 };
 
