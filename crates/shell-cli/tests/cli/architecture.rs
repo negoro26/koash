@@ -169,8 +169,11 @@ fn reaches(file: &syn::File) -> BTreeSet<String> {
 
 fn monitor_files() -> Result<Vec<PathBuf>, Failure> {
     let src = repo().join("crates/shell-rpc/src");
-    let mut files = rust_files(&src.join("monitor"))?;
-    files.push(src.join("monitor.rs"));
+    let mut files = vec![src.join("monitor.rs")];
+    let submodules = src.join("monitor");
+    if submodules.is_dir() {
+        files.extend(rust_files(&submodules)?);
+    }
     Ok(files)
 }
 
