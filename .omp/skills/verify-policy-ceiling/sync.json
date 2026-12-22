@@ -354,7 +354,7 @@
   ],
   [
    "crates/shell-rpc/src/limits.rs",
-   "ceiling: u64,"
+   "ceiling: T,"
   ],
   [
    "crates/shell-rpc/src/limits.rs",
@@ -362,7 +362,7 @@
   ],
   [
    "crates/shell-rpc/src/limits.rs",
-   "memory_ceiling: u64,"
+   "memory_ceiling: Mebibytes,"
   ],
   [
    "crates/shell-rpc/src/link.rs",
@@ -745,7 +745,7 @@
    "fn run_sweep": "e4f3d0ee9547e02f",
    "fn serve_socket": "d43029c69aec7f32",
    "fn serve_stdio": "61a2578a97185f91",
-   "fn start_process": "670deee8e3a8071e",
+   "fn start_process": "3e9d0488a8b0fe5c",
    "fn start_sweeper": "cae4697cf0848960",
    "fn tombstone": "ed2625f58f752182"
   },
@@ -761,10 +761,10 @@
   "crates/shell-rpc/src/protocol.rs": {
    "Envelope::route": "ad80aa5d29b7beba",
    "struct CeilingText": "c694434d57c1c50f",
-   "struct CreateParams": "ca3375ffd9d23f80",
+   "struct CreateParams": "591423a7d68b5367",
    "struct ExecParams": "463fdb4677abedce",
-   "struct ForkParams": "c8a2558a9ee41986",
-   "struct RestoreParams": "87dba58f14538328"
+   "struct ForkParams": "31b8906bd2c9d26d",
+   "struct RestoreParams": "f46814b6dd7c6c28"
   },
   "crates/shell-rpc/src/server.rs": {
    "Lease::finish": "59f5fe439549c567",
@@ -809,7 +809,7 @@
    "fn kill_own_children": "8397e8729ca72021",
    "fn reap_when_done": "b973b4b24ee2e1b9",
    "fn report_birth": "e03295b961407fa7",
-   "fn run": "6f45a7d3af7c18c7",
+   "fn run": "849ef6e3557bf242",
    "fn serve_orders": "df59640b77eee8b2"
   }
  }
