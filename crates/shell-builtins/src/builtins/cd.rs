@@ -78,7 +78,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         _ => Search::Direct,
     };
     let mut variable_value = None;
-    let resolved = match resolve(session, &dir, search, physical) {
+    let resolved = match resolve(session, Path::new(&dir), search, physical) {
         Ok(resolved) => resolved,
         Err(e) => {
             variable_value = session
@@ -88,7 +88,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                 .flatten()
                 .filter(|_| search == Search::Cdpath);
             match &variable_value {
-                Some(value) => resolve(session, value, Search::Cdpath, physical),
+                Some(value) => resolve(session, Path::new(value), Search::Cdpath, physical),
                 None => Err(e),
             }
             .map_err(|e| cd_error(format!("cd: {dir}: {}", describe(&e))))?
@@ -117,7 +117,7 @@ pub(super) enum Search {
 
 pub(super) fn resolve(
     session: &Session,
-    dir: &str,
+    dir: &Path,
     search: Search,
     physical: bool,
 ) -> io::Result<Resolved> {
@@ -179,11 +179,13 @@ fn probe(path: &Path) -> io::Result<()> {
     access(path, AccessFlags::X_OK).map_err(io::Error::from)
 }
 
-fn candidates(session: &Session, dir: &str, search: Search) -> Vec<Candidate> {
+fn candidates(session: &Session, dir: &Path, search: Search) -> Vec<Candidate> {
     let cwd = &session.cwd;
-    let relative_to_cwd =
-        dir == "." || dir == ".." || dir.starts_with("./") || dir.starts_with("../");
-    if Path::new(dir).is_absolute() {
+    let relative_to_cwd = matches!(
+        dir.components().next(),
+        Some(Component::CurDir | Component::ParentDir)
+    );
+    if dir.is_absolute() {
         return vec![Candidate {
             path: PathBuf::from(dir),
             from_cdpath: false,
@@ -218,8 +220,8 @@ fn candidates(session: &Session, dir: &str, search: Search) -> Vec<Candidate> {
         .collect()
 }
 
-fn beside_what_is_left(cwd: &Path, dir: &str) -> PathBuf {
-    let (mut base, mut rest) = (cwd, Path::new(dir));
+fn beside_what_is_left(cwd: &Path, dir: &Path) -> PathBuf {
+    let (mut base, mut rest) = (cwd, dir);
     while let Ok(after) = rest.strip_prefix("..")
         && !base.exists()
         && let Some(parent) = base.parent()

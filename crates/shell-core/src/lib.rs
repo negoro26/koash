@@ -1,6 +1,7 @@
 pub mod exec;
 pub mod policy;
 pub mod state;
+mod stored_path;
 pub mod sys;
 pub mod value;
 

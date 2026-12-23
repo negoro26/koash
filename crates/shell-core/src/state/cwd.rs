@@ -10,8 +10,10 @@ use std::sync::Arc;
 use nix::libc::{O_DIRECTORY, O_PATH};
 use serde::{Deserialize, Serialize};
 
+use crate::stored_path::StoredPath;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(from = "PathBuf", into = "PathBuf")]
+#[serde(from = "StoredPath", into = "StoredPath")]
 pub struct Cwd {
     path: PathBuf,
     held: Option<Arc<OwnedFd>>,
@@ -44,9 +46,15 @@ impl From<PathBuf> for Cwd {
     }
 }
 
-impl From<Cwd> for PathBuf {
+impl From<StoredPath> for Cwd {
+    fn from(stored: StoredPath) -> Self {
+        PathBuf::from(stored).into()
+    }
+}
+
+impl From<Cwd> for StoredPath {
     fn from(cwd: Cwd) -> Self {
-        cwd.path
+        cwd.path.into()
     }
 }
 

@@ -181,27 +181,17 @@ fn fd_table_size(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
 
 #[test]
 fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
-    const FORKS: usize = 60;
-    use std::os::unix::ffi::OsStrExt;
+    const FORKS: usize = 3;
     let dir = Scratch::new("rpc-fork-refused-fds")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;
-    let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
-    std::fs::create_dir(&odd)?;
-    std::os::unix::fs::symlink(&odd, dir.join("lnk"))?;
-    rpc.exec(&sid, "cd -P lnk", None)?;
+    rpc.patient();
+    rpc.exec(&sid, "printf -v big %067108864d 0; big=$big$big", None)?;
     let worker = newest_worker_of(rpc.pid())?;
     let before = fd_table_size(worker)?;
-    let mut wire = String::new();
-    for id in 1..=FORKS {
-        wire.push_str(&format!(
-            r#"{{"id":{id},"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#
-        ));
-        wire.push('\n');
+    for _ in 0..FORKS {
+        let reply = rpc.request("session.fork", json!({"session_id": sid}))?;
+        assert_eq!(error_code(&reply), Some("E_SNAPSHOT"), "{reply:?}");
     }
-    rpc.send_raw(&wire)?;
-    let lines = rpc.collect(Duration::from_millis(1500));
-    let refused = lines.iter().filter(|l| l.contains("E_SNAPSHOT")).count();
-    assert_eq!(refused, FORKS, "{:.600?}", lines);
     assert_eq!(
         fd_table_size(worker)?,
         before,
@@ -490,26 +480,29 @@ fn a_session_that_lowered_a_limit_still_forks() -> Test {
 }
 
 #[test]
-fn a_session_in_a_directory_that_is_not_utf8_refuses_a_fork_and_keeps_running() -> Test {
+fn a_session_in_a_directory_that_is_not_utf8_forks_restores_and_starts_children_there() -> Test {
+    use std::os::unix::ffi::OsStrExt;
     let dir = Scratch::new("rpc-fork-bytes")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;
-    use std::os::unix::ffi::OsStrExt;
     let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
     std::fs::create_dir(&odd)?;
+    std::fs::write(odd.join("here"), "")?;
     std::os::unix::fs::symlink(&odd, dir.join("lnk"))?;
-    let entered = rpc.exec(&parent, "cd -P lnk", None)?;
-    assert_eq!(completed(&entered)?["exit_code"], 0, "{entered:?}");
+    let children = "cd -P lnk; (/bin/ls); for i in 1; do /bin/ls; done | /bin/cat; pushd / >/dev/null; popd >/dev/null; /bin/ls";
+    let seen = rpc.exec(&parent, children, None)?;
+    assert_eq!(stream(&seen, "stdout"), "here\nhere\nhere\n", "{seen:?}");
     let forked = rpc.request("session.fork", json!({"session_id": parent}))?;
-    let reply = forked.last().ok_or("no reply")?;
-    assert_eq!(reply["error"]["code"], "E_SNAPSHOT", "{reply}");
-    assert!(
-        reply["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("UTF-8")),
-        "{reply}"
-    );
-    let alive = rpc.exec(&parent, "echo alive", None)?;
-    assert_eq!(stream(&alive, "stdout"), "alive\n", "{alive:?}");
+    let saved = rpc.request("session.snapshot", json!({"session_id": parent}))?;
+    let snapshot = &saved.last().ok_or("no snapshot")?["result"]["snapshot"];
+    let restored = rpc.request("session.restore", json!({"snapshot": snapshot}))?;
+    for reply in [&forked, &restored] {
+        let sid = reply
+            .last()
+            .and_then(|r| r["result"]["session_id"].as_str())
+            .ok_or_else(|| format!("{reply:?}"))?;
+        let there = rpc.exec(sid, "/bin/ls", None)?;
+        assert_eq!(stream(&there, "stdout"), "here\n", "{there:?}");
+    }
     Ok(())
 }
 

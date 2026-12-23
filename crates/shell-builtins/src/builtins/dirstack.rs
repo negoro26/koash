@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use shell_core::Session;
 use shell_core::value::{Code, Column, Record, Rows, StructuredDiagnostic, Value, record};
 
@@ -47,11 +49,8 @@ simple!(Pushd, &PUSHD_SIG, run_pushd);
 simple!(Popd, &POPD_SIG, run_popd);
 simple!(Dirs, &DIRS_SIG, run_dirs);
 
-fn stack_top(session: &Session) -> Option<String> {
-    session
-        .dir_stack
-        .last()
-        .map(|p| p.to_string_lossy().to_string())
+fn stack_top(session: &Session) -> Option<PathBuf> {
+    session.dir_stack.last().cloned()
 }
 
 fn run_pushd(session: &mut Session, args: &[String]) -> Run {
@@ -72,7 +71,7 @@ fn run_pushd(session: &mut Session, args: &[String]) -> Run {
                 .vars
                 .get_scalar("OLDPWD")
                 .filter(|d| !d.is_empty())
-                .map(str::to_string)
+                .map(PathBuf::from)
                 .ok_or(dir_error("pushd: OLDPWD not set"))?,
             false,
         ),
@@ -82,7 +81,7 @@ fn run_pushd(session: &mut Session, args: &[String]) -> Run {
                 "pushd [DIR]",
             ));
         }
-        [dir] => (dir.to_string(), false),
+        [dir] => (PathBuf::from(dir), false),
         _ => return Err(usage_error("pushd: too many arguments", "pushd [DIR]")),
     };
     let old = session.cwd.to_path_buf();
@@ -147,9 +146,9 @@ fn dir_error(message: impl Into<String>) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Cd, message, None, None)
 }
 
-fn change_dir(session: &mut Session, who: &str, dir: &str) -> Result<(), StructuredDiagnostic> {
+fn change_dir(session: &mut Session, who: &str, dir: &Path) -> Result<(), StructuredDiagnostic> {
     let resolved = resolve(session, dir, Search::Cdpath, false)
-        .map_err(|e| dir_error(format!("{who}: {dir}: {}", describe(&e))))?;
+        .map_err(|e| dir_error(format!("{who}: {}: {}", dir.display(), describe(&e))))?;
     enter(session, resolved.path);
     Ok(())
 }
