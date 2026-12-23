@@ -403,7 +403,11 @@ fn a_session_group_is_ours_lightly_weighted_and_gone_with_its_worker() -> Test {
     let made = created(&mut rpc)?;
     let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
     let Some(group) = SessionGroup::of(worker_of(&mut rpc, &sid)?, rpc.pid()) else {
-        eprintln!("skipped: no per-session cgroup was created for this worker");
+        assert_eq!(
+            made["limits"]["cgroup"], false,
+            "the server promised a cgroup and the worker is outside it"
+        );
+        eprintln!("skipped: this server has no cgroups");
         return Ok(());
     };
     assert!(

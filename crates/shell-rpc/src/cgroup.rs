@@ -2,11 +2,16 @@
     clippy::disallowed_methods,
     reason = "cgroup control files belong to the server and are written by path; no agent names them"
 )]
+use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+
+use nix::unistd::Pid;
+use shell_core::sys::exec::restart_in_cgroup;
 
 use crate::limits::PIDS_MAX;
 use crate::mebibytes::Mebibytes;
@@ -193,12 +198,24 @@ fn choose_base(own: &Path) -> io::Result<PathBuf> {
 impl Cgroups {
     pub(crate) fn detect() -> Result<Self, String> {
         let own = own_path().ok_or("this process has no cgroup v2 path")?;
-        if let Some(parent) = own.parent() {
-            sweep_dead_siblings(parent, pid_namespace());
-        }
         choose_base(&own)
             .map(|base| Self { base })
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn sweep_siblings(&self) {
+        let Some(parent) = self.base.parent() else {
+            return;
+        };
+        if let Ok(claim) = fs::File::open(parent)
+            && claim.try_lock().is_ok()
+        {
+            sweep_dead_siblings(parent, pid_namespace());
+        }
+    }
+
+    pub(crate) fn leave(&self) {
+        let _ = fs::remove_dir(&self.base);
     }
 
     pub(crate) fn base(&self) -> &Path {
@@ -239,6 +256,21 @@ impl Group {
         self.dir.join(name)
     }
 
+    pub(crate) fn start(
+        &self,
+        args: &[CString],
+        env: &[CString],
+        stdin: BorrowedFd<'_>,
+        stdout: BorrowedFd<'_>,
+    ) -> io::Result<Pid> {
+        let group = fs::File::open(&self.dir)?;
+        restart_in_cgroup(group.as_fd(), args, env, stdin, stdout)
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub(crate) fn admit(&self, pid: u32) -> io::Result<()> {
         fs::write(self.file("cgroup.procs"), pid.to_string())
     }
@@ -263,10 +295,7 @@ impl Group {
             .split_whitespace()
             .filter_map(|pid| pid.parse::<i32>().ok())
         {
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
+            let _ = nix::sys::signal::kill(Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
         }
     }
 

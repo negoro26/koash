@@ -9,7 +9,7 @@ use shell_builtins::REGISTRY;
 use crate::common::{RpcClient, Scratch, Test};
 
 const MASK: &str = "[REDACTED]";
-const WORKERS: usize = 2;
+const WORKERS: usize = 4;
 const MIN_FRAGMENT: usize = 6;
 
 enum Origin {

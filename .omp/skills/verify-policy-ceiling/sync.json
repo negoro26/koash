@@ -746,8 +746,8 @@
    "fn run_sweep": "e4f3d0ee9547e02f",
    "fn serve_socket": "38bb989b242e6653",
    "fn serve_stdio": "61a2578a97185f91",
-   "fn start_process": "3e9d0488a8b0fe5c",
-   "fn start_sweeper": "cae4697cf0848960",
+   "fn start_process": "85a5f03168bd1fd8",
+   "fn start_sweeper": "b893a9de347e908e",
    "fn tombstone": "ed2625f58f752182"
   },
   "crates/shell-rpc/src/monitor/connection.rs": {

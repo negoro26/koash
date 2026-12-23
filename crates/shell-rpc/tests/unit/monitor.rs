@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::protocol::Envelope;
+use std::path::PathBuf;
 
 impl Monitor {
     pub(super) fn with(memory_mb: u64, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
@@ -185,11 +186,7 @@ fn a_clean_exit_reaps_the_helper_group_before_leaving() {
         "the exit path returned after {elapsed:?}, before the helper was reaped"
     );
     assert!(helper.life.gone());
-    assert!(
-        !own.join("helper").exists(),
-        "the helper group outlived the helper"
-    );
-    fs::remove_dir_all(&own).unwrap();
+    assert!(!own.exists(), "the server left its own group behind");
 }
 
 #[test]

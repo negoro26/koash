@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -17,6 +18,7 @@ use std::time::Duration;
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::signal::{SigSet, Signal, kill};
+use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -38,6 +40,7 @@ mod life;
 
 use life::{Life, Process};
 
+const ABI_MAX_ENV: &str = "KOA_LANDLOCK_ABI_MAX";
 const MAX_CONNECTIONS: usize = 64;
 const MAX_TOKEN_SKIPS: usize = 8;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
@@ -286,7 +289,7 @@ struct Shared {
     max_sessions: AtomicUsize,
     max_tombstones: usize,
     abi_max: Mutex<Option<OsString>>,
-    stop_sweep: Arc<(Mutex<bool>, Condvar)>,
+    stop_sweep: (Mutex<bool>, Condvar),
     cgroups: Option<Cgroups>,
     next_group: AtomicU64,
     next_token: AtomicU64,
@@ -324,7 +327,7 @@ impl Monitor {
         let limits = limits::Server::from_environment()?;
         let max_sessions = limits::max_sessions()?;
         let sweep_interval = limits::sweep_interval()?;
-        let abi_max = std::env::var_os("KOA_LANDLOCK_ABI_MAX");
+        let abi_max = std::env::var_os(ABI_MAX_ENV);
         let wanted = limits::cgroups_wanted()?;
         eprintln!(
             "koa: session limits: {} MiB of memory per session, {}",
@@ -365,7 +368,7 @@ impl Monitor {
             }
             return Err(e);
         }
-        start_sweeper(sweep_interval, Arc::clone(&monitor.0.stop_sweep));
+        start_sweeper(sweep_interval, monitor.clone());
         Ok(monitor)
     }
 
@@ -389,6 +392,9 @@ impl Monitor {
             helper.dismiss();
             let _ = helper.life.describe(LEAVE_GRACE);
         }
+        if let Some(cgroups) = &self.0.cgroups {
+            cgroups.leave();
+        }
     }
 
     fn with_server(limits: limits::Server, line_cap: usize, cgroups: Option<Cgroups>) -> Self {
@@ -409,7 +415,7 @@ impl Monitor {
             max_sessions: AtomicUsize::new(DEFAULT_MAX_SESSIONS),
             max_tombstones,
             abi_max: Mutex::new(None),
-            stop_sweep: Arc::new((Mutex::new(false), Condvar::new())),
+            stop_sweep: (Mutex::new(false), Condvar::new()),
             cgroups,
             next_group: AtomicU64::new(1),
             next_token: AtomicU64::new(1),
@@ -495,25 +501,36 @@ impl Monitor {
             }
         })?;
         let abi_max = lock(&self.0.abi_max).clone();
-        let (pid, mut gate) = start_process(theirs, self_cap, abi_max.as_ref())?;
-        let (group, dir) = match self.0.cgroups.as_ref() {
-            None => (None, None),
-            Some(cgroups) => match self.group_for(cgroups, &role, pid, granted.memory_mb) {
-                Ok((group, dir)) => (Some(group), Some(dir)),
-                Err(e) => {
-                    eprintln!(
-                        "koa: session `{}`: cgroup under {} refused: {e}",
-                        role.label(),
-                        cgroups.base().display()
-                    );
-                    let _ = kill(pid, Signal::SIGKILL);
-                    let _ = handoff.send((pid, None));
-                    return Err(std::io::Error::other(format!(
-                        "the session's cgroup could not be set up: {e}"
-                    )));
-                }
-            },
+        let refused = |e: std::io::Error, cgroups: &Cgroups| {
+            eprintln!(
+                "koa: session `{}`: cgroup under {} refused: {e}",
+                role.label(),
+                cgroups.base().display()
+            );
+            std::io::Error::other(format!("the session's cgroup could not be set up: {e}"))
         };
+        let group = match self.0.cgroups.as_ref() {
+            None => None,
+            Some(cgroups) => {
+                let name = group_name(&role, self.0.next_group.fetch_add(1, Ordering::Relaxed));
+                let created = cgroups.create(&name, granted.memory_mb);
+                Some(created.map_err(|e| refused(e, cgroups))?)
+            }
+        };
+        let started = start_process(theirs, self_cap, abi_max.as_ref(), group.as_ref());
+        let (pid, mut gate) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                if let Some(group) = &group {
+                    group.kill_and_remove();
+                }
+                return Err(match self.0.cgroups.as_ref() {
+                    Some(cgroups) => refused(e, cgroups),
+                    None => e,
+                });
+            }
+        };
+        let dir = group.as_ref().map(|group| group.dir().to_path_buf());
         let escalator = Arc::clone(&worker);
         if thread::Builder::new()
             .spawn(move || escalator.life.escalate())
@@ -536,22 +553,6 @@ impl Monitor {
         });
         let _ = handoff.send((pid, group));
         Ok(worker)
-    }
-
-    fn group_for(
-        &self,
-        cgroups: &Cgroups,
-        role: &Role,
-        pid: Pid,
-        memory: Mebibytes,
-    ) -> std::io::Result<(Group, PathBuf)> {
-        let name = group_name(role, self.0.next_group.fetch_add(1, Ordering::Relaxed));
-        let group = cgroups.create(&name, memory)?;
-        if let Err(e) = group.admit(pid.as_raw() as u32) {
-            group.kill_and_remove();
-            return Err(e);
-        }
-        Ok((group, cgroups.base().join(name)))
     }
 
     fn retire(&self, worker: &Arc<Worker>) {
@@ -824,15 +825,23 @@ fn start_process(
     control: UnixStream,
     self_cap: Option<Mebibytes>,
     abi_max: Option<&OsString>,
+    group: Option<&Group>,
 ) -> std::io::Result<(Pid, File)> {
     let (gate_read, gate_write) = std::io::pipe()?;
-    let mut command = Command::new("/proc/self/exe");
-    command.arg0("koa").arg("--worker");
+    let gate = File::from(OwnedFd::from(gate_write));
+    let mut args = vec![OsString::from("--worker")];
     if let Some(memory) = self_cap {
-        command.arg("--self-cap").arg(memory.to_string());
+        args.extend(["--self-cap".into(), memory.to_string().into()]);
     }
+    if let Some(group) = group
+        && let Ok(pid) = start_inside(group, &args, abi_max, control.as_fd(), gate_read.as_fd())
+    {
+        return Ok((pid, gate));
+    }
+    let mut command = Command::new("/proc/self/exe");
+    command.arg0("koa").args(args);
     if let Some(max) = abi_max {
-        command.env("KOA_LANDLOCK_ABI_MAX", max);
+        command.env(ABI_MAX_ENV, max);
     }
     let child = command
         .stdin(Stdio::from(OwnedFd::from(control)))
@@ -840,7 +849,38 @@ fn start_process(
         .spawn()?;
     let pid = Pid::from_raw(child.id() as i32);
     drop(child);
-    Ok((pid, File::from(OwnedFd::from(gate_write))))
+    if let Some(group) = group
+        && let Err(e) = group.admit(pid.as_raw() as u32)
+    {
+        let _ = kill(pid, Signal::SIGKILL);
+        let _ = waitpid(pid, None);
+        return Err(e);
+    }
+    Ok((pid, gate))
+}
+
+fn start_inside(
+    group: &Group,
+    args: &[OsString],
+    abi_max: Option<&OsString>,
+    stdin: BorrowedFd<'_>,
+    stdout: BorrowedFd<'_>,
+) -> std::io::Result<Pid> {
+    let text = |bytes: Vec<u8>| CString::new(bytes).map_err(std::io::Error::other);
+    let argv = std::iter::once(OsString::from("koa"))
+        .chain(args.iter().cloned())
+        .map(|arg| text(arg.into_vec()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let env = std::env::vars_os()
+        .filter(|(name, _)| abi_max.is_none() || name != ABI_MAX_ENV)
+        .chain(abi_max.map(|max| (ABI_MAX_ENV.into(), max.clone())))
+        .map(|(mut name, value)| {
+            name.push("=");
+            name.push(value);
+            text(name.into_vec())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    group.start(&argv, &env, stdin, stdout)
 }
 
 #[expect(
@@ -859,10 +899,13 @@ fn run_sweep() {
     }
 }
 
-fn start_sweeper(interval: Duration, stop: Arc<(Mutex<bool>, Condvar)>) {
+fn start_sweeper(interval: Duration, monitor: Monitor) {
     let _ = thread::Builder::new().spawn(move || {
-        let (state, wake) = &*stop;
+        let (state, wake) = &monitor.0.stop_sweep;
         loop {
+            if let Some(cgroups) = &monitor.0.cgroups {
+                cgroups.sweep_siblings();
+            }
             run_sweep();
             let stopped = lock(state);
             let (next, _) = wake
