@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
 use crate::{
     ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Last, Session, SpawnError, Stream,
-    group_stopped, replace_process, resume_group, spawn_external, wait_foreground,
+    WriteFaults, group_stopped, replace_process, resume_group, spawn_external, wait_foreground,
 };
 use nix::unistd::Pid;
 use shell_syntax::Span;
@@ -160,7 +160,7 @@ fn drain_loop(endpoint: Endpoint, fd: OwnedFd) {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let _ = write_endpoint(&endpoint, buf[..n].to_vec());
+                let _ = write_endpoint(&endpoint, buf[..n].to_vec(), &WriteFaults::default());
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,

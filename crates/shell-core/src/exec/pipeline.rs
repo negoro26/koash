@@ -19,7 +19,7 @@ use super::args::Args;
 use super::builtin::{Builtin, FusedStage, Placement, ReadBound, Registry, Signature, TxPolicy};
 use super::compound;
 use super::detach;
-use super::diagnostics::diag_cause;
+use super::diagnostics::{diag, diag_cause};
 use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
 use super::quote::{Quote, quote};
 use super::redirect;
@@ -342,9 +342,16 @@ fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut 
         }
         session.last_status = end.status;
         traps::fire_pending(session, ctx.terminal, ctx.registry);
-        if session.fds.faults().take_broken_pipe() {
-            session.last_status = Status::BROKEN_PIPE;
-            return stop(session, Status::BROKEN_PIPE);
+        if let Some(status) = session.fds.faults().take_signal() {
+            if status != Status::BROKEN_PIPE {
+                report(
+                    session,
+                    ctx,
+                    &diag(Code::Stdout, "file size limit exceeded (ulimit -f)"),
+                );
+            }
+            session.last_status = status;
+            return stop(session, status);
         }
         if end.flow != Flow::Next {
             return end.flow;

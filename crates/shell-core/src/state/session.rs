@@ -452,6 +452,12 @@ impl Session {
 
     pub fn set_soft_limit(&mut self, resource: Resource, soft: u64) {
         self.soft_limits.insert(resource as i32, soft);
+        self.apply_file_limit();
+    }
+
+    pub(crate) fn apply_file_limit(&self) {
+        let limit = self.soft_limit(Resource::RLIMIT_FSIZE).unwrap_or(u64::MAX);
+        self.fds.faults().set_file_limit(limit);
     }
 
     pub(crate) fn child_soft_limits(&self) -> Vec<(i32, u64)> {
