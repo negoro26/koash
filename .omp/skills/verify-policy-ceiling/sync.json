@@ -694,21 +694,21 @@
    "Session::adopt": "bb1876357785eeb8",
    "Session::adopt_handoff": "5b3c9d89b6bbc3f6",
    "Session::handoff": "345ab47271ad3a5c",
-   "Session::restore": "fb1aee8fca192bf5",
+   "Session::restore": "84560dc7185d6e4d",
    "Session::snapshot": "293838ce1438d7df",
    "struct ForkImage": "0e54cd563b78c190",
    "struct SessionSnapshot": "8de5e1c2af64cf18",
-   "struct SessionState": "4c76e4f699b00db6"
+   "struct SessionState": "ae49f32755523081"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "07396201c5af1d49",
+   "Session::blank": "e73ad4cdffa4b65f",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "675d1dc251e82c94",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "dc8a58a67590d40d",
    "Session::fork_image": "785fe42e0d0ea220",
-   "Session::from_fork_image": "b5dfee7be87589cf",
+   "Session::from_fork_image": "c0210cb46973abdb",
    "Session::gate": "84f98267bfc75356",
    "Session::landlock_ruleset": "f921438a67316c41",
    "Session::prepare_confinement": "e340c3e3127f8ab4",
@@ -716,10 +716,10 @@
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "7701a7b72b6d52f3"
+   "struct Session": "697359bd35f766b4"
   },
   "crates/shell-core/src/sys/exec.rs": {
-   "fn prepare": "451cafabbe8f622d",
+   "fn prepare": "24896c23f6dc006d",
    "fn prepare_child": "c8c68af299264ed8"
   },
   "crates/shell-rpc/src/handoff.rs": {
