@@ -188,6 +188,15 @@ pub trait Builtin: Sync {
         None
     }
 
+    fn output_files(
+        &self,
+        _session: &mut Session,
+        _args: &[String],
+        _wants_text: bool,
+    ) -> Option<Vec<std::fs::File>> {
+        None
+    }
+
     fn text_writes(&self, _args: &[String]) -> Option<Vec<String>> {
         None
     }

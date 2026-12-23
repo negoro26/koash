@@ -19,6 +19,7 @@ use super::args::Args;
 use super::builtin::{Builtin, FusedStage, Placement, ReadBound, Registry, Signature, TxPolicy};
 use super::compound;
 use super::detach;
+use super::diagnostics::diag_cause;
 use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
 use super::quote::{Quote, quote};
 use super::redirect;
@@ -26,8 +27,8 @@ use super::sink::{Base, Sink, Terminal};
 use super::timing;
 use super::traps;
 use super::wiring::{
-    Launched, Link, Plan, finish_foreground, launch_external, pipe, read_bounded,
-    read_pipe_watching,
+    Copying, Launched, Link, Plan, any_open_for_output, copy_files, finish_foreground,
+    launch_external, pipe, read_bounded, read_pipe_watching,
 };
 
 pub use crate::Flow;
@@ -1051,12 +1052,31 @@ fn run_native(
     result
 }
 
+fn settle_copies(
+    copies: Vec<(usize, Copying<'_>)>,
+    exits: &mut [Exit],
+    stages: &[Stage],
+    sink: &Sink,
+) {
+    for (idx, copying) in copies {
+        let result = copying
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("copy thread failed")));
+        if let Err(e) = result {
+            let diag = diag_cause(Code::Read, stages[idx].label(), &e);
+            sink.diag(&diag);
+            exits[idx] = Exit::Done(diag.code.status());
+        }
+    }
+}
+
 fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bool) -> StagesEnd {
     let ambient = session.fds.clone();
     let single = stages.len() == 1;
     let mut link = Link::None;
     let mut launched = Launched::default();
     let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());
+    let mut copies = Vec::new();
     let mut inherited = Status::OK;
     let mut fatal = false;
     let mut aborted = false;
@@ -1166,11 +1186,35 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         &ambient,
                         plan.ctx.terminal,
                         produces_table,
-                    )
+                    ) || (builtin.streams_stdin(&stage.argv[1..], true)
+                        && downstream_takes_bytes(&stages[idx + 1..]))
                 } else {
                     sink.wants_text()
                 });
                 let watch = launched.pgid.filter(|_| session.interactive());
+                let streams = piped
+                    && watch.is_none()
+                    && stage.is_bare_builtin().is_some()
+                    && !may_overwrite_files(&stages[idx + 1..]);
+                let input = match input {
+                    Link::Pipe(fd) if streams && is_identity_cat(stage) => {
+                        settle(&mut exits, &mut link, carried);
+                        link = Link::Pipe(fd);
+                        continue;
+                    }
+                    other => other,
+                };
+                if streams
+                    && let Some(files) =
+                        builtin.output_files(session, &stage.argv[1..], fds.wants_text())
+                    && !any_open_for_output(&files, &ambient)
+                    && let Ok((reader, copying)) = copy_files(plan, files)
+                {
+                    copies.push((idx, copying));
+                    settle(&mut exits, &mut link, carried);
+                    link = Link::Pipe(reader);
+                    continue;
+                }
                 let result = builtin_input(*builtin, stage, input, &mut fds, &ambient, watch, plan)
                     .and_then(|value| {
                         isolated(session, !single, Ok(Value::Empty), |session| {
@@ -1267,6 +1311,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         _ => None,
     };
     let Some(pgid) = launched.pgid else {
+        settle_copies(copies, &mut exits, stages, plan.sink);
         let codes: Vec<Status> = exits
             .iter()
             .map(|e| match e {
@@ -1317,6 +1362,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         &summary,
         None,
     );
+    settle_copies(copies, &mut exits, stages, plan.sink);
     let codes: Vec<Status> = exits
         .iter()
         .map(|exit| match exit {
@@ -1442,6 +1488,41 @@ fn redirects_stdout(redirs: &[Redirection]) -> bool {
                     | RedirectKind::DupWrite
             )
     })
+}
+
+fn may_overwrite_files(rest: &[Stage]) -> bool {
+    rest.iter().any(|stage| {
+        let names_output = match stage.kind {
+            Kind::Builtin(builtin) => builtin
+                .text_writes(&stage.argv[1..])
+                .is_some_and(|files| !files.is_empty()),
+            Kind::External(_) => false,
+            _ => true,
+        };
+        names_output
+            || stage.redirs.iter().any(|r| {
+                matches!(
+                    r.kind,
+                    RedirectKind::Write
+                        | RedirectKind::Append
+                        | RedirectKind::Clobber
+                        | RedirectKind::ReadWrite
+                        | RedirectKind::WriteBoth
+                        | RedirectKind::AppendBoth
+                ) && !is_dev_null(&r.target)
+            })
+    })
+}
+
+fn is_dev_null(word: &Word) -> bool {
+    matches!(word.parts.as_slice(), [WordPart::Literal { text, .. }] if text == "/dev/null")
+}
+
+fn downstream_takes_bytes(rest: &[Stage]) -> bool {
+    rest.iter()
+        .find(|stage| !is_identity_cat(stage) || stage.has_redirs())
+        .and_then(|stage| stage.builtin()?.read_bound(&stage.argv[1..]))
+        .is_some_and(|bound| matches!(bound, ReadBound::Bytes(_)))
 }
 
 fn downstream_takes_text(
