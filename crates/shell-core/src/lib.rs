@@ -16,7 +16,7 @@ pub use state::kill::KillSwitch;
 pub use state::ledger::{Ledger, TxRecord};
 pub use state::scope::{ForkImage, SessionSnapshot};
 pub use state::session::{
-    Flow, Function, Isolation, Job, JobState, Last, Refusal, Reports, Session, cap_process,
+    Flow, Function, Job, JobState, Last, Refusal, Reports, Session, cap_process,
 };
 pub use state::vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};
 pub use sys::exec::{

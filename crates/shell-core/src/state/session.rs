@@ -210,10 +210,6 @@ impl Refusal {
     }
 }
 
-pub struct Isolation {
-    pub protected_root: PathBuf,
-}
-
 pub struct Session {
     retained: Pool,
     pub cwd: Cwd,
@@ -245,7 +241,7 @@ pub struct Session {
     pub ledger: Ledger,
     pub taint: TaintLevel,
     pub seen_secrets: Arc<SeenSecrets>,
-    pub isolation: Option<Isolation>,
+    pub protected_root: Option<PathBuf>,
     pub last_active_at: Instant,
     pub idle_ttl: Duration,
     pub kill: KillSwitch,
@@ -294,7 +290,7 @@ impl Session {
             ledger: Ledger::new(undo_store),
             taint: TaintLevel::TrustedLocal,
             seen_secrets: Arc::default(),
-            isolation: None,
+            protected_root: None,
             last_active_at: Instant::now(),
             idle_ttl: Duration::from_secs(900),
             kill: KillSwitch::default(),
@@ -607,9 +603,7 @@ impl Session {
         child.idle_ttl = Duration::from_secs(300);
         child.ledger.next_id = image.ledger_next_id;
         if image.isolated {
-            child.isolation = Some(Isolation {
-                protected_root: child.cwd.to_path_buf(),
-            });
+            child.protected_root = Some(child.cwd.to_path_buf());
         }
         child
     }
