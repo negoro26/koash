@@ -771,3 +771,20 @@ a
 b
 0
 1
+
+#### grep prefixes over the rows of several files or an earlier grep reach every later stage
+## setup: printf 'ax\nb\nx1\n' > a; printf 'c\nx2\n' > b
+cat a b | grep -n x | head -n 2; cat a b | grep -n x | tail -n 1; cat a b | grep -vn x | grep -n b | cat
+grep -n x a b | grep -n 1 | tail -n 5; cat a b | grep -H x2 | head; cat a b | grep -Hn x | tail -n 1 | /bin/cat
+cat a b | grep -n x | where file == b | select line text | to compact
+---
+1:ax
+3:x1
+5:x2
+1:2:b
+1:a:1:ax
+2:a:3:x1
+(standard input):x2
+(standard input):5:x2
+@schema:line|text
+2¦x2

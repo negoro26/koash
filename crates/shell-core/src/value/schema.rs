@@ -39,6 +39,11 @@ impl Column {
         self
     }
 
+    pub fn unmarked(mut self) -> Self {
+        self.text = false;
+        self
+    }
+
     pub const fn detail(mut self) -> Self {
         self.detail = true;
         self
