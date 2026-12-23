@@ -19,7 +19,7 @@ use super::args::Args;
 use super::builtin::{Builtin, FusedStage, Placement, ReadBound, Registry, Signature, TxPolicy};
 use super::compound;
 use super::detach;
-use super::expand::{ExpandError, Expanded, Expander, Failure};
+use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
 use super::quote::{Quote, quote};
 use super::redirect;
 use super::sink::{Base, Sink, Terminal};
@@ -452,12 +452,12 @@ fn run_pipeline(
         let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
         detach::stage(session, ctx, text)
     };
-    let compound_background = background
-        && pipeline
+    let expands_in_child = background
+        && !pipeline
             .commands
             .iter()
-            .any(|c| !matches!(c, Command::Simple(_)));
-    let built = if compound_background {
+            .all(|command| starts_directly(session, ctx, command));
+    let built = if expands_in_child {
         None
     } else {
         match build_stages(session, pipeline, ctx, !background && single) {
@@ -884,6 +884,20 @@ fn build_stages<'a>(
         })
         .collect::<Result<_, _>>()
         .map(Stages::Many)
+}
+
+fn starts_directly(session: &Session, ctx: &Ctx<'_>, command: &Command) -> bool {
+    let Command::Simple(simple) = command else {
+        return false;
+    };
+    let name = match simple.words.first().map(|word| word.parts.as_slice()) {
+        Some([WordPart::Literal { text, .. }]) => text,
+        _ => return false,
+    };
+    simple.assignments.is_empty()
+        && ctx.registry.lookup(name).is_none()
+        && session.function(name).is_none()
+        && simple.words.iter().all(expands_quietly)
 }
 
 fn failed_stage<'a>(

@@ -272,6 +272,27 @@ fn pure_word(word: &Word) -> bool {
     })
 }
 
+pub(crate) fn expands_quietly(word: &Word) -> bool {
+    parts_expand_quietly(&word.parts)
+}
+
+fn parts_expand_quietly(parts: &[WordPart]) -> bool {
+    parts.iter().all(|part| match part {
+        WordPart::Literal { .. }
+        | WordPart::Escaped { .. }
+        | WordPart::SingleQuoted { .. }
+        | WordPart::Tilde { .. } => true,
+        WordPart::DoubleQuoted { parts, .. } => parts_expand_quietly(parts),
+        WordPart::Param(p) => {
+            matches!(
+                p.param,
+                Param::Named(_) | Param::Positional(_) | Param::Special(_)
+            ) && matches!(p.op, ParamOp::Get | ParamOp::Length)
+        }
+        _ => false,
+    })
+}
+
 fn scalar_param(p: &ParamExpansion) -> bool {
     let scalar = match &p.param {
         Param::Named(_) | Param::Positional(_) => true,

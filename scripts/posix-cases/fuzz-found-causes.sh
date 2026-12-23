@@ -1,11 +1,11 @@
 #### a pipeline stage that fails to expand fails alone
-echo a | echo $((1/0)) | cat; echo "after $? ${PIPESTATUS[*]}"
-echo a | cat ${nope:?gone} | cat; echo "after $? ${PIPESTATUS[*]}"
+true | echo $((1/0)) | cat; echo "after $? ${PIPESTATUS[*]}"
+true | cat ${nope:?gone} | cat; echo "after $? ${PIPESTATUS[*]}"
 set -u
-echo a | echo $nope | cat; echo "after $? ${PIPESTATUS[*]}"
+true | echo $nope | cat; echo "after $? ${PIPESTATUS[*]}"
 echo $nope | cat; echo "after $? ${PIPESTATUS[*]}"
-echo a | cat $nope; echo "after $? ${PIPESTATUS[*]}"
-x=$(echo b | echo $nope | wc -l); echo "x=$x"
+true | cat $nope; echo "after $? ${PIPESTATUS[*]}"
+x=$(true | echo $nope | wc -l); echo "x=$x"
 
 #### pipefail and errexit still see the failed stage
 (set -euo pipefail; echo $nope | cat; echo no); echo "rc $?"
@@ -53,3 +53,10 @@ p=file.tar; e=; echo "${p^^$e}" "${p^$e}" "${p^^""}"; P=ABC; echo "${P,,$e}" "${
 f() { cat; }
 type f | head -n 1; type f | tail -n 1; type f | tail -n +2 | head -n 2; type f | grep -c .
 export V=$'one\ntwo\nthree'; env | grep -A0 two; env | grep -c '^two$'
+
+#### a background command expands once, and only in its own process
+echo $(echo run >> log) & wait; true $(echo run >> log) & wait; /bin/echo $(echo run >> log) & wait
+true | echo $(echo run >> log) & wait; x=$(echo run >> log) & wait; wc -l < log
+i=0; echo $((i++)) & wait; /bin/echo $((i++)) & wait; /bin/echo ${n:=set} & wait; echo "i=$i n=$n"
+f() { echo "f $1"; }; v='a b'; f $((i++)) & wait; /bin/echo "$v" $v > out & wait; cat out; echo "i=$i"
+/bin/sleep 0 & wait $!; echo "rc $?"; V=1 /bin/sh -c 'echo $V' & wait
