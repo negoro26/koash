@@ -16,7 +16,21 @@ f() { local -a 'l=(x y)'; declare -p l; }; f
 readonly -a 'r=(x y)'; declare -p r
 declare -a 'g=(x) y'; declare -p g
 
+#### an empty value is a value in every declaration
+x=5; declare x=; echo "[${x-unset}]"; x=5; export x=; echo "[${x-unset}]"; x=5; declare x+=; echo "[$x]"
+export DRY_RUN=1; export DRY_RUN=; /usr/bin/env | /bin/grep '^DRY_RUN='; export E="" F=''; /usr/bin/env | /bin/grep -c '^[EF]=$'
+f() { local v= w="$1"; echo "[${v-unset}${w-unset}]"; v=1; }; v=9; f ""; echo $v
+readonly r=; echo "[${r-unset}]"; declare -i n=; echo "[$n]"; declare -a a=; echo ${#a[@]}; declare -u u=; echo "[${u-unset}]"
+declare none; echo "[${none-unset}]"; export none2; echo "[${none2-unset}]"
+set -u; g() { local q=""; echo "[$q]"; }; g; echo ok
+
+#### a declared element makes an array and local needs a function
+declare 'a[1]'; echo $?; a[2]=x; echo "${!a[@]}"; declare -A 'm[k]'; echo $?; m[z]=1; echo "${!m[@]}"
+x=5; declare 'x[3]'; echo "${x[0]} ${#x[@]}"
+(local) 2>/dev/null; echo $?; (local v) 2>/dev/null; echo $?; (local v=1) 2>/dev/null; echo $?; f() { local; echo $?; }; f
+
 #### declare and readonly refuse what is not one assignment
+(export 'a[1]') 2>/dev/null; echo $?; (readonly 'a[1]') 2>/dev/null; echo $?
 (export 'a[1]=5') 2>/dev/null; echo $?
 (readonly 'a[1]=5') 2>/dev/null; echo $?
 (declare 'a[1=5') 2>/dev/null; echo $?

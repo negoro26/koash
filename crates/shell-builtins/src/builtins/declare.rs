@@ -214,6 +214,10 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
 
 fn run_decl(spec: &Spec, session: &mut Session, args: &[String]) -> Run {
     let args = Args::parse(spec.sig, args)?;
+    if spec.locality == Locality::Always && !session.vars.in_function() {
+        refuse(session, spec, "can only be used in a function");
+        return Ok(Value::Empty);
+    }
     match request(spec, &args, session.vars.in_function()) {
         Request::Functions(names) => Ok(list_functions(session, names)),
         Request::Declarations { keep, names } => {
@@ -291,6 +295,7 @@ struct Operand<'a> {
     name: Name,
     append: bool,
     action: Action<'a>,
+    subscripted: bool,
     value: &'a str,
 }
 
@@ -320,20 +325,16 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
     } else {
         return None;
     };
-    let action = if let Some(subscript) = subscript {
-        if !assigns {
-            return None;
-        }
-        Action::Element(subscript)
-    } else if rest.is_empty() {
-        Action::Bare
-    } else {
-        Action::Scalar(rest)
+    let action = match subscript {
+        _ if !assigns => Action::Bare,
+        Some(subscript) => Action::Element(subscript),
+        None => Action::Scalar(rest),
     };
     Some(Operand {
         name,
         append,
         action,
+        subscripted: subscript.is_some(),
         value: rest,
     })
 }
@@ -370,8 +371,7 @@ fn apply_operand(
     local: bool,
 ) -> bool {
     let elements = spec.locality != Locality::Never;
-    let parsed =
-        parse_operand(operand).filter(|op| elements || !matches!(op.action, Action::Element(_)));
+    let parsed = parse_operand(operand).filter(|op| elements || !op.subscripted);
     let Some(op) = parsed else {
         refuse(
             session,
@@ -437,7 +437,8 @@ fn apply_kind(
     existing: Option<&VarValue>,
     attrs: &Attributes,
 ) -> bool {
-    let Some(want) = attrs.array else {
+    let implied = op.subscripted && !matches!(existing, Some(VarValue::Assoc(_)));
+    let Some(want) = attrs.array.or(implied.then_some(ArrayKind::Indexed)) else {
         return true;
     };
     let refusal = match (existing, want) {
