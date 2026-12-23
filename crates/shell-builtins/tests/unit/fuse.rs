@@ -31,7 +31,7 @@ fn unchanged(first: &[&str], second: &[&str]) -> bool {
 
 #[test]
 fn windows_are_carried_by_the_cat_stage() {
-    let cases: [(&[&str], Window); 8] = [
+    let cases: [(&[&str], Window); 14] = [
         (&["last", "3"], Window::Last(3)),
         (&["last"], Window::Last(1)),
         (&["first", "4"], Window::First(4)),
@@ -40,6 +40,12 @@ fn windows_are_carried_by_the_cat_stage() {
         (&["tail"], Window::Last(10)),
         (&["skip", "5"], Window::From(6)),
         (&["tail", "-n", "+5"], Window::From(5)),
+        (&["head", "-2"], Window::First(2)),
+        (&["head", "-n2"], Window::First(2)),
+        (&["head", "--lines=2"], Window::First(2)),
+        (&["tail", "-7"], Window::Last(7)),
+        (&["tail", "-n+5"], Window::From(5)),
+        (&["tail", "--lines", "7"], Window::Last(7)),
     ];
     for (verb, window) in cases {
         let cat =

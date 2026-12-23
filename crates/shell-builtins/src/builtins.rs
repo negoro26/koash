@@ -1,7 +1,7 @@
 pub(crate) mod common;
 mod dry_read;
 mod fs_ops;
-mod slice;
+pub(crate) mod slice;
 mod source;
 
 mod alias;

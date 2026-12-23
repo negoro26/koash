@@ -8,6 +8,7 @@ use shell_core::value::Value;
 use crate::builtins::cat;
 use crate::builtins::common::{GrepPlan, Window, parse_digits};
 use crate::builtins::ls::{self, LsPlan};
+use crate::builtins::slice::line_window;
 
 pub(crate) enum Fused {
     Window(Window),
@@ -52,14 +53,11 @@ fn window_of(stage: &Stage<'_>) -> Option<(Window, Option<&'static [&'static str
             Window::From(parse_digits(n)?.saturating_add(1)),
             Some(drop_none),
         ),
-        ("head", []) => (Window::First(10), None),
-        ("head", ["-n", n]) => (Window::First(parse_digits(n)?), None),
-        ("tail", []) => (Window::Last(10), None),
-        ("tail", ["-n", n]) => match n.strip_prefix('+') {
-            Some(from) => (Window::From(parse_digits(from)?.max(1)), Some(tail_all)),
-            None => (Window::Last(parse_digits(n)?), None),
-        },
-        _ => return None,
+        (name, _) => {
+            let window = line_window(name, builtin.signature(), stage.argv().get(1..)?)?;
+            let rewrite = matches!(window, Window::From(_)).then_some(tail_all);
+            (window, rewrite)
+        }
     })
 }
 
