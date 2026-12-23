@@ -130,6 +130,9 @@ fn verbs(n: &str) -> Vec<String> {
         format!("head -n {n}"),
         format!("tail -n {n}"),
         format!("tail -n +{n}"),
+        format!("head -{n}"),
+        format!("tail -{n}"),
+        format!("tail -n+{n}"),
     ]
 }
 

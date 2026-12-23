@@ -142,6 +142,25 @@ pub(super) fn trims_from_end(sig: &'static Signature, raw_args: &[String]) -> Op
         .then(|| format!("-{key} {value}"))
 }
 
+pub(crate) fn line_window(
+    name: &str,
+    sig: &'static Signature,
+    raw_args: &[String],
+) -> Option<Window> {
+    let end = match name {
+        "head" => End::Head,
+        "tail" => End::Tail,
+        _ => return None,
+    };
+    let args = Args::parse(sig, raw_args).ok()?;
+    let plain = args.operands.is_empty() && !["r", "q", "v"].iter().any(|flag| args.has(flag));
+    match selection(sig, end, &args).ok()? {
+        (Unit::Lines, Window::From(from)) if plain => Some(Window::From(from.max(1))),
+        (Unit::Lines, window) if plain => Some(window),
+        _ => None,
+    }
+}
+
 pub(super) fn head_read_bound(sig: &'static Signature, raw_args: &[String]) -> Option<ReadBound> {
     Args::parse(sig, raw_args)
         .ok()
