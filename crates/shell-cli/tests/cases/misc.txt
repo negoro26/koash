@@ -405,3 +405,9 @@ cd link; PWD=$PWD $KOA -c 'echo $PWD; pwd; pwd -P'
 $PWD/link
 $PWD/link
 $PWD/real
+
+#### a signal ignored at entry stays ignored and is listed
+/bin/sh -c 'trap "" USR1; exec "$KOA" -c "trap; kill -USR1 \$\$; echo alive"'
+---
+trap -- '' SIGUSR1
+alive

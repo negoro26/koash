@@ -48,6 +48,7 @@ fn multibyte_char_waits_for_every_byte() {
 #[test]
 fn unknown_sequences_are_skipped_whole() {
     assert!(matches!(parse(b"\x1b[200~x"), Parsed::Skip(6)));
+    assert!(matches!(parse(b"\x1b\xff"), Parsed::Skip(2)));
     assert!(matches!(parse(b"\x1b["), Parsed::More));
     assert!(matches!(parse(b"\x1b"), Parsed::More));
 }
