@@ -16,3 +16,6 @@ printf 'one x' > a; printf 'two x\n' > b; grep x a b | head -n 5; grep -h x a b 
 #### mapfile and read take whole lines, odd bytes and the rest of the input
 printf 'a\\tb\nc  d\n\ne' > f; mapfile -t m < f; declare -p m; mapfile m < f; echo "${#m[@]}|${m[3]}|"; { mapfile -t -n 2 m; read -r x; read -r y; echo "[$x][$y]"; } < f; echo "${m[@]}"
 printf 'a\0b\nc' > z; mapfile -t m < z; echo "${m[@]}"; while read a b; do echo "[$a][$b]"; done < f; while IFS= read -r l || [ -n "$l" ]; do echo "[$l]"; done < f; mapfile -d c -t m < f; echo "${#m[@]}"; printf 'x\\\ny\n' > c; read v < c; echo "$v"
+
+#### an inverted grep stops as soon as it knows enough
+yes | grep -qv n; echo $?; yes | grep -v n | head -n 2; yes | grep -nv n | head -n 1; seq 300000 > f; grep -v 1 f | head -n 2; grep -nv 1 f f | head -n 3; cat f f | grep -v 1 | head -n 2; grep -lv 1 f; cat f f | grep -cv 1

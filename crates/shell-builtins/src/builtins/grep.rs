@@ -417,6 +417,42 @@ struct Probed<'a> {
     binary: Rc<Cell<bool>>,
 }
 
+struct Until<R> {
+    reader: R,
+    stopped: Rc<Cell<bool>>,
+}
+
+impl<R: io::Read> io::Read for Until<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stopped.get() {
+            return Ok(0);
+        }
+        self.reader.read(buf)
+    }
+}
+
+fn search_reader(
+    searcher: &mut Searcher,
+    matcher: &LineMatcher,
+    reader: impl io::Read,
+    mut sink: impl FnMut(u64, &[u8]) -> io::Result<bool>,
+) -> io::Result<()> {
+    let stopped = Rc::new(Cell::new(false));
+    let until = Until {
+        reader,
+        stopped: Rc::clone(&stopped),
+    };
+    let sink = Bytes(|line: u64, raw: &[u8]| {
+        if stopped.get() {
+            return Ok(false);
+        }
+        let more = sink(line, raw)?;
+        stopped.set(!more);
+        Ok(more)
+    });
+    searcher.search_reader(matcher, until, sink)
+}
+
 impl Probed<'_> {
     fn search(
         self,
@@ -425,8 +461,8 @@ impl Probed<'_> {
         sink: impl FnMut(u64, &[u8]) -> io::Result<bool>,
     ) -> io::Result<()> {
         match self.input {
-            Input::Slice(bytes) => searcher.search_slice(matcher, bytes, Bytes(sink)),
-            Input::Reader(reader) => searcher.search_reader(matcher, reader, Bytes(sink)),
+            Input::Slice(bytes) => search_reader(searcher, matcher, bytes, sink),
+            Input::Reader(reader) => search_reader(searcher, matcher, reader, sink),
         }
     }
 }
@@ -1236,38 +1272,26 @@ pub(super) fn grep_files(session: &mut Session, files: &[&str], plan: &GrepPlan)
             opened.and_then(|file| {
                 let reader = NulMap::new(file, Rc::clone(&binary), true);
                 if plan.count {
-                    searcher.search_reader(
-                        &matcher,
-                        reader,
-                        Bytes(|_, _| {
-                            total += 1;
-                            Ok(true)
-                        }),
-                    )
+                    search_reader(&mut searcher, &matcher, reader, |_, _| {
+                        total += 1;
+                        Ok(true)
+                    })
                 } else if let Some(sink) = text_out.as_mut() {
-                    searcher.search_reader(
-                        &matcher,
-                        reader,
-                        Bytes(|line, raw| {
-                            if binary.get() {
-                                return Ok(keep.found_binary());
-                            }
-                            keep.offered = true;
-                            Ok(sink.write_match(operand, Prefix::NONE, line, raw))
-                        }),
-                    )
+                    search_reader(&mut searcher, &matcher, reader, |line, raw| {
+                        if binary.get() {
+                            return Ok(keep.found_binary());
+                        }
+                        keep.offered = true;
+                        Ok(sink.write_match(operand, Prefix::NONE, line, raw))
+                    })
                 } else {
-                    searcher.search_reader(
-                        &matcher,
-                        reader,
-                        Bytes(|line, raw| {
-                            if binary.get() {
-                                Ok(keep.found_binary())
-                            } else {
-                                Ok(keep.offer(files, index, line, raw))
-                            }
-                        }),
-                    )
+                    search_reader(&mut searcher, &matcher, reader, |line, raw| {
+                        if binary.get() {
+                            Ok(keep.found_binary())
+                        } else {
+                            Ok(keep.offer(files, index, line, raw))
+                        }
+                    })
                 }
             })
         } else {
