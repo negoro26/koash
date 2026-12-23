@@ -469,3 +469,7 @@ fn format_human_size(bytes: u64, out: &mut String) {
     let prec = usize::from(value < 10.0);
     let _ = write!(out, "{value:.prec$}{}", UNITS[unit]);
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/value/fit.rs"]
+mod tests;

@@ -45,10 +45,12 @@ fn dry_run_blocks_every_construct_that_would_mutate() -> Test {
     );
     let builtin = rpc.request(
         "exec",
-        json!({"session_id": sid, "command": "g() { echo from-g; }; g; ls", "policy": {"dry_run": true}}),
+        json!({"session_id": sid, "command": "g() { echo from-g; }; g; ls; \"echo\" 'from'-\"quoted\"", "policy": {"dry_run": true}}),
     )?;
     assert!(
-        !mentions(&builtin, "policy_blocked") && mentions(&builtin, "from-g"),
+        !mentions(&builtin, "policy_blocked")
+            && mentions(&builtin, "from-g")
+            && mentions(&builtin, "from-quoted"),
         "{builtin:?}"
     );
     Ok(())
