@@ -28,7 +28,11 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(Stat, &SIGNATURE, run);
+builtin!(Stat, &SIGNATURE, run, system_text = system_text);
+
+fn system_text(args: &[String]) -> bool {
+    Args::parse(&SIGNATURE, args).is_ok_and(|args| !args.operands.is_empty())
+}
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;

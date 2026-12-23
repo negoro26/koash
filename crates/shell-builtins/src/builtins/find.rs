@@ -1,9 +1,10 @@
+use std::fs::FileType;
 use std::path::Path;
 
-use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use shell_core::Session;
-use shell_core::value::{Code, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::sys::pattern::Pattern;
+use shell_core::value::{Code, Record, Rows, Value, record};
 
 use super::common::{check_killed, metadata_operand, usage_error};
 use super::fs_ops::{child_label, describe, fail};
@@ -24,30 +25,41 @@ record! {
 enum Kind {
     Dir,
     File,
+    Symlink,
+    Special,
 }
 
 impl Kind {
-    fn of(is_dir: bool) -> Self {
-        if is_dir { Self::Dir } else { Self::File }
+    fn of(file_type: FileType) -> Self {
+        if file_type.is_dir() {
+            Self::Dir
+        } else if file_type.is_file() {
+            Self::File
+        } else if file_type.is_symlink() {
+            Self::Symlink
+        } else {
+            Self::Special
+        }
     }
 
     fn text(self) -> &'static str {
         match self {
             Self::Dir => "dir",
-            Self::File => "file",
+            Self::File | Self::Special => "file",
+            Self::Symlink => "symlink",
         }
     }
 }
 
 struct Filter {
     kind: Option<Kind>,
-    name: Option<GlobMatcher>,
+    names: Vec<Pattern>,
 }
 
 impl Filter {
     fn accepts(&self, kind: Kind, name: &str) -> bool {
         self.kind.is_none_or(|want| want == kind)
-            && self.name.as_ref().is_none_or(|glob| glob.is_match(name))
+            && self.names.iter().all(|pattern| pattern.matches(name))
     }
 }
 
@@ -65,13 +77,12 @@ fn row(display: &str, kind: Kind, size: u64) -> FindRow<'_> {
 
 static SIGNATURE: Signature = Signature {
     name: "find",
-    description: "Walk directory tree respecting ignore rules",
+    description: "Walk directory tree, hidden and ignored entries included",
     flags: &[
-        Flag::predicate("type", "d or dir, f or file").with_short('t'),
+        Flag::predicate("type", "d or dir, f or file, l or symlink").with_short('t'),
         Flag::predicate("name", "glob matched against the file name"),
         Flag::predicate("iname", "like -name, ignoring case"),
         Flag::predicate("maxdepth", "descend at most N levels"),
-        Flag::long_switch("hidden", "include entries whose name starts with a dot"),
     ],
     columns: <FindRow<'static> as Record>::COLUMNS,
     strict_options: true,
@@ -90,7 +101,7 @@ fn walk_error(err: &ignore::Error) -> Option<(&Path, &std::io::Error)> {
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let usage = "find [DIR...] [-type d|f] [-name GLOB] [-iname GLOB] [-maxdepth N] [--hidden]";
+    let usage = "find [DIR...] [-type d|f|l] [-name GLOB] [-iname GLOB] [-maxdepth N]";
     let default_root = ["."];
     let roots: &[&str] = if args.operands.is_empty() {
         &default_root
@@ -101,25 +112,23 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         None => None,
         Some("d" | "dir") => Some(Kind::Dir),
         Some("f" | "file") => Some(Kind::File),
+        Some("l" | "symlink") => Some(Kind::Symlink),
         Some(other) => {
             return Err(usage_error(format!("find: unknown type '{other}'"), usage));
         }
     };
     let max_depth = args.number::<usize>(&SIGNATURE, "maxdepth")?;
-    let name = match args.value("iname").or(args.value("name")) {
-        None => None,
-        Some(pattern) => {
-            let glob = GlobBuilder::new(pattern)
-                .case_insensitive(args.value("iname").is_some())
-                .build()
-                .map_err(|e| StructuredDiagnostic::new(Code::Glob, e.to_string(), None, None))?;
-            Some(glob.compile_matcher())
-        }
-    };
-    let filter = Filter { kind, name };
+    let names = [("name", false), ("iname", true)]
+        .into_iter()
+        .filter_map(|(flag, fold)| {
+            let pattern = args.value(flag)?;
+            Some(Pattern::compile(&[(pattern, false)]).folded(fold))
+        })
+        .collect();
+    let filter = Filter { kind, names };
     let mut rows = Rows::of::<FindRow>(0);
     for &label in roots {
-        let (root, meta) = match metadata_operand(session, label, true) {
+        let (root, meta) = match metadata_operand(session, label, false) {
             Ok(pair) => pair,
             Err(err) => {
                 fail(
@@ -134,12 +143,15 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             || label.to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let root_kind = Kind::of(meta.is_dir());
+        let root_kind = Kind::of(meta.file_type());
         if filter.accepts(root_kind, &root_name) {
             rows.push(&row(label, root_kind, meta.len()));
         }
+        if root_kind != Kind::Dir {
+            continue;
+        }
         let mut builder = WalkBuilder::new(&root);
-        builder.hidden(!args.has("hidden"));
+        builder.standard_filters(false);
         if let Some(d) = max_depth {
             builder.max_depth(Some(d));
         }
@@ -163,7 +175,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             if entry.path() == root {
                 continue;
             }
-            let kind = Kind::of(entry.file_type().is_some_and(|t| t.is_dir()));
+            let Some(kind) = entry.file_type().map(Kind::of) else {
+                continue;
+            };
             if !filter.accepts(kind, &entry.file_name().to_string_lossy()) {
                 continue;
             }

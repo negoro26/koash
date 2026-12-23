@@ -45,10 +45,12 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         recursive,
         preserve: args.has("p"),
         verbose: args.has("v"),
-        overwrite: match args.last_of(&["n", "f"]) {
-            Some("n") => Overwrite::Skip,
-            Some(_) => Overwrite::Force,
-            None => Overwrite::Replace,
+        overwrite: if args.has("n") {
+            Overwrite::Skip
+        } else if args.has("f") {
+            Overwrite::Force
+        } else {
+            Overwrite::Replace
         },
         follow: match args.last_of(&["L", "P"]) {
             Some("L") => Follow::All,

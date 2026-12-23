@@ -380,7 +380,6 @@ source_cases() {
     c 'find -type dir sub'
     c 'find -name "*.rs"'
     c 'find -iname "*.MD"'
-    c 'find --hidden'
     c 'find -maxdepth 1'
     c 'find -maxdepth x'
     c 'find -name "[" '

@@ -185,7 +185,8 @@ builtin!(Ls, &SIGNATURE, run, system_text = system_text);
 const GNU_LONG_OPTIONS: [&str; 4] = ["--all", "--almost-all", "--reverse", "--human-readable"];
 
 fn system_text(args: &[String]) -> bool {
-    Args::parse(&SIGNATURE, args).is_ok_and(|args| args.has("l"))
+    Args::parse(&SIGNATURE, args)
+        .is_ok_and(|args| args.has("l") || args.has("recurse") || args.operands.len() > 1)
         && args
             .iter()
             .all(|arg| !arg.starts_with("--") || GNU_LONG_OPTIONS.contains(&arg.as_str()))

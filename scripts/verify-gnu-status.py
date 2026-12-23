@@ -13,6 +13,8 @@ SORTED = "sorted"
 
 FILES = {
     "d/.hid": "hidden line\n",
+    "ign/.ignore": "skipped\n",
+    "ign/skipped": "x\n",
     "f": "".join(f"line {i}\n" for i in range(1, 21)),
     "g": "alpha\nline 3\n",
     "e": "",
@@ -133,10 +135,12 @@ CASES = {
     ],
     "ls": [
         ("ls", SORTED), ("ls d", SORTED), ("ls missing", STATUS), ("ls f missing", STATUS), ("ls -a", SORTED),
-        ("ls -1 d", SORTED), ("ls f", LIST), ("ls -A d", SORTED), ("ls -R d", STATUS), ("ls -l d", LIST),
+        ("ls -1 d", SORTED), ("ls f", LIST), ("ls -A d", SORTED), ("ls -R d", LIST), ("ls -l d", LIST),
+        ("ls -R d | cat", LIST), ("ls -R d > out; cat out", LIST), ("ls -AR d", LIST), ("ls d empty", LIST),
+        ("ls -r d f g", LIST), ("ls d missing f", LIST), ("ls d d/sub | grep :", LIST), ("ls -d d empty", LIST),
         ("ls -l missing", STATUS), ("ls d/sub", SORTED), ("ls empty", SORTED), ("ls -a empty", SORTED),
-        ("ls f g", SORTED), ("ls d f", STATUS), ("ls locked", STATUS), ("ls locked/x", STATUS),
-        ("ls -d d", LIST), ("ls --bogus", STATUS), ("ls -X d", SORTED), ("ls d/*", SORTED),
+        ("ls f g", SORTED), ("ls d f", LIST), ("ls locked", STATUS), ("ls locked/x", STATUS),
+        ("ls -d d", LIST), ("ls --bogus", STATUS), ("ls -X d", SORTED), ("ls d/*", LIST),
         ("ls ''", STATUS), ("ls -t d", STATUS), ("ls nomatch*", STATUS), ("ls missing | wc -l", STATUS),
         ("ls f missing | wc -l", STATUS), ("ls > /dev/full", STATUS), ("ls >&-", STATUS),
     ],
@@ -144,7 +148,9 @@ CASES = {
         ("stat f", STATUS), ("stat missing", STATUS), ("stat f missing", STATUS), ("stat missing f", STATUS),
         ("stat d", STATUS), ("stat", USAGE), ("stat -c %s f", LIST), ("stat -L link", STATUS),
         ("stat dangling", STATUS), ("stat -L dangling", STATUS), ("stat --bogus f", STATUS),
-        ("stat f d", STATUS), ("stat ''", STATUS),
+        ("stat f d", STATUS), ("stat ''", STATUS), ("stat f | head -n 2 | cut -c1-24", LIST),
+        ("stat f d missing | grep -c Inode", LIST), ("stat f > out; grep -c Modify out; rm out", LIST),
+        ("stat link | head -n 1", LIST),
     ],
     "find": [
         ("find d", SORTED), ("find missing", STATUS), ("find d -name zzz", SORTED), ("find d -type f", SORTED),
@@ -155,6 +161,10 @@ CASES = {
         ("find d -type x", USAGE), ("find locked", SORTED), ("find missing | wc -l", STATUS),
         ("find d -name zzz | wc -l", STATUS), ("find d -name zzz | grep -c .", STATUS), ("find -L link", STATUS),
         ("find d -empty", SORTED), ("find d -delete", STATUS), ("find d -name a -print", SORTED),
+        ("find . -type f", SORTED), ("find . -name '.*'", SORTED), ("find ign", SORTED),
+        ("find ign -name skipped | cat", SORTED), ("find d -iname 'A*' -name 'a*'", SORTED),
+        ("find d -name 'A*' -iname 'a*'", SORTED), ("find link", SORTED), ("find link2", SORTED),
+        ("find link2 -type d", SORTED), ("find link -type f", SORTED), ("find d --hidden", STATUS),
     ],
     "ps": [
         ("ps >/dev/null", STATUS), ("ps -p $$ >/dev/null", STATUS), ("ps -p 99999999 >/dev/null", STATUS),
@@ -190,6 +200,7 @@ CASES = {
         ("cp -r d empty", STATUS), ("cp -r missing x", STATUS), ("cp link h", STATUS), ("cp dangling h", STATUS),
         ("cp secret h", STATUS), ("cp f locked/x", STATUS), ("cp -a f h", STATUS), ("cp --bogus f h", STATUS),
         ("cp f empty/", STATUS), ("cp f g/", STATUS), ("cp -r d/ x", STATUS), ("cp -r d/. x", STATUS),
+        ("cp -n -f f g", STATUS), ("cp -f -n f g", STATUS), ("cp -nf f g h empty", STATUS), ("cp -rnf d/sub empty", STATUS),
         ("cp f f.bak; cat f.bak", LIST), ("cp -r d x; ls x", SORTED),
     ],
     "mv": [
@@ -294,19 +305,12 @@ KOA_ONLY = [
     ("cat f | grep -c zzz | select count", "0 0 1 0"),
 ]
 
-HIDDEN = "find skips hidden entries and honours ignore files unless --hidden is given"
 ALLOW = {
     "cat -r g": "-r, --raw and -L are koa options that GNU cat rejects",
     "cat --raw nonl": "-r, --raw and -L are koa options that GNU cat rejects",
     "cat -L 2:3 g": "-r, --raw and -L are koa options that GNU cat rejects",
     "ls -a": "the table has no . and .. entries",
     "ls -a empty": "the table has no . and .. entries",
-    "ls d/*": "the operands of one ls fill one table, with no per-directory headers",
-    "find d": HIDDEN,
-    "find d -type f": HIDDEN,
-    "find d -maxdepth 1": HIDDEN,
-    "find empty": HIDDEN,
-    "find f d": HIDDEN,
     "cp -r d d/sub": "koa refuses before copying; GNU copies part of the tree, then fails with the same status",
 }
 
