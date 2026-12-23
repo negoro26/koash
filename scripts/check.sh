@@ -28,7 +28,7 @@ run_lint() {
   cargo machete
   step "proof and model drift"
   if ! report=$(bash .omp/skills/verify-proofs/run.sh drift 2>&1); then
-    printf '%s\n' "$report" | grep -E '^(CHANGED|NEW|GONE|DRIFT)' >&2
+    printf '%s\n' "$report" | grep -E '^(CHANGED|ADDED|REMOVED|DRIFT)' >&2
     echo "covered code changed since the proofs were last confirmed: follow .omp/skills/verify-proofs/SKILL.md (run.sh all, break.py all, run.sh sync)" >&2
     exit 1
   fi
