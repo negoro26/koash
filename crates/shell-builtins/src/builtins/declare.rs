@@ -2,15 +2,15 @@ use std::collections::BTreeMap;
 
 use shell_core::exec::sink::Terminal;
 use shell_core::value::{Code, Value};
-use shell_core::{CaseAttr, Key, Session, VarValue, Variable};
-use shell_syntax::ast::Name;
+use shell_core::{CaseAttr, Session, VarValue, Variable};
+use shell_syntax::ast::{Assignment, Command, Name};
 
 use super::fs_ops::fail;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Builtin, Flag, Run, Signature};
-use shell_core::exec::expand::{ExpandError, Expander};
+use shell_core::exec::expand::Expander;
 use shell_core::exec::pipeline::Ctx;
-use shell_core::exec::quote::{Quote, assignment_rhs};
+use shell_core::exec::quote::{Quote, assignment_rhs, quote};
 
 enum Listing {
     Nothing,
@@ -283,7 +283,7 @@ fn case_attr(args: &Args) -> CaseAttr {
 
 enum Action<'a> {
     Bare,
-    Element { subscript: &'a str, value: &'a str },
+    Element(&'a str),
     Scalar(&'a str),
 }
 
@@ -291,6 +291,7 @@ struct Operand<'a> {
     name: Name,
     append: bool,
     action: Action<'a>,
+    value: &'a str,
 }
 
 fn parse_operand(operand: &str) -> Option<Operand<'_>> {
@@ -301,13 +302,15 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
     }
     let name = Name::parse(&operand[..end])?;
     let mut rest = &operand[end..];
-    let subscript = if let Some(after) = rest.strip_prefix('[') {
-        let (inner, used) = scan_bracket(after)?;
-        rest = &rest[used..];
-        Some(inner)
-    } else {
-        None
+    let subscript = match rest.strip_prefix('[') {
+        Some(_) => {
+            let (subscript, after) = rest.split_at(subscript_len(rest.as_bytes())?);
+            rest = after;
+            Some(subscript)
+        }
+        None => None,
     };
+    let assigns = !rest.is_empty();
     let (append, rest) = if let Some(value) = rest.strip_prefix("+=") {
         (true, value)
     } else if let Some(value) = rest.strip_prefix('=') {
@@ -317,16 +320,13 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
     } else {
         return None;
     };
-    let action = if rest.is_empty() {
-        if subscript.is_some() {
+    let action = if let Some(subscript) = subscript {
+        if !assigns {
             return None;
         }
+        Action::Element(subscript)
+    } else if rest.is_empty() {
         Action::Bare
-    } else if let Some(subscript) = subscript {
-        Action::Element {
-            subscript,
-            value: rest,
-        }
     } else {
         Action::Scalar(rest)
     };
@@ -334,83 +334,32 @@ fn parse_operand(operand: &str) -> Option<Operand<'_>> {
         name,
         append,
         action,
+        value: rest,
     })
 }
 
-fn scan_bracket(text: &str) -> Option<(&str, usize)> {
-    let mut len = 0;
-    let mut rest = text;
-    loop {
-        let ch = rest.chars().next()?;
-        let ch_len = ch.len_utf8();
-        match ch {
-            ']' => return Some((&text[..len], len + 1)),
-            '\'' | '"' => {
-                let (_, used) = if ch == '\'' {
-                    scan_quoted(rest)
-                } else {
-                    scan_double(rest)
-                };
-                len += used;
-                rest = &rest[used..];
+fn subscript_len(text: &[u8]) -> Option<usize> {
+    let mut quote = None;
+    let mut open = 0;
+    let mut at = 0;
+    while let Some(&byte) = text.get(at) {
+        match (byte, quote) {
+            (b'\\', None | Some(b'"')) => at += 1,
+            (_, Some(end)) if byte == end => quote = None,
+            (_, Some(_)) => {}
+            (b'\'' | b'"', None) => quote = Some(byte),
+            (b'[', None) => open += 1,
+            (b']', None) => {
+                open -= 1;
+                if open == 0 {
+                    return Some(at + 1);
+                }
             }
-            '\\' => {
-                let skip = ch_len
-                    + rest[ch_len..]
-                        .chars()
-                        .next()
-                        .map_or(0, |next| next.len_utf8());
-                len += skip;
-                rest = &rest[skip..];
-            }
-            _ => {
-                len += ch_len;
-                rest = &rest[ch_len..];
-            }
+            _ => {}
         }
+        at += 1;
     }
-}
-
-fn scan_quoted(text: &str) -> (String, usize) {
-    match text[1..].find('\'') {
-        Some(at) => (text[1..1 + at].to_string(), at + 2),
-        None => (text[1..].to_string(), text.len()),
-    }
-}
-
-fn scan_double(text: &str) -> (String, usize) {
-    let mut out = String::new();
-    let mut rest = &text[1..];
-    let mut used = 1;
-    loop {
-        let Some(ch) = rest.chars().next() else {
-            return (out, used);
-        };
-        let ch_len = ch.len_utf8();
-        if ch == '"' {
-            return (out, used + 1);
-        }
-        if ch == '\\' {
-            let after = &rest[ch_len..];
-            let Some(next) = after.chars().next() else {
-                out.push('\\');
-                return (out, used + ch_len);
-            };
-            let next_len = next.len_utf8();
-            if matches!(next, '$' | '`' | '"' | '\\') {
-                out.push(next);
-            } else {
-                out.push('\\');
-                out.push(next);
-            }
-            used += ch_len + next_len;
-            rest = &rest[ch_len + next_len..];
-            continue;
-        }
-        out.push(ch);
-        used += ch_len;
-        rest = &rest[ch_len..];
-    }
+    None
 }
 
 fn apply_operand(
@@ -420,7 +369,10 @@ fn apply_operand(
     attrs: &Attributes,
     local: bool,
 ) -> bool {
-    let Some(op) = parse_operand(operand) else {
+    let elements = spec.locality != Locality::Never;
+    let parsed =
+        parse_operand(operand).filter(|op| elements || !matches!(op.action, Action::Element(_)));
+    let Some(op) = parsed else {
         refuse(
             session,
             spec,
@@ -432,15 +384,15 @@ fn apply_operand(
         refuse(session, spec, err);
         return false;
     }
-    if attrs.case != CaseAttr::Plain {
-        session.vars.set_case(&op.name, attrs.case);
-    }
     let existing = session
         .vars
         .get(op.name.as_str())
         .map(|var| var.value.clone());
     if !apply_kind(session, spec, &op, existing.as_ref(), attrs) {
         return false;
+    }
+    if attrs.case != CaseAttr::Plain {
+        session.vars.set_case(&op.name, attrs.case);
     }
     if attrs.integer {
         session.vars.set_integer(&op.name, true);
@@ -455,7 +407,15 @@ fn apply_operand(
             }
             true
         }
-        Action::Element { subscript, value } => apply_element(session, spec, &op, subscript, value),
+        Action::Element(subscript) => {
+            let value = quote(op.value, Quote::Single);
+            assign_source(session, spec, operand, &op, subscript, &value)
+        }
+        Action::Scalar(text)
+            if text.starts_with('(') && text.ends_with(')') && is_array(session, &op.name) =>
+        {
+            assign_source(session, spec, operand, &op, "", text)
+        }
         Action::Scalar(text) => apply_scalar(session, &op, text),
     };
     if !applied {
@@ -495,6 +455,7 @@ fn apply_kind(
         refuse(session, spec, format!("{}: {message}", op.name));
         return false;
     }
+    let existing = existing.filter(|value| !matches!(value, VarValue::Unset));
     let replacement = match (existing, want) {
         (Some(VarValue::Scalar(text)), ArrayKind::Indexed) => Some(VarValue::Indexed(
             [(0u64, text.clone())].into_iter().collect(),
@@ -529,56 +490,53 @@ fn apply_scalar(session: &mut Session, op: &Operand, text: &str) -> bool {
     }
 }
 
-fn apply_element(
-    session: &mut Session,
-    spec: &Spec,
-    op: &Operand,
-    subscript: &str,
-    text: &str,
-) -> bool {
-    let assoc = matches!(
-        session.vars.get(op.name.as_str()).map(|var| &var.value),
-        Some(VarValue::Assoc(_))
-    );
-    let key = if assoc {
-        Key::Text(subscript.to_string())
-    } else {
-        match arith(session, subscript) {
-            Ok(index) if index >= 0 => Key::Index(index as u64),
-            _ => {
-                refuse(session, spec, format!("{subscript}: bad array subscript"));
-                return false;
-            }
+fn is_array(session: &Session, name: &Name) -> bool {
+    matches!(
+        session.vars.get(name.as_str()).map(|var| &var.value),
+        Some(VarValue::Indexed(_) | VarValue::Assoc(_))
+    )
+}
+
+fn sole_assignment(source: &str) -> Option<Assignment> {
+    let mut program = shell_syntax::parse(source).ok()?;
+    let item = program.items.pop().filter(|_| program.items.is_empty())?;
+    match <[Command; 1]>::try_from(item.pipeline.commands) {
+        Ok([Command::Simple(mut simple)])
+            if simple.words.is_empty()
+                && simple.redirections.is_empty()
+                && simple.assignments.len() == 1 =>
+        {
+            simple.assignments.pop()
         }
-    };
-    let integer = session
-        .vars
-        .get(op.name.as_str())
-        .is_some_and(|var| var.integer);
-    let text = if integer {
-        match arith(session, text) {
-            Ok(value) => value.to_string(),
-            Err(err) => {
-                session.report(err.diag);
-                return false;
-            }
-        }
-    } else {
-        text.to_string()
-    };
-    match session.vars.set_element(&op.name, key, text, op.append) {
-        Ok(()) => true,
-        Err(err) => {
-            refuse(session, spec, err);
-            false
-        }
+        _ => None,
     }
 }
 
-fn arith(session: &mut Session, text: &str) -> Result<i64, ExpandError> {
+fn assign_source(
+    session: &mut Session,
+    spec: &Spec,
+    operand: &str,
+    op: &Operand,
+    subscript: &str,
+    value: &str,
+) -> bool {
+    let sign = if op.append { "+=" } else { "=" };
+    let Some(assignment) = sole_assignment(&format!("{}{subscript}{sign}{value}", op.name)) else {
+        refuse(
+            session,
+            spec,
+            format!("'{operand}': not a valid assignment"),
+        );
+        return false;
+    };
     let ctx = Ctx::new(Terminal::PLAIN, &crate::BUILTINS, "");
-    let mut expander = Expander::new(session, &ctx);
-    expander.arith_text(text)
+    match Expander::new(session, &ctx).assign(&assignment) {
+        Ok(()) => true,
+        Err(err) => {
+            session.report(err.diag);
+            false
+        }
+    }
 }
 
 fn list_functions(session: &mut Session, names: &[&str]) -> Value {
