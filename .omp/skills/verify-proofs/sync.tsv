@@ -12,12 +12,12 @@ window	crates/shell-builtins/src/builtins/first.rs	81d33a500dd00b7571f65a10f1180
 window	crates/shell-builtins/src/builtins/head.rs	cdb02cab329aab4ea7c164e9323641bb3ab0a126
 window	crates/shell-builtins/src/builtins/last.rs	7a11a49de5b4761cebf2e11823bb338a776bf155
 window	crates/shell-builtins/src/builtins/skip.rs	cc414585c1343a4f8923b522102514f1c0e4ab85
-window	crates/shell-builtins/src/builtins/slice.rs	c498f23ef4dc713ca908ff8ff46c4ba88228ff60
-window	crates/shell-builtins/src/fuse.rs	2769f63b39b3b0f203522e81f29084d92d2c58ce
-window	crates/shell-core/src/exec/builtin.rs	9664700d56244cdc5b4550a060282cc0217fc060
+window	crates/shell-builtins/src/builtins/slice.rs	ab073d4e78254080ca860c745bc3a93599615d85
+window	crates/shell-builtins/src/fuse.rs	3c5dc9b836e73622770f6d9d800f330c871b469a
+window	crates/shell-core/src/exec/builtin.rs	5b29b3b1551e8567496ada55c76b3df6c62ffb91
 grep	crates/shell-builtins/src/builtins/cat.rs	efdfacde128fe0a1d3ef3dd48113acfe2bb93696
 grep	crates/shell-builtins/src/builtins/common.rs	0d4103144d032711ef2c3f0edfa7b6952541f9a4
-grep	crates/shell-builtins/src/builtins/grep.rs	fdeca03c9d50b1ccfdcbee2f58505a26639c55b1
+grep	crates/shell-builtins/src/builtins/grep.rs	5c53d04bbf7558f7ad59eeebb0d2f25e49a00875
 grep	crates/shell-builtins/src/fuse/grep_rule.rs	10578055dcc5f10a667e55bce591ede168dca2ee
 late	crates/shell-builtins/src/builtins/ls.rs	7040f91b7190ca5655d1f3f5e4ad19c411e96c9a
 late	crates/shell-builtins/src/builtins/sort_by.rs	779f9f310da55b74651b7403b6a5a5137329bb6e

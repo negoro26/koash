@@ -5,16 +5,17 @@ use shell_core::Session;
 use shell_core::exec::{FusedStage, Run, Stage};
 use shell_core::value::Value;
 
-use crate::builtins::cat;
 use crate::builtins::common::{GrepPlan, Window, parse_digits};
 use crate::builtins::ls::{self, LsPlan};
 use crate::builtins::slice::line_window;
+use crate::builtins::{cat, grep};
 
 pub(crate) enum Fused {
     Window(Window),
     Grep(GrepPlan),
     Ls(LsPlan),
     CatToJson,
+    GrepFirst(u64),
 }
 
 impl FusedStage for Fused {
@@ -24,7 +25,12 @@ impl FusedStage for Fused {
             Fused::Grep(plan) => cat::grepped(session, args, plan),
             Fused::Ls(plan) => ls::run_fused(session, args, plan, input),
             Fused::CatToJson => cat::to_json(session, args),
+            Fused::GrepFirst(most) => grep::first_matches(session, args, input, *most),
         }
+    }
+
+    fn uses_only_text(&self) -> bool {
+        matches!(self, Fused::GrepFirst(_))
     }
 }
 
@@ -79,7 +85,28 @@ fn is_to_json(stage: &Stage<'_>) -> bool {
         && (args.is_empty() || (args.len() == 1 && args[0] == "json"))
 }
 
+fn limit_greps(stages: &mut [Stage<'_>]) {
+    for at in 1..stages.len() {
+        let (before, rest) = stages.split_at_mut(at);
+        let (Some(stage), Some(next)) = (before.last_mut(), rest.first()) else {
+            return;
+        };
+        if let Some(builtin) = stage.is_bare_builtin()
+            && builtin.signature().name == "grep"
+            && let Some((Window::First(most @ 1..), _)) = window_of(next)
+            && grep::prints_lines(&stage.argv()[1..])
+        {
+            stage.set_fused(Box::new(Fused::GrepFirst(most)));
+        }
+    }
+}
+
 pub(crate) fn apply(stages: &mut [Stage<'_>]) {
+    fuse_cat_and_ls(stages);
+    limit_greps(stages);
+}
+
+fn fuse_cat_and_ls(stages: &mut [Stage<'_>]) {
     ls_rule::apply(stages);
     if grep_rule::apply(stages) {
         return;

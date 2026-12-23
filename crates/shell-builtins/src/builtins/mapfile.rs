@@ -4,7 +4,7 @@ use shell_core::value::{Code, Value};
 use shell_core::{Session, VarValue};
 
 use super::fs_ops::fail;
-use super::read::{Input, ScanEnd, indexed_name, option_value, scan_record};
+use super::read::{Input, delimiter, indexed_name, option_value};
 use crate::builtin;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
@@ -59,40 +59,39 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         return Ok(Value::Empty);
     };
     let skip = skip.unwrap_or(0);
-    let delim = match args.value("delim") {
-        None => Some(b'\n'),
-        Some(d) => d.bytes().next(),
-    };
+    let delim = delimiter(&args);
 
     let stdin = std::io::stdin();
     let input = Input::new(session, input);
     let mut source = input.source(&stdin);
+    if count.is_none() {
+        source.read_ahead();
+    }
 
     let mut records: Vec<String> = Vec::new();
-    let mut stored = 0usize;
     let mut skipped = 0usize;
-    loop {
-        if count.is_some_and(|c| stored >= c) {
+    while count.is_none_or(|c| records.len() < c) {
+        let mut bytes = Vec::new();
+        let Ok(ended) = source.read_until(delim, &mut bytes) else {
             break;
-        }
-        let record = match scan_record(&mut source, delim, None, true) {
-            Ok(record) => record,
-            Err(_) => break,
         };
-        let eof = record.end == ScanEnd::Eof;
-        let mut bytes = record.bytes;
-        if eof && bytes.is_empty() {
+        if !ended && bytes.is_empty() {
             break;
-        }
-        if trim && delim.is_some_and(|d| bytes.last() == Some(&d)) {
-            bytes.pop();
         }
         if skipped < skip {
             skipped += 1;
             continue;
         }
-        records.push(String::from_utf8_lossy(&bytes).into_owned());
-        stored += 1;
+        if ended && !trim {
+            bytes.push(delim);
+        }
+        if let Some(nul) = memchr::memchr(0, &bytes) {
+            bytes.truncate(nul);
+        }
+        records.push(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        );
     }
     let _ = source.rewind();
 

@@ -661,7 +661,7 @@ source_cases() {
     c 'cat a.txt | jobs'
 
     # executor behavior around builtins
-    c 'ls &'
+    c 'ls & wait'
     c 'ls | /bin/cat'
     c '/bin/echo external'
     c 'cat a.txt | /bin/cat | first 1'

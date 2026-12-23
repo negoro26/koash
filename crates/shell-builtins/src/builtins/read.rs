@@ -66,6 +66,7 @@ pub(super) struct FileSource {
     at: usize,
     eof: bool,
     regular: bool,
+    ahead: bool,
     deadline: Option<Instant>,
 }
 
@@ -80,6 +81,7 @@ impl FileSource {
             at: 0,
             eof: false,
             regular,
+            ahead: false,
             deadline: None,
         })
     }
@@ -89,7 +91,11 @@ impl FileSource {
             if let Some(deadline) = self.deadline.filter(|_| !self.regular) {
                 wait_readable(self.file.as_fd(), deadline)?;
             }
-            let cap = if self.regular { 8192 } else { 1 };
+            let cap = match (self.ahead, self.regular) {
+                (true, _) => 64 * 1024,
+                (false, true) => 8192,
+                (false, false) => 1,
+            };
             self.buf.clear();
             self.buf.resize(cap, 0);
             let read = self.file.read(&mut self.buf)?;
@@ -135,6 +141,43 @@ impl Source<'_> {
                 stdin.bytes().next().transpose()
             }
             Self::Dead => Ok(None),
+        }
+    }
+
+    pub(super) fn read_ahead(&mut self) {
+        if let Self::File(file) = self {
+            file.ahead = true;
+        }
+    }
+
+    pub(super) fn read_until(&mut self, delim: u8, out: &mut Vec<u8>) -> std::io::Result<bool> {
+        loop {
+            let ready = self.buffered();
+            let found = memchr::memchr(delim, ready);
+            let count = found.unwrap_or(ready.len());
+            out.extend_from_slice(&ready[..count]);
+            self.consume(count);
+            match self.next_byte()? {
+                None => return Ok(false),
+                Some(b) if b == delim => return Ok(true),
+                Some(b) => out.push(b),
+            }
+        }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        match self {
+            Self::Slice(bytes, pos) => &bytes[*pos..],
+            Self::File(file) => file.buf.get(file.at..).unwrap_or_default(),
+            Self::Buffered(_) | Self::Tty(..) | Self::Dead => &[],
+        }
+    }
+
+    fn consume(&mut self, count: usize) {
+        match self {
+            Self::Slice(_, pos) => *pos += count,
+            Self::File(file) => file.at += count,
+            Self::Buffered(_) | Self::Tty(..) | Self::Dead => {}
         }
     }
 
@@ -283,9 +326,14 @@ pub(super) fn indexed_name(
     Some(name)
 }
 
+pub(super) fn delimiter(args: &Args) -> u8 {
+    args.value("delim")
+        .map_or(b'\n', |text| text.bytes().next().unwrap_or(0))
+}
+
 pub(super) fn scan_record(
     source: &mut Source<'_>,
-    delim: Option<u8>,
+    delim: u8,
     max_chars: Option<usize>,
     raw: bool,
 ) -> std::io::Result<Record> {
@@ -301,7 +349,14 @@ pub(super) fn scan_record(
     let mut chars = 0usize;
     let mut state = ScanState::Plain;
     let mut end = ScanEnd::Eof;
+    let escape = if raw { delim } else { b'\\' };
     loop {
+        if max_chars.is_none() && matches!(state, ScanState::Plain) {
+            let ready = source.buffered();
+            let plain = memchr::memchr3(delim, escape, 0, ready).unwrap_or(ready.len());
+            bytes.extend_from_slice(&ready[..plain]);
+            source.consume(plain);
+        }
         let b = match source.next_byte() {
             Ok(Some(b)) => b,
             Ok(None) => break,
@@ -313,6 +368,7 @@ pub(super) fn scan_record(
         };
         match state {
             ScanState::EscapedTail if b & 0xC0 == 0x80 => {
+                escaped.resize(bytes.len(), false);
                 bytes.push(b);
                 escaped.push(true);
                 continue;
@@ -322,6 +378,7 @@ pub(super) fn scan_record(
                 if b == b'\n' || b == 0 {
                     continue;
                 }
+                escaped.resize(bytes.len(), false);
                 bytes.push(b);
                 escaped.push(true);
                 if b >= 0xC0 {
@@ -340,7 +397,7 @@ pub(super) fn scan_record(
             state = ScanState::AfterBackslash;
             continue;
         }
-        if delim.is_some_and(|d| b == d) {
+        if b == delim {
             end = ScanEnd::Delim;
             break;
         }
@@ -348,7 +405,6 @@ pub(super) fn scan_record(
             continue;
         }
         bytes.push(b);
-        escaped.push(false);
         chars += 1;
         if max_chars.is_some_and(|m| chars >= m) {
             end = ScanEnd::Limit;
@@ -389,12 +445,16 @@ impl<'a> Splitter<'a> {
         }
     }
 
+    fn is_escaped(&self, i: usize) -> bool {
+        self.escaped.get(i) == Some(&true)
+    }
+
     fn is_ws(&self, i: usize) -> bool {
-        !self.escaped[i] && self.ws[self.bytes[i] as usize]
+        !self.is_escaped(i) && self.ws[self.bytes[i] as usize]
     }
 
     fn is_sep(&self, i: usize) -> bool {
-        !self.escaped[i] && self.sep[self.bytes[i] as usize]
+        !self.is_escaped(i) && self.sep[self.bytes[i] as usize]
     }
 
     fn skip_ws(&mut self) {
@@ -454,12 +514,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
     let raw = args.has("raw");
     let silent = args.has("silent");
-    let delim_spec = args.value("delim");
-    let delim = match delim_spec {
-        None => Some(b'\n'),
-        Some(d) => d.bytes().next(),
-    };
-    let whole = delim_spec.is_some_and(|d| d.is_empty());
+    let delim = delimiter(&args);
     let Some(max_chars) = option_value(
         session,
         Code::Read,
@@ -507,7 +562,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         source.set_deadline(Instant::now() + limit);
     }
     let scanned = scan_record(&mut source, delim, max_chars, raw);
-    let mut record = match scanned {
+    let record = match scanned {
         Ok(record) => record,
         Err(_) => {
             fail(session, Code::Read, "read: input error".to_string());
@@ -515,10 +570,6 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         }
     };
     let _ = source.rewind();
-
-    if whole && record.end == ScanEnd::Eof && record.bytes.last() == Some(&b'\n') {
-        record.bytes.pop();
-    }
 
     if let Some(arr) = args.value("array") {
         let Some(name) = indexed_name(session, "read", Code::Read, arr) else {

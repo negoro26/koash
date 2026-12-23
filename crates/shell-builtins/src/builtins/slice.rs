@@ -1,8 +1,9 @@
 use std::fs::{self, File};
-use std::io::{self, SeekFrom};
+use std::io::{self, Cursor, IsTerminal, Read, Seek, SeekFrom};
+use std::os::fd::AsFd;
 
-use shell_core::Session;
 use shell_core::value::{Code, StructuredDiagnostic, Value};
+use shell_core::{Endpoint, Session, Stream};
 
 use super::common::{
     Opened, ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
@@ -21,6 +22,9 @@ pub(super) const FLAGS: [Flag; 5] = [
     Flag::switch('q', "quiet", "never print file name headers"),
     Flag::switch('v', "verbose", "always print file name headers"),
 ];
+
+const TAIL_BUFFER: usize = 1 << 20;
+const CHUNK: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
@@ -181,6 +185,10 @@ pub(super) fn run(
     let raw = args.has("raw") || matches!(unit, Unit::Bytes) || session.fds.wants_text();
 
     if args.operands.is_empty() {
+        if matches!((end, &input), (End::Tail, Value::Empty)) {
+            return tail_stdin(session, unit, window)
+                .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None));
+        }
         return from_input(input, unit, window, sig.text_tool);
     }
 
@@ -236,6 +244,48 @@ pub(super) fn run(
     } else {
         Value::from_batch(rows.finish())
     })
+}
+
+fn tail_stdin(session: &Session, unit: Unit, window: Window) -> io::Result<Value> {
+    let fd = match session.fds.get(0) {
+        Some(Endpoint::File(fd)) => fd.try_clone()?,
+        Some(Endpoint::Tty(Stream::In)) if !io::stdin().is_terminal() => {
+            io::stdin().as_fd().try_clone_to_owned()?
+        }
+        _ => return Ok(Value::Empty),
+    };
+    let mut file = File::from(fd);
+    let whole = Opened::seekable(&file.metadata()?) && file.stream_position()? == 0;
+    let mut source = match window {
+        _ if whole => Opened::from_file(file)?,
+        Window::Last(n) => Opened::from_bytes(last_of_stream(file, unit, n)?),
+        Window::First(_) | Window::From(_) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Opened::from_bytes(bytes)
+        }
+    };
+    source
+        .select(unit, window)
+        .map(|(_, bytes)| Value::from_bytes(bytes))
+}
+
+fn last_of_stream(mut reader: impl Read, unit: Unit, n: u64) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut limit = TAIL_BUFFER;
+    while reader.by_ref().take(CHUNK).read_to_end(&mut kept)? > 0 {
+        if kept.len() < limit {
+            continue;
+        }
+        let len = kept.len() as u64;
+        let start = match unit {
+            Unit::Bytes => len.saturating_sub(n),
+            Unit::Lines => last_lines_start(&mut Cursor::new(&kept), len, n)?,
+        };
+        kept.drain(..start as usize);
+        limit = TAIL_BUFFER.max(kept.len() * 2);
+    }
+    Ok(kept)
 }
 
 fn from_input(

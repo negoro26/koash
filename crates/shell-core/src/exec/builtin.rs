@@ -229,6 +229,10 @@ pub trait Builtin: Sync {
 
 pub trait FusedStage: std::any::Any + Sync {
     fn run(&self, session: &mut Session, args: &[String], input: Value) -> Run;
+
+    fn uses_only_text(&self) -> bool {
+        false
+    }
 }
 
 pub trait Registry: Sync {
