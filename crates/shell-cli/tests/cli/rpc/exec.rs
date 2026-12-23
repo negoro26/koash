@@ -105,10 +105,13 @@ fn pipelined_execs_on_one_session_all_complete_in_order() -> Test {
             }
         }
     });
-    let mut batch = format!("{}\n", json!({"id": 0, "method": "session.create"}));
+    let mut batch = format!(
+        "{}\n",
+        json!({"id": 0, "method": "exec", "params": {"session_id": "batch", "command": "true", "auto_create": true}})
+    );
     for id in 1..=EXECS {
         let command = format!("echo n{id}");
-        let request = json!({"id": id, "method": "exec", "params": {"session_id": "sess-1", "command": command}});
+        let request = json!({"id": id, "method": "exec", "params": {"session_id": "batch", "command": command}});
         batch.push_str(&format!("{request}\n"));
     }
     stdin.write_all(batch.as_bytes())?;

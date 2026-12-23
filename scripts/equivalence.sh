@@ -121,10 +121,10 @@ rpc() {
 
 rpc_script() {
     RPC_ID=2
-    printf '{"id":1,"method":"session.create"}\n'
+    printf '{"id":1,"method":"exec","params":{"session_id":"s","command":"true","auto_create":true}}\n'
     local cmd
     for cmd in "$@"; do
-        rpc exec "{\"session_id\":\"sess-1\",\"command\":$(printf '%s' "$cmd" | jq -Rs .)}"
+        rpc exec "{\"session_id\":\"s\",\"command\":$(printf '%s' "$cmd" | jq -Rs .)}"
     done
 }
 
@@ -132,10 +132,10 @@ rpc_script_opts() {
     local extra=$1
     shift
     RPC_ID=2
-    printf '{"id":1,"method":"session.create"}\n'
+    printf '{"id":1,"method":"exec","params":{"session_id":"s","command":"true","auto_create":true}}\n'
     local cmd
     for cmd in "$@"; do
-        rpc exec "{\"session_id\":\"sess-1\",\"command\":$(printf '%s' "$cmd" | jq -Rs .),$extra}"
+        rpc exec "{\"session_id\":\"s\",\"command\":$(printf '%s' "$cmd" | jq -Rs .),$extra}"
     done
 }
 

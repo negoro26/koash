@@ -132,14 +132,10 @@ fn sibling_of(own: &Path) -> io::Result<PathBuf> {
     Ok(base)
 }
 
-fn is_session_group(name: &str) -> bool {
-    name.starts_with("s-") || name.starts_with("x-")
-}
-
 fn in_a_session_group(own: &Path) -> bool {
     let named = own
         .file_name()
-        .is_some_and(|name| is_session_group(&name.to_string_lossy()));
+        .is_some_and(|name| name.to_string_lossy().starts_with("s-"));
     let under_koash = own.parent().is_some_and(|parent| {
         parent
             .file_name()

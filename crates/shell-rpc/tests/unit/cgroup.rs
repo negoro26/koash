@@ -101,13 +101,10 @@ fn a_monitor_inside_a_session_group_is_refused_a_base() {
     let base = scratch();
     let koash = base.join("koash-4026531836-4242");
     fs::create_dir_all(&koash).unwrap();
-    for name in ["s-one", "x-two"] {
-        let own = koash.join(name);
-        fs::create_dir(&own).unwrap();
-        let error = choose_base(&own).unwrap_err().to_string();
-        assert!(error.contains("session group"), "{name}: {error}");
-        fs::remove_dir(&own).unwrap();
-    }
+    let own = koash.join("s-1");
+    fs::create_dir(&own).unwrap();
+    let error = choose_base(&own).unwrap_err().to_string();
+    assert!(error.contains("session group"), "{error}");
     fs::remove_dir_all(&base).unwrap();
 }
 

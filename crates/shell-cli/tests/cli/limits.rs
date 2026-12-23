@@ -407,8 +407,8 @@ fn a_session_group_is_ours_lightly_weighted_and_gone_with_its_worker() -> Test {
         return Ok(());
     };
     assert!(
-        group.leaf().starts_with(&format!("s-{sid}-")),
-        "the group is not named after its session: {}",
+        group.leaf().starts_with("s-") && !group.leaf().contains(&sid),
+        "the group is not a session group, or shows the session id: {}",
         group.leaf()
     );
     assert_eq!(group.read("memory.max").trim(), "1073741824");

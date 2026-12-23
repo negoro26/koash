@@ -730,7 +730,7 @@
    "enum Order": "58ef0924c32b3dac"
   },
   "crates/shell-rpc/src/monitor.rs": {
-   "Monitor::allocate": "849e8e32c1e42c6b",
+   "Monitor::allocate": "3244424ba2ae0fa5",
    "Monitor::claim": "671e1485ce1a26b4",
    "Monitor::full": "17f434a814a083fd",
    "Monitor::lookup": "c9f2e79bfe9802c5",
@@ -741,7 +741,7 @@
    "Monitor::start_worker": "0e7cf8c999512f98",
    "Monitor::take_ceiling_and_with_limits": "e2cc60b99a62f38a",
    "enum Role": "e9521f18863b84b2",
-   "fn group_name": "fd929ca5d08853b5",
+   "fn group_name": "6b20d8fc65913e9d",
    "fn isolated_under": "96a204fab964c4d8",
    "fn run_sweep": "e4f3d0ee9547e02f",
    "fn serve_socket": "38bb989b242e6653",
