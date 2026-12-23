@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nix::dir::Dir;
@@ -11,7 +12,7 @@ use nix::errno::Errno;
 use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
 
 const STRFTIME_BUFFER: usize = 128;
 const FICLONE: nix::libc::Ioctl = 0x4004_9409;
@@ -144,6 +145,10 @@ impl DirFd {
 
     pub(crate) fn open_file(&self, name: &str) -> io::Result<File> {
         self.file(name, OFlag::O_RDONLY)
+    }
+
+    fn link(&self, from: &str, to: &str) -> io::Result<()> {
+        Ok(linkat(self.raw(), from, self.raw(), to, AtFlags::empty())?)
     }
 
     pub(crate) fn remove_file(&self, name: &str) -> io::Result<()> {
@@ -280,14 +285,26 @@ pub(crate) fn restore_file(mut from: File, to: &mut File) -> io::Result<()> {
     reflink(&from, to).or_else(|_| io::copy(&mut from, to).map(drop))
 }
 
-/// The kernel drops the lock when the process dies, which is how the sweep tells a crashed owner from a live one.
+/// The lock dies with its owner and is taken before the file gets its name, so a sweep never finds a live lease unlocked.
 pub(crate) struct Lease {
     _file: File,
 }
 
 impl Lease {
     pub(crate) fn acquire(dir: &DirFd) -> io::Result<Self> {
-        let file = dir.file(LEASE_FILE, OFlag::O_RDWR | OFlag::O_CREAT)?;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pending = format!("lease.{}-{seq}", std::process::id());
+        let file = dir.file(&pending, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)?;
+        let locked = try_lock_exclusive(&file);
+        let published = dir.link(&pending, LEASE_FILE);
+        dir.remove_file(&pending)?;
+        match published {
+            Ok(()) if locked => return Ok(Self { _file: file }),
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let file = dir.file(LEASE_FILE, OFlag::O_RDWR)?;
         vet_private_file(Path::new(LEASE_FILE), &file)?;
         if try_lock_exclusive(&file) {
             Ok(Self { _file: file })
