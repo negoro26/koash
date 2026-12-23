@@ -1233,6 +1233,43 @@ impl<'a> Expander<'a> {
         Ok(())
     }
 
+    fn assign_element(
+        &mut self,
+        name: &Name,
+        key: Key,
+        text: String,
+        append: bool,
+    ) -> Expanded<()> {
+        let old = match self.session.vars.get(name.as_str()) {
+            Some(var) if var.integer => match (&var.value, &key) {
+                (VarValue::Indexed(map), Key::Index(at)) => map.get(at).cloned(),
+                (VarValue::Assoc(map), Key::Text(at)) => map.get(at).cloned(),
+                (VarValue::Scalar(old), Key::Index(0)) => Some(old.clone()),
+                _ => None,
+            },
+            _ => {
+                self.session.vars.set_element(name, key, text, append)?;
+                return Ok(());
+            }
+        };
+        let mut n = self.arith_text(&text)?;
+        if let Some(old) = old.filter(|_| append) {
+            n = n.wrapping_add(self.arith_text(&old)?);
+        }
+        self.session
+            .vars
+            .set_element(name, key, n.to_string(), false)?;
+        Ok(())
+    }
+
+    fn element_text(&mut self, name: &Name, text: String) -> Expanded<String> {
+        match self.session.vars.get(name.as_str()) {
+            Some(var) if var.integer => Ok(self.arith_text(&text)?.to_string()),
+            Some(var) => Ok(var.case.apply(text)),
+            None => Ok(text),
+        }
+    }
+
     pub fn assign_all(&mut self, assignments: &[Assignment]) -> Expanded<Option<Status>> {
         self.subst_status = None;
         for assignment in assignments {
@@ -1246,10 +1283,7 @@ impl<'a> Expander<'a> {
             (Some(index), AssignValue::Scalar(word)) => {
                 let key = self.element_key(&a.name, index)?;
                 let text = self.string(word)?;
-                self.session
-                    .vars
-                    .set_element(&a.name, key, text, a.append)?;
-                return Ok(());
+                return self.assign_element(&a.name, key, text, a.append);
             }
             (None, AssignValue::Scalar(word)) => {
                 let text = self.string(word)?;
@@ -1276,7 +1310,8 @@ impl<'a> Expander<'a> {
             match (&mut value, &element.key) {
                 (VarValue::Assoc(map), Some(key)) => {
                     let key = self.string(key)?;
-                    map.insert(key, self.string(&element.value)?);
+                    let text = self.string(&element.value)?;
+                    map.insert(key, self.element_text(&a.name, text)?);
                 }
                 (VarValue::Assoc(_), None) => {
                     return Err(error(
@@ -1289,12 +1324,13 @@ impl<'a> Expander<'a> {
                     let at = u64::try_from(self.arith_text(&text)?).map_err(|_| {
                         error(Code::Subscript, format!("{}: bad array subscript", a.name))
                     })?;
-                    map.insert(at, self.string(&element.value)?);
+                    let text = self.string(&element.value)?;
+                    map.insert(at, self.element_text(&a.name, text)?);
                     next = at + 1;
                 }
                 (VarValue::Indexed(map), None) => {
                     for field in self.words(std::slice::from_ref(&element.value))? {
-                        map.insert(next, field);
+                        map.insert(next, self.element_text(&a.name, field)?);
                         next += 1;
                     }
                 }

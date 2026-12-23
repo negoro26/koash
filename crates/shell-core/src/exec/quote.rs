@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fmt::{Display, Write};
+use std::fmt::Write;
 
 use crate::VarValue;
 
@@ -69,13 +69,25 @@ fn ansi_c(text: &str) -> String {
     out
 }
 
-pub fn compound<K: Display>(map: &BTreeMap<K, String>, trailing_space: bool) -> String {
+fn key(text: &str) -> String {
+    if is_bare(text) && text != "@" {
+        text.to_string()
+    } else {
+        quote(text, Quote::Double)
+    }
+}
+
+fn compound<K>(
+    map: &BTreeMap<K, String>,
+    key: impl Fn(&K) -> String,
+    trailing_space: bool,
+) -> String {
     let mut out = String::from('(');
-    for (index, (key, text)) in map.iter().enumerate() {
+    for (index, (name, text)) in map.iter().enumerate() {
         if index > 0 && !trailing_space {
             out.push(' ');
         }
-        let _ = write!(out, "[{key}]={}", quote(text, Quote::Double));
+        let _ = write!(out, "[{}]={}", key(name), quote(text, Quote::Double));
         if trailing_space {
             out.push(' ');
         }
@@ -88,7 +100,7 @@ pub fn assignment_rhs(value: &VarValue, scalar: Quote) -> Option<String> {
     match value {
         VarValue::Unset => None,
         VarValue::Scalar(text) => Some(quote(text, scalar)),
-        VarValue::Indexed(map) => Some(compound(map, false)),
-        VarValue::Assoc(map) => Some(compound(map, true)),
+        VarValue::Indexed(map) => Some(compound(map, u64::to_string, false)),
+        VarValue::Assoc(map) => Some(compound(map, |name| key(name), true)),
     }
 }
