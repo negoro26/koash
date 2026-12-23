@@ -223,14 +223,14 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
         shell_core::value::TaintLevel::UntrustedExternal
     );
     assert_eq!(child.vars.get_scalar("KEPT"), Some("value"));
-    assert!(child.isolation.is_some());
+    assert!(child.protected_root.is_some());
     assert_eq!(
         child.seen_secrets.iter().collect::<Vec<_>>(),
         vec![b"a-departed-secret".as_slice()]
     );
     assert!(
         Session::from_fork_image(parent.fork_image(false), ceiling)
-            .isolation
+            .protected_root
             .is_none()
     );
     std::fs::remove_dir_all(&root).unwrap();

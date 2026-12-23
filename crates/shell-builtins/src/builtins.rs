@@ -81,7 +81,7 @@ use std::sync::LazyLock;
 use rustc_hash::FxHashMap;
 
 use shell_core::Session;
-use shell_core::exec::{Builtin, Placement, Registry, Signature, Stage};
+use shell_core::exec::{Builtin, Registry, Stage};
 
 pub struct Builtins;
 
@@ -107,14 +107,6 @@ impl Registry for Builtins {
         args: &[String],
     ) -> Option<String> {
         dry_run_read_refusal(session, name, args)
-    }
-
-    fn would_defer(&self, name: &str, args: &[String]) -> bool {
-        would_defer(name, args)
-    }
-
-    fn runs_system_program_on_text(&self, name: &str, args: &[String]) -> bool {
-        runs_system_program_on_text(name, args)
     }
 }
 
@@ -217,23 +209,6 @@ pub use dry_read::dry_run_read_refusal;
 
 pub fn lookup(name: &str) -> Option<&'static dyn Builtin> {
     INDEX.get(name).copied()
-}
-
-pub fn would_defer(name: &str, args: &[String]) -> bool {
-    lookup(name).is_some_and(|builtin| {
-        builtin.signature().strict_options && builtin.unsupported_option(args).is_some()
-    })
-}
-
-pub fn runs_system_program_on_text(name: &str, args: &[String]) -> bool {
-    lookup(name).is_some_and(|builtin| builtin.text_writes(args).is_some())
-}
-
-pub fn catalog() -> impl Iterator<Item = &'static Signature> {
-    REGISTRY
-        .iter()
-        .map(|b| b.signature())
-        .filter(|s| s.placement == Placement::Any)
 }
 
 #[cfg(test)]

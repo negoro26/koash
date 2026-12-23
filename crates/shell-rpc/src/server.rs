@@ -870,7 +870,7 @@ impl RpcServer {
         let expired = table.entry.as_ref().is_some_and(|entry| {
             entry.pending == 0
                 && matches!(&entry.slot, Slot::Ready(session)
-                    if session.is_expired() || (orphaned && session.isolation.is_some()))
+                    if session.is_expired() || (orphaned && session.protected_root.is_some()))
         });
         if expired {
             table.entry = None;

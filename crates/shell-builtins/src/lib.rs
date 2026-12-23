@@ -1,10 +1,7 @@
 pub mod builtins;
 mod fuse;
 
-pub use builtins::{
-    BUILTINS, Builtins, REGISTRY, catalog, dry_run_read_refusal, lookup,
-    runs_system_program_on_text, would_defer,
-};
+pub use builtins::{BUILTINS, Builtins, REGISTRY, dry_run_read_refusal, lookup};
 
 macro_rules! builtin {
     (@reads_input $hook:path) => {
