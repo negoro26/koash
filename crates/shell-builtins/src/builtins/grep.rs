@@ -734,7 +734,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             continue;
         }
         let target = if operand.is_empty() {
-            session.cwd.clone()
+            session.cwd.to_path_buf()
         } else {
             resolve_path(session, operand)
         };

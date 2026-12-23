@@ -25,13 +25,40 @@ cat big.txt | /bin/cat | last 1 | to compact
 @schema:line
 50000
 
-#### an external in a deleted directory reports the directory
-## stderr: E_CWD
-## stderr: $PWD/d
-## stderr: !E_NOT_FOUND
-mkdir d; cd d; /bin/rm -r ../d; /bin/echo still-works; echo $?
+#### a program started in a deleted directory runs there, as under bash
+## setup: : > beside
+mkdir d; cd d; /bin/rm -r ../d; /bin/echo works; echo $?; /bin/ls; /bin/ls ..; (/bin/ls ..); /bin/ls .. | /bin/cat; /bin/pwd 2>/dev/null; echo $?; cd ..; /bin/ls
+---
+works
+0
+beside
+beside
+beside
+1
+beside
+
+#### koa starts in a deleted directory
+## setup: : > beside; mkdir d
+cd d; /bin/rm -r ../d; "$KOA" -c '/bin/echo works; /bin/ls ..; cd ..; echo $?; [ -e d ] || echo gone'
+---
+works
+beside
+0
+gone
+
+#### cd climbs out of a deleted tree but never through a missing directory
+## setup: : > beside; mkdir -p a/b/c
+## stderr: E_CD
+cd a/b/c; /bin/rm -r ../../../a; cd ../nope; echo $?; cd ../../..; echo $?; /bin/ls
 ---
 1
+0
+beside
+
+#### a directory made again under the deleted name is the one programs start in
+mkdir d; cd d; /bin/rm -r ../d; /bin/mkdir -p "$PWD"; : > "$PWD/new"; /bin/ls
+---
+new
 
 #### structured pipelines still work
 ## setup: echo x > a.txt; echo x > b.txt; mkdir d

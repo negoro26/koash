@@ -112,7 +112,7 @@ fn run_sequence(dir: &Path, ops: &[Op]) -> Result<(), Violation> {
     std::fs::write(dir.join("a"), "init\n").map_err(Violation::harness)?;
 
     let mut session = Session::new(false).map_err(Violation::harness)?;
-    session.cwd = dir.to_path_buf();
+    session.cwd = dir.to_path_buf().into();
     let (tx, rx) = channel::<Chunk>();
     let sink = Base::capture(tx);
 

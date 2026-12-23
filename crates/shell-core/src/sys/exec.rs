@@ -245,14 +245,20 @@ fn prepare(
         ));
     }
     // A failed chdir in the child is indistinguishable from a missing program, so check up front.
-    if matches!(std::fs::metadata(&session.cwd), Err(e) if e.kind() == ErrorKind::NotFound) {
-        let cwd = session.cwd.display();
-        return Err(failure(
-            Status::FAILURE,
-            Code::Cwd,
-            format!("current directory {cwd} no longer exists"),
-        ));
-    }
+    let deleted =
+        matches!(std::fs::metadata(&*session.cwd), Err(e) if e.kind() == ErrorKind::NotFound);
+    let start_dir = match session.cwd.held() {
+        Some(dir) if deleted => Some(PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))),
+        None if deleted => {
+            let cwd = session.cwd.display();
+            return Err(failure(
+                Status::FAILURE,
+                Code::Cwd,
+                format!("current directory {cwd} no longer exists"),
+            ));
+        }
+        _ => (*session.cwd != **PROCESS_CWD).then(|| session.cwd.to_path_buf()),
+    };
     let temp_path = spec.env.iter().rev().find(|(k, _)| k == "PATH");
     let resolved = if program.contains('/') {
         None
@@ -270,8 +276,8 @@ fn prepare(
         .stdin(spec.stdin)
         .stdout(spec.stdout)
         .stderr(spec.stderr);
-    if session.cwd != *PROCESS_CWD {
-        command.current_dir(&session.cwd);
+    if let Some(dir) = start_dir {
+        command.current_dir(dir);
     }
     if let Some(pairs) = session.vars.exported_env() {
         command.env_clear().envs(pairs.iter().map(|(k, v)| (k, v)));

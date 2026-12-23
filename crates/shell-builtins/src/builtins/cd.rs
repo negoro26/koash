@@ -165,7 +165,7 @@ pub(super) fn enter(session: &mut Session, new_dir: PathBuf) {
             session.vars.set_exported(&name, true);
         }
     }
-    session.cwd = new_dir;
+    session.cwd = new_dir.into();
 }
 
 fn cd_error(message: impl Into<String>) -> StructuredDiagnostic {
@@ -191,7 +191,7 @@ fn candidates(session: &Session, dir: &str, search: Search) -> Vec<Candidate> {
     }
     if relative_to_cwd || search == Search::Direct {
         return vec![Candidate {
-            path: cwd.join(dir),
+            path: beside_what_is_left(cwd, dir),
             from_cdpath: false,
         }];
     }
@@ -205,13 +205,28 @@ fn candidates(session: &Session, dir: &str, search: Search) -> Vec<Candidate> {
         .chain(std::iter::once("."))
         .map(|entry| {
             let here = entry.is_empty() || entry == ".";
-            let base = if here { cwd.clone() } else { cwd.join(entry) };
+            let base = if here {
+                cwd.to_path_buf()
+            } else {
+                cwd.join(entry)
+            };
             Candidate {
                 path: base.join(dir),
                 from_cdpath: !here,
             }
         })
         .collect()
+}
+
+fn beside_what_is_left(cwd: &Path, dir: &str) -> PathBuf {
+    let (mut base, mut rest) = (cwd, Path::new(dir));
+    while let Ok(after) = rest.strip_prefix("..")
+        && !base.exists()
+        && let Some(parent) = base.parent()
+    {
+        (base, rest) = (parent, after);
+    }
+    base.join(rest)
 }
 
 fn normalize(path: &Path) -> PathBuf {

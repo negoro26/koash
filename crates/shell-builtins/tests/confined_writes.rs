@@ -34,7 +34,7 @@ impl World {
 
     fn session(&self) -> Result<Session, Box<dyn Error>> {
         let mut session = Session::new(false)?;
-        session.cwd = self.root.join("box");
+        session.cwd = self.root.join("box").into();
         let policy = SandboxPolicy {
             write_access: vec![self.root.join("box")].into(),
             ..SandboxPolicy::default()
