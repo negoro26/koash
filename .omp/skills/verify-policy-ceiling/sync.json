@@ -634,10 +634,7 @@
   ]
  ],
  "items": {
-  "crates/shell-builtins/src/builtins.rs": {
-   "fn runs_system_program_on_text": "f57794e0b0cfc378",
-   "fn would_defer": "e0d64ea78e8c23be"
-  },
+  "crates/shell-builtins/src/builtins.rs": {},
   "crates/shell-builtins/src/builtins/dry_read.rs": {
    "fn dry_run_read_refusal": "800d22152c7a8058"
   },
@@ -706,13 +703,13 @@
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "e73ad4cdffa4b65f",
+   "Session::blank": "cb569b90e53c21ab",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "675d1dc251e82c94",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "dc8a58a67590d40d",
    "Session::fork_image": "785fe42e0d0ea220",
-   "Session::from_fork_image": "c0210cb46973abdb",
+   "Session::from_fork_image": "99fad129f9100e6d",
    "Session::gate": "84f98267bfc75356",
    "Session::landlock_ruleset": "f921438a67316c41",
    "Session::prepare_confinement": "e340c3e3127f8ab4",
@@ -720,7 +717,7 @@
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "697359bd35f766b4"
+   "struct Session": "eb6c1775620b3e63"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "24896c23f6dc006d",
@@ -786,7 +783,7 @@
    "RpcServer::deliver_copy": "5ac8c00c4281dd41",
    "RpcServer::handle_exec": "53f0b9ffdf4a00c4",
    "RpcServer::handle_request": "1e272110ead3a308",
-   "RpcServer::reap": "0526a143ab0418aa",
+   "RpcServer::reap": "a8f178903b50697c",
    "RpcServer::register_as": "f8639f99587cfc71",
    "RpcServer::reserve": "9c9f155714bdcf9c",
    "RpcServer::shutdown": "4b1b1290cc3406b9",

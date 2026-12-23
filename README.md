@@ -149,7 +149,7 @@ koa -c 'rm notes.txt; tx-log; undo'
 | --- | --- |
 | `tx-log` | Lists entries. Ids look like `tx_001`. |
 | `undo` | Reverts the last entry. |
-| `redo` | Reapplies the entry `undo` reverted. A new entry clears what `redo` can reapply. |
+| `redo` | Reapplies what the last `undo` reverted, or everything the last `rollback` reverted. A new entry clears what `redo` can reapply. |
 | `rollback ID` | Reverts that entry and every entry after it. |
 
 An external program such as `touch` or `sh` can change files that koa did not record. After one runs, `undo` refuses with `E_TX_OPAQUE` when it cannot show that the files of the last entry are unchanged. `undo -f` and `rollback ID` overwrite those changes. If an external program ran before anything was recorded, `undo` also refuses.
