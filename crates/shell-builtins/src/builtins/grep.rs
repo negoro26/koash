@@ -13,8 +13,8 @@ use rustc_hash::FxHashSet;
 use shell_core::Session;
 use shell_core::exec::{StreamOut, open_stdin_reader};
 use shell_core::value::{
-    Code, Column, Datum, Line, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic,
-    Value, record, write_u64_ascii,
+    CellValue, Code, Column, Datum, Line, Record, RecordBatch, Rows, Schema, Status,
+    StructuredDiagnostic, Value, record, write_u64_ascii,
 };
 
 use super::common::{
@@ -966,7 +966,7 @@ fn grep_table(
     let mut seen = 0u64;
     let mut numbers = Vec::new();
     let prefixed = numbered || opts.with_filename && matches!(opts.output, Output::Lines { .. });
-    let mut text_out = (prefixed && session.fds.wants_text()).then(Vec::new);
+    let mut text_out = prefixed.then(Vec::new);
     batch.retain_rows(|row| {
         seen += 1;
         let exact = match printed.as_mut().and_then(Iterator::next) {
@@ -1027,40 +1027,74 @@ fn grep_table(
             }
             Ok(Value::from_batch(files.finish()))
         }
-        Output::Lines { .. } if let Some(out) = text_out => Ok(Value::from_bytes(out)),
-        Output::Lines { .. } if numbered && batch.col_index("line").is_none() => {
-            let mut columns = vec![Column::new("line")];
-            columns.extend(batch.schema().columns().iter().cloned());
-            let mut schema = Schema::from(columns);
-            if schema.text_column().is_some() {
-                schema = schema.with_text_form(prefixed_lines::<false, true>);
-            }
-            let mut rows = Rows::new(schema);
-            for (row, number) in batch.rows().zip(numbers) {
-                rows.push_with(|out| {
-                    out.put(Datum::UInt(number));
-                    for cell in row.iter() {
-                        out.put(cell);
-                    }
-                });
-            }
-            Ok(Value::from_batch(rows.finish()))
-        }
         Output::Lines { .. } => {
-            batch.end_lines();
-            let lines = batch.col_index("line").filter(|_| numbered);
-            if let (Some(line), RowText::Cells) = (lines, text)
-                && batch.schema().text_column().is_some()
-                && batch
-                    .rows()
-                    .zip(&numbers)
-                    .all(|(row, &n)| matches!(row.get(line), Datum::UInt(at) if at == n))
-            {
-                batch.set_text_form(prefixed_lines::<false, true>);
+            let Some(out) = text_out else {
+                batch.end_lines();
+                return Ok(Value::from_batch(batch));
+            };
+            if session.fds.wants_text() {
+                return Ok(Value::from_bytes(out));
             }
-            Ok(Value::from_batch(batch))
+            let plain = matches!(text, RowText::Cells) && !opts.with_filename;
+            Ok(Value::from_batch(match batch.col_index("line") {
+                None if plain => number_rows(&batch, &numbers),
+                Some(line) if plain && holds(&batch, line, &numbers) => {
+                    batch.end_lines();
+                    if batch.schema().text_column().is_some() {
+                        batch.set_text_form(prefixed_lines::<false, true>);
+                    }
+                    batch
+                }
+                _ => with_printed(&batch, &out),
+            }))
         }
     }
+}
+
+fn holds(batch: &RecordBatch, line: usize, numbers: &[u64]) -> bool {
+    batch
+        .rows()
+        .zip(numbers)
+        .all(|(row, &n)| matches!(row.get(line), Datum::UInt(at) if at == n))
+}
+
+fn number_rows(batch: &RecordBatch, numbers: &[u64]) -> RecordBatch {
+    let mut columns = vec![Column::new("line")];
+    columns.extend(batch.schema().columns().iter().cloned());
+    let mut schema = Schema::from(columns);
+    if schema.text_column().is_some() {
+        schema = schema.with_text_form(prefixed_lines::<false, true>);
+    }
+    let mut rows = Rows::new(schema);
+    for (row, &number) in batch.rows().zip(numbers) {
+        rows.push_with(|out| {
+            out.put(Datum::UInt(number));
+            row.iter().for_each(|cell| out.put(cell));
+        });
+    }
+    rows.finish()
+}
+
+fn with_printed(batch: &RecordBatch, printed: &[u8]) -> RecordBatch {
+    let kept = batch
+        .schema()
+        .columns()
+        .iter()
+        .filter(|c| c.name() != "printed");
+    let mut columns: Vec<Column> = kept.cloned().map(Column::unmarked).collect();
+    columns.push(Column::new("printed").text());
+    let old = batch.col_index("printed");
+    let mut rows = Rows::new(Schema::from(columns));
+    for (row, line) in batch.rows().zip(raw_lines(printed)) {
+        rows.push_with(|out| {
+            row.iter()
+                .enumerate()
+                .filter(|(col, _)| Some(*col) != old)
+                .for_each(|(_, cell)| out.put(cell));
+            Line::new(line).put(out);
+        });
+    }
+    rows.finish()
 }
 
 struct Keep {
