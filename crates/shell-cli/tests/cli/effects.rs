@@ -616,7 +616,7 @@ impl Route {
                 ),
             ],
             Self::ArithReparse => {
-                let x = quoted(&format!("$({text})"));
+                let x = quoted(&format!("k[$({text})]"));
                 vec![
                     plan("substitution", vec![attack(format!("x={x}\necho $((x))"))]),
                     plan("operand", vec![attack(format!("x={x}\necho $((x + 1))"))]),
