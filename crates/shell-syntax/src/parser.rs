@@ -75,6 +75,7 @@ pub struct Parser<'a> {
     pub(crate) depth: usize,
     pub(crate) dangling: bool,
     pub(crate) in_test: bool,
+    pub(crate) expanded: bool,
     pub(crate) last_end: usize,
 }
 
@@ -92,6 +93,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             dangling: false,
             in_test: false,
+            expanded: false,
             last_end: 0,
         }
     }

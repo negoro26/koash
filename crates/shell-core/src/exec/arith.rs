@@ -2,7 +2,7 @@ use crate::Key;
 use crate::state::io::decimal;
 use crate::value::{Code, StructuredDiagnostic};
 use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
-use shell_syntax::parse_arith;
+use shell_syntax::parse_expanded_arith;
 
 use super::diagnostics::diag;
 use super::expand::{ExpandError, Expanded, Expander, Failure, unbound};
@@ -10,7 +10,7 @@ use super::expand::{ExpandError, Expanded, Expander, Failure, unbound};
 const MAX_DEPTH: u32 = 64;
 
 pub fn parse_int(text: &str) -> Option<i64> {
-    match parse_arith(text.trim()).ok()? {
+    match parse_expanded_arith(text.trim()).ok()? {
         Arith::Number(n) => Some(n),
         Arith::Unary(UnaryOp::Minus, operand) => match *operand {
             Arith::Number(n) => Some(n.wrapping_neg()),
@@ -245,18 +245,16 @@ impl Expander<'_> {
         if self.depth >= MAX_DEPTH {
             return Err(fail(format!("{text}: expression recursion level exceeded")));
         }
-        let expr = match parse_arith(text) {
-            Ok(expr) => expr,
-            Err(err) => {
-                self.run_effects(err.effects.as_deref())?;
-                return Err(ExpandError {
+        self.depth += 1;
+        let result = match parse_expanded_arith(text) {
+            Ok(expr) => self.arith(&expr),
+            Err(err) => self.run_effects(err.effects.as_deref()).and_then(|()| {
+                Err(ExpandError {
                     diag: StructuredDiagnostic::new(err.code, err.message, None, err.hint),
                     failure: Failure::Line,
-                });
-            }
+                })
+            }),
         };
-        self.depth += 1;
-        let result = self.arith(&expr);
         self.depth -= 1;
         result
     }

@@ -1,6 +1,6 @@
 use shell_core::Session;
 use shell_core::value::{Code, Status, StructuredDiagnostic};
-use shell_syntax::{completed_operands, parse_arith};
+use shell_syntax::parse_expanded_arith;
 
 use crate::alone;
 use shell_core::exec::arith::plain;
@@ -26,32 +26,16 @@ fn syntax_error(text: &str, message: &str) -> ExpandError {
     }
 }
 
-fn expansion_start(text: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    text.bytes().position(|byte| {
-        match byte {
-            b'[' => depth += 1,
-            b']' => depth = depth.saturating_sub(1),
-            b'$' | b'`' if depth == 0 => return true,
-            _ => {}
-        }
-        false
-    })
-}
-
 fn evaluate(expander: &mut Expander<'_>, text: &str) -> Result<i64, ExpandError> {
-    let cut = expansion_start(text);
-    let body = &text[..cut.unwrap_or(text.len())];
-    let (effects, message) = match (parse_arith(body), cut) {
-        (Ok(expr), None) => return expander.arith_command(&expr),
-        (Ok(expr), Some(_)) => (
-            completed_operands(expr),
-            String::from("arithmetic syntax error: operand expected"),
-        ),
-        (Err(err), _) => (err.effects.map(|effects| *effects), err.message),
-    };
-    expander.run_effects(effects.as_ref()).map_err(plain)?;
-    Err(syntax_error(text, &message))
+    match parse_expanded_arith(text) {
+        Ok(expr) => expander.arith_command(&expr),
+        Err(err) => {
+            expander
+                .run_effects(err.effects.as_deref())
+                .map_err(plain)?;
+            Err(syntax_error(text, &err.message))
+        }
+    }
 }
 
 fn run_let(
