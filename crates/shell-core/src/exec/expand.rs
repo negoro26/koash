@@ -7,8 +7,8 @@ use crate::value::{Code, Status, StructuredDiagnostic};
 use crate::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue};
 use shell_syntax::Span;
 use shell_syntax::ast::{
-    AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp,
-    RedirectKind, ReplaceMode, Special, Subscript, Word, WordPart,
+    Arith, AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion,
+    ParamOp, RedirectKind, ReplaceMode, Special, Subscript, Word, WordPart,
 };
 
 use super::diagnostics::diag;
@@ -809,7 +809,12 @@ impl<'a> Expander<'a> {
         let session = &*self.session;
         let positional = || session.vars.positional().to_vec();
         Ok(match param {
-            Param::Indirect(inner) => return self.indirect(inner),
+            Param::Indirect(inner) => {
+                return match self.indirect(inner)? {
+                    Some(target) => self.lookup(&target),
+                    None => Ok(Val::Unset),
+                };
+            }
             Param::Named(name) => session
                 .vars
                 .scalar(name.as_str(), &session.options)
@@ -936,7 +941,13 @@ impl<'a> Expander<'a> {
             }
             return Ok(());
         }
-        let val = match (&p.op, &p.param) {
+        let target = match &p.param {
+            Param::Indirect(inner) if matches!(p.op, ParamOp::Slice { .. }) => {
+                self.indirect(inner)?
+            }
+            _ => None,
+        };
+        let val = match (&p.op, target.as_ref().unwrap_or(&p.param)) {
             (ParamOp::Keys, Param::Element { name, index }) => {
                 let keys = self.session.vars.get(name.as_str());
                 let keys = keys.map(|v| v.value.keys()).unwrap_or_default();
@@ -966,18 +977,50 @@ impl<'a> Expander<'a> {
             (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
                 return Err(error(Code::Param, "bad substitution"));
             }
+            (
+                ParamOp::Length,
+                Param::Element {
+                    name,
+                    index: Subscript::All | Subscript::Joined,
+                },
+            ) => {
+                let var = self.session.vars.get(name.as_str());
+                if var.is_none() && self.session.options.nounset {
+                    return Err(ExpandError {
+                        failure: Failure::Errexit,
+                        ..unbound(name.to_string())
+                    });
+                }
+                let count = var.map_or(0, |v| v.value.count());
+                return self.emit(Val::One(count.to_string()), quoted, out);
+            }
+            (
+                ParamOp::Slice { offset, length },
+                Param::Element {
+                    name,
+                    index: index @ (Subscript::All | Subscript::Joined),
+                },
+            ) => {
+                let items = self.array_slice(name, offset, length.as_ref())?;
+                return self.emit(
+                    Val::Many(items, matches!(index, Subscript::Joined)),
+                    quoted,
+                    out,
+                );
+            }
+            (
+                ParamOp::Slice { offset, length },
+                Param::Special(special @ (Special::All | Special::Joined)),
+            ) => {
+                let items = self.positional_slice(offset, length.as_ref())?;
+                return self.emit(
+                    Val::Many(items, matches!(special, Special::Joined)),
+                    quoted,
+                    out,
+                );
+            }
             (_, param) => self.lookup(param)?,
         };
-        if let (ParamOp::Length, Param::Element { name, index }) = (&p.op, &p.param)
-            && !matches!(index, Subscript::Key(_))
-            && self.session.options.nounset
-            && self.session.vars.get(name.as_str()).is_none()
-        {
-            return Err(ExpandError {
-                failure: Failure::Errexit,
-                ..unbound(name.to_string())
-            });
-        }
         if matches!(val, Val::Unset)
             && self.session.options.nounset
             && !matches!(p.op, ParamOp::Default { .. })
@@ -1041,9 +1084,7 @@ impl<'a> Expander<'a> {
             }
             ParamOp::TrimPrefix { .. } | ParamOp::TrimSuffix { .. } if val.is_null(quoted) => val,
             ParamOp::Replace { .. } | ParamOp::Case { .. } if val.is_absent() => val,
-            ParamOp::Slice { .. } if val.is_absent() && !matches!(p.param, Param::Special(_)) => {
-                val
-            }
+            ParamOp::Slice { .. } if val.is_absent() => val,
             ParamOp::TrimPrefix { longest, pattern } => {
                 let (_, pat) = self.compile(pattern, false)?;
                 val.map(|v| trim_slice(&v, &pat, *longest, End::Prefix).to_string())
@@ -1075,7 +1116,10 @@ impl<'a> Expander<'a> {
             ParamOp::Slice { offset, length } => {
                 let offset = self.arith(offset)?;
                 let length = length.as_ref().map(|l| self.arith(l)).transpose()?;
-                self.slice(&p.param, val, offset, length)?
+                match val {
+                    Val::One(s) => Val::One(substring(&s, offset, length)?),
+                    other => other,
+                }
             }
             ParamOp::Case {
                 upper,
@@ -1102,64 +1146,82 @@ impl<'a> Expander<'a> {
         self.emit(val, quoted, out)
     }
 
-    fn slice(&self, param: &Param, val: Val, offset: i64, length: Option<i64>) -> Expanded<Val> {
-        let negative = || ExpandError {
-            failure: Failure::Line,
-            ..error(Code::Param, "substring expression < 0")
-        };
-        Ok(match val {
-            Val::Unset => Val::Unset,
-            Val::One(s) => {
-                let len = s.chars().count() as i64;
-                let start = if offset < 0 { len + offset } else { offset };
-                if !(0..=len).contains(&start) {
-                    return Ok(Val::One(String::new()));
-                }
-                let end = match length {
-                    None => len,
-                    Some(n) if n < 0 && len + n < start => return Err(negative()),
-                    Some(n) if n < 0 => len + n,
-                    Some(n) => (start + n).min(len),
-                };
-                Val::One(
-                    s.chars()
-                        .skip(start as usize)
-                        .take((end - start) as usize)
-                        .collect(),
-                )
-            }
-            Val::Many(mut items, joined) => {
-                let count = items.len() as i64;
-                let skip = if matches!(param, Param::Special(_)) {
-                    match offset {
-                        o if o > 0 => o - 1,
-                        o => {
-                            items.insert(0, self.session.vars.script_name().to_string());
-                            if o < 0 { count + o + 1 } else { 0 }
-                        }
-                    }
-                } else if offset < 0 {
-                    (count + offset).max(0)
-                } else {
-                    offset
-                };
-                if skip < 0 {
-                    return Ok(Val::Many(Vec::new(), joined));
-                }
-                items.drain(..(skip as usize).min(items.len()));
-                match length {
-                    None => {}
-                    Some(n) if n < 0 => return Err(negative()),
-                    Some(n) => items.truncate(n as usize),
-                }
-                Val::Many(items, joined)
-            }
-        })
+    fn slice_bounds(
+        &mut self,
+        offset: &Arith,
+        length: Option<&Arith>,
+    ) -> Expanded<(i64, Option<i64>)> {
+        let offset = self.arith(offset)?;
+        Ok((offset, length.map(|l| self.arith(l)).transpose()?))
     }
 
-    fn indirect(&mut self, param: &Param) -> Expanded<Val> {
+    fn array_slice(
+        &mut self,
+        name: &Name,
+        offset: &Arith,
+        length: Option<&Arith>,
+    ) -> Expanded<Vec<String>> {
+        if self
+            .session
+            .vars
+            .get(name.as_str())
+            .is_none_or(|v| v.value.count() == 0)
+        {
+            return Ok(Vec::new());
+        }
+        let (offset, length) = self.slice_bounds(offset, length)?;
+        let Some(var) = self.session.vars.get(name.as_str()) else {
+            return Ok(Vec::new());
+        };
+        let end = var.value.end() as i64;
+        let from = if offset < 0 { end + offset } else { offset };
+        match &var.value {
+            VarValue::Unset => Ok(Vec::new()),
+            VarValue::Scalar(s) => Ok(vec![substring(s, offset, length)?]),
+            VarValue::Indexed(_) if from < 0 => Ok(Vec::new()),
+            VarValue::Indexed(m) => {
+                let items = m.range(from as u64..).map(|(_, text)| text);
+                Ok(items.take(limit(length)?).cloned().collect())
+            }
+            VarValue::Assoc(m) => {
+                let skip = if offset < 0 {
+                    (m.len() as i64 + offset).max(0)
+                } else {
+                    (offset - 1).max(0)
+                };
+                let items = m.values().skip(skip as usize);
+                Ok(items.take(limit(length)?).cloned().collect())
+            }
+        }
+    }
+
+    fn positional_slice(
+        &mut self,
+        offset: &Arith,
+        length: Option<&Arith>,
+    ) -> Expanded<Vec<String>> {
+        let (offset, length) = self.slice_bounds(offset, length)?;
+        let args = self.session.vars.positional();
+        let from = if offset < 0 {
+            args.len() as i64 + 1 + offset
+        } else {
+            offset
+        };
+        if from < 0 {
+            return Ok(Vec::new());
+        }
+        let limit = limit(length)?;
+        if from == 0 {
+            let name = std::iter::once(self.session.vars.script_name().to_string());
+            return Ok(name.chain(args.iter().cloned()).take(limit).collect());
+        }
+        let items = args.iter().skip(from as usize - 1);
+        Ok(items.take(limit).cloned().collect())
+    }
+
+    fn indirect(&mut self, param: &Param) -> Expanded<Option<Param>> {
         let Val::One(target) = self.lookup(param)? else {
-            return Ok(Val::Unset);
+            return Ok(None);
         };
         let bad = || error(Code::Param, format!("{target}: invalid indirect expansion"));
         let resolved = if let Some(name) = Name::parse(&target) {
@@ -1200,7 +1262,7 @@ impl<'a> Expander<'a> {
                 index,
             }
         };
-        self.lookup(&resolved)
+        Ok(Some(resolved))
     }
 
     fn emit(&mut self, val: Val, quoted: bool, out: &mut dyn Out) -> Expanded<()> {
@@ -1334,55 +1396,76 @@ impl<'a> Expander<'a> {
             }
             (_, AssignValue::Array(elements)) => elements,
         };
-        let existing = self
-            .session
-            .vars
-            .get(a.name.as_str())
-            .map(|v| v.value.clone());
-        let mut value = match (a.append, existing) {
-            (true, Some(v @ (VarValue::Indexed(_) | VarValue::Assoc(_)))) => v,
-            (true, Some(VarValue::Scalar(s))) => VarValue::Indexed([(0, s)].into_iter().collect()),
-            _ if self.is_assoc(&a.name) => VarValue::Assoc(Default::default()),
-            _ => VarValue::Indexed(Default::default()),
-        };
-        let mut next = match &value {
-            VarValue::Indexed(m) => m.keys().next_back().map_or(0, |k| k + 1),
+        let assoc = self.is_assoc(&a.name);
+        let mut next = match self.session.vars.get(a.name.as_str()) {
+            Some(var) if a.append => var.value.end(),
             _ => 0,
         };
+        let mut items = Vec::with_capacity(elements.len());
         for element in elements {
-            match (&mut value, &element.key) {
-                (VarValue::Assoc(map), Some(key)) => {
+            match &element.key {
+                Some(key) if assoc => {
                     let key = self.string(key)?;
                     let text = self.string(&element.value)?;
-                    map.insert(key, self.element_text(&a.name, text)?);
+                    items.push((Key::Text(key), self.element_text(&a.name, text)?));
                 }
-                (VarValue::Assoc(_), None) => {
+                None if assoc => {
                     return Err(error(
                         Code::Assign,
                         format!("{}: associative array elements need a key", a.name),
                     ));
                 }
-                (VarValue::Indexed(map), Some(key)) => {
+                Some(key) => {
                     let text = self.string(key)?;
                     let at = u64::try_from(self.arith_text(&text)?).map_err(|_| {
                         error(Code::Subscript, format!("{}: bad array subscript", a.name))
                     })?;
                     let text = self.string(&element.value)?;
-                    map.insert(at, self.element_text(&a.name, text)?);
+                    items.push((Key::Index(at), self.element_text(&a.name, text)?));
                     next = at + 1;
                 }
-                (VarValue::Indexed(map), None) => {
+                None => {
                     for field in self.words(std::slice::from_ref(&element.value))? {
-                        map.insert(next, self.element_text(&a.name, field)?);
+                        items.push((Key::Index(next), self.element_text(&a.name, field)?));
                         next += 1;
                     }
                 }
-                _ => {}
             }
         }
-        self.session.vars.assign(&a.name, value)?;
+        self.session.vars.put_elements(&a.name, items, a.append)?;
         Ok(())
     }
+}
+
+fn negative_length() -> ExpandError {
+    ExpandError {
+        failure: Failure::Line,
+        ..error(Code::Param, "substring expression < 0")
+    }
+}
+
+fn limit(length: Option<i64>) -> Expanded<usize> {
+    length.map_or(Ok(usize::MAX), |n| {
+        usize::try_from(n).map_err(|_| negative_length())
+    })
+}
+
+fn substring(s: &str, offset: i64, length: Option<i64>) -> Expanded<String> {
+    let len = s.chars().count() as i64;
+    let start = if offset < 0 { len + offset } else { offset };
+    if !(0..=len).contains(&start) {
+        return Ok(String::new());
+    }
+    let end = match length {
+        None => len,
+        Some(n) if n < 0 && len + n < start => return Err(negative_length()),
+        Some(n) if n < 0 => len + n,
+        Some(n) => start.saturating_add(n).min(len),
+    };
+    Ok(s.chars()
+        .skip(start as usize)
+        .take((end - start) as usize)
+        .collect())
 }
 
 fn change_case(s: String, upper: bool, all: bool, pattern: Option<&Pattern>) -> String {
