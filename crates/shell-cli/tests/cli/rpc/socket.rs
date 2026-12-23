@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{exec_request, exec_with_policy, mentions, peer, serve};
+use super::{exec_request, exec_with_policy, mentions, new_session, peer, serve};
 use crate::common::{
     KOA, KillOnDrop, REPLY_TIMEOUT, RpcClient, Scratch, Test, hermetic, koa_args, koa_with,
-    server_run, stream, wait_socket,
+    server_run, spawn_server_with_env, stream, wait_socket,
 };
 
 #[test]
@@ -284,12 +284,6 @@ fn a_confined_command_cannot_attach_to_the_socket_of_the_server_that_runs_it() -
     let boxed = dir.join("box");
     std::fs::create_dir(&boxed)?;
     let (_server, sock) = serve(&dir)?;
-    let abi = peer(&sock)?.call(1, json!({"id": 1, "method": "session.create"}))?;
-    let abi = abi.last().ok_or("session.create reply")?;
-    if abi["result"]["landlock_abi"].as_u64().unwrap_or(0) < 9 {
-        eprintln!("skipped: the kernel has no Landlock unix socket scope (ABI 9)");
-        return Ok(());
-    }
     let escaped = dir.join("escaped");
     let nested = format!(
         "/usr/bin/env KOA_SESSION=x KOA_SOCK={} {KOA} -c 'touch {}'",
@@ -309,6 +303,72 @@ fn a_confined_command_cannot_attach_to_the_socket_of_the_server_that_runs_it() -
         "the confined command escaped: {}",
         run.stderr
     );
+    Ok(())
+}
+
+#[test]
+fn a_confined_command_reaches_no_koa_socket_where_the_kernel_leaves_it_open() -> Test {
+    let dir = Scratch::new("sock-confined-old-abi")?;
+    let boxed = dir.join("box");
+    std::fs::create_dir(&boxed)?;
+    let old_abi = [("KOA_LANDLOCK_ABI_MAX", "8".as_ref())];
+    let sock = dir.join("koa.sock");
+    let _server = spawn_server_with_env(&dir, &sock, &old_abi)?;
+    let mut inside = peer(&sock)?;
+    let mut elsewhere = RpcClient::start_with_env(&dir, &old_abi)?;
+    let narrow = json!({"writable_paths": [boxed]});
+    let attach = |session: &str, script: &str| {
+        format!(
+            "/usr/bin/env KOA_SESSION={session} KOA_SOCK={} {KOA} -c '{script}'",
+            sock.display()
+        )
+    };
+    let done = boxed.join("done");
+    for (index, rpc) in [&mut inside, &mut elsewhere].into_iter().enumerate() {
+        let created = rpc.request("session.create", json!({"policy": narrow}))?;
+        let caged = created[0]["result"]["session_id"]
+            .as_str()
+            .ok_or("session.create reply")?
+            .to_string();
+        let free = new_session(rpc)?;
+        for (sid, policy) in [(&caged, None), (&free, Some(narrow.clone()))] {
+            let escaped = dir.join(format!("escaped-{index}"));
+            let nested = attach("x", &format!("touch {}", escaped.display()));
+            let orphan = format!(
+                "/bin/sh -c \"/usr/bin/setsid {nested}; : > {}\" & /bin/sleep 0.1",
+                done.display()
+            );
+            for command in [&nested, &orphan] {
+                rpc.request(
+                    "exec",
+                    json!({"session_id": sid, "command": command, "policy": policy}),
+                )?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(done.exists(), "the orphan did not run");
+            std::fs::remove_file(&done)?;
+            assert!(!escaped.exists(), "a confined command escaped");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_command_of_an_unlimited_session_can_still_attach_to_its_server() -> Test {
+    let dir = Scratch::new("sock-unconfined")?;
+    let (_server, sock) = serve(&dir)?;
+    let mut rpc = peer(&sock)?;
+    let free = new_session(&mut rpc)?;
+    let nested = format!(
+        "/usr/bin/env KOA_SESSION=shared KOA_SOCK={} {KOA} -c kept=yes",
+        sock.display()
+    );
+    rpc.exec(&free, &nested, None)?;
+    let seen = rpc.exec("shared", "echo kept=$kept", None)?;
+    assert!(mentions(&seen, "kept=yes"), "{seen:?}");
     Ok(())
 }
 

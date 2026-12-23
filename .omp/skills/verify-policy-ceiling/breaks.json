@@ -426,9 +426,6 @@
      "old": "        if abi >= ABI_RESOLVE_UNIX {\n            handled_fs |= FS_RESOLVE_UNIX;\n        }\n",
      "new": ""
     }
-   ],
-   "replay": [
-    "R11"
    ]
   },
   {
@@ -486,6 +483,28 @@
      "old": "    fn deny_all(&mut self) {\n        self.sandbox = SandboxPolicy::deny_all();\n",
      "new": "    fn deny_all(&mut self) {\n        self.sandbox = SandboxPolicy::default();\n"
     }
+   ]
+  },
+  {
+   "name": "confined_peer_admitted",
+   "says": "the server serves a connection from inside a confined session",
+   "catch": "variant",
+   "expect": [
+    "NoEscalationByReach"
+   ],
+   "variant": "confined_peer_admitted",
+   "consts": {
+    "Abi": "8"
+   },
+   "edits": [
+    {
+     "file": "crates/shell-rpc/src/monitor.rs",
+     "old": "        if monitor.may_be_confined(&stream) {\n",
+     "new": "        if false && monitor.may_be_confined(&stream) {\n"
+    }
+   ],
+   "replay": [
+    "R11"
    ]
   }
  ]

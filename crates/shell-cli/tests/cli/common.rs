@@ -150,10 +150,19 @@ pub fn spawn_rpc(cwd: &Path, env: &[(&str, &OsStr)]) -> Result<KillOnDrop, Box<d
 }
 
 pub fn spawn_server(cwd: &Path, sock: &Path) -> Result<KillOnDrop, Box<dyn Error>> {
+    spawn_server_with_env(cwd, sock, &[])
+}
+
+pub fn spawn_server_with_env(
+    cwd: &Path,
+    sock: &Path,
+    env: &[(&str, &OsStr)],
+) -> Result<KillOnDrop, Box<dyn Error>> {
     Ok(KillOnDrop(
         hermetic(KOA, cwd)
             .arg("--socket")
             .arg(sock)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?,

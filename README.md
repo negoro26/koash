@@ -331,7 +331,9 @@ Landlock cannot enforce these, so a policy does not stop them:
 - UDP and every other non-TCP network traffic. `allow_network: false` covers TCP only.
 - Reading any file the user can read, including `/proc` entries of the server.
 
-Known gap, called I1: below ABI 9 a confined command can connect to the server socket. It can send `session.create` or `session.restore` with a wider policy and get a session that has network access. The ceiling binds execs, not clients, and any process of your user can create a session with no policy. Removing `KOA_SOCK` from the child hides the path, but does not stop a command that finds it. On a kernel below ABI 9, do not rely on a confining policy served by `koa --socket`. `koa --rpc` has no socket to reach.
+`koa --socket` closes a connection that comes from inside a session with a policy. Landlock stops that connection from ABI 9. Below it, the server looks up the client's ancestors in `/proc` and refuses it when one of them supervises a session that was created with a restrictive policy or has run an `exec` with one. It also refuses a client under another koa server's session when `no_new_privs` is set on it. If it cannot trace the client, it refuses. A command without a policy can still attach.
+
+Known gap, called I1: below ABI 6 a confined command can kill its own supervisor, after which nothing links it to its session, and connect. Do not rely on a confining policy next to a `koa --socket` server there. On any kernel the policy limits commands, not clients: any other process of your user can connect, use a session whose id it knows, or create a session with no policy.
 
 ## Development
 

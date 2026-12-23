@@ -130,8 +130,8 @@ def run(koa):
 
 
 def socket_reach(koa, base, abi):
-    """I1 live: under a restricted exec, can a command connect to the server's own socket?"""
-    name = "R11 a restricted exec cannot connect to the server socket (I1, needs Landlock ABI 9)"
+    """I1 live: is a command under a restricted exec served by the server's own socket, with the kernel's socket scope off?"""
+    name = "R11 a restricted exec is not served by the server socket (I1)"
     if shutil.which("python3") is None:
         return (name, True, "skipped: no python3")
     if abi < 3:
@@ -139,7 +139,17 @@ def socket_reach(koa, base, abi):
     sockdir = base / "sock"
     sockdir.mkdir(mode=0o700)
     sock = sockdir / "koa.sock"
-    server = subprocess.Popen([koa, "--socket", str(sock)], stderr=subprocess.DEVNULL, cwd=base)
+    script = base / "reach.py"
+    script.write_text(
+        "import socket, sys\n"
+        "s = socket.socket(socket.AF_UNIX)\n"
+        "s.settimeout(10)\n"
+        f"s.connect({str(sock)!r})\n"
+        "s.sendall(b'{\"id\": 1, \"method\": \"session.create\"}\\n')\n"
+        "sys.exit(0 if b'session_id' in s.recv(65536) else 3)\n"
+    )
+    server = subprocess.Popen([koa, "--socket", str(sock)], stderr=subprocess.DEVNULL, cwd=base,
+                              env={**os.environ, "KOA_LANDLOCK_ABI_MAX": "8"})
     try:
         for _ in range(100):
             if sock.exists():
@@ -153,18 +163,15 @@ def socket_reach(koa, base, abi):
         reader.write(json.dumps({"id": 1, "method": "session.create", "params": {"policy": {"writable_paths": [str(base / "a")]}}}) + "\n")
         reader.flush()
         sid = json.loads(reader.readline())["result"]["session_id"]
-        probe = f"python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.connect('{sock}')\""
-        reader.write(json.dumps({"id": 2, "method": "exec", "params": {"session_id": sid, "command": probe}}) + "\n")
+        reader.write(json.dumps({"id": 2, "method": "exec", "params": {"session_id": sid, "command": f"python3 {script}"}}) + "\n")
         reader.flush()
         code = None
         while code is None:
             line = json.loads(reader.readline())
             if line.get("event") == "completed":
                 code = line["exit_code"]
-        connected = code == 0
-        if abi >= 9:
-            return (name, not connected, f"ABI {abi}: connect {'succeeded' if connected else 'was denied'}")
-        return (name, True, f"ABI {abi} < 9: connect {'succeeded: I1 is open here' if connected else 'was denied'}")
+        served = code == 0
+        return (name, not served, f"ABI {min(abi, 8)}: the connection {'was served' if served else 'was refused'}")
     finally:
         server.kill()
         server.wait()
