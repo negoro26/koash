@@ -688,10 +688,10 @@
   },
   "crates/shell-core/src/policy/write_access.rs": {
    "From::from": "f03442e1e32a956d",
-   "Option::from": "1ba0748f630bd953",
+   "Option::from": "0b16f39ff9f12af8",
    "WriteAccess::is_restricted": "5a340728b9988d02",
    "WriteAccess::roots": "c65e62534d3b6467",
-   "enum WriteAccess": "c1b74b458e8122ab"
+   "enum WriteAccess": "296ef973f68c7f80"
   },
   "crates/shell-core/src/state/scope.rs": {
    "ForkImage::origin": "60555ef00fa27fa5",
@@ -700,9 +700,9 @@
    "Session::handoff": "345ab47271ad3a5c",
    "Session::restore": "84560dc7185d6e4d",
    "Session::snapshot": "293838ce1438d7df",
-   "struct ForkImage": "0e54cd563b78c190",
+   "struct ForkImage": "cec52ca8043ee45c",
    "struct SessionSnapshot": "8de5e1c2af64cf18",
-   "struct SessionState": "ae49f32755523081"
+   "struct SessionState": "52484ffa6b567b37"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
