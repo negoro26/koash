@@ -38,14 +38,16 @@ BREAK_TARGET = TARGET / "breaks"
 # name -> (constant overrides, properties any of which may be the first TLC reports, what it models)
 KNOWN = {
     "landlock-abi-3": ({"Abi": "3"}, {"NoEscalationByReach"},
-                       "I1: from ABI 3 a restricted exec runs, and below ABI 9 it can reach the server socket"),
-    "landlock-abi-8": ({"Abi": "8"}, {"NoEscalationByReach"},
-                       "I1 at the last ABI before the unix socket scope"),
+                       "I1: from ABI 3 a restricted exec runs, and below ABI 6 it can kill its supervisor and reach the server socket"),
+    "landlock-abi-5": ({"Abi": "5"}, {"NoEscalationByReach"},
+                       "I1 at the last ABI before the signal scope"),
 }
 
 # name -> (constant overrides, what must hold)
 HOLDS = {
     "landlock-abi-0": ({"Abi": "0"}, "no Landlock: every confining exec is refused, so no confined command exists"),
+    "landlock-abi-6": ({"Abi": "6"}, "from the signal scope on, the monitor refuses a confined peer"),
+    "landlock-abi-8": ({"Abi": "8"}, "the last ABI before the unix socket scope: the monitor refuses a confined peer"),
     "landlock-abi-2": ({"Abi": "2"}, "ABI 2 cannot confine writes: the exec is refused"),
     "admission-skips-the-kernel-check": ({"Abi": "3", "SocketsClosed": "TRUE", "Variant": '"admission_skips_enforceable"'},
                                          "the spawn refuses the external program when the admission check is gone"),
@@ -55,6 +57,7 @@ HOLDS = {
 
 # variant -> (constant overrides, properties any of which may be reported, the real-code edit it stands for)
 MUTANTS = {
+    "confined_peer_admitted": ({"Abi": "8"}, {"NoEscalationByReach"}, "serve_socket: a confined command's connection is served"),
     "narrow_drops_net_and": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: allow_network ignores the ceiling"),
     "narrow_drops_dry_or": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: dry_run ignores the ceiling"),
     "narrow_drops_path_check": ({}, {"ExecWithinCeiling"}, "narrow_sandbox: no check that requested paths sit inside the ceiling"),
@@ -343,8 +346,8 @@ def report_probe(root):
         bad.append(f"ABI {abi} >= 9 but a restricted exec connected to a unix socket")
     if facts["dry_refuses_external"] != "true":
         bad.append("an external program started under dry_run")
-    if 3 <= abi < 9:
-        say(f"  I1 is OPEN on this machine (ABI {abi} < 9): a confined command can reach the server socket. Run --known to see the trace.")
+    if 3 <= abi < 6:
+        say(f"  I1 is OPEN on this machine (ABI {abi} < 6): a confined command can kill its supervisor and reach the server socket. Run --known to see the trace.")
     return bad
 
 

@@ -107,11 +107,16 @@ impl Capture {
 struct Slot {
     id: Option<Value>,
     capture: Option<Capture>,
+    has_policy: bool,
 }
 
 impl Slot {
-    fn relay(id: Option<Value>) -> Self {
-        Self { id, capture: None }
+    fn relay(id: Option<Value>, has_policy: bool) -> Self {
+        Self {
+            id,
+            capture: None,
+            has_policy,
+        }
     }
 }
 
@@ -353,6 +358,9 @@ impl Link {
         if self.worker.life.gone() {
             return Sent::Back(slot);
         }
+        if slot.has_policy {
+            self.worker.given_policy.store(true, Ordering::SeqCst);
+        }
         match self.pending.push(slot) {
             Err(Refused::Closed(slot)) => return Sent::Back(slot),
             Err(Refused::Duplicate(slot)) => return Sent::Duplicate(slot),
@@ -513,7 +521,7 @@ impl Conn {
             self.refuse_unaddressed::<T>(envelope, id);
             return None;
         };
-        match self.deliver(&sid, Slot::relay(id.cloned()), raw) {
+        match self.deliver(&sid, Slot::relay(id.cloned(), route.has_policy), raw) {
             Ok(()) => None,
             Err(Refusal::Missing(slot)) => Some((sid, route.auto_create, slot)),
             Err(other) => {
@@ -686,6 +694,7 @@ impl Conn {
             let slot = Slot {
                 id: Some(Value::String(token.clone())),
                 capture: Some(capture),
+                has_policy: false,
             };
             match self.deliver(&params.session_id, slot, &request) {
                 Ok(()) => break token,
@@ -796,7 +805,7 @@ impl Conn {
     }
 
     fn schemas(&mut self, id: Option<Value>, raw: &[u8]) {
-        if let Err(refusal) = self.send_with(None, Slot::relay(id.clone()), raw) {
+        if let Err(refusal) = self.send_with(None, Slot::relay(id.clone(), false), raw) {
             self.answer_refusal(id.as_ref(), "", refusal);
         }
     }

@@ -75,6 +75,10 @@ impl Life {
         self.enter(Stage::Ended(how));
     }
 
+    pub(super) fn is_led_by(&self, supervisor: i32) -> bool {
+        matches!(&lock(&self.state).stage, Stage::Running(process) if process.pid.as_raw() == supervisor)
+    }
+
     pub(super) fn gone(&self) -> bool {
         lock(&self.state).gone()
     }

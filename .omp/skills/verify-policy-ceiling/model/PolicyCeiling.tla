@@ -84,8 +84,10 @@ SpecEnforceable(p, abi) ==
     /\ (p.dry_run \/ p.limited) => abi >= 3
     /\ ~p.allow_network => abi >= 4
 
-\* Connecting to a pathname unix socket is refused to a restricted exec from ABI 9. SocketsClosed assumes some other fix.
-SockScoped == Abi >= 9 \/ SocketsClosed
+\* The kernel refuses a restricted exec a pathname unix socket from ABI 9. Below it the monitor refuses the peer, which holds
+\* from ABI 6: before that the command can kill its supervisor and lose its link to the session. SocketsClosed assumes some other fix.
+PeerRefused == Abi >= 6 /\ Variant /= "confined_peer_admitted"
+SockScoped == Abi >= 9 \/ PeerRefused \/ SocketsClosed
 
 (***************************************************************************)
 (* Real kernel functions, read from RealKernel.tla                         *)

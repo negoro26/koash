@@ -28,6 +28,7 @@ use crate::handoff::MAX_OUTSTANDING;
 use crate::limits;
 use crate::link::{self, Order};
 use crate::mebibytes::Mebibytes;
+use crate::peer::{self, Origin};
 use crate::protocol::{CeilingText, answer_line, diag, io_err, not_found};
 use crate::socket;
 use crate::supervisor;
@@ -169,6 +170,7 @@ struct Worker {
     replies: Mutex<BufReader<UnixStream>>,
     overran: AtomicBool,
     stalled: AtomicBool,
+    given_policy: AtomicBool,
     mid_line: Duration,
     forks: AtomicUsize,
     rogue: AtomicUsize,
@@ -457,6 +459,7 @@ impl Monitor {
             orders: Mutex::new(mine),
             overran: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
+            given_policy: AtomicBool::new(false),
             mid_line: Duration::from_millis(self.0.mid_line_ms.load(Ordering::Relaxed)),
             forks: AtomicUsize::new(0),
             rogue: AtomicUsize::new(0),
@@ -599,6 +602,22 @@ impl Monitor {
         }
         self.0.settled.notify_all();
         Some(released)
+    }
+
+    fn may_be_confined(&self, stream: &UnixStream) -> bool {
+        let supervisor = match peer::origin(stream) {
+            Origin::Outside => return false,
+            Origin::Unknown => return true,
+            Origin::Session { supervisor } => supervisor,
+        };
+        let table = lock(&self.0.table);
+        let mine = table.live.values().find_map(|entry| match entry {
+            Entry::Live(worker) if worker.life.is_led_by(supervisor) => Some(worker),
+            _ => None,
+        });
+        mine.is_none_or(|worker| {
+            worker.ceiling.get().is_some() || worker.given_policy.load(Ordering::SeqCst)
+        })
     }
 
     fn lookup(&self, sid: &str) -> Option<Arc<Worker>> {
@@ -963,6 +982,10 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
             }
         };
         if !socket::same_user(&stream) {
+            continue;
+        }
+        if monitor.may_be_confined(&stream) {
+            eprintln!("koa: refused a connection from inside a confined session");
             continue;
         }
         let Some(seat) = Seat::take(&open) else {

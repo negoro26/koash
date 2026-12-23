@@ -82,11 +82,13 @@ struct Routing {
     session_id: Option<String>,
     #[serde(default)]
     auto_create: bool,
+    policy: Option<serde::de::IgnoredAny>,
 }
 
 pub(crate) struct Route {
     pub session_id: Option<String>,
     pub auto_create: bool,
+    pub has_policy: bool,
 }
 
 fn parse_id(
@@ -126,6 +128,7 @@ impl Envelope {
         Ok(Route {
             session_id: routing.session_id,
             auto_create: routing.auto_create,
+            has_policy: routing.policy.is_some(),
         })
     }
 

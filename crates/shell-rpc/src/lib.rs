@@ -6,6 +6,7 @@ mod limits;
 mod link;
 mod mebibytes;
 mod monitor;
+mod peer;
 pub mod protocol;
 mod server;
 mod socket;

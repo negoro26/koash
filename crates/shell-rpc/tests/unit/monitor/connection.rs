@@ -795,6 +795,7 @@ fn a_relayed_line_is_not_held_back_by_a_captured_ack_that_follows_it() {
             revoke: None,
             _ticket: None,
         }),
+        has_policy: false,
     };
     send(&mut conn, &exec_line(1, "batch"));
     conn.deliver(
