@@ -880,7 +880,10 @@ fn build_stages<'a>(
         .commands
         .iter()
         .map(|command| {
-            build_stage(session, command, ctx, alone).or_else(|err| failed_stage(session, ctx, err))
+            build_stage(session, command, ctx, alone).or_else(|err| {
+                let status = failure(session, ctx, &err, false).status;
+                Ok(Stage::new(Kind::Assign(Some(status)), Vec::new()))
+            })
         })
         .collect::<Result<_, _>>()
         .map(Stages::Many)
@@ -898,18 +901,6 @@ fn starts_directly(session: &Session, ctx: &Ctx<'_>, command: &Command) -> bool 
         && ctx.registry.lookup(name).is_none()
         && session.function(name).is_none()
         && simple.words.iter().all(expands_quietly)
-}
-
-fn failed_stage<'a>(
-    session: &mut Session,
-    ctx: &Ctx<'_>,
-    err: ExpandError,
-) -> Result<Stage<'a>, ExpandError> {
-    let Some(refuse) = ctx.registry.lookup("false") else {
-        return Err(err);
-    };
-    failure(session, ctx, &err, false);
-    Ok(Stage::new(Kind::Builtin(refuse), vec!["false".to_string()]))
 }
 
 fn begin_tx(session: &mut Session, stages: &[Stage]) {
