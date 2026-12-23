@@ -89,11 +89,11 @@ BREAKS = {
         "if self.seen >= from {",
         "if self.seen > from {",
     ),
-    "grep-dialect-G": (
+    "grep-plan-numbered": (
         "grep",
-        "crates/shell-builtins/src/fuse/grep_rule.rs",
-        "'G' => plan.pattern.extended = false,",
-        "'G' => plan.pattern.extended = true,",
+        "crates/shell-builtins/src/builtins/grep.rs",
+        "Output::Lines { numbered: false }),",
+        "Output::Lines { numbered: _ }),",
     ),
     "lean-hit-line": (
         "grep",

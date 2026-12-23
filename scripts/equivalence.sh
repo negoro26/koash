@@ -88,7 +88,11 @@ normalize() {
         -e 's/^\[([0-9]+)\] [0-9]+$/[\1] <pid>/' \
         -e 's/"duration_ms":[0-9]+/"duration_ms":0/g' \
         -e 's/"pid":[0-9]+/"pid":0/g' \
-        -e 's#spill://[^"]*#spill://<path>#g'
+        -e 's#spill://[^"]*#spill://<path>#g' \
+        -e 's#/koash-[0-9]+-[0-9]+$#/koash-<id>#' \
+        -e 's/"sess-[0-9a-f]{32}"/"sess-<id>"/g' \
+        -e 's/(Inode: )[0-9]+ */\1<inode> /' \
+        -e 's/^(Access|Change| Birth): [0-9]{4}-.*/\1: <time>/'
 }
 
 run_one() {

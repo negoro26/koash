@@ -24,7 +24,7 @@ mod first;
 mod flow;
 mod from;
 mod getopts;
-mod grep;
+pub(crate) mod grep;
 mod group_by;
 mod hash;
 mod head;

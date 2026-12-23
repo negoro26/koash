@@ -897,6 +897,13 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
             "grep [-iqrnFwvlc] [--include <glob>] <pattern> [path...]",
         ));
     };
+    let matchers = ["E", "F", "G", "P"].iter().filter(|flag| args.has(flag));
+    if matchers.count() > 1 {
+        return Err(usage_error(
+            "grep: conflicting matchers specified",
+            "grep [-E | -F | -G | -P] <pattern> [path...]",
+        ));
+    }
     let output = if args.has("quiet") || args.has("silent") {
         Output::Quiet
     } else if args.has("files-with-matches") {
@@ -913,7 +920,7 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
             text: (*text).to_string(),
             ignore_case: args.has("ignore-case"),
             fixed: args.has("fixed-strings"),
-            extended: args.last_of(&["E", "G", "P"]).is_some_and(|f| f != "G"),
+            extended: args.has("E") || args.has("P"),
             word: args.has("word-regexp"),
         },
         invert: args.has("invert-match"),
@@ -925,6 +932,30 @@ fn parse_grep_opts(args: &[String]) -> Result<GrepOpts, StructuredDiagnostic> {
         includes,
         excludes,
         paths: paths.iter().map(|&s| s.to_string()).collect(),
+    })
+}
+
+pub(crate) fn stream_plan(args: &[String]) -> Option<GrepPlan> {
+    let GrepOpts {
+        pattern,
+        invert,
+        output: output @ (Output::Count | Output::Lines { numbered: false }),
+        recursive: false,
+        follow: false,
+        with_filename: false,
+        no_messages: false,
+        includes: None,
+        excludes: None,
+        paths,
+    } = parse_grep_opts(args).ok()?
+    else {
+        return None;
+    };
+    paths.is_empty().then_some(GrepPlan {
+        pattern,
+        invert,
+        count: matches!(output, Output::Count),
+        window: Window::From(1),
     })
 }
 
