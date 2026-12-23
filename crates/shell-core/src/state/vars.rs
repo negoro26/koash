@@ -32,6 +32,14 @@ impl VarValue {
         !matches!(self, Self::Unset)
     }
 
+    pub fn end(&self) -> u64 {
+        match self {
+            Self::Indexed(m) => m.keys().next_back().map_or(0, |k| k + 1),
+            Self::Scalar(_) => 1,
+            Self::Unset | Self::Assoc(_) => 0,
+        }
+    }
+
     pub fn first(&self) -> Option<&str> {
         match self {
             Self::Unset => None,
@@ -314,14 +322,58 @@ impl Dynamic {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
+struct Positional {
+    items: Vec<String>,
+    shifted: usize,
+}
+
+impl Positional {
+    fn shift(&mut self, count: usize) {
+        let end = self.shifted + count;
+        self.items[self.shifted..end].fill_with(String::new);
+        self.shifted = end;
+        if self.shifted * 2 >= self.items.len() {
+            self.items.drain(..self.shifted);
+            self.shifted = 0;
+        }
+    }
+}
+
+impl std::ops::Deref for Positional {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.items[self.shifted..]
+    }
+}
+
+impl Clone for Positional {
+    fn clone(&self) -> Self {
+        self.to_vec().into()
+    }
+}
+
+impl From<Vec<String>> for Positional {
+    fn from(items: Vec<String>) -> Self {
+        Self { items, shifted: 0 }
+    }
+}
+
+impl From<Positional> for Vec<String> {
+    fn from(mut args: Positional) -> Self {
+        args.items.drain(..args.shifted);
+        args.items
+    }
+}
+
 pub struct Vars {
     store: LazyCell<Store>,
     pipestatus: OnceCell<Variable>,
     pipestatus_single: Option<Status>,
     funcname: OnceCell<Variable>,
     frames: Vec<Frame>,
-    positional: Vec<String>,
+    positional: Positional,
     script_name: String,
     last_background: Option<i32>,
     env: EnvView,
@@ -367,7 +419,7 @@ impl Vars {
             pipestatus_single: None,
             funcname: OnceCell::new(),
             frames: Vec::new(),
-            positional: Vec::new(),
+            positional: Positional::default(),
             script_name: "koa".to_string(),
             last_background: None,
             env: EnvView::Stale,
@@ -496,17 +548,17 @@ impl Vars {
     }
 
     pub fn set_positional(&mut self, params: Vec<String>) {
-        self.positional = params;
+        self.positional = params.into();
     }
 
     pub fn replace_positional(&mut self, params: Vec<String>) -> Vec<String> {
-        std::mem::replace(&mut self.positional, params)
+        std::mem::replace(&mut self.positional, params.into()).into()
     }
 
     pub fn shift(&mut self, count: usize) -> bool {
         let fits = count <= self.positional.len();
         if fits {
-            self.positional.drain(..count);
+            self.positional.shift(count);
         }
         fits
     }
@@ -553,11 +605,7 @@ impl Vars {
         if index >= 0 {
             return Some(index as u64);
         }
-        let end = match self.get(name).map(|v| &v.value) {
-            Some(VarValue::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
-            Some(VarValue::Scalar(_)) => 1,
-            _ => 0,
-        };
+        let end = self.get(name).map_or(0, |v| v.value.end());
         u64::try_from(i64::try_from(end).ok()?.checked_add(index)?).ok()
     }
 
@@ -744,6 +792,35 @@ impl Vars {
         })
     }
 
+    pub fn put_elements(
+        &mut self,
+        name: &Name,
+        elements: Vec<(Key, String)>,
+        append: bool,
+    ) -> Result<(), VarError> {
+        self.modify(name, |var| {
+            let empty = match &var.value {
+                VarValue::Assoc(_) => VarValue::Assoc(BTreeMap::new()),
+                _ => VarValue::Indexed(BTreeMap::new()),
+            };
+            match &mut var.value {
+                VarValue::Indexed(_) | VarValue::Assoc(_) if append => {}
+                VarValue::Scalar(old) if append => {
+                    var.value = VarValue::Indexed(BTreeMap::from([(0, std::mem::take(old))]));
+                }
+                slot => *slot = empty,
+            }
+            for (key, text) in elements {
+                match (&mut var.value, key) {
+                    (VarValue::Indexed(map), Key::Index(at)) => drop(map.insert(at, text)),
+                    (VarValue::Assoc(map), Key::Text(at)) => drop(map.insert(at, text)),
+                    _ => return Err(VarError::WrongArrayKind(name.to_string())),
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn unset(&mut self, name: &Name) -> Result<(), VarError> {
         if self.get(name.as_str()).is_some_and(|v| v.readonly) {
             return Err(VarError::Readonly(name.to_string()));
@@ -880,7 +957,7 @@ impl Vars {
                 .filter(|(_, v)| v.value.is_set() || v.exported || v.readonly)
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
-            positional: self.positional.clone(),
+            positional: self.positional.to_vec(),
             script_name: self.script_name.clone(),
             last_background: self.last_background,
         }
@@ -894,7 +971,7 @@ impl Vars {
             .filter(|(k, _)| is_name(k))
             .map(|(k, v)| (k.into_boxed_str(), v))
             .collect();
-        vars.positional = snapshot.positional;
+        vars.positional = snapshot.positional.into();
         vars.script_name = snapshot.script_name;
         vars.last_background = snapshot.last_background;
         vars
