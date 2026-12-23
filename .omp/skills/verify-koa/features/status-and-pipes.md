@@ -1,13 +1,15 @@
 # Exit statuses, pipes and patterns
 
-koa reports failures the way bash does: a builtin that writes into a closed pipe ends its stage with status 141, a builtin whose output cannot be written reports the error and fails with 1, and `nocasematch` folds literals and ranges. Each check runs the same script in bash and in koa and compares their stdout.
+koa reports failures the way bash does: a builtin that writes into a closed pipe ends its stage with status 141, a builtin whose output cannot be written reports the error and fails with 1 (`grep` and `ls` with 2, like GNU), and `nocasematch` folds literals and ranges. Each check except the two `grep` ones runs the same script in bash and in koa and compares their stdout.
 
 ## Sub-features
 
 - `pipe-sigpipe` ends a builtin loop feeding `head -1` with status 141 in `PIPESTATUS`, as bash does.
 - `pipe-write-error` reports a write error to `/dev/full` and sets status 1.
-- `pipe-nocasematch` folds `[[ ABC == abc ]]` and `case` under `shopt -s nocasematch` and stops folding after `shopt -u`.
-- `pipe-grep-error` names an invalid regular expression as the user wrote it, with `E_REGEX`.
+- `pipe-nocasematch` folds `[[ ABC == abc ]]` and `case` under `shopt -s nocasematch` leaves POSIX classes such as `[[:lower:]]` unfolded, and stops folding after `shopt -u`.
+- `pipe-failed-stage` reports one error for a stage whose words fail to expand, and the pipeline goes on.
+- `pipe-grep-error` names an invalid regular expression as the user wrote it, with `E_GREP` and status 2.
+- `pipe-grep-conflict` refuses two different ones of `-E`, `-F`, `-G` and `-P` with status 2.
 
 ## How to get to it (user POV)
 
@@ -19,5 +21,4 @@ koa reports failures the way bash does: a builtin that writes into a closed pipe
 
 ## Gotchas
 
-- Known gap on this build: koa folds POSIX classes under `nocasematch` (`[[ A == [[:lower:]] ]]` matches) and bash does not. A fix is in flight. Once it lands, add that test to the `nocasematch` script in `journeys.py`.
 - The differential needs bash on `PATH` and compares stdout only; stderr wording differs.

@@ -11,14 +11,14 @@ GREEN = "\x1b[32m"
 RIGHT = "\x1b[C"
 
 FEATURES = {
-    "hashline": ["hash-cat", "hash-patch", "hash-case", "hash-stale", "hash-whatif", "hash-delete", "hash-raw"],
-    "undo-redo": ["undo-rm", "undo-redo", "undo-log", "undo-rollback", "undo-opaque", "undo-rpc"],
-    "rpc-policy": ["policy-allow", "policy-block", "policy-landlock", "policy-dry-run", "policy-ceiling", "policy-socket"],
-    "workers": ["worker-tree", "worker-pid", "worker-isolation", "worker-lost", "worker-fork", "worker-reap"],
-    "tables-fusion": ["table-verbs", "table-text", "table-format", "fusion-window", "fusion-speed"],
-    "prompt": ["prompt-ready", "prompt-suggest", "prompt-no-accept", "prompt-color", "prompt-alias", "prompt-tab", "prompt-history"],
-    "status-and-pipes": ["pipe-sigpipe", "pipe-write-error", "pipe-nocasematch", "pipe-grep-error"],
-    "redaction": ["redact-clean", "redact-tainted", "redact-lines", "redact-grep-error"],
+    "hashline": ["hash-cat", "hash-patch", "hash-case", "hash-stale", "hash-whatif", "hash-delete", "hash-raw", "hash-copy", "hash-number"],
+    "undo-redo": ["undo-rm", "undo-redo", "undo-log", "undo-rollback", "undo-rollback-redo", "undo-opaque", "undo-external", "undo-empty", "undo-rpc"],
+    "rpc-policy": ["policy-allow", "policy-block", "policy-landlock", "policy-dry-run", "policy-ceiling", "policy-socket", "policy-read-only", "policy-one-exec"],
+    "workers": ["worker-tree", "worker-pid", "worker-ids", "worker-isolation", "worker-kill-tree", "worker-lost", "worker-fork", "worker-close", "worker-reap"],
+    "tables-fusion": ["table-verbs", "table-text", "table-format", "fusion-window", "fusion-head", "fusion-speed"],
+    "prompt": ["prompt-ready", "prompt-suggest", "prompt-no-accept", "prompt-color", "prompt-alias", "prompt-tab", "prompt-continue", "prompt-cancel", "prompt-history"],
+    "status-and-pipes": ["pipe-sigpipe", "pipe-write-error", "pipe-nocasematch", "pipe-failed-stage", "pipe-grep-error", "pipe-grep-conflict"],
+    "redaction": ["redact-clean", "redact-tainted", "redact-lines", "redact-grep-error", "redact-snapshot", "redact-rpc-only"],
 }
 
 
@@ -80,6 +80,14 @@ def hashline(c):
     out = c.koa_c(f, "raw", "cat -r raw.txt")
     c.check(f, "hash-raw", out.code == 0 and out.stdout == "no newline", f"stdout {out.stdout!r}")
 
+    out = c.koa_c(f, "copy", "cat raw.txt > copy.txt")
+    same = c.sh(f, "view-copy", "cmp raw.txt copy.txt")
+    c.check(f, "hash-copy", out.code == 0 and same.code == 0, f"exit {out.code} {out.stderr!r}, cmp {same.stdout!r}")
+
+    script = "printf 'a\\nb\\n' > two.txt; cat -n two.txt | tr a-z A-Z"
+    shell, koa = bash_and_koa(c, f, "number", script)
+    c.check(f, "hash-number", koa.stdout == shell.stdout != "", f"bash {shell.stdout!r} koa {koa.stdout!r}")
+
 
 def undo_redo(c):
     f = "undo-redo"
@@ -105,6 +113,20 @@ def undo_redo(c):
     reseed("reseed-rollback")
     out = c.koa_c(f, "rollback", "echo two > keep.txt; echo three >> keep.txt; rollback tx_001")
     c.check(f, "undo-rollback", out.code == 0 and file_view(c, f, "view-rollback", "keep.txt") == "one\n", f"exit {out.code} {out.stderr!r}")
+
+    reseed("reseed-rollback-redo")
+    out = c.koa_c(f, "rollback-redo", "echo two > keep.txt; echo three >> keep.txt; rollback tx_001; redo")
+    c.check(f, "undo-rollback-redo", out.code == 0 and file_view(c, f, "view-rollback-redo", "keep.txt") == "two\nthree\n", f"exit {out.code} {out.stderr!r}")
+
+    reseed("reseed-external")
+    out = c.koa_c(f, "external", "echo two > keep.txt; sed -i s/two/changed/ keep.txt; undo; echo undo=$?; cat keep.txt; undo --force; echo force=$?")
+    forced = file_view(c, f, "view-force", "keep.txt")
+    reseed("reseed-unrelated")
+    other = c.koa_c(f, "unrelated", "echo two > keep.txt; touch other; undo")
+    c.check(f, "undo-external", "undo=1\nchanged\n" in out.stdout and "force=0" in out.stdout and "E_TX_OPAQUE" in out.stderr and forced == "one\n" and other.code == 0 and file_view(c, f, "view-unrelated", "keep.txt") == "one\n", f"{out.stdout!r} {out.stderr!r} forced {forced!r}, after an unrelated program: exit {other.code} {other.stderr!r}")
+
+    out = c.koa_c(f, "empty", "undo; echo undo=$?; redo; echo redo=$?")
+    c.check(f, "undo-empty", out.stdout == "undo=0\nredo=0\n" and out.stderr == "", f"{out.stdout!r} {out.stderr!r}")
 
     out = c.koa_c(f, "opaque", "touch x; undo")
     c.check(f, "undo-opaque", out.code == 1 and "E_TX_OPAQUE" in out.stderr, f"exit {out.code} {out.stderr!r}")
@@ -154,6 +176,23 @@ def rpc_policy(c):
     c.check(f, "policy-dry-run", any("dry_run" in r for r in reasons) and dry["exit_code"] == 1 and c.sh(f, "view-dry-run", "test -e out/a.txt").code == 0, f"{reasons}")
     c.check(f, "policy-ceiling", any("outside the session's policy" in r for r in reasons) and ceiling["exit_code"] == 1 and c.sh(f, "view-ceiling", "test -e outside.txt").code != 0, f"{reasons}")
     socket = c.rpc(f, "confined-socket", policy_requests(), transport="socket")
+    read_only = c.rpc(f, "read-only", [
+        {"method": "session.create", "params": {"policy": {"writable_paths": []}}},
+        {"method": "exec", "params": {"session_id": "$SID", "command": "echo no > ro-builtin.txt"}},
+        {"method": "exec", "params": {"session_id": "$SID", "command": "python3 -c \"open('ro-program.txt','w')\""}},
+        {"method": "exec", "params": {"session_id": "$SID", "command": "cat out/a.txt | cat"}},
+    ])
+    left = c.sh(f, "view-read-only", "ls ro-builtin.txt ro-program.txt 2>/dev/null").stdout
+    c.check(f, "policy-read-only", bool(read_only.find("policy_blocked", 1)) and "PermissionError" in text_of(read_only.events(2)) and read_only.final(3)["exit_code"] == 0 and "ok" in blob(read_only.events(3)) and left == "", f"{shape(read_only)} files {left!r}")
+
+    one = c.rpc(f, "one-exec", [
+        {"method": "session.create", "params": {}},
+        {"method": "exec", "params": {"session_id": "$SID", "command": "echo no > one-a.txt", "policy": {"writable_paths": ["$SCRATCH/out"]}}},
+        {"method": "exec", "params": {"session_id": "$SID", "command": "echo yes > one-b.txt"}},
+    ])
+    left = c.sh(f, "view-one-exec", "ls one-a.txt one-b.txt 2>/dev/null").stdout
+    c.check(f, "policy-one-exec", bool(one.find("policy_blocked", 1)) and one.final(2)["exit_code"] == 0 and left == "one-b.txt\n", f"{shape(one)} files {left!r}")
+
     c.check(f, "policy-socket", shape(socket) == shape(rpc), f"stdio {shape(rpc)} socket {shape(socket)}")
 
 
@@ -176,10 +215,13 @@ def workers(c):
     tree = rpc.events(4)[0]
     monitor = tree["monitor"]
     procs = tree["processes"]
-    pids = {p["pid"] for p in procs if p["role"] == "worker"}
+    supervisors = {p["pid"] for p in procs if p["role"] == "worker"}
+    pids = {p["pid"] for p in procs if p["role"] == "body" and p["ppid"] in supervisors}
     a_pid, b_pid = (int(e[0]["pid"]) for e in (rpc.find("process_spawned", 2), rpc.find("process_spawned", 3)))
     echoed = [text_of(rpc.events(i)).strip() for i in (2, 3)]
-    c.check(f, "worker-tree", bool(pids) and all(p["ppid"] == monitor for p in procs if p["role"] == "worker") and {a_pid, b_pid} <= pids and not any(p["role"] == "monitor" for p in procs) and "--rpc" in koactl.proc_table().get(monitor, {"cmd": "--rpc"})["cmd"], f"monitor {monitor} processes {[(p['pid'], p['ppid'], p['role']) for p in procs]}")
+    c.check(f, "worker-tree", len(pids) == len(supervisors) and all(p["ppid"] == monitor for p in procs if p["role"] == "worker") and {a_pid, b_pid} <= pids and not any(p["role"] == "monitor" for p in procs) and "--rpc" in koactl.proc_table().get(monitor, {"cmd": "--rpc"})["cmd"], f"monitor {monitor} processes {[(p['pid'], p['ppid'], p['role']) for p in procs]}")
+    ids = [rpc.reply(i)["result"]["session_id"] for i in (0, 1)]
+    c.check(f, "worker-ids", all(re.fullmatch(r"sess-[0-9a-f]{32}", sid) for sid in ids) and ids[0] != ids[1], f"{ids}")
     c.check(f, "worker-pid", len({a_pid, b_pid, monitor}) == 3 and echoed == [str(a_pid), str(b_pid)], f"process_spawned {a_pid},{b_pid}, `echo $$` printed {echoed}, monitor {monitor}")
 
     lost = c.rpc(f, "kill", [
@@ -198,7 +240,8 @@ def workers(c):
     after_loss = lost.events(6)
     other = lost.events(7)
     c.check(f, "worker-lost", killed["gone"] and any(error_code(e) == "E_SESSION_LOST" for e in slow) and any(error_code(e) == "E_SESSION_NOT_FOUND" for e in after_loss), f"slow {blob(slow)} after {blob(after_loss)}")
-    survivors = {p["pid"] for p in lost.events(8)[0]["processes"] if p["role"] == "worker"}
+    c.check(f, "worker-kill-tree", bool(killed["children_before"]) and not killed["children_alive_after"], f"{killed}")
+    survivors = {p["pid"] for p in lost.events(8)[0]["processes"] if p["role"] == "body"}
     c.check(f, "worker-isolation", text_of(other).strip() == "b" and int(lost.events(4)[0]["pid"]) not in survivors and bool(survivors), f"b printed {text_of(other)!r}, workers left {sorted(survivors)}, killed {killed}")
 
     fork = c.rpc(f, "fork", [
@@ -211,14 +254,25 @@ def workers(c):
     ])
     in_fork = text_of(fork.events(3))
     in_parent = text_of(fork.events(4)).strip()
-    workers_now = {p["pid"] for p in fork.events(5)[0]["processes"] if p["role"] == "worker"}
+    workers_now = {p["pid"] for p in fork.events(5)[0]["processes"] if p["role"] == "body"}
     a_worker = int(fork.find("process_spawned", 1)[0]["pid"])
     c_worker = int(fork.find("process_spawned", 3)[0]["pid"])
     c.check(f, "worker-fork", in_fork == "1 /tmp\nfrom-f\n2\n" and in_parent == "1" and a_worker != c_worker and {a_worker, c_worker} <= workers_now, f"fork printed {in_fork!r}, parent printed {in_parent!r}, workers {a_worker} {c_worker}")
 
+    closed = c.rpc(f, "close", [
+        {"method": "session.create", "params": {}, "as": "a"},
+        {"method": "exec", "params": {"session_id": "$a_SID", "command": "echo up"}, "as": "a"},
+        {"method": "session.close", "params": {"session_id": "$a_SID"}},
+        {"method": "exec", "params": {"session_id": "$a_SID", "command": "echo again"}},
+        {"action": "tree"},
+    ])
+    a_sid = closed.reply(0)["result"]["session_id"]
+    a_body = int(closed.find("process_spawned", 1)[0]["pid"])
+    c.check(f, "worker-close", (closed.reply(2).get("result") or {}).get("closed") == [a_sid] and error_code(closed.reply(3)) == "E_SESSION_NOT_FOUND" and a_body not in {p["pid"] for p in closed.events(4)[0]["processes"]}, f"{blob(closed.events(2))} {blob(closed.events(3))}")
+
     socket = c.rpc(f, "tree-socket", [{"method": "exec", "params": {"session_id": "$SID", "command": "echo up"}}, {"action": "tree"}], transport="socket")
     socket_workers = [p for p in socket.events(2)[0]["processes"] if p["role"] == "worker"]
-    runs = [rpc, lost, fork, socket]
+    runs = [rpc, lost, fork, closed, socket]
     c.check(f, "worker-reap", bool(socket_workers) and not any(r.leaked for r in runs), f"leaked {[p for r in runs for p in r.leaked]}")
 
 
@@ -251,6 +305,13 @@ def tables_fusion(c):
     unfused = c.koa_c(f, "control-last", "cat huge.txt | where line > 0 | last 2 | to json")
     c.check(f, "fusion-window", all(got[n] == windows[n][1] for n in windows) and [r["line"] for r in unfused.json()] == [999999, 1000000], f"{got}")
 
+    heads = {}
+    for name, stage, want in (("n", "head -n 2", [1, 2]), ("short", "head -2", [1, 2]), ("tail", "tail -n 2", [999999, 1000000])):
+        out = c.koa_c(f, f"fused-head-{name}", f"cat huge.txt | {stage} | to json")
+        heads[stage] = (out.code == 0 and [r["line"] for r in out.json()] == want, round(out.elapsed * 1000))
+    slow = c.koa_c(f, "control-head", "cat huge.txt | where line > 0 | head -n 2 | to json", timeout=120)
+    c.check(f, "fusion-head", all(ok and slow.elapsed * 1000 >= 10 * ms for ok, ms in heads.values()), f"{heads}, control {slow.elapsed * 1000:.0f} ms")
+
     fused = c.koa_c(f, "fused-first-timed", "cat huge.txt | first 2 | to json")
     control = c.koa_c(f, "control-first", "cat huge.txt | where line > 0 | first 2 | to json", timeout=120)
     c.check(f, "fusion-speed", fused.json() == control.json() and control.elapsed >= 10 * fused.elapsed, f"fused {fused.elapsed * 1000:.0f} ms, control {control.elapsed * 1000:.0f} ms")
@@ -278,16 +339,23 @@ def prompt(c):
     c.pty(f, "tab", [["echo x > seed_col\r", 0.5], ["ls | select na\t", 0.4], [" > m4\r", 0.6]])
     c.check(f, "prompt-tab", "seed_col" in c.sh(f, "view-tab", "cat m4").stdout, "m4 lacks seed_col: Tab did not complete `na` to `name`")
 
+    run = c.pty(f, "continue", [["echo joined |\r", 0.5], ["cat > m5\r", 0.6]])
+    c.check(f, "prompt-continue", c.sh(f, "view-continue", "cat m5").stdout == "joined\n" and "\x1b[K> " in run.decoded, run.decoded[-300:])
+
+    c.pty(f, "cancel", [["echo dropped > m6 |\r", 0.5], ["\x03", 0.4], ["echo after > m7\r", 0.5]])
+    c.check(f, "prompt-cancel", c.sh(f, "view-cancel", "test ! -e m6 && cat m7").stdout == "after\n", "Ctrl-C did not drop the unfinished command")
+
     lines = [json.loads(line) for line in c.sh(f, "history", "cat .koa_history").stdout.splitlines()]
     commands = [entry["command"] for entry in lines]
-    c.check(f, "prompt-history", "echo hello_fish > m1" in commands and "rm m1" in commands and all("exit_code" in e and "cwd" in e for e in lines), f"{commands}")
+    c.check(f, "prompt-history", "echo hello_fish > m1" in commands and "rm m1" in commands and "echo joined |\ncat > m5" in commands and not any("dropped" in cmd for cmd in commands) and all("exit_code" in e and "cwd" in e for e in lines), f"{commands}")
 
 
 def status_and_pipes(c):
     f = "status-and-pipes"
     for sub, label, script in (
         ("pipe-sigpipe", "sigpipe", "while true; do echo x; done | head -1; echo ${PIPESTATUS[@]}"),
-        ("pipe-nocasematch", "nocasematch", "shopt -s nocasematch; [[ ABC == abc ]] && echo match; case HELLO in hello) echo case;; esac; shopt -u nocasematch; [[ ABC == abc ]] || echo off"),
+        ("pipe-nocasematch", "nocasematch", "shopt -s nocasematch; [[ ABC == abc ]] && echo match; case HELLO in hello) echo case;; esac; [[ A == [[:lower:]] ]] || echo class; shopt -u nocasematch; [[ ABC == abc ]] || echo off"),
+        ("pipe-failed-stage", "failed-stage", "echo $((1/0)) 2>/dev/null | cat; echo ${PIPESTATUS[@]}; { echo $((1/0)) | cat; } 2>&1 | wc -l"),
     ):
         shell, koa = bash_and_koa(c, f, label, script)
         c.check(f, sub, koa.stdout == shell.stdout and koa.stdout != "", f"bash {shell.stdout!r} koa {koa.stdout!r}")
@@ -297,7 +365,10 @@ def status_and_pipes(c):
 
     c.sh(f, "seed", "printf 'a\\nb\\n' > f.txt")
     out = c.koa_c(f, "grep-error", "grep 'a\\(' f.txt")
-    c.check(f, "pipe-grep-error", out.code == 1 and "`a\\(`" in out.stderr and "E_REGEX" in out.stderr, f"exit {out.code} {out.stderr!r}")
+    c.check(f, "pipe-grep-error", out.code == 2 and "`a\\(`" in out.stderr and "E_GREP" in out.stderr, f"exit {out.code} {out.stderr!r}")
+
+    out = c.koa_c(f, "grep-conflict", "grep -E -F a f.txt")
+    c.check(f, "pipe-grep-conflict", out.code == 2 and out.stdout == "" and "conflicting matchers" in out.stderr, f"exit {out.code} {out.stdout!r} {out.stderr!r}")
 
 
 def redaction(c):
@@ -312,6 +383,7 @@ def redaction(c):
     rpc = c.rpc(f, "session", [
         {"method": "exec", "params": {"session_id": "$SID", "command": setup}},
         {"method": "exec", "params": {"session_id": "$SID", "command": tainted}},
+        {"method": "session.snapshot", "params": {"session_id": "$SID"}},
     ])
     before, after = rpc.events(1), rpc.events(2)
     c.check(f, "redact-clean", secret_a in text_of(before), f"untainted output {text_of(before)!r}")
@@ -322,6 +394,10 @@ def redaction(c):
     c.check(f, "redact-lines", len(records) == 2 and all(r["text"] == "[REDACTED]" for r in records), f"records {records}")
     errors = [e.get("stderr", "") for e in after if e.get("event") == "stream_chunk" and e.get("stderr")]
     c.check(f, "redact-grep-error", any("invalid regular expression" in text and "[REDACTED]" in text for text in errors) and not any("first-line-secret" in text for text in errors), f"stderr {errors}")
+    snapshot = blob(rpc.events(3))
+    c.check(f, "redact-snapshot", "DEMO_API_TOKEN" in snapshot and "[REDACTED]" in snapshot and secret_a not in snapshot and secret_b not in snapshot, "the snapshot holds the secret, or not the variable")
+    out = c.koa_c(f, "one-shot", f"export DEMO_API_TOKEN={secret_a}; curl --version >/dev/null 2>&1; echo $DEMO_API_TOKEN")
+    c.check(f, "redact-rpc-only", out.stdout == f"{secret_a}\n", f"stdout {out.stdout!r}")
 
 
 FEATURE_FUNCS = {

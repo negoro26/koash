@@ -10,11 +10,13 @@
 - `prompt-color` draws an undefined command name in red.
 - `prompt-alias` draws an alias in green and runs it.
 - `prompt-tab` completes a table column after `select`.
+- `prompt-continue` asks for the rest of an unfinished command on a `> ` line and runs both lines as one.
+- `prompt-cancel` drops an unfinished command on Ctrl-C.
 - `prompt-history` records each line, with its working directory and exit code, in `~/.koa_history`.
 
 ## How to get to it (user POV)
 
-- Run `koa` in a terminal. `--norc` skips `~/.koarc`.
+- Run `koa` in a terminal. `--norc` skips `~/.koarc`; `KOA_RC` names another file.
 - Up, Down and Ctrl-R browse history. Right, End and Ctrl-E accept the suggestion, Alt-F one word.
 
 ## Driving it with koactl
