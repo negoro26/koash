@@ -6,7 +6,7 @@ use shell_core::value::{Code, StructuredDiagnostic, Value};
 
 use super::common::{
     Opened, ReadSeek, Window, count_newlines, hashline_rows, last_lines_start, push_hashline_rows,
-    raw_lines, resolve_path, skip_lines, usage_error,
+    raw_lines, resolve_path, row_text, skip_lines, usage_error,
 };
 use super::fs_ops::{describe, fail};
 use shell_core::exec::args::Args;
@@ -162,7 +162,7 @@ pub(super) fn run(
     let raw = args.has("raw") || matches!(unit, Unit::Bytes) || session.fds.wants_text();
 
     if args.operands.is_empty() {
-        return from_input(input, unit, window);
+        return from_input(input, unit, window, sig.text_tool);
     }
 
     let named = args.operands.len() > 1;
@@ -219,28 +219,38 @@ pub(super) fn run(
     })
 }
 
-fn from_input(input: Value, unit: Unit, window: Window) -> Result<Value, StructuredDiagnostic> {
-    match input {
-        Value::Empty => Ok(Value::Empty),
+fn from_input(
+    input: Value,
+    unit: Unit,
+    window: Window,
+    counts_lines: bool,
+) -> Result<Value, StructuredDiagnostic> {
+    let rest = match input {
+        Value::Empty => return Ok(Value::Empty),
         Value::Batch(mut batch) if matches!(unit, Unit::Lines) => {
+            let whole =
+                !counts_lines || matches!(window, Window::From(_)) && row_text(&batch).is_some();
             match window {
                 Window::First(n) => batch.truncate_rows(to_usize(n)),
                 Window::Last(n) => batch.tail_rows(to_usize(n)),
-                Window::From(n) => {
+                Window::From(n) if whole => {
                     let skipped = to_usize(n.saturating_sub(1));
                     batch.tail_rows(batch.nrows().saturating_sub(skipped));
                 }
+                Window::From(_) => {}
             }
-            Ok(Value::from_batch(batch))
+            if whole || row_text(&batch).is_some() {
+                return Ok(Value::from_batch(batch));
+            }
+            Value::from_batch(batch)
         }
-        other => {
-            let mut source = Opened::from_bytes(other.into_text_bytes());
-            let (_, bytes) = source
-                .select(unit, window)
-                .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None))?;
-            Ok(Value::from_bytes(bytes))
-        }
-    }
+        other => other,
+    };
+    let mut source = Opened::from_bytes(rest.into_text_bytes());
+    let (_, bytes) = source
+        .select(unit, window)
+        .map_err(|e| StructuredDiagnostic::from_io(Code::Read, &e, None))?;
+    Ok(Value::from_bytes(bytes))
 }
 
 fn to_usize(n: u64) -> usize {

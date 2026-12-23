@@ -19,7 +19,7 @@ use super::args::Args;
 use super::builtin::{Builtin, FusedStage, Placement, ReadBound, Registry, Signature, TxPolicy};
 use super::compound;
 use super::detach;
-use super::expand::{ExpandError, Expanded, Expander, Failure};
+use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
 use super::quote::{Quote, quote};
 use super::redirect;
 use super::sink::{Base, Sink, Terminal};
@@ -452,20 +452,23 @@ fn run_pipeline(
         let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
         detach::stage(session, ctx, text)
     };
-    let compound_background = background
-        && pipeline
+    let expands_in_child = background
+        && !pipeline
             .commands
             .iter()
-            .any(|c| !matches!(c, Command::Simple(_)));
-    let mut stages = if compound_background {
-        Stages::Many(Vec::new())
+            .all(|command| starts_directly(session, ctx, command));
+    let built = if expands_in_child {
+        None
     } else {
         match build_stages(session, pipeline, ctx, !background && single) {
-            Ok(stages) => stages,
+            Ok(stages) => Some(stages),
+            Err(_) if background => None,
             Err(err) => return failure(session, ctx, &err, single),
         }
     };
-    if compound_background
+    let whole_background = built.is_none();
+    let mut stages = built.unwrap_or(Stages::Many(Vec::new()));
+    if whole_background
         || background
             && stages.as_slice().iter().any(|s| {
                 matches!(
@@ -876,9 +879,37 @@ fn build_stages<'a>(
     pipeline
         .commands
         .iter()
-        .map(|command| build_stage(session, command, ctx, alone))
+        .map(|command| {
+            build_stage(session, command, ctx, alone).or_else(|err| failed_stage(session, ctx, err))
+        })
         .collect::<Result<_, _>>()
         .map(Stages::Many)
+}
+
+fn starts_directly(session: &Session, ctx: &Ctx<'_>, command: &Command) -> bool {
+    let Command::Simple(simple) = command else {
+        return false;
+    };
+    let name = match simple.words.first().map(|word| word.parts.as_slice()) {
+        Some([WordPart::Literal { text, .. }]) => text,
+        _ => return false,
+    };
+    simple.assignments.is_empty()
+        && ctx.registry.lookup(name).is_none()
+        && session.function(name).is_none()
+        && simple.words.iter().all(expands_quietly)
+}
+
+fn failed_stage<'a>(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    err: ExpandError,
+) -> Result<Stage<'a>, ExpandError> {
+    let Some(refuse) = ctx.registry.lookup("false") else {
+        return Err(err);
+    };
+    failure(session, ctx, &err, false);
+    Ok(Stage::new(Kind::Builtin(refuse), vec!["false".to_string()]))
 }
 
 fn begin_tx(session: &mut Session, stages: &[Stage]) {
