@@ -36,7 +36,7 @@ fn scratch(label: &str) -> Result<Scratch, Box<dyn Error>> {
 
 fn session(dir: &Scratch) -> Result<Session, Box<dyn Error>> {
     let mut session = Session::new(false)?;
-    session.cwd.clone_from(&dir.0);
+    session.cwd = dir.0.clone().into();
     Ok(session)
 }
 
@@ -77,7 +77,7 @@ fn a_scope_restores_everything_it_changed_and_hands_back_the_status() -> Test {
     s.vars.set_positional(vec!["p1".into(), "p2".into()]);
     run(&mut s, "kept=before")?;
     let status = s.scoped(|inner| {
-        inner.cwd.clone_from(&other.0);
+        inner.cwd = other.0.clone().into();
         inner.options.noglob = true;
         inner.vars.set_positional(Vec::new());
         inner.aliases.insert("ll".into(), "ls -l".into());
@@ -86,7 +86,7 @@ fn a_scope_restores_everything_it_changed_and_hands_back_the_status() -> Test {
     });
     assert_eq!(status, Status::from_code(3));
     assert_eq!(s.last_status, Status::from_code(3));
-    assert_eq!(s.cwd, dir.0);
+    assert_eq!(*s.cwd, *dir.0);
     assert!(!s.options.noglob && s.aliases.is_empty());
     assert_eq!(s.vars.positional(), ["p1", "p2"]);
     assert_eq!(s.vars.get_scalar("kept"), Some("before"));

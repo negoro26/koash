@@ -140,7 +140,7 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
     std::fs::write(&a, "v0\n").unwrap();
     std::fs::write(&b, "b0\n").unwrap();
     let mut session = Session::new(false).unwrap();
-    session.cwd = root.clone();
+    session.cwd = root.clone().into();
     session.begin_tx("edit-both");
     assert!(session.record_preimage(&a));
     assert!(session.record_preimage(&b));

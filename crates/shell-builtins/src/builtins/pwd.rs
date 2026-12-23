@@ -31,7 +31,7 @@ fn run_pwd(session: &mut Session, args: &[String]) -> Run {
             .canonicalize()
             .map_err(|e| StructuredDiagnostic::from_io(Code::Pwd, &e, None))?
     } else {
-        session.cwd.clone()
+        session.cwd.to_path_buf()
     };
     let mut rows = Rows::of::<PwdRow>(1);
     rows.push(&PwdRow {

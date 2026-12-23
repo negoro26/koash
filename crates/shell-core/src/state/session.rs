@@ -17,6 +17,7 @@ use shell_syntax::ast::{FunctionDef, FunctionName, Name};
 use crate::policy::confine::{Ceiling, Gate, WriteRoots};
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::budget::Pool;
+use crate::state::cwd::{Cwd, deleted_process_cwd};
 use crate::state::io::Fds;
 use crate::state::kill::KillSwitch;
 use crate::state::ledger::Ledger;
@@ -43,6 +44,7 @@ fn startup_cwd() -> Result<(PathBuf, bool), StructuredDiagnostic> {
     match logical {
         Some(pwd) => Ok((pwd, true)),
         None => std::env::current_dir()
+            .or_else(|e| deleted_process_cwd().ok_or(e))
             .map(|cwd| (cwd, false))
             .map_err(|e| StructuredDiagnostic::from_io(Code::Getcwd, &e, None)),
     }
@@ -214,7 +216,7 @@ pub struct Isolation {
 
 pub struct Session {
     retained: Pool,
-    pub cwd: PathBuf,
+    pub cwd: Cwd,
     origin: PathBuf,
     pub vars: Vars,
     pub fds: Fds,
@@ -264,7 +266,7 @@ impl Session {
         Self {
             retained: Pool::default(),
             origin: cwd.clone(),
-            cwd,
+            cwd: cwd.into(),
             vars,
             fds: Fds::default(),
             procsubst: Vec::new(),
@@ -311,7 +313,7 @@ impl Session {
     }
 
     pub fn set_cwd(&mut self, dir: PathBuf) {
-        self.cwd = dir;
+        self.cwd = dir.into();
         self.publish_pwd();
     }
 
@@ -606,7 +608,7 @@ impl Session {
         child.ledger.next_id = image.ledger_next_id;
         if image.isolated {
             child.isolation = Some(Isolation {
-                protected_root: child.cwd.clone(),
+                protected_root: child.cwd.to_path_buf(),
             });
         }
         child

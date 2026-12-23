@@ -85,7 +85,7 @@ fn run_pushd(session: &mut Session, args: &[String]) -> Run {
         [dir] => (dir.to_string(), false),
         _ => return Err(usage_error("pushd: too many arguments", "pushd [DIR]")),
     };
-    let old = session.cwd.clone();
+    let old = session.cwd.to_path_buf();
     change_dir(session, "pushd", &target)?;
     match swap_top {
         true => {

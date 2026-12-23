@@ -88,7 +88,7 @@ mod limit_keys {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SessionState {
-    cwd: std::path::PathBuf,
+    cwd: crate::state::cwd::Cwd,
     dir_stack: Vec<std::path::PathBuf>,
     aliases: BTreeMap<String, String>,
     options: Options,
@@ -269,7 +269,7 @@ impl Session {
     }
 
     pub fn restore(snapshot: SessionSnapshot) -> Self {
-        let mut session = Self::blank(snapshot.state.cwd.clone(), Vars::new());
+        let mut session = Self::blank(snapshot.state.cwd.to_path_buf(), Vars::new());
         session.adopt(snapshot);
         session
     }
