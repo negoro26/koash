@@ -440,7 +440,7 @@ impl<'a> Expander<'a> {
         for sym in &syms {
             let ch = match sym.kind {
                 Kind::Break => ' ',
-                Kind::Anchor => continue,
+                Kind::Anchor | Kind::Joint => continue,
                 _ => sym.ch,
             };
             if let Some(written) = written.as_deref_mut() {
@@ -1212,10 +1212,17 @@ impl<'a> Expander<'a> {
                 let sep: String = self.session.vars.ifs().chars().take(1).collect();
                 out.text(&items.join(&sep), Kind::Quoted);
             }
-            Val::Many(items, _) => {
+            Val::Many(items, joined) => {
+                let sep = (joined && !quoted).then(|| self.session.vars.ifs().chars().next());
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.mark(Kind::Break);
+                        match sep {
+                            Some(Some(sep)) => {
+                                out.text(sep.encode_utf8(&mut [0; 4]), Kind::Value);
+                            }
+                            Some(None) => out.mark(Kind::Joint),
+                            None => out.mark(Kind::Break),
+                        }
                     }
                     if quoted {
                         out.mark(Kind::Anchor);
@@ -1415,6 +1422,7 @@ pub(crate) fn split_fields(syms: &[Sym], ifs: &str) -> Vec<Field> {
         keep: false,
     };
     let mut ws_ended_field = false;
+    let keeps_empty = ifs.starts_with(|c: char| !c.is_whitespace());
     let flush = |current: &mut Field, fields: &mut Vec<Field>| {
         let fresh = Field {
             syms: Vec::new(),
@@ -1424,7 +1432,8 @@ pub(crate) fn split_fields(syms: &[Sym], ifs: &str) -> Vec<Field> {
     };
     for &sym in syms {
         match sym.kind {
-            Kind::Break => {
+            Kind::Break | Kind::Joint => {
+                current.keep |= keeps_empty;
                 flush(&mut current, &mut fields);
                 ws_ended_field = false;
             }

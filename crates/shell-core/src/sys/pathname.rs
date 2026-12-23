@@ -12,6 +12,7 @@ pub enum Kind {
     Quoted,
     Break,
     Anchor,
+    Joint,
 }
 
 #[derive(Clone, Copy, Debug)]
