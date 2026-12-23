@@ -195,10 +195,11 @@ struct Found {
     collect: Collect,
     selected: bool,
     binary: Vec<String>,
+    left: u64,
 }
 
 impl Found {
-    fn new(session: &Session, output: Output, labeled: bool, text: bool) -> Self {
+    fn new(session: &Session, output: Output, labeled: bool, text: bool, most: u64) -> Self {
         let collect = match output {
             Output::Quiet => Collect::Quiet,
             Output::Count => Collect::Counts(count_rows(labeled)),
@@ -219,6 +220,7 @@ impl Found {
             collect,
             selected: false,
             binary: Vec::new(),
+            left: most,
         }
     }
 
@@ -232,7 +234,7 @@ impl Found {
     }
 
     fn done(&self) -> bool {
-        matches!(self.collect, Collect::Quiet) && self.selected
+        self.left == 0 || matches!(self.collect, Collect::Quiet) && self.selected
     }
 
     fn finish(self, session: &mut Session, notices: bool) -> Run {
@@ -494,6 +496,7 @@ fn search_target_file(
         Collect::Lines(rows) => {
             let mut hit = false;
             let mut binary_hit = false;
+            let mut left = found.left;
             let result = probed.search(searcher, matcher, |line_number, raw| {
                 hit = true;
                 if binary.get() {
@@ -501,28 +504,33 @@ fn search_target_file(
                     return Ok(false);
                 }
                 push_hashline_line(rows, label, line_number, Line::new(raw).terminated());
-                Ok(true)
+                left -= 1;
+                Ok(left > 0)
             });
             if binary_hit {
                 found.binary.push(label.to_string());
             }
+            found.left = left;
             found.selected |= hit;
             result
         }
         Collect::Text { out, prefix } => {
             let mut hit = false;
             let mut binary_hit = false;
+            let mut left = found.left;
             let result = probed.search(searcher, matcher, |line_number, raw| {
                 hit = true;
                 if binary.get() {
                     binary_hit = true;
                     return Ok(false);
                 }
-                Ok(out.write_match(label, *prefix, line_number, raw))
+                left -= 1;
+                Ok(out.write_match(label, *prefix, line_number, raw) && left > 0)
             });
             if binary_hit {
                 found.binary.push(label.to_string());
             }
+            found.left = left;
             found.selected |= hit;
             result
         }
@@ -637,6 +645,19 @@ fn search_stdin(
 }
 
 fn run(session: &mut Session, args: &[String], input: Value) -> Run {
+    first_matches(session, args, input, u64::MAX)
+}
+
+pub(crate) fn prints_lines(args: &[String]) -> bool {
+    parse_grep_opts(args).is_ok_and(|opts| matches!(opts.output, Output::Lines { .. }))
+}
+
+pub(crate) fn first_matches(
+    session: &mut Session,
+    args: &[String],
+    input: Value,
+    most: u64,
+) -> Run {
     let opts = parse_grep_opts(args)?;
     let matcher = opts.pattern.matcher().map_err(grep_error)?;
     let mut searcher = SearcherBuilder::new()
@@ -649,6 +670,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             opts.output,
             opts.with_filename,
             session.fds.wants_text(),
+            most,
         );
         let input = match input {
             Value::Batch(batch) if !holds_nul(&batch) => match row_text(&batch) {
@@ -673,7 +695,13 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             && operands
                 .first()
                 .is_some_and(|op| op.is_empty() || resolve_path(session, op).is_dir()));
-    let mut found = Found::new(session, opts.output, labeled, session.fds.wants_text());
+    let mut found = Found::new(
+        session,
+        opts.output,
+        labeled,
+        session.fds.wants_text(),
+        most,
+    );
     let mut stdin = Some(input);
     let mut visit = |session: &mut Session, target: Target<'_>, label: &str| {
         let searched = match target {

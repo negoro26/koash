@@ -1187,7 +1187,14 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         plan.ctx.terminal,
                         produces_table,
                     ) || (builtin.streams_stdin(&stage.argv[1..], true)
-                        && downstream_takes_bytes(&stages[idx + 1..]))
+                        && (downstream_takes_bytes(&stages[idx + 1..])
+                            || stage.fused.is_none()
+                                && stage.argv.len() == 2
+                                && downstream_is_text(
+                                    &stages[idx + 1..],
+                                    &ambient,
+                                    plan.ctx.terminal,
+                                )))
                 } else {
                     sink.wants_text()
                 });
@@ -1516,6 +1523,17 @@ fn may_overwrite_files(rest: &[Stage]) -> bool {
 
 fn is_dev_null(word: &Word) -> bool {
     matches!(word.parts.as_slice(), [WordPart::Literal { text, .. }] if text == "/dev/null")
+}
+
+fn downstream_is_text(rest: &[Stage], ambient: &Fds, terminal: Terminal) -> bool {
+    let [search, window, after @ ..] = rest else {
+        return false;
+    };
+    search.fused.as_ref().is_some_and(|f| f.uses_only_text())
+        && match after {
+            [] => redirects_stdout(window.redirs) || Sink::from_fds(ambient, terminal).wants_text(),
+            [next, ..] => matches!(next.kind, Kind::External(_) | Kind::Detached(_)),
+        }
 }
 
 fn downstream_takes_bytes(rest: &[Stage]) -> bool {
