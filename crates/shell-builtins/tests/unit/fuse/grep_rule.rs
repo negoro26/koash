@@ -1,6 +1,7 @@
 use std::any::Any;
 
 use super::*;
+use crate::builtins::common::Window;
 use crate::builtins::lookup;
 
 fn stage(words: &[&str]) -> Option<Stage<'static>> {
@@ -41,13 +42,21 @@ fn only_row_preserving_greps_fuse() {
         Some(true)
     );
     for shape in [
+        &["grep", "-"][..],
+        &["grep", "--", "-x"],
+        &["grep", "x", "-i"],
+        &["grep", "--ignore-case", "-Fv", "x"],
+    ] {
+        assert_eq!(fuses(shape), Some(true), "{shape:?}");
+    }
+    for shape in [
         &["grep", "-q", "x"][..],
         &["grep", "-l", "x"],
         &["grep", "-r", "x"],
         &["grep", "--include", "*.c", "x"],
         &["grep", "x", "b"],
-        &["grep", "-"],
-        &["grep", "--", "-x"],
+        &["grep", "-n", "x"],
+        &["grep", "-H", "x"],
         &["grep", "-i"],
         &["grep", "\\("],
     ] {

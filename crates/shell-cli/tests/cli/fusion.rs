@@ -539,7 +539,9 @@ const GREP_DIALECT_PATTERNS: [&str; 9] = [
     "o{3}",
 ];
 
-const GREP_DIALECT_FLAGS: [&str; 25] = [
+const GREP_DIALECT_FLAGS: [&str; 27] = [
+    "--",
+    "-iv --",
     "-E",
     "-G",
     "-P",
