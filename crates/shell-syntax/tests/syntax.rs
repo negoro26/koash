@@ -3,7 +3,9 @@ use shell_syntax::ast::{
     ListOp, Param, ParamExpansion, ParamOp, RedirectKind, Redirection, SimpleCommand, Subscript,
     TestExpr, Word, WordPart,
 };
-use shell_syntax::{Program, expand_aliases, needs_more_input, parse, parse_arith, tokenize};
+use shell_syntax::{
+    Program, expand_aliases, needs_more_input, parse, parse_expanded_arith, tokenize,
+};
 
 const BINARY: [&str; 20] = [
     ",", "||", "&&", "|", "^", "&", "==", "!=", "<", "<=", ">", ">=", "<<", ">>", "+", "-", "*",
@@ -12,6 +14,17 @@ const BINARY: [&str; 20] = [
 
 fn prog(src: &str) -> Program {
     parse(src).unwrap_or_else(|e| unreachable!("{src:?} failed to parse: {e:?}"))
+}
+
+fn source_arith(expr: &str) -> Option<Arith> {
+    let program = prog(&format!("for (( {expr} ; ; )); do :; done"));
+    match program.items.first()?.pipeline.commands.first()? {
+        Command::Compound(Compound {
+            kind: CompoundKind::ArithFor { init, .. },
+            ..
+        }) => init.clone(),
+        _ => None,
+    }
 }
 
 fn err_code(src: &str) -> String {
@@ -398,7 +411,7 @@ fn arithmetic_table() {
         |src| {
             let each: Vec<_> = src
                 .split("; ")
-                .map(|e| arith(&parse_arith(e).unwrap()))
+                .map(|e| arith(&source_arith(e).unwrap()))
                 .collect();
             each.join(" ")
         },
@@ -407,9 +420,26 @@ fn arithmetic_table() {
         "1 +", "1 2", "a b", "09", "2#", "65#1", "1#0", "a[", "a[]", "1=2", "a ? b", "@", "1e3",
     ] {
         assert_eq!(err_code(&format!("(( {src} ))")), "E_ARITH", "{src:?}");
-        assert!(parse_arith(src).is_err());
+        assert!(parse_expanded_arith(src).is_err());
     }
-    assert!(parse_arith("$'a'").is_err());
+    for data in [
+        "$x",
+        "$(id)",
+        "`id`",
+        "1+$x",
+        "$((1))",
+        "${x}",
+        "x$y",
+        "1$y",
+        "\"$x\"",
+        "a ? $x : 1",
+    ] {
+        assert!(
+            parse_expanded_arith(data).is_err(),
+            "{data} came out of an expansion"
+        );
+    }
+    assert!(parse_expanded_arith("a[$i] + a[`id`]").is_ok());
     codes(&[
         "echo ${x:1+ => E_UNCLOSED_ARITH",
         "echo $(( 1 + => E_UNEXPECTED_EOF",

@@ -452,6 +452,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(inner)
             }
+            b'$' | b'`' if self.expanded => Err(self.arith_error("expected an expression")),
             b'$' => self.arith_part(),
             b'`' => {
                 let part = self.lex_backtick(false)?;
@@ -463,7 +464,7 @@ impl<'a> Parser<'a> {
             b'0'..=b'9' => {
                 let token =
                     self.take(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'#'));
-                if self.byte() == Some(b'$') {
+                if self.byte() == Some(b'$') && !self.expanded {
                     return self.glued_operand(start);
                 }
                 number_value(token).map(Arith::Number).ok_or_else(|| {
@@ -475,7 +476,7 @@ impl<'a> Parser<'a> {
                 let Some(name) = self.name() else {
                     return Err(self.arith_error("expected an expression"));
                 };
-                if self.byte() == Some(b'$') {
+                if self.byte() == Some(b'$') && !self.expanded {
                     return self.glued_operand(start);
                 }
                 self.arith_element(name)
@@ -491,7 +492,10 @@ impl<'a> Parser<'a> {
         if self.byte() == Some(b']') {
             return Err(self.arith_error("expected an index expression"));
         }
-        let index = self.arith_expr()?;
+        let expanded = std::mem::take(&mut self.expanded);
+        let index = self.arith_expr();
+        self.expanded = expanded;
+        let index = index?;
         self.blanks(Skip::Newlines);
         if !self.eat(b"]") {
             return Err(with_effects(self.arith_error("expected `]`"), index));
@@ -524,8 +528,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub fn parse_arith(text: &str) -> Result<Arith, SyntaxError> {
+pub fn parse_expanded_arith(text: &str) -> Result<Arith, SyntaxError> {
     let mut parser = Parser::new(text);
+    parser.expanded = true;
     let expr = parser.arith_or_zero().map_err(|e| *e)?;
     parser.blanks(Skip::Newlines);
     if parser.byte().is_some() {
