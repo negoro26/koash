@@ -292,7 +292,6 @@ struct Shared {
     next_token: AtomicU64,
     table: Mutex<Table>,
     settled: Condvar,
-    next_id: AtomicU64,
     helper: Mutex<Option<Arc<Worker>>>,
 }
 
@@ -416,7 +415,6 @@ impl Monitor {
             next_token: AtomicU64::new(1),
             table: Mutex::new(Table::default()),
             settled: Condvar::new(),
-            next_id: AtomicU64::new(1),
             helper: Mutex::new(None),
         }))
     }
@@ -679,17 +677,13 @@ impl Monitor {
     }
 
     fn allocate(&self) -> Result<String, StructuredDiagnostic> {
+        let sid = unguessable_id().map_err(io_err(Code::Spawn))?;
         let mut table = lock(&self.0.table);
         if let Some(refusal) = self.full(&table) {
             return Err(refusal);
         }
-        loop {
-            let sid = format!("sess-{}", self.0.next_id.fetch_add(1, Ordering::Relaxed));
-            if !table.live.contains_key(&sid) && !table.ended.contains_key(&sid) {
-                table.live.insert(sid.clone(), Entry::Starting);
-                return Ok(sid);
-            }
-        }
+        table.live.insert(sid.clone(), Entry::Starting);
+        Ok(sid)
     }
 
     fn settle(&self, sid: &str, worker: Option<&Arc<Worker>>) -> Result<(), StructuredDiagnostic> {
@@ -812,17 +806,14 @@ impl Monitor {
 fn group_name(role: &Role, birth: u64) -> String {
     match role {
         Role::Helper => format!("_helper-{birth}"),
-        Role::Session(sid) if group_name_is_safe(sid) => format!("s-{sid}-{birth}"),
-        Role::Session(_) => format!("x-{birth}"),
+        Role::Session(_) => format!("s-{birth}"),
     }
 }
 
-fn group_name_is_safe(sid: &str) -> bool {
-    sid.len() <= 64
-        && sid.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && sid
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+fn unguessable_id() -> std::io::Result<String> {
+    let mut random = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(format!("sess-{:032x}", u128::from_ne_bytes(random)))
 }
 
 #[expect(

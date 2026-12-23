@@ -136,33 +136,19 @@ fn an_abort_is_reported_as_a_memory_limit_only_where_the_rlimit_is_the_limit() {
 }
 
 #[test]
-fn client_session_ids_never_name_the_servers_own_groups() {
-    let named = |sid: &str| group_name(&Role::Session(sid.to_string()), 7);
+fn a_session_id_is_random_and_its_group_does_not_show_it() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let (one, two) = (monitor.allocate().unwrap(), monitor.allocate().unwrap());
+    assert_ne!(one, two);
+    assert_eq!(one.len(), "sess-".len() + 32, "{one}");
+    assert_eq!(group_name(&Role::Session(one), 7), "s-7");
     assert_eq!(group_name(&Role::Helper, 7), "_helper-7");
-    assert_eq!(named("sess-3"), "s-sess-3-7");
-    for reserved in ["helper", "_helper-7", "_monitor", "koash-1-2", "x-7"] {
-        let name = named(reserved);
-        assert!(!name.starts_with('_'), "{name}");
-        assert_ne!(name, reserved);
-    }
-    assert_eq!(named("../up"), "x-7");
-    assert_eq!(named("a/b"), "x-7");
 }
 
 #[test]
 fn a_reborn_session_never_shares_the_group_its_dead_worker_is_still_leaving() {
     let role = Role::Session("job-1".to_string());
     assert_ne!(group_name(&role, 1), group_name(&role, 2));
-}
-
-#[test]
-fn group_names_follow_session_ids_when_they_are_safe_paths() {
-    for ok in ["sess-12", "a.b_c-d", "x"] {
-        assert!(group_name_is_safe(ok), "{ok}");
-    }
-    for bad in ["", "../up", "a/b", ".hidden", "-lead", &"x".repeat(65)] {
-        assert!(!group_name_is_safe(bad), "{bad}");
-    }
 }
 
 #[test]
