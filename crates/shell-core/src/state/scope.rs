@@ -11,6 +11,7 @@ use crate::state::io::Fds;
 use crate::state::options::Options;
 use crate::state::session::{Flow, Function, Session};
 use crate::state::vars::{FrameKind, Vars, VarsSnapshot};
+use crate::stored_path;
 
 mod function_text {
     use super::*;
@@ -89,6 +90,7 @@ mod limit_keys {
 #[serde(default)]
 pub(crate) struct SessionState {
     cwd: crate::state::cwd::Cwd,
+    #[serde(with = "stored_path::list")]
     dir_stack: Vec<std::path::PathBuf>,
     aliases: BTreeMap<String, String>,
     options: Options,
@@ -132,6 +134,7 @@ pub struct ForkImage {
     pub(crate) traps: BTreeMap<String, String>,
     pub(crate) taint: TaintLevel,
     pub(crate) seen_secrets: SeenSecrets,
+    #[serde(with = "stored_path")]
     pub(crate) origin: std::path::PathBuf,
     pub(crate) ledger_next_id: usize,
     pub(crate) isolated: bool,
