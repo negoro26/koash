@@ -17,7 +17,7 @@ window	crates/shell-builtins/src/fuse.rs	3c5dc9b836e73622770f6d9d800f330c871b469
 window	crates/shell-core/src/exec/builtin.rs	5b29b3b1551e8567496ada55c76b3df6c62ffb91
 grep	crates/shell-builtins/src/builtins/cat.rs	efdfacde128fe0a1d3ef3dd48113acfe2bb93696
 grep	crates/shell-builtins/src/builtins/common.rs	0d4103144d032711ef2c3f0edfa7b6952541f9a4
-grep	crates/shell-builtins/src/builtins/grep.rs	5c53d04bbf7558f7ad59eeebb0d2f25e49a00875
+grep	crates/shell-builtins/src/builtins/grep.rs	c0cb9b2e1997a3ea2560e0be5a4d2bb18deb02e9
 grep	crates/shell-builtins/src/fuse/grep_rule.rs	10578055dcc5f10a667e55bce591ede168dca2ee
 late	crates/shell-builtins/src/builtins/ls.rs	7040f91b7190ca5655d1f3f5e4ad19c411e96c9a
 late	crates/shell-builtins/src/builtins/sort_by.rs	779f9f310da55b74651b7403b6a5a5137329bb6e

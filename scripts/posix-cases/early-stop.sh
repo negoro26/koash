@@ -19,3 +19,6 @@ printf 'a\0b\nc' > z; mapfile -t m < z; echo "${m[@]}"; while read a b; do echo 
 
 #### an inverted grep stops as soon as it knows enough
 yes | grep -qv n; echo $?; yes | grep -v n | head -n 2; yes | grep -nv n | head -n 1; seq 300000 > f; grep -v 1 f | head -n 2; grep -nv 1 f f | head -n 3; cat f f | grep -v 1 | head -n 2; grep -lv 1 f; cat f f | grep -cv 1
+
+#### grep into /dev/null only decides the status
+seq 300000 | grep 1 > /dev/null; echo "${PIPESTATUS[*]}"; seq 300000 | grep -q 1; echo $?; printf 'a\nb\n' > f; grep b f > /dev/null; echo $?; grep z f > /dev/null; echo $?; grep -c z f > /dev/null; echo $?; grep a f nope > /dev/null 2>&1; echo $?; grep a nope f > /dev/null 2>&1; echo $?; grep z nope f > /dev/null 2>&1; echo $?; if grep -v a f > /dev/null; then echo yes; fi; { grep b f; echo x; } > /dev/null; echo $?; grep b f > /dev/null | cat; echo "${PIPESTATUS[*]}"; grep b f 2> /dev/null

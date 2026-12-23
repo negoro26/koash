@@ -694,7 +694,13 @@ pub(crate) fn first_matches(
     input: Value,
     most: u64,
 ) -> Run {
-    let opts = parse_grep_opts(args)?;
+    let mut opts = parse_grep_opts(args)?;
+    if !opts.paths.is_empty() && session.fds.discards_output() {
+        opts.output = match opts.output {
+            Output::Quiet => Output::Quiet,
+            Output::Count | Output::Files | Output::Lines { .. } => Output::Files,
+        };
+    }
     let matcher = opts.pattern.matcher().map_err(grep_error)?;
     let mut searcher = SearcherBuilder::new()
         .invert_match(opts.invert)
