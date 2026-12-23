@@ -1,7 +1,13 @@
-use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::sys::stat::{SFlag, fstat};
+use nix::unistd::{Whence, lseek};
+use shell_syntax::Status;
+use std::os::fd::AsRawFd;
 
 use crate::value::{RecordBatch, StructuredDiagnostic};
 
@@ -121,23 +127,65 @@ impl Endpoint {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FaultState {
-    broken_pipe: AtomicBool,
+    signal: AtomicI32,
     failure: Mutex<Option<String>>,
+    file_limit: AtomicU64,
+}
+
+impl Default for FaultState {
+    fn default() -> Self {
+        Self {
+            signal: AtomicI32::new(0),
+            failure: Mutex::new(None),
+            file_limit: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct WriteFaults(Arc<FaultState>);
 
 impl WriteFaults {
-    pub fn raise_broken_pipe(&self) {
-        self.0.broken_pipe.store(true, Ordering::Release);
+    pub fn raise(&self, err: &std::io::Error) -> bool {
+        let signal = match err.kind() {
+            std::io::ErrorKind::BrokenPipe => nix::libc::SIGPIPE,
+            std::io::ErrorKind::FileTooLarge => nix::libc::SIGXFSZ,
+            _ => return false,
+        };
+        self.0.signal.store(signal, Ordering::Release);
+        true
+    }
+
+    pub fn set_file_limit(&self, bytes: u64) {
+        self.0.file_limit.store(bytes, Ordering::Release);
+    }
+
+    pub fn room_in(&self, fd: BorrowedFd<'_>) -> usize {
+        let limit = self.0.file_limit.load(Ordering::Acquire);
+        if limit == u64::MAX {
+            return usize::MAX;
+        }
+        let fd = fd.as_raw_fd();
+        let size = match fstat(fd) {
+            Ok(stat) if stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFREG.bits() => {
+                stat.st_size
+            }
+            _ => return usize::MAX,
+        };
+        let appends = fcntl(fd, FcntlArg::F_GETFL)
+            .is_ok_and(|flags| OFlag::from_bits_truncate(flags).contains(OFlag::O_APPEND));
+        let at = if appends {
+            size
+        } else {
+            lseek(fd, 0, Whence::SeekCur).unwrap_or(size)
+        };
+        usize::try_from(limit.saturating_sub(at.unsigned_abs())).unwrap_or(usize::MAX)
     }
 
     pub fn record(&self, err: &std::io::Error) {
-        if err.kind() == std::io::ErrorKind::BrokenPipe {
-            self.raise_broken_pipe();
+        if self.raise(err) {
             return;
         }
         let text = err.to_string();
@@ -152,11 +200,12 @@ impl WriteFaults {
             .get_or_insert(why);
     }
 
-    pub fn take_broken_pipe(&self) -> bool {
-        if !self.0.broken_pipe.load(Ordering::Relaxed) {
-            return false;
+    pub fn take_signal(&self) -> Option<Status> {
+        if self.0.signal.load(Ordering::Relaxed) == 0 {
+            return None;
         }
-        self.0.broken_pipe.swap(false, Ordering::AcqRel)
+        let signal = self.0.signal.swap(0, Ordering::AcqRel);
+        (signal != 0).then(|| Status::signaled(signal))
     }
 
     pub fn take_failure(&self) -> Option<String> {
@@ -168,7 +217,7 @@ impl WriteFaults {
     }
 
     pub fn clear(&self) {
-        self.take_broken_pipe();
+        self.take_signal();
         self.take_failure();
     }
 }

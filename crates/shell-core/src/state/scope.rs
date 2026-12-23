@@ -180,6 +180,7 @@ impl Session {
             self.set_umask(mask);
         }
         self.soft_limits = state.soft_limits;
+        self.apply_file_limit();
         self.functions = state.functions;
         self.ignored_on_entry = state.ignored_on_entry;
     }

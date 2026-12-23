@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::mpsc::Sender;
 
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
@@ -83,26 +83,33 @@ fn bad_fd() -> io::Error {
     io::Error::from_raw_os_error(nix::libc::EBADF)
 }
 
-fn write_slice(endpoint: &Endpoint, mut rest: &[u8]) -> io::Result<()> {
+fn write_file(fd: BorrowedFd<'_>, bytes: &[u8], faults: &WriteFaults) -> io::Result<()> {
+    let room = faults.room_in(fd).min(bytes.len());
+    let mut rest = &bytes[..room];
+    while !rest.is_empty() {
+        match nix::unistd::write(fd, rest) {
+            Ok(n) => rest = &rest[n..],
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    }
+    if room < bytes.len() {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(())
+}
+
+fn write_slice(endpoint: &Endpoint, rest: &[u8], faults: &WriteFaults) -> io::Result<()> {
     match endpoint {
         Endpoint::Tty(Stream::Out) => {
             let mut out = io::stdout().lock();
-            out.write_all(rest)?;
-            out.flush()
+            out.flush()?;
+            write_file(out.as_fd(), rest, faults)
         }
-        Endpoint::Tty(Stream::Err) => io::stderr().lock().write_all(rest),
-        Endpoint::File(fd) => {
-            while !rest.is_empty() {
-                match nix::unistd::write(fd.as_fd(), rest) {
-                    Ok(n) => rest = &rest[n..],
-                    Err(nix::errno::Errno::EINTR) => {}
-                    Err(e) => return Err(io::Error::from(e)),
-                }
-            }
-            Ok(())
-        }
+        Endpoint::Tty(Stream::Err) => write_file(io::stderr().lock().as_fd(), rest, faults),
+        Endpoint::File(fd) => write_file(fd.as_fd(), rest, faults),
         Endpoint::Null => Ok(()),
-        _ => write_endpoint(endpoint, rest.to_vec()),
+        _ => write_endpoint(endpoint, rest.to_vec(), faults),
     }
 }
 
@@ -134,7 +141,7 @@ impl StreamOut {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let result = write_slice(&self.endpoint, &self.buf);
+        let result = write_slice(&self.endpoint, &self.buf, &self.faults);
         self.buf.clear();
         if let Err(e) = &result {
             self.faults.record(e);
@@ -147,7 +154,7 @@ impl StreamOut {
             return Ok(());
         }
         if self.buf.is_empty() && bytes.len() >= STREAM_BUF / 2 {
-            let result = write_slice(&self.endpoint, bytes);
+            let result = write_slice(&self.endpoint, bytes, &self.faults);
             if let Err(e) = &result {
                 self.faults.record(e);
             }
@@ -156,7 +163,7 @@ impl StreamOut {
         if self.buf.len() + bytes.len() > self.buf.capacity() {
             self.flush_buf()?;
             if bytes.len() >= self.buf.capacity() {
-                let result = write_slice(&self.endpoint, bytes);
+                let result = write_slice(&self.endpoint, bytes, &self.faults);
                 if let Err(e) = &result {
                     self.faults.record(e);
                 }
@@ -205,14 +212,12 @@ pub fn open_stdin_reader(fds: &Fds) -> io::Result<Option<(Box<dyn io::Read>, boo
     }
 }
 
-pub(crate) fn write_endpoint(endpoint: &Endpoint, bytes: Vec<u8>) -> io::Result<()> {
+pub(crate) fn write_endpoint(
+    endpoint: &Endpoint,
+    bytes: Vec<u8>,
+    faults: &WriteFaults,
+) -> io::Result<()> {
     match endpoint {
-        Endpoint::Tty(Stream::Out) => {
-            let mut out = io::stdout().lock();
-            out.write_all(&bytes)?;
-            out.flush()
-        }
-        Endpoint::Tty(Stream::Err) => io::stderr().lock().write_all(&bytes),
         Endpoint::Rpc(rpc) => {
             let chunk = match rpc.stream {
                 Stream::Err => Chunk::Stderr(bytes),
@@ -227,19 +232,10 @@ pub(crate) fn write_endpoint(endpoint: &Endpoint, bytes: Vec<u8>) -> io::Result<
                 .extend_from_slice(&bytes);
             Ok(())
         }
-        Endpoint::File(fd) => {
-            let mut rest = &bytes[..];
-            while !rest.is_empty() {
-                match nix::unistd::write(fd.as_fd(), rest) {
-                    Ok(n) => rest = &rest[n..],
-                    Err(nix::errno::Errno::EINTR) => {}
-                    Err(e) => return Err(io::Error::from(e)),
-                }
-            }
-            Ok(())
-        }
-        Endpoint::Null => Ok(()),
         Endpoint::Closed | Endpoint::Bytes(_) | Endpoint::Tty(Stream::In) => Err(bad_fd()),
+        Endpoint::Tty(_) | Endpoint::File(_) | Endpoint::Null => {
+            write_slice(endpoint, &bytes, faults)
+        }
     }
 }
 
@@ -330,7 +326,7 @@ impl Sink {
     }
 
     fn put_out(&self, endpoint: &Endpoint, bytes: Vec<u8>) {
-        if let Err(e) = write_endpoint(endpoint, bytes) {
+        if let Err(e) = write_endpoint(endpoint, bytes, &self.faults) {
             self.faults.record(&e);
         }
     }
@@ -340,10 +336,8 @@ impl Sink {
     }
 
     pub fn stderr(&self, bytes: Vec<u8>) {
-        if let Err(e) = write_endpoint(&self.fds[2], bytes)
-            && e.kind() == io::ErrorKind::BrokenPipe
-        {
-            self.faults.raise_broken_pipe();
+        if let Err(e) = write_endpoint(&self.fds[2], bytes, &self.faults) {
+            self.faults.raise(&e);
         }
     }
 

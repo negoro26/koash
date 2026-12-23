@@ -23,7 +23,8 @@ enum Unit {
 impl Unit {
     const fn divisor(self) -> u64 {
         match self {
-            Self::Blocks | Self::Pipe512 => 512,
+            Self::Blocks => 1024,
+            Self::Pipe512 => 512,
             Self::KBytes => 1024,
             Self::None | Self::Bytes | Self::Seconds | Self::Micros => 1,
         }
