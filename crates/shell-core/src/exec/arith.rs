@@ -1,7 +1,7 @@
 use crate::Key;
 use crate::state::io::decimal;
 use crate::value::{Code, StructuredDiagnostic};
-use shell_syntax::ast::{Arith, BinaryOp, Name, UnaryOp};
+use shell_syntax::ast::{Arith, ArithPiece, BinaryOp, Index, Name, UnaryOp, WordPart};
 use shell_syntax::parse_expanded_arith;
 
 use super::diagnostics::diag;
@@ -56,6 +56,15 @@ fn pow(base: i64, exponent: i64) -> Expanded<i64> {
     Ok(acc)
 }
 
+struct Place<'e> {
+    name: &'e Name,
+    key: Option<Key>,
+}
+
+fn is_escaped(part: &WordPart) -> bool {
+    matches!(part, WordPart::Escaped { .. })
+}
+
 fn binary(op: BinaryOp, a: i64, b: i64) -> Expanded<i64> {
     let truth = |t: bool| Ok(i64::from(t));
     match op {
@@ -96,20 +105,7 @@ impl Expander<'_> {
     fn operand(&mut self, expr: &Arith, root: bool) -> Expanded<i64> {
         match expr {
             Arith::Number(n) => Ok(*n),
-            Arith::Var(name) => {
-                let text = self
-                    .session
-                    .vars
-                    .scalar(name.as_str(), &self.session.options);
-                if let Some(n) = text.as_deref().and_then(plain_int) {
-                    return Ok(n);
-                }
-                if text.is_none() && self.session.options.nounset {
-                    return Err(unbound(name.to_string()));
-                }
-                let text = text.map(std::borrow::Cow::into_owned);
-                self.value_text(text)
-            }
+            Arith::Var(name) => self.variable(name),
             Arith::Element { name, index } => {
                 let key = self.arith_key(name, index);
                 let Some(key) = self.readable(key)? else {
@@ -128,6 +124,10 @@ impl Expander<'_> {
             }
             Arith::Expand(word) => {
                 let text = self.string(word)?;
+                self.expanded_text(&text, root)
+            }
+            Arith::Source(pieces) => {
+                let text = self.source_text(pieces)?;
                 self.expanded_text(&text, root)
             }
             Arith::Unary(op, operand) => {
@@ -158,14 +158,25 @@ impl Expander<'_> {
                 };
                 self.operand(branch, false)
             }
-            Arith::Assign { op, target, value } => {
-                let current = op.map(|_| self.arith(target)).transpose()?;
-                let rhs = self.operand(value, false)?;
-                let new = match (op, current) {
-                    (Some(op), Some(current)) => binary(*op, current, rhs)?,
-                    _ => rhs,
-                };
-                self.store(target, new)?;
+            Arith::Assign {
+                op: None,
+                target,
+                value,
+            } => {
+                let new = self.operand(value, false)?;
+                let place = self.place(target)?;
+                self.store(place, new)?;
+                Ok(new)
+            }
+            Arith::Assign {
+                op: Some(op),
+                target,
+                value,
+            } => {
+                let place = self.place(target)?;
+                let current = self.load(&place)?;
+                let new = binary(*op, current, self.operand(value, false)?)?;
+                self.store(place, new)?;
                 Ok(new)
             }
             Arith::Step {
@@ -173,16 +184,51 @@ impl Expander<'_> {
                 prefix,
                 target,
             } => {
-                let old = self.arith(target)?;
+                let place = self.place(target)?;
+                let old = self.load(&place)?;
                 let new = if *increment {
                     old.wrapping_add(1)
                 } else {
                     old.wrapping_sub(1)
                 };
-                self.store(target, new)?;
+                self.store(place, new)?;
                 Ok(if *prefix { new } else { old })
             }
         }
+    }
+
+    fn variable(&mut self, name: &Name) -> Expanded<i64> {
+        let text = self
+            .session
+            .vars
+            .scalar(name.as_str(), &self.session.options);
+        if let Some(n) = text.as_deref().and_then(plain_int) {
+            return Ok(n);
+        }
+        if text.is_none() && self.session.options.nounset {
+            return Err(unbound(name.to_string()));
+        }
+        let text = text.map(std::borrow::Cow::into_owned);
+        self.value_text(text)
+    }
+
+    fn place<'e>(&mut self, target: &'e Arith) -> Expanded<Place<'e>> {
+        match target {
+            Arith::Var(name) => Ok(Place { name, key: None }),
+            Arith::Element { name, index } => Ok(Place {
+                name,
+                key: Some(self.arith_key(name, index)?),
+            }),
+            _ => Err(fail("assignment needs a variable on the left")),
+        }
+    }
+
+    fn load(&mut self, place: &Place<'_>) -> Expanded<i64> {
+        let text = match &place.key {
+            None => return self.variable(place.name),
+            Some(key) => self.element(place.name.as_str(), key),
+        };
+        self.value_text(text)
     }
 
     pub fn run_effects(&mut self, effects: Option<&Arith>) -> Expanded<()> {
@@ -203,37 +249,56 @@ impl Expander<'_> {
         }
     }
 
-    fn arith_key(&mut self, name: &Name, index: &Arith) -> Expanded<Key> {
-        if self.is_assoc(name) {
-            let text = match index {
-                Arith::Var(n) => n.to_string(),
-                other => self.arith(other)?.to_string(),
-            };
-            return Ok(Key::Text(text));
+    fn source_text(&mut self, pieces: &[ArithPiece]) -> Expanded<String> {
+        let mut text = String::new();
+        for piece in pieces {
+            match piece {
+                ArithPiece::Text(word) => text.push_str(&self.string(word)?),
+                ArithPiece::Subscript(word) => {
+                    text.push('[');
+                    for c in self.string(word)?.chars() {
+                        if "\\$`\"'[]()~".contains(c) {
+                            text.push('\\');
+                        }
+                        text.push(c);
+                    }
+                    text.push(']');
+                }
+            }
         }
-        let n = self.arith(index)?;
+        Ok(text)
+    }
+
+    fn arith_key(&mut self, name: &Name, index: &Index) -> Expanded<Key> {
+        if self.is_assoc(name) {
+            return Ok(Key::Text(self.string(&index.key)?));
+        }
+        let n = match &index.number {
+            Some(number) => self.arith(number)?,
+            None if index.key.parts.iter().any(is_escaped) => {
+                return Err(fail(format!("{name}: bad array subscript")));
+            }
+            None => {
+                let text = self.string(&index.key)?;
+                self.arith_text(&text)?
+            }
+        };
         self.index_key(name, n)
     }
 
-    fn store(&mut self, target: &Arith, value: i64) -> Expanded<()> {
+    fn store(&mut self, place: Place<'_>, value: i64) -> Expanded<()> {
         if !self.has_effects() {
             return Ok(());
         }
-        match target {
-            Arith::Var(name) => {
-                self.assign_scalar(name, decimal(value, &mut [0; 20]).to_owned(), false)
-            }
-            Arith::Element { name, index } => {
-                let key = self.arith_key(name, index)?;
-                self.session.vars.set_element(
-                    name,
-                    key,
-                    decimal(value, &mut [0; 20]).to_owned(),
-                    false,
-                )?;
+        let text = decimal(value, &mut [0; 20]).to_owned();
+        match place.key {
+            None => self.assign_scalar(place.name, text, false),
+            Some(key) => {
+                self.session
+                    .vars
+                    .set_element(place.name, key, text, false)?;
                 Ok(())
             }
-            _ => Err(fail("assignment needs a variable on the left")),
         }
     }
 

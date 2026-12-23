@@ -1,9 +1,9 @@
-use crate::ast::{Arith, BinaryOp, Name, UnaryOp, WordPart};
+use crate::ast::{Arith, ArithPiece, BinaryOp, Index, Name, UnaryOp, WordPart};
 use crate::code::Code;
 use crate::lexer::{PResult, Skip, SyntaxError};
 use crate::parser::Parser;
 use crate::scan;
-use crate::word::Mode;
+use crate::word::{Mode, is_name_byte};
 
 const TRAILING_INPUT: &str = "trailing input after the expression";
 
@@ -183,23 +183,66 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn arith_group(&mut self, what: &str) -> PResult<Arith> {
         let start = self.pos;
-        let bytes = self.bytes;
-        let expanding = scan::skip(bytes, start, b')')
+        let quoting = scan::skip(self.bytes, start, b')')
             .map(|end| end - 1)
-            .filter(|&at| {
-                bytes
-                    .get(start..at)
-                    .is_some_and(|text| text.iter().any(|b| matches!(b, b'$' | b'`')))
-            });
-        let Some(close) = expanding else {
+            .filter(|&at| self.has_quoting(start, at));
+        let Some(close) = quoting else {
             let expr = self.arith_or_zero()?;
             self.arith_close(what)?;
             return Ok(expr);
         };
-        let mut child = self.child(self.slice(start, close), self.coords.sub(start, close));
-        let word = child.word(Mode::Heredoc)?;
+        let source = self.arith_pieces(start, close)?;
         self.pos = close + 2;
-        Ok(Arith::Expand(word))
+        Ok(source)
+    }
+
+    fn has_quoting(&self, start: usize, end: usize) -> bool {
+        let text = self.slice(start, end).as_bytes();
+        text.iter().any(|b| matches!(b, b'$' | b'`' | b'"'))
+    }
+
+    fn arith_pieces(&self, start: usize, end: usize) -> PResult<Arith> {
+        let word = |from, to, mode| {
+            let coords = self.coords.sub(from, to);
+            self.child(self.slice(from, to), coords).word(mode)
+        };
+        let text = |from, to| -> PResult<ArithPiece> {
+            let mut text = word(from, to, Mode::Heredoc)?;
+            for part in &mut text.parts {
+                if let WordPart::Literal { text, .. } = part {
+                    text.retain(|c| c != '"');
+                }
+            }
+            text.parts
+                .retain(|part| !matches!(part, WordPart::Literal { text, .. } if text.is_empty()));
+            Ok(ArithPiece::Text(text))
+        };
+        let mut pieces = Vec::new();
+        let (mut from, mut at) = (start, start);
+        while at < end {
+            let after = |skip: usize, close| scan::skip(self.bytes, at + skip, close);
+            let next = match (self.bytes[at], self.byte_at(at + 1)) {
+                (b'\\', _) => Some(at + 2),
+                (b'`', _) => after(1, b'`'),
+                (b'$', Some(b'(')) => after(2, b')'),
+                (b'$', Some(b'{')) => after(2, b'}'),
+                (b'$', Some(b'[')) => after(2, b']'),
+                (b'[', _) if at > start && is_name_byte(self.bytes[at - 1]) => {
+                    let close = after(1, b']').filter(|&close| close <= end);
+                    if let Some(close) = close {
+                        pieces.push(text(from, at)?);
+                        let key = word(at + 1, close - 1, Mode::AssignSubscript)?;
+                        pieces.push(ArithPiece::Subscript(key));
+                        from = close;
+                    }
+                    close
+                }
+                _ => Some(at + 1),
+            };
+            at = next.unwrap_or(end);
+        }
+        pieces.push(text(from, end)?);
+        Ok(Arith::Source(pieces))
     }
 
     pub(crate) fn arith_or_zero(&mut self) -> PResult<Arith> {
@@ -210,10 +253,23 @@ impl<'a> Parser<'a> {
         self.arith_expr()
     }
 
+    pub(crate) fn arith_source(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> PResult<Arith>,
+    ) -> PResult<Arith> {
+        let start = self.pos;
+        let expr = parse(self)?;
+        let end = self.pos;
+        if self.has_quoting(start, end) {
+            return self.arith_pieces(start, end);
+        }
+        Ok(expr)
+    }
+
     pub(crate) fn arith_bracket(&mut self, start: usize) -> PResult<WordPart> {
         self.pos += 1;
         let expr = self.nested(|p| {
-            let expr = p.arith_or_zero()?;
+            let expr = p.arith_source(Self::arith_or_zero)?;
             p.expect_arith_byte(b']')?;
             Ok(expr)
         })?;
@@ -228,7 +284,7 @@ impl<'a> Parser<'a> {
         if matches!(self.byte(), Some(b';' | b')')) {
             return Ok(None);
         }
-        self.arith_expr().map(Some)
+        self.arith_source(Self::arith_expr).map(Some)
     }
 
     pub(crate) fn expect_arith_byte(&mut self, byte: u8) -> PResult<()> {
@@ -439,6 +495,7 @@ impl<'a> Parser<'a> {
             return Err(self.arith_error("expected an expression"));
         };
         match b {
+            b'$' | b'`' | b'"' if self.expanded => Err(self.arith_error("expected an expression")),
             b'(' | b'"' => {
                 self.pos += 1;
                 let inner = self.arith_expr()?;
@@ -452,7 +509,6 @@ impl<'a> Parser<'a> {
                 }
                 Ok(inner)
             }
-            b'$' | b'`' if self.expanded => Err(self.arith_error("expected an expression")),
             b'$' => self.arith_part(),
             b'`' => {
                 let part = self.lex_backtick(false)?;
@@ -488,22 +544,31 @@ impl<'a> Parser<'a> {
         if !self.eat(b"[") {
             return Ok(Arith::Var(name));
         }
-        self.blanks(Skip::Newlines);
-        if self.byte() == Some(b']') {
+        let start = self.pos;
+        let Some(close) = scan::skip(self.bytes, start, b']') else {
+            return Err(self.arith_error("expected `]`"));
+        };
+        let raw = self.slice(start, close - 1);
+        if raw.trim().is_empty() {
             return Err(self.arith_error("expected an index expression"));
         }
-        let expanded = std::mem::take(&mut self.expanded);
-        let index = self.arith_expr();
-        self.expanded = expanded;
-        let index = index?;
-        self.blanks(Skip::Newlines);
-        if !self.eat(b"]") {
-            return Err(with_effects(self.arith_error("expected `]`"), index));
-        }
+        self.pos = close;
+        let child = || self.child(raw, self.coords.sub(start, close - 1));
+        let plain = !raw.bytes().any(|b| b"$`\"'\\".contains(&b));
+        let number = plain.then(|| child().whole_arith()).flatten();
         Ok(Arith::Element {
             name,
-            index: Box::new(index),
+            index: Index {
+                key: child().word(Mode::AssignSubscript)?,
+                number: number.map(Box::new),
+            },
         })
+    }
+
+    fn whole_arith(mut self) -> Option<Arith> {
+        let expr = self.arith_expr().ok()?;
+        self.blanks(Skip::Newlines);
+        self.byte().is_none().then_some(expr)
     }
 
     fn arith_part(&mut self) -> PResult<Arith> {
