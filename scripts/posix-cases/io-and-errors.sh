@@ -188,7 +188,7 @@ printf 'main-stream\n' | ( printf 'side-note\n' >&2; cat )
 printf 'rc:%d\n' "$?"
 
 #### pipestatus-three-segments
-printf 'x\n' | false | true
+true | false | true
 printf '%s\n' "${PIPESTATUS[*]}"
 
 #### pipestatus-external-failure
