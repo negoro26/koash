@@ -88,7 +88,7 @@ koa -c 'find src | where ext == rs | group-by ext'
 
 On a terminal, a table fits the screen. koa reads the width from the terminal or `COLUMNS`, cuts the widest columns first, and ends a cut cell in `…`. A single row that does not fit prints as one `name  value` line per column.
 
-Off a terminal, a table becomes text. That covers a pipe into a program, a file written with `>` or `>>`, `$( )` and redirected stdout. The text is the column marked as the line text: `name` for `ls`, `path` for `find`, `text` for `cat`. A table without a marked column prints every cell, tab-separated, with no header. `select` clears the mark. So `ls | wc -l` counts files and `ls | to json > files.json` writes JSON. `ls -l` and `cat -n` as text are what the GNU programs print, since koa runs those programs, unless a later stage is a table command: `ls -l | head` prints modes and sizes, and `ls -l | where size > 1000` filters a table. In `dry_run` both stay builtins and print plain names and lines.
+Off a terminal, a table becomes text. That covers a pipe into a program, a file written with `>` or `>>`, `$( )` and redirected stdout. The text is the column marked as the line text: `name` for `ls`, `path` for `find`, `text` for `cat`. A table without a marked column prints every cell, tab-separated, with no header. `select` clears the mark. So `ls | wc -l` counts files and `ls | to json > files.json` writes JSON. `stat`, `cat -n`, `ls -l`, `ls -R` and `ls` with several operands as text are what the GNU programs print, since koa runs those programs, unless a later stage is a table command: `ls -l | head` prints modes and sizes, and `ls -l | where size > 1000` filters a table. In `dry_run` they stay builtins and print the text of the table.
 
 `cat`, `head`, `tail` and `grep` keep the exact bytes of each line: its `\r\n`, a missing final newline, NUL bytes and invalid UTF-8. Their text is what the GNU program prints, so `cat a > b` copies a file and `cat a | cat > b` does too. The `text` column and the `hash` leave the line ending out, and the `text` column shows an invalid byte as `U+FFFD`. When a program, a file or `$( )` reads the output, these builtins print the bytes and build no table. They then add what GNU adds: `==> name <==` headers for `head` and `tail` with several files, and `name:` and `line:` prefixes for `grep` with several files or `-n`. `$( )` drops NUL bytes, as bash does.
 
@@ -107,8 +107,7 @@ A builtin that shares its name with a coreutils, grep, findutils or procps progr
 | Usage errors (a missing operand, a bad number) | Exit 2. | Coreutils exits 1. |
 | An option the builtin lacks, `head -n -N`, or any argument to `env` | Runs the system program, so the status is its own. | |
 | `cat -r`, `cat -L` | koa options. | Errors. |
-| `ls -a`, `ls d/*` | No `.` and `..` rows, and one table for all operands. | Lists `.` and `..` and prints a header per directory. |
-| `find` | Skips hidden entries and honours ignore files unless `--hidden` is given. | Lists everything. |
+| `ls -a` on one directory | No `.` and `..` rows. | Lists `.` and `..`. |
 | `cp -r d d/sub` | Refuses before copying. | Copies part of the tree, then fails with the same status. |
 | `dir` | Alias of `ls`. | Coreutils `dir` is `ls -C -b`. |
 
