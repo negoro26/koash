@@ -23,7 +23,7 @@ No server stays up: every drive starts its own process in a per-run scratch dire
 
 ## Doctor
 
-Run it first and after any surprising result. It fails on a missing or stale binary (older than any file under `crates/`) and on a surface that does not work: `koa -c`, `koa --rpc` and `koa --socket` (each must run its exec in a `koa --worker` child of the monitor and leave no worker behind), and the prompt in a PTY. It prints the Landlock ABI: a write policy needs 3, `allow_network: false` needs 4.
+Run it first and after any surprising result. It fails on a missing or stale binary (older than any file under `crates/`) and on a surface that does not work: `koa -c`, `koa --rpc` and `koa --socket` (each must run its exec in the `koa --worker-body` of a `koa --worker` child of the monitor and leave no worker behind), and the prompt in a PTY. It prints the Landlock ABI: a write policy needs 3, `allow_network: false` needs 4.
 
 ## Drive
 

@@ -11,6 +11,8 @@
 - `hash-whatif` previews an edit with `patch --what-if` and writes nothing.
 - `hash-delete` removes a line with `patch FILE LINE:TAG --delete`.
 - `hash-raw` reads the bytes unchanged with `cat -r`.
+- `hash-copy` copies a file byte for byte with `cat FILE > OTHER`, also without a final newline.
+- `hash-number` gives the GNU text when `cat -n` feeds a program.
 
 ## How to get to it (user POV)
 
@@ -25,6 +27,6 @@
 ## Gotchas
 
 - Identical lines share a tag; the line number picks the line.
-- `cat FILE > OTHER` writes the text column and ends the file with a newline. Use `cat -r` to copy bytes.
+- An anchor whose line is past the end of the file fails with `E_HASH_MISMATCH`; text that is no anchor fails with `E_INVALID_ANCHOR`.
 - `--what-if` prints `action`, `path` and `detail`, and its text form is only the path: end the pipeline in `to json`.
-- `--what-if` goes before the file, `--delete` after the anchor.
+- `--what-if` goes anywhere before the replacement text, `--delete` after the anchor.

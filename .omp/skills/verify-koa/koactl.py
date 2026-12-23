@@ -91,7 +91,8 @@ def descendants(root):
 def role(info, root):
     if info["pid"] == root:
         return "monitor"
-    return "worker" if "--worker" in info["cmd"].split() else "child"
+    words = info["cmd"].split()
+    return "worker" if "--worker" in words else "body" if "--worker-body" in words else "child"
 
 
 def alive(pid):
@@ -510,9 +511,10 @@ def cmd_doctor(args):
             exec_events = rpc.events(1)
             line(any("up" in json.dumps(e) for e in exec_events if e.get("event") == "stream_chunk") and exec_events[-1].get("event") == "completed", f"{transport} exec streams and completes")
             procs = rpc.events(2)[0]["processes"]
-            workers = [p for p in procs if p["role"] == "worker"]
+            workers = {p["pid"] for p in procs if p["role"] == "worker" and p["ppid"] == rpc.events(2)[0]["monitor"]}
+            bodies = {p["pid"] for p in procs if p["role"] == "body" and p["ppid"] in workers}
             spawned = rpc.find("process_spawned", 1)
-            line(bool(workers) and bool(spawned) and spawned[0]["pid"] in {w["pid"] for w in workers}, f"{transport}: exec ran in a `koa --worker` child of the monitor (pid {spawned[0]['pid'] if spawned else None})")
+            line(bool(spawned) and spawned[0]["pid"] in bodies, f"{transport}: exec ran in the `koa --worker-body` of a `koa --worker` child of the monitor (pid {spawned[0]['pid'] if spawned else None})")
             line(not rpc.leaked, f"{transport}: no worker or child outlives the monitor" + (f" (leaked {[p['pid'] for p in rpc.leaked]}, killed)" if rpc.leaked else ""))
 
         raw = run_pty(str(koa), scratch, [], 100, 1.0)
@@ -555,7 +557,7 @@ def cmd_rpc(args):
         print(f"LEAKED {info['role']} {info['pid']}: {info['cmd']} (killed)")
     results = check_expect(args.expect, "\n".join(lines))
     run.record(args.feature, args.label, "expect", expect=results)
-    sys.exit(1 if result.leaked and any(p["role"] == "worker" for p in result.leaked) else exit_for(0, results))
+    sys.exit(1 if result.leaked and any(p["role"] in ("worker", "body") for p in result.leaked) else exit_for(0, results))
 
 
 def cmd_pty(args):

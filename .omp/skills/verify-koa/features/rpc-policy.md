@@ -8,8 +8,10 @@ An agent drives koa over `koa --rpc` (stdio) or `koa --socket PATH`. A policy on
 - `policy-block` blocks a builtin write outside `writable_paths` before it runs.
 - `policy-landlock` stops an external program from writing outside `writable_paths` (`landlock_status: fully_enforced`).
 - `policy-dry-run` blocks every mutating command under `dry_run`.
-- `policy-ceiling` refuses an exec whose `writable_paths` is wider than the session's first policy.
+- `policy-ceiling` refuses an exec whose `writable_paths` is wider than the policy of `session.create`.
 - `policy-socket` answers the same requests over `koa --socket` with the same statuses.
+- `policy-read-only` allows no writes, from a builtin or a program, when `writable_paths` is an empty list. Reads still work.
+- `policy-one-exec` applies a policy given on one `exec` to that command only.
 
 ## How to get to it (user POV)
 
@@ -22,8 +24,8 @@ An agent drives koa over `koa --rpc` (stdio) or `koa --socket PATH`. A policy on
 
 ## Gotchas
 
-- The first policy a session sees is its ceiling. Put it on `session.create`.
-- A `writable_paths` entry that does not exist is an error, not a block.
+- Only the policy of `session.create` is the ceiling of a session. A policy on `exec` ends with that command.
+- A `writable_paths` entry that does not exist is an error on `session.create` and a `policy_blocked` on `exec`.
 - A blocked exec still ends with `completed` and exit code 1. Look for `policy_blocked` before it.
 - Under `dry_run`, `tee`, `uniq` and a builtin given an option koa leaves to the real program are refused too. Reads still work.
 - Sessions do not survive between `koactl.py rpc` calls: each starts its own server.
