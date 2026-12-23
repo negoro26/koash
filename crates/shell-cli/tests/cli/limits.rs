@@ -400,14 +400,7 @@ fn client_session_ids_that_look_like_the_servers_own_groups_get_ordinary_session
 fn a_session_group_is_ours_lightly_weighted_and_gone_with_its_worker() -> Test {
     let dir = Scratch::new("limits-group")?;
     let mut rpc = RpcClient::start_with_env(&dir, &[memory()])?;
-    let made = created(&mut rpc)?;
-    let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
-    let Some(group) = SessionGroup::of(worker_of(&mut rpc, &sid)?, rpc.pid()) else {
-        assert_eq!(
-            made["limits"]["cgroup"], false,
-            "the server promised a cgroup and the worker is outside it"
-        );
-        eprintln!("skipped: this server has no cgroups");
+    let Some((sid, group)) = grouped_session(&mut rpc)? else {
         return Ok(());
     };
     assert!(
@@ -442,6 +435,23 @@ fn worker_of(rpc: &mut RpcClient, sid: &str) -> Result<u32, Box<dyn std::error::
 }
 
 struct SessionGroup(PathBuf);
+
+fn grouped_session(
+    rpc: &mut RpcClient,
+) -> Result<Option<(String, SessionGroup)>, Box<dyn std::error::Error>> {
+    let made = created(rpc)?;
+    let sid = made["session_id"].as_str().ok_or("session_id")?.to_string();
+    let group = SessionGroup::of(worker_of(rpc, &sid)?, rpc.pid());
+    assert_eq!(
+        made["limits"]["cgroup"],
+        group.is_some(),
+        "the server's answer about a cgroup does not match where the worker is"
+    );
+    if group.is_none() {
+        eprintln!("skipped: this server has no cgroups");
+    }
+    Ok(group.map(|group| (sid, group)))
+}
 
 fn cgroup_dir(pid: u32) -> Option<PathBuf> {
     let listing = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
@@ -524,10 +534,9 @@ mod heavy {
     #[test]
     fn a_fork_storm_hits_the_process_cap_and_leaves_the_monitor_and_other_sessions_alone() -> Test {
         let dir = Scratch::new("limits-forks")?;
-        let (mut rpc, storm) = RpcClient::session_with_env(&dir, &[memory()])?;
+        let mut rpc = RpcClient::start_with_env(&dir, &[memory()])?;
         rpc.patient();
-        let Some(cgroup) = SessionGroup::of(worker_of(&mut rpc, &storm)?, rpc.pid()) else {
-            eprintln!("skipped: no per-session cgroup was created for this worker");
+        let Some((storm, cgroup)) = grouped_session(&mut rpc)? else {
             return Ok(());
         };
         let witness = new_session(&mut rpc)?;
