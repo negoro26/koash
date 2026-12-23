@@ -634,7 +634,6 @@
   ]
  ],
  "items": {
-  "crates/shell-builtins/src/builtins.rs": {},
   "crates/shell-builtins/src/builtins/dry_read.rs": {
    "fn dry_run_read_refusal": "800d22152c7a8058"
   },
@@ -646,6 +645,10 @@
    "fn policy_variable_set": "a822e0b97f7df354",
    "fn refuse_unattachable": "c19f583ae4a447a2",
    "fn try_attach_socket": "402eab0742ed5d0d"
+  },
+  "crates/shell-core/src/exec/builtin.rs": {
+   "Registry::runs_system_program_on_text": "408ad48606f93b54",
+   "Registry::would_defer": "09455c3a17ad3f10"
   },
   "crates/shell-core/src/exec/pipeline.rs": {
    "const NETWORK_COMMANDS": "393327d4d6eb14a2"

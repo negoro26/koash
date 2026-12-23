@@ -114,7 +114,7 @@ def read_skill():
     return rows
 
 
-IMPL = re.compile(r"^impl(?:<[^>]*>)?\s+(?:[\w:]+(?:<[^>]*>)?\s+for\s+)?(\w+)")
+IMPL = re.compile(r"^(?:impl(?:<[^>]*>)?\s+(?:[\w:]+(?:<[^>]*>)?\s+for\s+)?|(?:pub )?trait )(\w+)")
 CLOSE_BRACE = r"^\}"
 CLOSE_CONST = r"^[\]\}]"
 TOP_FN = re.compile(r"^(?:pub(?:\([a-z]+\))? )?(?:const |unsafe |async )*fn (\w+)")
