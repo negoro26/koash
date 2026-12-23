@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/logo-dark.svg">
+  <img src=".github/logo.svg" alt="" width="120">
+</picture>
+
 # koash
 
 `koa` is a shell written in Rust. It runs bash syntax in its own interpreter and never hands a line to bash.
