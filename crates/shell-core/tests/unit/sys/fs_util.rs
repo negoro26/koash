@@ -144,3 +144,34 @@ fn a_planted_fifo_is_refused_instead_of_hanging_the_open() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_sweep_never_takes_a_directory_whose_owner_is_acquiring_its_lease() {
+    let dir = scratch("lease-race");
+    let base = DirFd::open(&dir).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    base.sweep_unleased();
+                }
+            });
+        }
+        let kept: Vec<bool> = (0..2000)
+            .map(|round| {
+                let name = format!("w{round}");
+                let owned = base.child(&name, true).unwrap();
+                let lease = Lease::acquire(&owned);
+                let kept = lease.is_ok() && dir.join(&name).is_dir();
+                drop(lease);
+                let _ = std::fs::remove_dir_all(dir.join(&name));
+                kept
+            })
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        let lost = kept.iter().filter(|kept| !**kept).count();
+        assert_eq!(lost, 0, "a sweep took {lost} directories from their owner");
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
