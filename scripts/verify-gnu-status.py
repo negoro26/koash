@@ -35,6 +35,7 @@ CASES = {
         ("grep -c line f missing", LIST), ("grep -c zzz f missing", LIST),
         ("grep -EGc 'line|x' f", LIST), ("grep -GEc 'line|x' f", LIST), ("grep -PGc 'line|x' f", LIST),
         ("cat f | grep -EGc 'line|x'", LIST), ("cat f | grep -GEc 'line|x'", LIST),
+        ("grep -FEc line f", LIST), ("grep -E -P line f", LIST), ("grep -E -Ec 'line|x' f", LIST),
         ("grep -cH line f", LIST), ("grep -c . nonl", LIST), ("grep -c line - < f", LIST),
         ("grep -l line f g", LIST), ("grep -l zzz f", LIST), ("grep -l alpha f g", LIST),
         ("grep -l line f missing", LIST), ("grep -l zzz f missing", LIST),
