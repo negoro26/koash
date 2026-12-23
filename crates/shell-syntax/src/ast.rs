@@ -375,16 +375,29 @@ pub enum ReplaceMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Index {
+    pub key: Word,
+    pub number: Option<Box<Arith>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArithPiece {
+    Text(Word),
+    Subscript(Word),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Arith {
     Number(i64),
     Var(Name),
     Element {
         name: Name,
-        index: Box<Arith>,
+        index: Index,
     },
     Param(Box<ParamExpansion>),
     CommandSubst(Vec<ListItem>),
     Expand(Word),
+    Source(Vec<ArithPiece>),
     Unary(UnaryOp, Box<Arith>),
     Binary(BinaryOp, Box<Arith>, Box<Arith>),
     Assign {

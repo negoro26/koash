@@ -1,8 +1,8 @@
 use std::ops::ControlFlow;
 
 use shell_syntax::ast::{
-    Arith, ArrayElement, AssignValue, Command, CompoundKind, ListItem, Param, ParamExpansion,
-    ParamOp, Redirection, SimpleCommand, Subscript, TestExpr, Word, WordPart,
+    Arith, ArithPiece, ArrayElement, AssignValue, Command, CompoundKind, ListItem, Param,
+    ParamExpansion, ParamOp, Redirection, SimpleCommand, Subscript, TestExpr, Word, WordPart,
 };
 
 pub enum Node<'a> {
@@ -197,7 +197,10 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
 fn arith<'a>(expr: &'a Arith, visit: Visit<'_, 'a>) -> ControlFlow<String> {
     match expr {
         Arith::Number(_) | Arith::Var(_) => ControlFlow::Continue(()),
-        Arith::Element { index, .. } => arith(index, visit),
+        Arith::Element { index, .. } => word(&index.key, visit),
+        Arith::Source(pieces) => pieces.iter().try_for_each(|piece| match piece {
+            ArithPiece::Text(w) | ArithPiece::Subscript(w) => word(w, visit),
+        }),
         Arith::Param(p) => param(p, visit),
         Arith::CommandSubst(body) => walk_items(body, visit),
         Arith::Expand(w) => word(w, visit),

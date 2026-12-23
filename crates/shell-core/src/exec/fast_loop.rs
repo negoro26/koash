@@ -885,7 +885,11 @@ impl FastLoop {
                     slot,
                 }
             }
-            Arith::Element { .. } | Arith::Param(_) | Arith::CommandSubst(_) | Arith::Expand(_) => {
+            Arith::Element { .. }
+            | Arith::Param(_)
+            | Arith::CommandSubst(_)
+            | Arith::Expand(_)
+            | Arith::Source(_) => {
                 return None;
             }
         })

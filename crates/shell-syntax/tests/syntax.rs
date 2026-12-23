@@ -1,7 +1,7 @@
 use shell_syntax::ast::{
-    Arith, ArrayElement, AssignValue, Assignment, Command, Compound, CompoundKind, ListItem,
-    ListOp, Param, ParamExpansion, ParamOp, RedirectKind, Redirection, SimpleCommand, Subscript,
-    TestExpr, Word, WordPart,
+    Arith, ArithPiece, ArrayElement, AssignValue, Assignment, Command, Compound, CompoundKind,
+    ListItem, ListOp, Param, ParamExpansion, ParamOp, RedirectKind, Redirection, SimpleCommand,
+    Subscript, TestExpr, Word, WordPart,
 };
 use shell_syntax::{
     Program, expand_aliases, needs_more_input, parse, parse_expanded_arith, tokenize,
@@ -17,7 +17,7 @@ fn prog(src: &str) -> Program {
 }
 
 fn source_arith(expr: &str) -> Option<Arith> {
-    let program = prog(&format!("for (( {expr} ; ; )); do :; done"));
+    let program = prog(&format!("for (( {expr}; ; )); do :; done"));
     match program.items.first()?.pipeline.commands.first()? {
         Command::Compound(Compound {
             kind: CompoundKind::ArithFor { init, .. },
@@ -126,7 +126,17 @@ fn arith(expr: &Arith) -> String {
     match expr {
         Arith::Number(n) => n.to_string(),
         Arith::Var(v) => v.to_string(),
-        Arith::Element { name, index } => format!("{name}[{}]", arith(index)),
+        Arith::Element { name, index } => match &index.number {
+            Some(number) => format!("{name}[{}]", arith(number)),
+            None => format!("{name}[{}]", shape(&index.key.parts)),
+        },
+        Arith::Source(pieces) => {
+            let each = pieces.iter().map(|piece| match piece {
+                ArithPiece::Text(w) => shape(&w.parts),
+                ArithPiece::Subscript(w) => format!("[{}]", shape(&w.parts)),
+            });
+            format!("X({})", each.collect::<String>())
+        }
         Arith::Param(p) => format!("${}", param_shape(p)),
         Arith::CommandSubst(items) => format!("$({})", items.len()),
         Arith::Expand(w) => format!("X({})", shape(&w.parts)),
@@ -375,7 +385,7 @@ fn word_parts_table() {
             "${x:-} ${x:-a b $y} ${x:-${y:-z}} \"${x:-'a'}\" => P(x|Use:true:) P(x|Use:true:L(a b )P(y|get)) P(x|Use:true:P(y|Use:true:L(z))) D[P(x|Use:true:L('a'))]",
             "${x#p} ${x##*/} ${x%p} ${x%%.*} => P(x|trimp:false:L(p)) P(x|trimp:true:L(*/)) P(x|trims:false:L(p)) P(x|trims:true:L(.*))",
             "${x/p/r} ${x//p/r} ${x/#p/r} ${x/%p/r} ${x/p} ${x//\\//_} => P(x|replace:First:L(p):L(r)) P(x|replace:All:L(p):L(r)) P(x|replace:Prefix:L(p):L(r)) P(x|replace:Suffix:L(p):L(r)) P(x|replace:First:L(p):) P(x|replace:All:E(/):L(_))",
-            "${x:1} ${x:1:2} ${x: -1} ${x:$a+1:b*2} => P(x|slice:1:-) P(x|slice:1:2) P(x|slice:(-1):-) P(x|slice:($a|get + 1):(b * 2))",
+            "${x:1} ${x:1:2} ${x: -1} ${x:$a+1:b*2} => P(x|slice:1:-) P(x|slice:1:2) P(x|slice:(-1):-) P(x|slice:X(P(a|get)L(+1)):(b * 2))",
             "${x^} ${x^^} ${x,} ${x,,} ${x@Q} => P(x|case:true:false:) P(x|case:true:true:) P(x|case:false:false:) P(x|case:false:true:) P(x|quote)",
             "${!pre*} ${!pre@} => P(pre|prefixed:true) P(pre|prefixed:false)",
             "${!x:-d} ${!1-} ${!x#p} ${!a[i]:+w} ${!x:1} => P(!x|Use:true:L(d)) P(!1|Use:false:) P(!x|trimp:false:L(p)) P(!a[L(i)]|Alternative:true:L(w)) P(!x|slice:1:-)",
@@ -403,10 +413,10 @@ fn arithmetic_table() {
             "a++; a--; ++a; --a; a+++b; x[1+1]=2; x[i]++ => (a++) (a--) (++a) (--a) ((a++) + b) (x[(1 + 1)] = 2) (x[i]++)",
             "a?b:c; a?b:c?d:e; a=b?1:2 => (a ? b : c) (a ? b : (c ? d : e)) (a = (b ? 1 : 2))",
             "0x1F; 0Xff; 017; 2#101; 64#zZ; 16#ff; 36#Z; 0; 0x; 0X => 31 255 15 5 2301 255 35 0 0 0",
-            "9223372036854775807+1; $x+${y}; $(echo 3)+1; $((1+2))*3 => (9223372036854775807 + 1) ($x|get + $y|get) ($(1) + 1) ((1 + 2) * 3)",
-            "`date`+1; 1+`date`; `wc -w` => ($(1) + 1) (1 + $(1)) $(1)",
-            "$1+$#; \"${#a[@]}\" == 0 => ($1|get + $Count|get) ($a[@]|len == 0)",
-            "10#$n; 0x${h}; v_$x = 1; ${a}${b} + 1 => X(L(10#)P(n|get)) X(L(0x)P(h|get)) (X(L(v_)P(x|get)) = 1) (X(P(a|get)P(b|get)) + 1)",
+            "9223372036854775807+1; $x+${y}; $(echo 3)+1; $((1+2))*3 => (9223372036854775807 + 1) X(P(x|get)L(+)P(y|get)) X(C1L(+1)) X(A<(1 + 2)>L(*3))",
+            "`date`+1; 1+`date`; `wc -w` => X(C1L(+1)) X(L(1+)C1) X(C1)",
+            "$1+$#; \"${#a[@]}\" == 0 => X(P(1|get)L(+)P(Count|get)) X(P(a[@]|len)L( == 0))",
+            "10#$n; 0x${h}; v_$x = 1; ${a}${b} + 1 => X(L(10#)P(n|get)) X(L(0x)P(h|get)) X(L(v_)P(x|get)L( = 1)) X(P(a|get)P(b|get)L( + 1))",
         ],
         |src| {
             let each: Vec<_> = src

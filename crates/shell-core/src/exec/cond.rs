@@ -41,9 +41,8 @@ fn string(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<String> {
     expand(session, ctx, true, |e| e.string(word))
 }
 
-fn number(session: &mut Session, ctx: &Ctx<'_>, word: &Word) -> Run<i64> {
-    let text = string(session, ctx, word)?;
-    expand(session, ctx, true, |e| e.arith_text(&text).map_err(plain))
+fn number(session: &mut Session, ctx: &Ctx<'_>, text: &str) -> Run<i64> {
+    expand(session, ctx, true, |e| e.arith_text(text).map_err(plain))
 }
 
 fn failed(session: &Session, ctx: &Ctx<'_>, code: Code, message: String) -> Outcome {
@@ -152,7 +151,8 @@ pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run
         TestExpr::Binary(op, left, right) => {
             use BinaryTest::{IntEq, IntGe, IntGt, IntLe, IntLt, IntNe};
             if matches!(op, IntEq | IntNe | IntLt | IntLe | IntGt | IntGe) {
-                let (l, r) = (number(session, ctx, left)?, number(session, ctx, right)?);
+                let (l, r) = (string(session, ctx, left)?, string(session, ctx, right)?);
+                let (l, r) = (number(session, ctx, &l)?, number(session, ctx, &r)?);
                 return Ok(match op {
                     IntEq => l == r,
                     IntNe => l != r,

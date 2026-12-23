@@ -49,7 +49,7 @@ fn has(set: u128, b: u8) -> bool {
     b < 128 && set >> b & 1 == 1
 }
 
-fn is_name_byte(b: u8) -> bool {
+pub(crate) fn is_name_byte(b: u8) -> bool {
     b == b'_' || b.is_ascii_alphanumeric()
 }
 
@@ -141,7 +141,7 @@ impl Mode {
             Mode::Elem => const { mask(b" \t\r\n)") },
             Mode::Subscript => const { mask(b"]") },
             Mode::AssignSubscript | Mode::Heredoc => 0,
-            Mode::Arith => const { mask(b" \t\r\n+-*/%<>=!&|^~?:,)}") },
+            Mode::Arith => const { mask(b" \t\r\n+-*/%<>=!&|^~?:,;)}]") },
             Mode::Operand {
                 slash: Slash::Pattern,
                 ..
@@ -875,10 +875,10 @@ impl<'a> Parser<'a> {
                 ParamOp::Invalid
             }
             (b':', _) => {
-                let offset = self.arith_or_zero()?;
+                let offset = self.arith_source(Self::arith_or_zero)?;
                 self.blanks(Skip::Newlines);
                 let length = if self.eat(b":") {
-                    Some(self.arith_or_zero()?)
+                    Some(self.arith_source(Self::arith_or_zero)?)
                 } else {
                     None
                 };
