@@ -936,7 +936,7 @@ struct StagesEnd {
 
 fn redirects_stdin(redirs: &[Redirection]) -> bool {
     redirs.iter().any(|r| {
-        r.fd.unwrap_or_else(|| r.kind.default_fd()) == 0
+        r.touches(0)
             && !matches!(
                 r.kind,
                 RedirectKind::Write
@@ -1492,7 +1492,7 @@ fn is_identity_cat(stage: &Stage) -> bool {
 
 fn redirects_stdout(redirs: &[Redirection]) -> bool {
     redirs.iter().any(|r| {
-        r.fd.unwrap_or_else(|| r.kind.default_fd()) == 1
+        r.touches(1)
             && matches!(
                 r.kind,
                 RedirectKind::Write

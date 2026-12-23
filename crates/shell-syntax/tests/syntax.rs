@@ -706,8 +706,6 @@ fn where_glue_and_unsupported_constructs() {
         "case x in @(a|b)) :;; esac",
         "[[ $x == +(a|b) ]]",
         "echo ${x/@(a)/b}",
-        "echo {fd}>file",
-        "echo {fd}<file",
         "echo ${x@U}",
     ] {
         assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");

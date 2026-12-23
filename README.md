@@ -65,7 +65,7 @@ These differences are deliberate:
 | Area | koa | bash |
 | --- | --- | --- |
 | Syntax errors | Rejected at parse time. Nothing in the text runs. | Runs the lines before the error. |
-| `coproc`, `select`, extglob (`@(a\|b)`, `+(x)`), `{fd}>file`, `${x@op}` other than `@Q` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
+| `coproc`, `select`, extglob (`@(a\|b)`, `+(x)`), `${x@op}` other than `@Q` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
 | `declare -n` | Refused when it runs with `E_ARGS: declare: unknown option '-n'` and status 2. | Supported. |
 | `disown`, `compgen`, `complete`, `caller`, `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
 | `DEBUG` trap | Accepted, never runs. | Runs. |

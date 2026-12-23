@@ -20,6 +20,7 @@ static SIGNATURE: Signature = Signature {
             "delim",
             "end each record at the first character of DELIM",
         ),
+        Flag::valued('u', "fd", "read from descriptor FD"),
         Flag::valued('n', "count", "store at most COUNT records"),
         Flag::valued('s', "skip", "skip the first SKIP records"),
     ],
@@ -62,7 +63,10 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let delim = delimiter(&args);
 
     let stdin = std::io::stdin();
-    let input = Input::new(session, input);
+    let Some(input) = Input::choose(session, Code::Mapfile, "mapfile", args.value("fd"), input)
+    else {
+        return Ok(Value::Empty);
+    };
     let mut source = input.source(&stdin);
     if count.is_none() {
         source.read_ahead();

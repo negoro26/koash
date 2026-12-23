@@ -536,6 +536,7 @@ test_ops!(BinaryTest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redirection {
     pub fd: Option<u32>,
+    pub named: Option<Name>,
     pub kind: RedirectKind,
     pub target: Word,
     pub span: Span,
@@ -554,6 +555,12 @@ pub enum RedirectKind {
     AppendBoth,
     HereDoc,
     HereString,
+}
+
+impl Redirection {
+    pub fn touches(&self, fd: u32) -> bool {
+        self.named.is_none() && self.fd.unwrap_or_else(|| self.kind.default_fd()) == fd
+    }
 }
 
 impl RedirectKind {
