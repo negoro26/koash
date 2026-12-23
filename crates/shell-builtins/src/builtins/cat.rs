@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, Read, SeekFrom, Write};
 
 use shell_core::Session;
@@ -18,6 +19,9 @@ use super::slice::select_lines;
 use crate::builtin;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
+
+const MIN_STREAMED_BYTES: u64 = 1 << 20;
+const MAX_OPEN_FILES: usize = 64;
 
 static SIGNATURE: Signature = Signature {
     name: "cat",
@@ -52,7 +56,8 @@ builtin!(
     run,
     reads_input = reads_input,
     streams_stdin = streams_stdin,
-    system_text = system_text
+    system_text = system_text,
+    output_files = output_files
 );
 
 fn system_text(args: &[String]) -> bool {
@@ -460,6 +465,35 @@ fn streams_stdin(args: &[String], wants_text: bool) -> bool {
     };
     let raw = parsed.has("raw") || (wants_text && !parsed.has("number"));
     raw && !parsed.has("number") && parsed.value("lines").is_none()
+}
+
+fn output_files(session: &mut Session, args: &[String], wants_text: bool) -> Option<Vec<File>> {
+    if !streams_stdin(args, wants_text) || reads_input(args) {
+        return None;
+    }
+    let parsed = Args::parse(&SIGNATURE, args).ok()?;
+    if parsed.operands.len() > MAX_OPEN_FILES {
+        return None;
+    }
+    let mut total = 0;
+    for operand in &parsed.operands {
+        let meta = std::fs::metadata(resolve_path(session, operand)).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        total += meta.len();
+    }
+    if total < MIN_STREAMED_BYTES {
+        return None;
+    }
+    parsed
+        .operands
+        .iter()
+        .map(|operand| match open_guarded_operand(session, operand) {
+            Ok(OperandRead::File(file)) => Some(file),
+            Ok(OperandRead::Bytes(_)) | Err(_) => None,
+        })
+        .collect()
 }
 
 struct Part<'a> {

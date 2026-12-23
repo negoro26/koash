@@ -1,10 +1,11 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread::Scope;
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
@@ -85,6 +86,44 @@ fn feed<'scope, 'env>(
         let _ = writer.write_all(&bytes);
     })?;
     Ok(Some(reader))
+}
+
+pub(crate) type Copying<'scope> = ScopedJoinHandle<'scope, io::Result<()>>;
+
+pub(crate) fn copy_files<'scope>(
+    plan: &Plan<'scope, '_>,
+    files: Vec<File>,
+) -> io::Result<(OwnedFd, Copying<'scope>)> {
+    let (reader, mut writer) = io::pipe()?;
+    let copying = std::thread::Builder::new().spawn_scoped(plan.scope, move || {
+        for mut file in files {
+            match io::copy(&mut file, &mut writer) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })?;
+    Ok((OwnedFd::from(reader), copying))
+}
+
+pub(crate) fn any_open_for_output(files: &[File], fds: &Fds) -> bool {
+    let id = |file: &File| file.metadata().map(|m| (m.dev(), m.ino())).ok();
+    fds.iter().filter(|(fd, _)| *fd != 0).any(|(_, endpoint)| {
+        let owned = match endpoint {
+            Endpoint::File(fd) => fd.try_clone(),
+            Endpoint::Tty(Stream::Out) => io::stdout().as_fd().try_clone_to_owned(),
+            Endpoint::Tty(Stream::Err) => io::stderr().as_fd().try_clone_to_owned(),
+            _ => return false,
+        };
+        let Some(output) = owned.ok().and_then(|fd| id(&File::from(fd))) else {
+            return true;
+        };
+        files
+            .iter()
+            .any(|file| id(file).is_none_or(|input| input == output))
+    })
 }
 
 pub(crate) fn read_pipe_watching(

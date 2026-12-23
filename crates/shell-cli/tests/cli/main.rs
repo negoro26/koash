@@ -10,4 +10,5 @@ mod limits;
 mod process;
 mod rpc;
 mod session_end;
+mod streaming;
 mod supervisor;

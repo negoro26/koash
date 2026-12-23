@@ -19,6 +19,16 @@ macro_rules! builtin {
             $hook(args)
         }
     };
+    (@output_files $hook:path) => {
+        fn output_files(
+            &self,
+            session: &mut shell_core::Session,
+            args: &[String],
+            wants_text: bool,
+        ) -> Option<Vec<std::fs::File>> {
+            $hook(session, args, wants_text)
+        }
+    };
     (@text_writes $hook:path) => {
         fn text_writes(&self, args: &[String]) -> Option<Vec<String>> {
             $hook(args)

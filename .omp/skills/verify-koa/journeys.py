@@ -17,7 +17,7 @@ FEATURES = {
     "workers": ["worker-tree", "worker-pid", "worker-ids", "worker-isolation", "worker-kill-tree", "worker-lost", "worker-fork", "worker-close", "worker-reap"],
     "tables-fusion": ["table-verbs", "table-text", "table-format", "fusion-window", "fusion-head", "fusion-speed"],
     "prompt": ["prompt-ready", "prompt-suggest", "prompt-no-accept", "prompt-color", "prompt-alias", "prompt-tab", "prompt-continue", "prompt-cancel", "prompt-history"],
-    "status-and-pipes": ["pipe-sigpipe", "pipe-write-error", "pipe-nocasematch", "pipe-failed-stage", "pipe-grep-error", "pipe-grep-conflict"],
+    "status-and-pipes": ["pipe-sigpipe", "pipe-write-error", "pipe-nocasematch", "pipe-failed-stage", "pipe-grep-error", "pipe-grep-conflict", "pipe-cat-stream", "pipe-cat-same-file"],
     "redaction": ["redact-clean", "redact-tainted", "redact-lines", "redact-grep-error", "redact-snapshot", "redact-rpc-only"],
 }
 
@@ -369,6 +369,16 @@ def status_and_pipes(c):
 
     out = c.koa_c(f, "grep-conflict", "grep -E -F a f.txt")
     c.check(f, "pipe-grep-conflict", out.code == 2 and out.stdout == "" and "conflicting matchers" in out.stderr, f"exit {out.code} {out.stdout!r} {out.stderr!r}")
+
+    c.sh(f, "seed-big", "yes 'some padded line of text' | head -c 100000000 > big.txt")
+    peak = "while read -r k v _; do [ $k = VmHWM: ] && echo $v; done < /proc/$$/status"
+    out_big = c.koa_c(f, "cat-memory", f"cat big.txt | wc -c; {peak}")
+    endless = c.koa_c(f, "cat-endless", "yes | cat | head -n 2; echo ${PIPESTATUS[@]}", timeout=15)
+    size, _, kilobytes = out_big.stdout.strip().partition("\n")
+    c.check(f, "pipe-cat-stream", size == "100000000" and int(kilobytes or 10**9) < 50000 and endless.stdout == "y\ny\n141 0 0\n", f"{out_big.stdout!r} KB peak, endless {endless.stdout!r}")
+
+    c.koa_c(f, "cat-same-file", "cat big.txt | head -n 3 > big.txt")
+    c.check(f, "pipe-cat-same-file", c.sh(f, "view-same-file", "wc -l < big.txt").stdout.strip() == "3", "cat lost the file a later stage overwrites")
 
 
 def redaction(c):
