@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 
-from harness_proc import case_dir
+from harness_proc import case_dir, parallel
 
 CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posix-cases")
 TIMEOUT = 5
@@ -65,6 +65,11 @@ def run_case(argv, body, stdin):
             return {"rc": None, "out": b"", "err": b"", "timeout": True}
 
 
+def run_both(job):
+    koa, _, _, _, stdin, body = job
+    return run_case(["bash", "-O", "expand_aliases"], body, stdin), run_case([koa], body, stdin)
+
+
 def differences(want, got):
     if want["timeout"] or got["timeout"]:
         return [side for side, run in (("bash timeout", want), ("koa timeout", got)) if run["timeout"]]
@@ -109,43 +114,43 @@ def main():
 
     results = []
     checked = passed = failed = diverged = 0
-    for path in sorted(glob.glob(os.path.join(CASES_DIR, "*.sh"))):
-        name = os.path.basename(path)
-        for title, divergence, stdin, body in parse_cases(path):
-            if pattern and pattern not in name.lower() and pattern not in title.lower():
-                continue
-            checked += 1
-            want = run_case(["bash", "-O", "expand_aliases"], body, stdin)
-            got = run_case([koa], body, stdin)
-            reasons = differences(want, got)
-            if divergence is not None:
-                if reasons:
-                    diverged += 1
-                    status = "divergence"
-                else:
-                    failed += 1
-                    status = "stale-divergence"
-                    reasons = ["koa now matches bash; koa-divergence marker is stale"]
-            elif reasons:
-                failed += 1
-                status = "fail"
+    jobs = [
+        (koa, os.path.basename(path), *case)
+        for path in sorted(glob.glob(os.path.join(CASES_DIR, "*.sh")))
+        for case in parse_cases(path)
+        if not pattern or pattern in os.path.basename(path).lower() or pattern in case[0].lower()
+    ]
+    for (_, name, title, divergence, _, _), (want, got) in zip(jobs, parallel(run_both, jobs)):
+        checked += 1
+        reasons = differences(want, got)
+        if divergence is not None:
+            if reasons:
+                diverged += 1
+                status = "divergence"
             else:
-                passed += 1
-                status = "pass"
-            entry = {
-                "file": name,
-                "title": title,
-                "status": status,
-                "bash": observe(want),
-                "koa": observe(got),
-            }
-            if divergence is not None:
-                entry["divergence"] = divergence
-            if status in ("fail", "stale-divergence"):
-                entry["reasons"] = reasons
-                if want["out"] != got["out"]:
-                    entry["diff"] = stdout_diff(want, got)
-            results.append(entry)
+                failed += 1
+                status = "stale-divergence"
+                reasons = ["koa now matches bash; koa-divergence marker is stale"]
+        elif reasons:
+            failed += 1
+            status = "fail"
+        else:
+            passed += 1
+            status = "pass"
+        entry = {
+            "file": name,
+            "title": title,
+            "status": status,
+            "bash": observe(want),
+            "koa": observe(got),
+        }
+        if divergence is not None:
+            entry["divergence"] = divergence
+        if status in ("fail", "stale-divergence"):
+            entry["reasons"] = reasons
+            if want["out"] != got["out"]:
+                entry["diff"] = stdout_diff(want, got)
+        results.append(entry)
 
     if as_json:
         print(json.dumps(results, indent=1))

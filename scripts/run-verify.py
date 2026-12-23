@@ -11,8 +11,7 @@ from harness_proc import scrubbed_environ
 koa = sys.argv[1]
 here = pathlib.Path(__file__).resolve().parent
 named = [here / name for name in sys.argv[2:]]
-scripts = named or sorted(here.glob("verify-*.py"))
-workers = min(4, max(2, os.cpu_count() or 2))
+scripts = named or [here / "fuzz-gate.py", *sorted(here.glob("verify-*.py"))]
 
 
 def run_one(script):
@@ -28,7 +27,7 @@ def run_one(script):
 
 
 failed = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(scripts)) as pool:
     for name, rc, out, err, elapsed in pool.map(run_one, scripts):
         print(f"[{'OK' if rc == 0 else f'FAIL({rc})'} {elapsed:.2f}s] {name}")
         if out.strip():
