@@ -1,3 +1,4 @@
+use std::ffi::CString;
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -217,6 +218,50 @@ fn install_child_steps(
             Ok(())
         });
     }
+}
+
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+/// A process that starts inside its group is never moved. A move waits for a machine-wide RCU grace period.
+pub fn restart_in_cgroup(
+    cgroup: BorrowedFd<'_>,
+    args: &[CString],
+    env: &[CString],
+    stdin: BorrowedFd<'_>,
+    stdout: BorrowedFd<'_>,
+) -> std::io::Result<Pid> {
+    let pointers = |list: &[CString]| -> Vec<*const libc::c_char> {
+        let null = std::iter::once(std::ptr::null());
+        list.iter().map(|text| text.as_ptr()).chain(null).collect()
+    };
+    let (argv, envp) = (pointers(args), pointers(env));
+    let mut request: libc::clone_args = unsafe { std::mem::zeroed() };
+    request.flags = CLONE_INTO_CGROUP;
+    request.exit_signal = libc::SIGCHLD as u64;
+    request.cgroup = cgroup.as_raw_fd() as u64;
+    let pid = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &raw const request,
+            size_of::<libc::clone_args>(),
+        )
+    };
+    if pid == 0 {
+        unsafe {
+            let mut open: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut open);
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const open, std::ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            if libc::dup2(stdin.as_raw_fd(), 0) == 0 && libc::dup2(stdout.as_raw_fd(), 1) == 1 {
+                libc::execve(c"/proc/self/exe".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            }
+            libc::_exit(127)
+        }
+    }
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Pid::from_raw(pid as i32))
 }
 
 static PROCESS_CWD: LazyLock<PathBuf> =

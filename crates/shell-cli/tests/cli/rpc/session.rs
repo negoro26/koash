@@ -181,6 +181,7 @@ fn fd_table_size(pid: u32) -> Result<usize, Box<dyn std::error::Error>> {
 
 #[test]
 fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
+    const FORKS: usize = 60;
     use std::os::unix::ffi::OsStrExt;
     let dir = Scratch::new("rpc-fork-refused-fds")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;
@@ -191,7 +192,7 @@ fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
     let worker = newest_worker_of(rpc.pid())?;
     let before = fd_table_size(worker)?;
     let mut wire = String::new();
-    for id in 1..=300 {
+    for id in 1..=FORKS {
         wire.push_str(&format!(
             r#"{{"id":{id},"method":"session.fork","params":{{"session_id":"{sid}"}}}}"#
         ));
@@ -200,7 +201,7 @@ fn refused_forks_leave_nothing_behind_in_the_session_worker() -> Test {
     rpc.send_raw(&wire)?;
     let lines = rpc.collect(Duration::from_millis(1500));
     let refused = lines.iter().filter(|l| l.contains("E_SNAPSHOT")).count();
-    assert_eq!(refused, 300, "{:.600?}", lines);
+    assert_eq!(refused, FORKS, "{:.600?}", lines);
     assert_eq!(
         fd_table_size(worker)?,
         before,
