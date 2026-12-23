@@ -18,8 +18,8 @@ use shell_core::value::{
 };
 
 use super::common::{
-    GrepPlan, HASHLINE_COLUMNS, Pattern, Window, check_killed, hashline_rows, open_file_operand,
-    push_hashline_line, raw_lines, resolve_path, usage_error,
+    GrepPlan, HASHLINE_COLUMNS, Pattern, RowText, Window, check_killed, hashline_rows,
+    open_file_operand, push_hashline_line, raw_lines, resolve_path, row_text, usage_error,
 };
 use super::fs_ops::{describe, fail, fail_io};
 use super::line_matcher::LineMatcher;
@@ -97,22 +97,6 @@ fn match_rows(prefix: Prefix) -> Rows {
         (true, true) => prefixed_lines::<true, true>,
     };
     Rows::with_capacity(Schema::of(HASHLINE_COLUMNS).with_text_form(form), 64)
-}
-
-enum RowText {
-    Cells,
-    Printed(Vec<u8>),
-}
-
-fn row_text(batch: &RecordBatch) -> Option<RowText> {
-    let schema = batch.schema();
-    let Some(form) = schema.text_form() else {
-        return Some(RowText::Cells);
-    };
-    schema.text_column()?;
-    let mut printed = Vec::new();
-    form(batch, &mut printed);
-    (raw_lines(&printed).count() == batch.nrows()).then_some(RowText::Printed(printed))
 }
 
 pub(super) fn count_rows(labeled: bool) -> Rows {

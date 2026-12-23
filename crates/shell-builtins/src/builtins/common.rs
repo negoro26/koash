@@ -3,7 +3,9 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use shell_core::Session;
-use shell_core::value::{Code, Column, Line, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::value::{
+    Code, Column, Datum, Line, Record, RecordBatch, Rows, StructuredDiagnostic, Value, record,
+};
 
 use super::line_matcher::{LineMatcher, LineMatcherBuilder};
 use shell_core::exec::args::Args;
@@ -123,6 +125,30 @@ pub(crate) fn push_hashline_line(rows: &mut Rows, file: &str, line: u64, text: L
         hash: std::str::from_utf8(&tag).unwrap_or(""),
         text,
     });
+}
+
+pub(super) enum RowText {
+    Cells,
+    Printed(Vec<u8>),
+}
+
+pub(super) fn row_text(batch: &RecordBatch) -> Option<RowText> {
+    let schema = batch.schema();
+    let Some(form) = schema.text_form() else {
+        let one_line = |col| {
+            batch
+                .rows()
+                .all(|row| !matches!(row.get(col), Datum::Str(text) if text.contains('\n')))
+        };
+        return schema
+            .text_column()
+            .is_none_or(one_line)
+            .then_some(RowText::Cells);
+    };
+    schema.text_column()?;
+    let mut printed = Vec::new();
+    form(batch, &mut printed);
+    (raw_lines(&printed).count() == batch.nrows()).then_some(RowText::Printed(printed))
 }
 
 pub(crate) fn raw_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

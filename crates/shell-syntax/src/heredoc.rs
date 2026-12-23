@@ -43,18 +43,33 @@ impl<'a> Parser<'a> {
             .resume
             .unwrap_or_else(|| (logical_line_end(self.bytes, tok_end) + 1).min(len));
         let mut at = body_start;
+        let mut begin = body_start;
+        let mut joined = String::new();
         for line in self.slice(body_start, len).split_inclusive('\n') {
             let text = line.strip_suffix('\n').unwrap_or(line);
-            if (if strip_tabs {
-                text.trim_start_matches('\t')
-            } else {
-                text
-            }) == delimiter
-            {
-                self.resume = Some(at + line.len());
-                return Ok((body_start, at, quoted));
+            let next = at + line.len();
+            if !quoted && continues(line) {
+                joined.push_str(&text[..text.len() - 1]);
+                at = next;
+                continue;
             }
-            at += line.len();
+            let whole = if begin == at {
+                text
+            } else {
+                joined.push_str(text);
+                &joined
+            };
+            let whole = if strip_tabs {
+                whole.trim_start_matches('\t')
+            } else {
+                whole
+            };
+            if whole == delimiter {
+                self.resume = Some(next);
+                return Ok((body_start, begin, quoted));
+            }
+            joined.clear();
+            (at, begin) = (next, next);
         }
         Err(self.err(
             true,
@@ -84,22 +99,14 @@ impl<'a> Parser<'a> {
             let mut stripped = String::with_capacity(text.len());
             let mut map = Vec::with_capacity(text.len() + 1);
             let mut at = start;
-            let mut continued = false;
+            let mut inside = false;
             for line in text.split_inclusive('\n') {
-                let kept = if continued {
+                let kept = if inside {
                     line
                 } else {
                     line.trim_start_matches('\t')
                 };
-                continued = !quoted
-                    && line
-                        .trim_end_matches('\n')
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b == b'\\')
-                        .count()
-                        % 2
-                        == 1;
+                inside = !quoted && continues(line) && (inside || kept != "\\\n");
                 stripped.push_str(kept);
                 map.extend(
                     (at + line.len() - kept.len()..at + line.len()).map(|r| self.coords.at(r)),
@@ -122,6 +129,13 @@ impl<'a> Parser<'a> {
         let (parts, _) = child.word_parts(Mode::Heredoc, false)?;
         Ok(Word { parts, span })
     }
+}
+
+fn continues(line: &str) -> bool {
+    line.strip_suffix('\n').is_some_and(|text| {
+        let slashes = text.bytes().rev().take_while(|&b| b == b'\\').count();
+        slashes % 2 == 1
+    })
 }
 
 fn logical_line_end(b: &[u8], from: usize) -> usize {

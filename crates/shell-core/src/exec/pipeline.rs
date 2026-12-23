@@ -457,15 +457,18 @@ fn run_pipeline(
             .commands
             .iter()
             .any(|c| !matches!(c, Command::Simple(_)));
-    let mut stages = if compound_background {
-        Stages::Many(Vec::new())
+    let built = if compound_background {
+        None
     } else {
         match build_stages(session, pipeline, ctx, !background && single) {
-            Ok(stages) => stages,
+            Ok(stages) => Some(stages),
+            Err(_) if background => None,
             Err(err) => return failure(session, ctx, &err, single),
         }
     };
-    if compound_background
+    let whole_background = built.is_none();
+    let mut stages = built.unwrap_or(Stages::Many(Vec::new()));
+    if whole_background
         || background
             && stages.as_slice().iter().any(|s| {
                 matches!(
@@ -876,9 +879,23 @@ fn build_stages<'a>(
     pipeline
         .commands
         .iter()
-        .map(|command| build_stage(session, command, ctx, alone))
+        .map(|command| {
+            build_stage(session, command, ctx, alone).or_else(|err| failed_stage(session, ctx, err))
+        })
         .collect::<Result<_, _>>()
         .map(Stages::Many)
+}
+
+fn failed_stage<'a>(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    err: ExpandError,
+) -> Result<Stage<'a>, ExpandError> {
+    let Some(refuse) = ctx.registry.lookup("false") else {
+        return Err(err);
+    };
+    failure(session, ctx, &err, false);
+    Ok(Stage::new(Kind::Builtin(refuse), vec!["false".to_string()]))
 }
 
 fn begin_tx(session: &mut Session, stages: &[Stage]) {

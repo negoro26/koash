@@ -981,10 +981,17 @@ impl<'a> Expander<'a> {
                 let missing = match &val {
                     Val::Unset => true,
                     Val::One(s) => *null_too && s.is_empty(),
-                    Val::Many(items, _) => items.is_empty(),
+                    Val::Many(items, _) => match items.as_slice() {
+                        [] => true,
+                        [only] => *null_too && only.is_empty(),
+                        _ => false,
+                    },
                 };
                 match (kind, missing) {
                     (DefaultKind::Use, true) | (DefaultKind::Alternative, false) => {
+                        if quoted {
+                            out.mark(Kind::Anchor);
+                        }
                         let literal = if quoted { Kind::Quoted } else { Kind::Value };
                         return self.parts_as(&word.parts, quoted, literal, out);
                     }
@@ -1054,12 +1061,20 @@ impl<'a> Expander<'a> {
                 all,
                 pattern,
             } => {
-                let pat = pattern
-                    .as_ref()
-                    .map(|w| self.compile(w, false))
-                    .transpose()?;
-                let pat = pat.as_ref().map(|(_, pat)| pat);
-                val.map(|s| change_case(s, *upper, *all, pat))
+                let pat = match pattern {
+                    Some(word) => {
+                        let (text, pat) = self.compile(word, false)?;
+                        let quoted = word.parts.iter().any(|part| {
+                            matches!(
+                                part,
+                                WordPart::DoubleQuoted { .. } | WordPart::SingleQuoted { .. }
+                            )
+                        });
+                        (quoted || !text.is_empty()).then_some(pat)
+                    }
+                    None => None,
+                };
+                val.map(|s| change_case(s, *upper, *all, pat.as_ref()))
             }
             ParamOp::Quote => val.map(|s| quote(&s, Quote::Single)),
         };
