@@ -230,6 +230,19 @@ impl Fds {
         &self.1
     }
 
+    pub fn discards_output(&self) -> bool {
+        let raw = match self.get(1) {
+            Some(Endpoint::Null) => return true,
+            Some(Endpoint::File(fd)) => fd.as_raw_fd(),
+            Some(Endpoint::Tty(Stream::Out)) => 1,
+            _ => return false,
+        };
+        let null = nix::sys::stat::stat("/dev/null").map(|s| s.st_rdev);
+        fstat(raw).is_ok_and(|out| {
+            out.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFCHR.bits() && Ok(out.st_rdev) == null
+        })
+    }
+
     pub fn wants_text(&self) -> bool {
         self.2
     }
