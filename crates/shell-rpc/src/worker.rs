@@ -124,41 +124,13 @@ fn report_birth(
 }
 
 fn kill_own_children() {
-    let me = nix::unistd::Pid::this();
     let own_group = nix::unistd::getpgrp();
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return;
-    };
-    for entry in procs.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let mut fields = stat
-            .rsplit(')')
-            .next()
-            .unwrap_or_default()
-            .split_whitespace()
-            .skip(1);
-        let parent = fields.next().and_then(|f| f.parse::<i32>().ok());
-        let group = fields.next().and_then(|f| f.parse::<i32>().ok());
-        if parent != Some(me.as_raw()) {
-            continue;
-        }
-        let victim = match group.map(nix::unistd::Pid::from_raw) {
-            Some(group) if group != own_group => -group.as_raw(),
+    for pid in crate::children::of_this_process() {
+        let victim = match nix::unistd::getpgid(Some(pid)) {
+            Ok(group) if group != own_group => nix::unistd::Pid::from_raw(-group.as_raw()),
             _ => pid,
         };
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(victim),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        let _ = nix::sys::signal::kill(victim, nix::sys::signal::Signal::SIGKILL);
     }
 }
 

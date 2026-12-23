@@ -806,7 +806,7 @@
   },
   "crates/shell-rpc/src/worker.rs": {
    "fn confine_helper": "6a5c6c98a611f805",
-   "fn kill_own_children": "8397e8729ca72021",
+   "fn kill_own_children": "4ae57c50a1405c58",
    "fn reap_when_done": "b973b4b24ee2e1b9",
    "fn report_birth": "e03295b961407fa7",
    "fn run": "849ef6e3557bf242",

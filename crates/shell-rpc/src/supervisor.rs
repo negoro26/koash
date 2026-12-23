@@ -19,6 +19,7 @@ use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, dup2, getpid, setsid};
 use shell_core::value::{Code, StructuredDiagnostic};
 
+use crate::children;
 use crate::mebibytes::Mebibytes;
 use crate::protocol::io_err;
 
@@ -30,28 +31,6 @@ const SWEEP_PAUSE: Duration = Duration::from_millis(2);
 
 fn broken(what: &str, e: impl std::fmt::Display) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Spawn, format!("{what}: {e}"), None, None)
-}
-
-fn children() -> Vec<Pid> {
-    let me = getpid().as_raw() as u32;
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let parent = stat
-                .rsplit_once(')')?
-                .1
-                .split_whitespace()
-                .nth(1)?
-                .parse::<u32>()
-                .ok()?;
-            (parent == me).then(|| Pid::from_raw(pid))
-        })
-        .collect()
 }
 
 fn reap(body: Pid, ended: &mut Option<WaitStatus>) -> bool {
@@ -74,7 +53,7 @@ fn clear_session(body: Pid, ended: &mut Option<WaitStatus>) {
         if !reap(body, ended) {
             return;
         }
-        for pid in children() {
+        for pid in children::of_this_process() {
             let _ = kill(pid, Signal::SIGKILL);
         }
         thread::sleep(SWEEP_PAUSE);
