@@ -324,3 +324,26 @@ fn a_full_tombstone_table_refuses_a_new_restricted_session() {
     assert_eq!(lock(&monitor.0.table).ended.get("one"), Some(&token));
     assert_eq!(lock(&monitor.0.table).ended.len(), 1);
 }
+
+#[test]
+fn an_id_is_free_as_soon_as_its_worker_is_dead_and_keeps_its_ceiling() {
+    let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
+    let defaults = monitor.0.limits.defaults();
+    let start = |role| monitor.worker(role, None, defaults).unwrap();
+    let (first, control) = start(Role::Session("again".to_string()));
+    let token = CeilingText(r#"{"allow_network":false,"writable_paths":[],"dry_run":true}"#.into());
+    let _ = first.ceiling.set(token.clone());
+    monitor.settle("again", Some(&first)).unwrap();
+    assert!(monitor.lookup("again").is_some());
+    let (helper, helper_control) = start(Role::Helper);
+    *lock(&monitor.0.helper) = Some(helper);
+
+    drop((control, helper_control));
+
+    assert!(!first.life.gone(), "its supervisor has not been reaped yet");
+    assert!(monitor.lookup("again").is_none());
+    let (claimed, floor) = monitor.claim("again").unwrap();
+    assert!(claimed);
+    assert_eq!(floor, Some(token));
+    assert!(lock(&monitor.0.helper).as_ref().is_some_and(|h| h.gone()));
+}

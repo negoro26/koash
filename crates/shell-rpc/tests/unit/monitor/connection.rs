@@ -231,7 +231,7 @@ fn a_fork_of_a_session_whose_worker_is_gone_is_answered_and_nothing_is_started()
     assert_eq!(id_of(&lines[0]), 4, "{lines:?}");
     assert_eq!(
         code_of(&lines[0]).as_deref(),
-        Some("E_SESSION_LOST"),
+        Some("E_SESSION_NOT_FOUND"),
         "{lines:?}"
     );
     conn.finish();

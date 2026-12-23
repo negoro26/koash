@@ -355,7 +355,7 @@ impl Link {
     }
 
     fn send(&mut self, slot: Slot, raw: &[u8]) -> Sent {
-        if self.worker.life.gone() {
+        if self.worker.gone() {
             return Sent::Back(slot);
         }
         if slot.has_policy {
