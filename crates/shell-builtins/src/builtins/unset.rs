@@ -4,9 +4,11 @@ use shell_core::value::Status;
 use shell_core::{Key, Session, VarError, VarValue};
 use shell_syntax::ast::Name;
 
+use super::let_::evaluate;
 use crate::alone;
-use shell_core::exec::arith::parse_int;
-use shell_core::exec::builtin::{Placement, Signature};
+use shell_core::exec::builtin::{Placement, Registry, Signature};
+use shell_core::exec::expand::Expander;
+use shell_core::exec::pipeline::Ctx;
 use shell_core::exec::sink::Sink;
 
 static SIGNATURE: Signature = Signature {
@@ -16,13 +18,32 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-alone!(Unset, &SIGNATURE, unset_alone);
+alone!(Unset, &SIGNATURE, unset_alone, registry);
 
-fn unset_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
-    let functions = args.first().is_some_and(|a| a == "-f");
+fn unset_alone(
+    session: &mut Session,
+    args: &[String],
+    sink: &Sink,
+    registry: &'static dyn Registry,
+) -> Status {
+    let mut only = None;
+    let mut rest = args;
+    while let [flag, after @ ..] = rest {
+        match flag.as_str() {
+            "-f" => only = Some(Kind::Function),
+            "-v" => only = Some(Kind::Variable),
+            "--" => {
+                rest = after;
+                break;
+            }
+            _ => break,
+        }
+        rest = after;
+    }
+    let ctx = Ctx::new(sink.terminal(), registry, "");
     let mut status = Status::OK;
-    for arg in args.iter().filter(|a| !matches!(a.as_str(), "-f" | "-v")) {
-        if let Err(message) = unset_one(session, arg, functions) {
+    for arg in rest {
+        if let Err(message) = unset_one(session, &ctx, arg, only) {
             sink.stderr_line(&format!("koa: unset: {message}"));
             status = Status::FAILURE;
         }
@@ -30,9 +51,23 @@ fn unset_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     status
 }
 
-fn unset_one(session: &mut Session, arg: &str, function: bool) -> Result<(), String> {
-    if function {
-        if session.functions.contains_key(arg) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Function,
+    Variable,
+}
+
+fn unset_one(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    arg: &str,
+    only: Option<Kind>,
+) -> Result<(), String> {
+    let is_function = session.functions.contains_key(arg);
+    if only == Some(Kind::Function)
+        || only.is_none() && is_function && session.vars.get(arg).is_none()
+    {
+        if is_function {
             Arc::make_mut(&mut session.functions).remove(arg);
         }
         return Ok(());
@@ -44,23 +79,20 @@ fn unset_one(session: &mut Session, arg: &str, function: bool) -> Result<(), Str
     let name = Name::parse(base).ok_or_else(|| format!("`{arg}': not a valid identifier"))?;
     let result = match index {
         None => session.vars.unset(&name),
-        Some(index) => {
-            let assoc = matches!(
-                session.vars.get(base).map(|v| &v.value),
-                Some(VarValue::Assoc(_))
-            );
-            let key = if assoc {
-                Key::Text(index.to_string())
-            } else {
-                let n = parse_int(index).ok_or_else(|| format!("{arg}: bad array subscript"))?;
-                let at = session
-                    .vars
-                    .resolve_index(base, n)
-                    .ok_or_else(|| format!("{arg}: bad array subscript"))?;
-                Key::Index(at)
-            };
-            session.vars.unset_element(&name, &key)
-        }
+        Some(index) => match session.vars.get(base).map(|v| &v.value) {
+            Some(VarValue::Assoc(_)) => session
+                .vars
+                .unset_element(&name, &Key::Text(index.to_string())),
+            Some(VarValue::Indexed(_)) if matches!(index, "@" | "*") => session
+                .vars
+                .assign(&name, VarValue::Indexed(Default::default())),
+            _ => {
+                let bad = || format!("{arg}: bad array subscript");
+                let n = evaluate(&mut Expander::new(session, ctx), index).map_err(|_| bad())?;
+                let at = session.vars.resolve_index(base, n).ok_or_else(bad)?;
+                session.vars.unset_element(&name, &Key::Index(at))
+            }
+        },
     };
     result.map_err(|e| match e {
         VarError::Readonly(name) => format!("{name}: cannot unset: readonly variable"),

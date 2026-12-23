@@ -127,6 +127,11 @@ fn set_traps(session: &mut Session, args: &[String], sink: &Sink) -> Status {
                 session.traps.remove(&name);
             }
             Some(command) => {
+                if name == "DEBUG" && !command.is_empty() {
+                    sink.stderr_line(
+                        "koa: W_UNSUPPORTED: trap: DEBUG not implemented, the command never runs",
+                    );
+                }
                 session.traps.insert(name, command.to_string());
             }
         }

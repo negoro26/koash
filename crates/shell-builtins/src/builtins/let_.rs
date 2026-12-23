@@ -26,7 +26,7 @@ fn syntax_error(text: &str, message: &str) -> ExpandError {
     }
 }
 
-fn evaluate(expander: &mut Expander<'_>, text: &str) -> Result<i64, ExpandError> {
+pub(super) fn evaluate(expander: &mut Expander<'_>, text: &str) -> Result<i64, ExpandError> {
     match parse_expanded_arith(text) {
         Ok(expr) => expander.arith_command(&expr),
         Err(err) => {

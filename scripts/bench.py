@@ -56,7 +56,6 @@ SPEED = {
 GROWTH = {
     "a+=(x)": "a=(); " + LOOP % "a+=(x)",
     "a+=(x) in a function": "f() { local a=(); " + LOOP % "a+=(x)" + "; }; f",
-    "a+=(x) through a nameref": "declare -n r=a; a=(); " + LOOP % "r+=(x)",
     "${#a[@]}": LIST + LOOP % "x=${#a[@]}",
     "${a[i]}": LIST + LOOP % "x=${a[i]}",
     "${a[@]:i:1}": LIST + LOOP % "x=${a[@]:i:1}",

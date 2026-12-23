@@ -89,7 +89,29 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(Find, &SIGNATURE, run);
+builtin!(
+    Find,
+    &SIGNATURE,
+    run,
+    unsupported_option = beyond_these_tests
+);
+
+fn beyond_these_tests(sig: &'static Signature, args: &[String]) -> Option<String> {
+    let repeats = |arg: &String| {
+        ["-type", "-name", "-iname", "-maxdepth"].contains(&arg.as_str())
+            && args.iter().filter(|other| *other == arg).count() > 1
+    };
+    Args::unknown_option(sig, args).or_else(|| {
+        args.iter()
+            .enumerate()
+            .find(|(at, arg)| {
+                matches!(arg.as_str(), "!" | "(" | ")" | ",")
+                    || repeats(arg)
+                    || arg.contains(',') && *at > 0 && args[at - 1] == "-type"
+            })
+            .map(|(_, arg)| arg.clone())
+    })
+}
 
 fn walk_error(err: &ignore::Error) -> Option<(&Path, &std::io::Error)> {
     match err {
