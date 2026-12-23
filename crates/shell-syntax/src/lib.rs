@@ -19,6 +19,7 @@ pub use ast::{
     SimpleCommand, Word, WordPart,
 };
 pub use code::Code;
+pub use heredoc::continues;
 pub use lexer::{SyntaxError, Token, TokenKind, needs_more_input};
 pub use parser::Parser;
 pub use span::Span;

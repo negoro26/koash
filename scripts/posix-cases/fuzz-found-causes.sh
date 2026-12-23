@@ -37,6 +37,16 @@ cat <<EOF
 E\
 OF
 
+#### a delimiter joined from two lines ends the document in a child process too
+{ cat; echo in; } <<END | cat
+body
+\
+END
+{ cat; } <<STOP &
+ST\
+OP
+wait; echo after
+
 #### an empty default for a list is one empty word
 set -- a
 for t in "${n[@]:-}"; do echo "[$t]"; done; for t in "${n[@]-}"; do echo "[$t]"; done

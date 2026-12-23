@@ -131,7 +131,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn continues(line: &str) -> bool {
+pub fn continues(line: &str) -> bool {
     line.strip_suffix('\n').is_some_and(|text| {
         let slashes = text.bytes().rev().take_while(|&b| b == b'\\').count();
         slashes % 2 == 1

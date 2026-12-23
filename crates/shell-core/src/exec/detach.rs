@@ -13,6 +13,7 @@ use shell_syntax::ast::{Command, RedirectKind};
 use super::diagnostics::diag_cause;
 use super::pipeline::{Ctx, Kind, Stage};
 use super::walk::{Node, command_node};
+use shell_syntax::continues;
 
 pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> String {
     let mut text = span.slice(ctx.source).to_string();
@@ -34,7 +35,13 @@ pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> St
     bodies.sort_unstable_by_key(|body| body.start);
     for body in bodies {
         let tail = ctx.source.get(body.end..).unwrap_or("");
-        let line = tail.find('\n').map_or(tail.len(), |n| n + 1);
+        let mut line = 0;
+        for next in tail.split_inclusive('\n') {
+            line += next.len();
+            if !continues(next) {
+                break;
+            }
+        }
         text.push('\n');
         text.push_str(ctx.source.get(body.start..body.end + line).unwrap_or(""));
     }
