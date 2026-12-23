@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
@@ -181,6 +182,16 @@ struct Worker {
 }
 
 impl Worker {
+    fn gone(&self) -> bool {
+        self.life.gone() || self.hung_up()
+    }
+
+    fn hung_up(&self) -> bool {
+        let orders = lock(&self.orders);
+        let mut watched = [PollFd::new(orders.as_fd(), PollFlags::empty())];
+        poll(&mut watched, PollTimeout::ZERO).is_ok_and(|ready| ready > 0)
+    }
+
     fn admit_fork(self: &Arc<Self>) -> Option<ForkTicket> {
         if self.forks.fetch_add(1, Ordering::SeqCst) >= MAX_OUTSTANDING {
             self.forks.fetch_sub(1, Ordering::SeqCst);
@@ -427,7 +438,7 @@ impl Monitor {
 
     fn helper(&self) -> Result<Arc<Worker>, StructuredDiagnostic> {
         let mut slot = lock(&self.0.helper);
-        if let Some(worker) = slot.as_ref().filter(|worker| !worker.life.gone()) {
+        if let Some(worker) = slot.as_ref().filter(|worker| !worker.gone()) {
             return Ok(Arc::clone(worker));
         }
         let defaults = self.0.limits.defaults();
@@ -620,6 +631,15 @@ impl Monitor {
     }
 
     fn lookup(&self, sid: &str) -> Option<Arc<Worker>> {
+        let worker = self.listed(sid)?;
+        if worker.gone() {
+            self.retire(&worker);
+            return self.listed(sid);
+        }
+        Some(worker)
+    }
+
+    fn listed(&self, sid: &str) -> Option<Arc<Worker>> {
         let mut table = lock(&self.0.table);
         loop {
             match table.live.get(sid) {
@@ -650,6 +670,7 @@ impl Monitor {
     }
 
     fn claim(&self, sid: &str) -> Result<(bool, Option<CeilingText>), StructuredDiagnostic> {
+        self.lookup(sid);
         let mut table = lock(&self.0.table);
         loop {
             match table.live.get(sid) {
@@ -694,7 +715,7 @@ impl Monitor {
                 table.live.remove(sid);
                 Ok(())
             }
-            Some(worker) if worker.life.gone() => {
+            Some(worker) if worker.gone() => {
                 table.live.remove(sid);
                 tombstone(&mut table.ended, worker);
                 Err(lost(&Role::Session(sid.to_string()), worker.why()))

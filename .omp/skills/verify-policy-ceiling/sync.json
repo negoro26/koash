@@ -426,6 +426,10 @@
   ],
   [
    "crates/shell-rpc/src/monitor.rs",
+   "self.retire(&worker);"
+  ],
+  [
+   "crates/shell-rpc/src/monitor.rs",
    "tombstone(&mut table.ended, gone);"
   ],
   [
@@ -731,13 +735,13 @@
   },
   "crates/shell-rpc/src/monitor.rs": {
    "Monitor::allocate": "3244424ba2ae0fa5",
-   "Monitor::claim": "671e1485ce1a26b4",
+   "Monitor::claim": "1eb3303ece8087ea",
    "Monitor::full": "17f434a814a083fd",
-   "Monitor::lookup": "c9f2e79bfe9802c5",
+   "Monitor::lookup": "bc93b22aef6628bb",
    "Monitor::may_be_confined": "e0504b6da2afb045",
    "Monitor::release": "83e70f747351a585",
    "Monitor::retire": "3b843179767c2e19",
-   "Monitor::settle": "b5d8d47a25156b5b",
+   "Monitor::settle": "a37283b043c18f5f",
    "Monitor::start_worker": "0e7cf8c999512f98",
    "Monitor::take_ceiling_and_with_limits": "e2cc60b99a62f38a",
    "enum Role": "e9521f18863b84b2",
