@@ -773,7 +773,7 @@ impl<'a> Expander<'a> {
         ) else {
             return Ok(None);
         };
-        if redir.kind != RedirectKind::Read || redir.fd.is_some_and(|fd| fd != 0) {
+        if redir.kind != RedirectKind::Read || !redir.touches(0) {
             return Ok(None);
         }
         let name = self.string(&redir.target)?;

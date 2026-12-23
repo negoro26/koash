@@ -436,6 +436,7 @@ impl<'a> Parser<'a> {
         let target = self.literal_word("1", at);
         let redirect = Redirection {
             fd: Some(2),
+            named: None,
             kind: RedirectKind::DupWrite,
             span: target.span,
             target,
@@ -950,6 +951,10 @@ impl<'a> Parser<'a> {
         else {
             return Err(self.unexpected("a redirection"));
         };
+        let named = self
+            .slice(op.start, op.end)
+            .strip_prefix('{')
+            .and_then(|text| Name::parse(text.split_once('}')?.0));
         if self.look()? != Op::Word {
             return Err(self.err(
                 self.front_op() == Op::Eof,
@@ -970,6 +975,7 @@ impl<'a> Parser<'a> {
             }
             RedirectKind::DupWrite
                 if fd.is_none()
+                    && named.is_none()
                     && plain_text(&target)
                         .is_some_and(|t| t != "-" && !t.bytes().all(|b| b.is_ascii_digit())) =>
             {
@@ -979,6 +985,7 @@ impl<'a> Parser<'a> {
         };
         Ok(Redirection {
             fd,
+            named,
             kind,
             target,
             span,

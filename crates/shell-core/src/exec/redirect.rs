@@ -5,10 +5,12 @@ use std::sync::Arc;
 use crate::value::{Code, StructuredDiagnostic};
 use crate::{ByteSource, Endpoint, Fds, Session};
 use nix::fcntl::OFlag;
-use shell_syntax::ast::{RedirectKind, Redirection};
+use shell_syntax::ast::{Name, RedirectKind, Redirection};
 
 use super::expand::{ExpandError, Expander};
 use super::pipeline::Ctx;
+
+const FIRST_NAMED_FD: u32 = 10;
 
 fn error(redir: &Redirection, message: impl Into<String>) -> ExpandError {
     StructuredDiagnostic::new(Code::Redir, message, Some(redir.span), None).into()
@@ -89,7 +91,6 @@ pub(crate) fn apply(
     redirs: &[Redirection],
 ) -> Result<(), ExpandError> {
     for redir in redirs {
-        let fd = redir.fd.unwrap_or_else(|| redir.kind.default_fd());
         let mut expander = Expander::new(session, ctx);
         let expanded = match redir.kind {
             RedirectKind::HereDoc
@@ -113,6 +114,10 @@ pub(crate) fn apply(
             err.diag.span = err.diag.span.or(Some(redir.span));
             err
         })?;
+        let fd = match &redir.named {
+            Some(name) => named_fd(session, fds, redir, name, &target)?,
+            None => redir.fd.unwrap_or_else(|| redir.kind.default_fd()),
+        };
         match redir.kind {
             RedirectKind::HereDoc | RedirectKind::HereString => {
                 if redir.kind == RedirectKind::HereString {
@@ -131,8 +136,39 @@ pub(crate) fn apply(
                 fds.set(fd, endpoint);
             }
         }
+        if redir.named.is_some() {
+            match fds.get(fd).cloned() {
+                Some(endpoint) => session.fds.set(fd, endpoint),
+                None => session.fds.close(fd),
+            }
+        }
     }
     Ok(())
+}
+
+fn named_fd(
+    session: &mut Session,
+    fds: &Fds,
+    redir: &Redirection,
+    name: &Name,
+    target: &str,
+) -> Result<u32, ExpandError> {
+    let closes =
+        target == "-" && matches!(redir.kind, RedirectKind::DupRead | RedirectKind::DupWrite);
+    if closes {
+        return session
+            .vars
+            .get_scalar(name.as_str())
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| error(redir, format!("{name}: Bad file descriptor")));
+    }
+    let taken = |fd: &u32| fds.get(*fd).is_some() || session.fds.get(*fd).is_some();
+    let fd = (FIRST_NAMED_FD..).find(|fd| !taken(fd)).unwrap_or(u32::MAX);
+    session
+        .vars
+        .set_scalar(name, fd.to_string())
+        .map_err(|e| error(redir, e.to_string()))?;
+    Ok(fd)
 }
 
 fn both(

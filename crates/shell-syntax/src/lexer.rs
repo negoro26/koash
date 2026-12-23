@@ -225,19 +225,19 @@ impl<'a> Parser<'a> {
                     .iter()
                     .take_while(|d| d.is_ascii_digit())
                     .count()
+        } else if b == b'{' && !test {
+            self.named_fd(start).unwrap_or(start)
         } else {
             start
         };
         let op = match b {
+            b'{' if at > start => self.operator(at),
             b'<' | b'>' | b'&' | b'|' | b';' | b'(' | b')' | b'0'..=b'9' => self
                 .operator(at)
                 .filter(|_| at == start || matches!(self.byte_at(at), Some(b'<' | b'>'))),
             _ => None,
         };
         let Some((mut len, mut kind)) = op else {
-            if !test {
-                self.reject_named_fd(start)?;
-            }
             let (word, head) = self.word_parts(Mode::Command, !test)?;
             let span = self.sp(start, self.pos);
             let kind = TokenKind::Word(Word { parts: word, span });
@@ -275,6 +275,7 @@ impl<'a> Parser<'a> {
         }
         if let TokenKind::Redirect { fd, .. } = &mut kind
             && at > start
+            && b != b'{'
         {
             let digits = self.slice(start, at);
             *fd = Some(digits.parse().map_err(|_| {
@@ -291,27 +292,17 @@ impl<'a> Parser<'a> {
         Ok(self.token(kind, start, self.pos))
     }
 
-    fn reject_named_fd(&mut self, start: usize) -> PResult<()> {
+    fn named_fd(&self, start: usize) -> Option<usize> {
         let rest = self.bytes.get(start + 1..).unwrap_or_default();
         let n = rest
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
             .count();
-        if self.byte_at(start) != Some(b'{')
-            || n == 0
-            || !matches!(rest.get(n..), Some([b'}', b'<' | b'>', ..]))
-            || rest.get(n + 2) == Some(&b'(')
-            || Name::parse(self.slice(start + 1, start + 1 + n)).is_none()
-        {
-            return Ok(());
-        }
-        Err(self.err(
-            false,
-            Code::Unsupported,
-            "named file descriptor redirection `{name}>` is not supported",
-            (start, start + n + 2),
-            "use an explicit descriptor number such as `3>file`, or run it with `bash -c '...'`",
-        ))
+        let opens = self.byte_at(start) == Some(b'{')
+            && matches!(rest.get(n..), Some([b'}', b'<' | b'>', ..]))
+            && rest.get(n + 2) != Some(&b'(');
+        (opens && Name::parse(self.slice(start + 1, start + 1 + n)).is_some())
+            .then_some(start + n + 2)
     }
 }
 

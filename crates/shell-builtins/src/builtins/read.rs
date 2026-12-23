@@ -30,6 +30,12 @@ static SIGNATURE: Signature = Signature {
             "end the record at the first character of DELIM",
         ),
         Flag::valued('n', "chars", "read at most N characters"),
+        Flag::valued(
+            'N',
+            "exactly",
+            "read exactly N characters, delimiters included",
+        ),
+        Flag::valued('u', "fd", "read from descriptor FD"),
         Flag::valued('p', "prompt", "write PROMPT before reading"),
         Flag::switch('s', "silent", "do not echo what is typed"),
         Flag::valued('t', "timeout", "give up after SECONDS (status 142)"),
@@ -259,7 +265,32 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn new(session: &Session, input: Value) -> Self {
+    pub(super) fn choose(
+        session: &mut Session,
+        code: Code,
+        cmd: &str,
+        fd: Option<&str>,
+        input: Value,
+    ) -> Option<Self> {
+        let Some(text) = fd else {
+            return Some(Self::new(session, input));
+        };
+        let endpoint = text.parse().ok().and_then(|n| session.fds.get(n).cloned());
+        if matches!(endpoint, None | Some(Endpoint::Closed)) {
+            fail(
+                session,
+                code,
+                format!("{cmd}: {text}: invalid file descriptor"),
+            );
+            return None;
+        }
+        endpoint.map(|endpoint| Self {
+            owned: None,
+            endpoint,
+        })
+    }
+
+    fn new(session: &Session, input: Value) -> Self {
         Self {
             owned: match input {
                 Value::Empty => None,
@@ -333,7 +364,7 @@ pub(super) fn delimiter(args: &Args) -> u8 {
 
 pub(super) fn scan_record(
     source: &mut Source<'_>,
-    delim: u8,
+    delim: Option<u8>,
     max_chars: Option<usize>,
     raw: bool,
 ) -> std::io::Result<Record> {
@@ -349,11 +380,12 @@ pub(super) fn scan_record(
     let mut chars = 0usize;
     let mut state = ScanState::Plain;
     let mut end = ScanEnd::Eof;
-    let escape = if raw { delim } else { b'\\' };
+    let stop = delim.unwrap_or(0);
+    let escape = if raw { stop } else { b'\\' };
     loop {
         if max_chars.is_none() && matches!(state, ScanState::Plain) {
             let ready = source.buffered();
-            let plain = memchr::memchr3(delim, escape, 0, ready).unwrap_or(ready.len());
+            let plain = memchr::memchr3(stop, escape, 0, ready).unwrap_or(ready.len());
             bytes.extend_from_slice(&ready[..plain]);
             source.consume(plain);
         }
@@ -397,7 +429,7 @@ pub(super) fn scan_record(
             state = ScanState::AfterBackslash;
             continue;
         }
-        if b == delim {
+        if delim == Some(b) {
             end = ScanEnd::Delim;
             break;
         }
@@ -519,7 +551,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         session,
         Code::Read,
         "read",
-        args.value("chars"),
+        args.value("exactly").or(args.value("chars")),
         "invalid number",
         |v| v.parse::<usize>().ok(),
     ) else {
@@ -550,7 +582,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
 
     let stdin = std::io::stdin();
     let _echo = EchoOff::new(&stdin, silent && tty_in);
-    let input = Input::new(session, input);
+    let Some(input) = Input::choose(session, Code::Read, "read", args.value("fd"), input) else {
+        return Ok(Value::Empty);
+    };
     let mut source = input.source(&stdin);
     if timeout.is_some_and(|limit| limit.is_zero()) {
         if !source.ready_now() {
@@ -561,7 +595,8 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     if let Some(limit) = timeout {
         source.set_deadline(Instant::now() + limit);
     }
-    let scanned = scan_record(&mut source, delim, max_chars, raw);
+    let exactly = args.has("exactly");
+    let scanned = scan_record(&mut source, (!exactly).then_some(delim), max_chars, raw);
     let record = match scanned {
         Ok(record) => record,
         Err(_) => {
@@ -570,12 +605,12 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
         }
     };
     let _ = source.rewind();
+    let ifs = if exactly { "" } else { session.vars.ifs() }.to_string();
 
     if let Some(arr) = args.value("array") {
         let Some(name) = indexed_name(session, "read", Code::Read, arr) else {
             return Ok(Value::Empty);
         };
-        let ifs = session.vars.ifs().to_string();
         let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
         let words = splitter.all_words();
         let map: BTreeMap<u64, String> = words
@@ -606,7 +641,6 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             };
             names.push(name);
         }
-        let ifs = session.vars.ifs().to_string();
         let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
         let last = names.len() - 1;
         for (i, name) in names.iter().enumerate() {
