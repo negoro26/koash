@@ -58,7 +58,7 @@
   ],
   [
    "crates/shell-core/src/exec/detach.rs",
-   "session.handoff().write_to(&mut file)?;"
+   "let state = state_file(&session.handoff())?;"
   ],
   [
    "crates/shell-core/src/exec/pipeline.rs",
@@ -167,6 +167,10 @@
   [
    "crates/shell-core/src/policy/landlock.rs",
    "} else if self.enforceable().is_ok() {"
+  ],
+  [
+   "crates/shell-core/src/state/scope.rs",
+   "..self.handoff()"
   ],
   [
    "crates/shell-core/src/state/scope.rs",
@@ -692,17 +696,17 @@
   "crates/shell-core/src/state/scope.rs": {
    "ForkImage::origin": "60555ef00fa27fa5",
    "Session::adopt": "bb1876357785eeb8",
-   "Session::adopt_handoff": "5b3c9d89b6bbc3f6",
+   "Session::adopt_handoff": "876c80a6ddec8d4a",
    "Session::handoff": "345ab47271ad3a5c",
    "Session::restore": "84560dc7185d6e4d",
-   "Session::snapshot": "293838ce1438d7df",
+   "Session::snapshot": "5a1ccaded866fb2b",
    "struct ForkImage": "cec52ca8043ee45c",
-   "struct SessionSnapshot": "8de5e1c2af64cf18",
-   "struct SessionState": "13002daaef7a50a3"
+   "struct SessionSnapshot": "52159ec7ef0f6e18",
+   "struct SessionState": "e381eff288b9b731"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "8bbc8c806523bd84",
+   "Session::blank": "f0f9c8a58f244382",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
@@ -715,7 +719,7 @@
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "f35baa1c36e64916"
+   "struct Session": "7739f032e0193086"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "d1bcff7abaf3af95",
