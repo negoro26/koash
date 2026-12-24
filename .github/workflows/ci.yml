@@ -22,7 +22,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-deny,cargo-machete,cargo-nextest,taplo-cli,typos-cli" }
       - uses: Swatinem/rust-cache@v2
-        with: { shared-key: "${{ contains('lint platform', matrix.step) && matrix.step || 'debug' }}", save-if: "${{ github.ref == 'refs/heads/main' }}" }
+        with: { shared-key: "${{ contains('lint platform', matrix.step) && matrix.step || 'tests' }}", save-if: "${{ github.ref == 'refs/heads/main' && contains('lint platform tests 1/3', matrix.step) }}" }
       - name: Make the GNU coreutils the default ones
         run: for tool in /usr/bin/gnu*; do sudo ln -sf "$tool" "/usr/bin/${tool#/usr/bin/gnu}"; done
       - run: scripts/check.sh ${{ matrix.step }}
