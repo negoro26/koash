@@ -7,17 +7,20 @@ use shell_syntax::ast::{
 };
 
 use super::cond;
+use super::coproc;
 use super::expand::{globs, iter_default_ifs};
 use super::fast_loop;
 use super::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
 use super::redirect;
+use super::select;
+use super::spell;
 use super::traps;
 
 const MAX_CALL_DEPTH: u32 = 2000;
 
 pub(crate) fn run(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
     with_redirections(session, ctx, &compound.redirections, |session| {
-        run_kind(session, &compound.kind, ctx)
+        run_kind(session, compound, ctx)
     })
 }
 
@@ -66,10 +69,40 @@ pub(super) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &Arith) -> Run<i6
     expand(session, ctx, true, |e| e.arith_command(expr))
 }
 
-fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcome {
-    match kind {
+#[inline]
+fn announce(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    text: impl FnOnce() -> String,
+) -> Run<()> {
+    if session.debug_armed() {
+        return announce_now(session, compound, ctx, text());
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn announce_now(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    text: String,
+) -> Run<()> {
+    session.vars.set_lineno(ctx.line_at(compound.span.start));
+    if traps::fire_debug(session, ctx.terminal, ctx.registry, Some(text)) {
+        return Err(status_of(session, Flow::Exit));
+    }
+    Ok(())
+}
+
+fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
+    let written = || spell::without_redirections(ctx, compound).to_string();
+    match &compound.kind {
         CompoundKind::Brace(items) => list(session, items, ctx),
         CompoundKind::Subshell(items) => Outcome::of(session.scoped(|s| {
+            s.fds = s.without_coprocs(&s.fds);
             run_list(s, items, ctx);
             traps::run_exit_trap(s, ctx.terminal, ctx.registry)
         })),
@@ -104,21 +137,45 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
             },
             |_| Ok(()),
         ),
-        CompoundKind::For { var, words, body } => for_in(session, var, words.as_deref(), body, ctx),
+        CompoundKind::For { var, words, body } => {
+            let head = |s: &mut Session| {
+                announce(s, compound, ctx, || {
+                    spell::loop_head(ctx, "for", var, words.as_deref())
+                })
+            };
+            for_in(session, var, words.as_deref(), body, ctx, head)
+        }
+        CompoundKind::Select { var, words, body } => {
+            if let Err(out) = announce(session, compound, ctx, || {
+                spell::loop_head(ctx, "select", var, words.as_deref())
+            }) {
+                return out;
+            }
+            select::run(session, ctx, var, words.as_deref(), body)
+        }
+        CompoundKind::Coproc { name, body } => coproc::start(session, ctx, name.as_ref(), body),
         CompoundKind::ArithFor {
             init,
             cond,
             step,
             body,
-        } => arith_for(
-            session,
-            init.as_ref(),
-            cond.as_ref(),
-            step.as_ref(),
-            body,
-            ctx,
-        ),
+            ..
+        } => {
+            let part = |s: &mut Session, at: usize| {
+                announce(s, compound, ctx, || spell::header_part(ctx, compound, at))
+            };
+            arith_for(
+                session,
+                [init.as_ref(), cond.as_ref(), step.as_ref()],
+                body,
+                ctx,
+                part,
+            )
+        }
         CompoundKind::Case { word, arms } => {
+            if let Err(out) = announce(session, compound, ctx, || spell::case_head(ctx, word)) {
+                return out;
+            }
             let subject = match expand(session, ctx, true, |e| e.string(word)) {
                 Ok(subject) => subject,
                 Err(out) => return out,
@@ -146,14 +203,21 @@ fn run_kind(session: &mut Session, kind: &CompoundKind, ctx: &Ctx<'_>) -> Outcom
             }
             finished(session, status)
         }
-        CompoundKind::Arith(expr) => match eval(session, ctx, expr) {
-            Ok(value) => Outcome::of(Status::from_success(value != 0)),
-            Err(out) => out,
-        },
-        CompoundKind::Test(expr) => match cond::eval(session, ctx, expr) {
-            Ok(truth) => Outcome::of(Status::from_success(truth)),
-            Err(out) => out,
-        },
+        CompoundKind::Arith(expr) => {
+            match announce(session, compound, ctx, written).and_then(|()| eval(session, ctx, expr))
+            {
+                Ok(value) => Outcome::of(Status::from_success(value != 0)),
+                Err(out) => out,
+            }
+        }
+        CompoundKind::Test(expr) => {
+            match announce(session, compound, ctx, written)
+                .and_then(|()| cond::eval(session, ctx, expr))
+            {
+                Ok(truth) => Outcome::of(Status::from_success(truth)),
+                Err(out) => out,
+            }
+        }
     }
 }
 
@@ -164,7 +228,7 @@ fn condition(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Flow {
     flow
 }
 
-fn iterate(
+pub(super) fn iterate(
     session: &mut Session,
     ctx: &Ctx<'_>,
     body: &[ListItem],
@@ -209,12 +273,14 @@ fn iterate(
     out
 }
 
+#[inline(never)]
 fn for_in(
     session: &mut Session,
     var: &Name,
     words: Option<&[Word]>,
     body: &[ListItem],
     ctx: &Ctx<'_>,
+    head: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
     if let Some([word]) = words
         && let [WordPart::CommandSubst { body: subst, .. }] = word.parts.as_slice()
@@ -224,7 +290,7 @@ fn for_in(
             Err(out) => return out,
         };
         if session.vars.ifs() == " \t\n" && !globs(&output, &session.options) {
-            return run_for_default_ifs(session, var, body, ctx, &output);
+            return run_for_default_ifs(session, var, body, ctx, &output, head);
         }
         let (items, _lease) = match expand(session, ctx, true, |e| {
             let mut out = Vec::new();
@@ -235,7 +301,7 @@ fn for_in(
             Err(out) => return out,
         };
         let mut iter = items.iter().map(String::as_str);
-        return run_for_strs(session, var, body, ctx, &mut iter);
+        return run_for_strs(session, var, body, ctx, &mut iter, head);
     }
     let (items, _lease) = match words {
         None => (session.vars.positional().to_vec(), None),
@@ -248,7 +314,7 @@ fn for_in(
         },
     };
     let mut iter = items.iter().map(String::as_str);
-    run_for_strs(session, var, body, ctx, &mut iter)
+    run_for_strs(session, var, body, ctx, &mut iter, head)
 }
 
 fn run_for_default_ifs(
@@ -257,12 +323,13 @@ fn run_for_default_ifs(
     body: &[ListItem],
     ctx: &Ctx<'_>,
     output: &str,
+    head: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
     if let Some(outcome) = fast_loop::try_for_default_ifs(session, var, body, ctx, output) {
         return outcome;
     }
     let mut items = iter_default_ifs(output);
-    iterate_for_strs(session, var, body, ctx, &mut items, Status::OK)
+    iterate_for_strs(session, var, body, ctx, &mut items, Status::OK, head)
 }
 
 fn run_for_strs<'a>(
@@ -271,11 +338,12 @@ fn run_for_strs<'a>(
     body: &[ListItem],
     ctx: &Ctx<'_>,
     items: &mut impl Iterator<Item = &'a str>,
+    head: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
     if let Some(outcome) = fast_loop::try_for_strs(session, var, body, ctx, items) {
         return outcome;
     }
-    iterate_for_strs(session, var, body, ctx, items, Status::OK)
+    iterate_for_strs(session, var, body, ctx, items, Status::OK, head)
 }
 
 pub(super) fn assign_loop_var(s: &mut Session, var: &Name, item: &str, ctx: &Ctx<'_>) -> Run<()> {
@@ -298,6 +366,7 @@ pub(super) fn iterate_for_strs<'a>(
     ctx: &Ctx<'_>,
     items: &mut impl Iterator<Item = &'a str>,
     initial: Status,
+    mut head: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
     iterate_from(
         session,
@@ -308,6 +377,7 @@ pub(super) fn iterate_for_strs<'a>(
             let Some(item) = items.next() else {
                 return Ok(false);
             };
+            head(s)?;
             assign_loop_var(s, var, item, ctx)?;
             Ok(true)
         },
@@ -396,31 +466,30 @@ pub(super) fn resume_after_body_fail(
     iterate_from(session, ctx, body, status, head, tail)
 }
 
+#[inline(never)]
 fn arith_for(
     session: &mut Session,
-    init: Option<&Arith>,
-    cond: Option<&Arith>,
-    step: Option<&Arith>,
+    [init, cond, step]: [Option<&Arith>; 3],
     body: &[ListItem],
     ctx: &Ctx<'_>,
+    part: impl Fn(&mut Session, usize) -> Run<()>,
 ) -> Outcome {
     if let Some(outcome) = fast_loop::try_arith_for(session, init, cond, step, body, ctx) {
         return outcome;
     }
-    if let Some(init) = init
-        && let Err(out) = eval(session, ctx, init)
-    {
+    let run = |s: &mut Session, at: usize, expr: Option<&Arith>| {
+        part(s, at)?;
+        expr.map_or(Ok(1), |expr| eval(s, ctx, expr))
+    };
+    if let Err(out) = run(session, 0, init) {
         return out;
     }
     iterate(
         session,
         ctx,
         body,
-        |s| match cond {
-            Some(cond) => Ok(eval(s, ctx, cond)? != 0),
-            None => Ok(true),
-        },
-        |s| step.map_or(Ok(()), |step| eval(s, ctx, step).map(drop)),
+        |s| Ok(run(s, 1, cond)? != 0),
+        |s| run(s, 2, step).map(drop),
     )
 }
 
@@ -465,12 +534,22 @@ pub(crate) fn call(
         };
     }
     let saved = session.vars.replace_positional(args.to_vec());
-    session.vars.push_function(function.def.name.as_str());
+    let name = function.def.name.as_str();
+    session.vars.push_function(name, function.file.clone());
     session.begin_call();
     let ctx = Ctx::new(terminal, registry, &function.source);
-    let inherited = traps::enter_function(session);
-    let out = run(session, &function.def.body, &ctx);
-    traps::leave_function(session, inherited, out.flow, terminal, registry);
+    let withheld = traps::enter_function(session);
+    let stopped = session.debug_armed() && {
+        let line = ctx.line_at(function.def.span.start);
+        session.vars.set_lineno(line);
+        traps::fire_debug(session, terminal, registry, None)
+    };
+    let out = if stopped {
+        status_of(session, Flow::Exit)
+    } else {
+        run(session, &function.def.body, &ctx)
+    };
+    traps::leave_function(session, withheld, out.flow, terminal, registry);
     session.end_call();
     session.vars.pop_frame();
     session.vars.set_positional(saved);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::value::{Code, StructuredDiagnostic};
 use crate::{ByteSource, Endpoint, Fds, Session};
 use nix::fcntl::OFlag;
-use shell_syntax::ast::{Name, RedirectKind, Redirection};
+use shell_syntax::ast::{FdVariable, RedirectKind, Redirection};
 
 use super::expand::{ExpandError, Expander};
 use super::pipeline::Ctx;
@@ -115,7 +115,7 @@ pub(crate) fn apply(
             err
         })?;
         let fd = match &redir.named {
-            Some(name) => named_fd(session, fds, redir, name, &target)?,
+            Some(named) => named_fd(session, ctx, fds, redir, named, &target)?,
             None => redir.fd.unwrap_or_else(|| redir.kind.default_fd()),
         };
         match redir.kind {
@@ -148,26 +148,35 @@ pub(crate) fn apply(
 
 fn named_fd(
     session: &mut Session,
+    ctx: &Ctx<'_>,
     fds: &Fds,
     redir: &Redirection,
-    name: &Name,
+    FdVariable { name, index }: &FdVariable,
     target: &str,
 ) -> Result<u32, ExpandError> {
+    let mut expander = Expander::new(session, ctx);
+    let key = match index {
+        Some(index) => Some(expander.element_key(name, index)?),
+        None => None,
+    };
     let closes =
         target == "-" && matches!(redir.kind, RedirectKind::DupRead | RedirectKind::DupWrite);
     if closes {
-        return session
-            .vars
-            .get_scalar(name.as_str())
+        let held = match &key {
+            Some(key) => expander.element(name.as_str(), key),
+            None => session.vars.get_scalar(name.as_str()).map(str::to_string),
+        };
+        return held
             .and_then(|text| text.parse().ok())
             .ok_or_else(|| error(redir, format!("{name}: Bad file descriptor")));
     }
     let taken = |fd: &u32| fds.get(*fd).is_some() || session.fds.get(*fd).is_some();
     let fd = (FIRST_NAMED_FD..).find(|fd| !taken(fd)).unwrap_or(u32::MAX);
-    session
-        .vars
-        .set_scalar(name, fd.to_string())
-        .map_err(|e| error(redir, e.to_string()))?;
+    match key {
+        Some(key) => session.vars.set_element(name, key, fd.to_string(), false),
+        None => session.vars.set_scalar(name, fd.to_string()),
+    }
+    .map_err(|e| error(redir, e.to_string()))?;
     Ok(fd)
 }
 

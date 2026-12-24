@@ -9,5 +9,6 @@ pub(crate) mod postimage;
 pub mod scope;
 pub mod session;
 pub mod spill;
+pub mod traps;
 pub(crate) mod undo_store;
 pub mod vars;

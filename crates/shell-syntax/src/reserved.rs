@@ -3,7 +3,6 @@ pub enum Role {
     Opens,
     Delimiter,
     Context,
-    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +27,7 @@ pub const RESERVED: &[Reserved] = &[
     entry("{", Role::Opens, true),
     entry("}", Role::Delimiter, false),
     entry("case", Role::Opens, false),
-    entry("coproc", Role::Unsupported, false),
+    entry("coproc", Role::Opens, true),
     entry("do", Role::Delimiter, true),
     entry("done", Role::Delimiter, false),
     entry("elif", Role::Delimiter, true),

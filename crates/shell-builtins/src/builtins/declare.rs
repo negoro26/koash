@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use shell_core::exec::sink::Terminal;
 use shell_core::value::{Code, Status, StructuredDiagnostic, Value};
 use shell_core::{CaseAttr, Function, Session, VarValue, Variable};
-use shell_syntax::ast::{Assignment, Command, Name};
+use shell_syntax::ast::{Assignment, Command, CompoundKind, ListOp, Name};
 
 use super::fs_ops::fail;
 use shell_core::exec::args::Args;
@@ -220,7 +220,7 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
             }
             if args.has("f") {
                 return Request::Functions {
-                    list: FunctionList::Names,
+                    list: FunctionList::Definitions,
                     exported: args.has("x"),
                     names,
                 };
@@ -681,14 +681,43 @@ fn assign_source(
     }
 }
 
+pub(super) fn definition(name: &str, function: &Function) -> String {
+    let body = &function.def.body;
+    let written = body.span.slice(&function.source);
+    let one_line =
+        body.redirections.is_empty() && function.def.heredocs.is_none() && !written.contains('\n');
+    let CompoundKind::Brace(items) = &body.kind else {
+        return function.text().trim_end().to_string();
+    };
+    if !one_line {
+        return function.text().trim_end().to_string();
+    }
+    let mut out = format!("{name} () \n{{ \n    ");
+    for (index, item) in items.iter().enumerate() {
+        out.push_str(item.pipeline.span.slice(&function.source));
+        let last = index + 1 == items.len();
+        out.push_str(match item.op {
+            Some(ListOp::And) => " && ",
+            Some(ListOp::Or) => " || ",
+            Some(ListOp::Background) if last => " &",
+            Some(ListOp::Background) => " & ",
+            Some(ListOp::Seq) if !last => ";\n    ",
+            Some(ListOp::Seq) | None => "",
+        });
+    }
+    out.push_str("\n}");
+    out
+}
+
 fn describe_function(name: &str, function: &Function, list: &FunctionList) -> String {
     let attributes = if function.exported { "fx" } else { "f" };
     match list {
         FunctionList::Names => name.to_string(),
         FunctionList::Attributes => format!("declare -{attributes} {name}"),
-        FunctionList::Definitions => {
-            format!("{}\ndeclare -{attributes} {name}", function.text())
+        FunctionList::Definitions if function.exported => {
+            format!("{}\ndeclare -fx {name}", definition(name, function))
         }
+        FunctionList::Definitions => definition(name, function),
     }
 }
 

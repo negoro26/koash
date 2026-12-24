@@ -22,6 +22,7 @@ pub use code::Code;
 pub use heredoc::continues;
 pub use lexer::{SyntaxError, Token, TokenKind, needs_more_input};
 pub use parser::Parser;
+pub use scan::word_list;
 pub use span::Span;
 pub use status::Status;
 pub use word::{ansi_decode, parse_prompt};

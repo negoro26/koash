@@ -698,24 +698,24 @@
    "Session::snapshot": "293838ce1438d7df",
    "struct ForkImage": "cec52ca8043ee45c",
    "struct SessionSnapshot": "8de5e1c2af64cf18",
-   "struct SessionState": "52484ffa6b567b37"
+   "struct SessionState": "13002daaef7a50a3"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "ac9f5d1edc642cb2",
+   "Session::blank": "8bbc8c806523bd84",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "dc8a58a67590d40d",
-   "Session::fork_image": "785fe42e0d0ea220",
-   "Session::from_fork_image": "99fad129f9100e6d",
+   "Session::fork_image": "9b84da7eb1fb328d",
+   "Session::from_fork_image": "f167a8aa0f34f682",
    "Session::gate": "84f98267bfc75356",
    "Session::landlock_ruleset": "f921438a67316c41",
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "baa5c6b67b4a7616"
+   "struct Session": "f35baa1c36e64916"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "d1bcff7abaf3af95",

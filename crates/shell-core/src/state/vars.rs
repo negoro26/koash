@@ -17,6 +17,7 @@ const DEFAULT_IFS: &str = " \t\n";
 const BASH_VERSION: &str = "5.3.0(1)-release";
 
 type EnvPairs = Arc<[(OsString, OsString)]>;
+type PipeStatus = (OnceCell<Variable>, Option<Status>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VarValue {
@@ -175,7 +176,18 @@ impl std::error::Error for VarError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameKind {
     Function(Box<str>),
+    Source,
     Isolated,
+}
+
+impl FrameKind {
+    fn call(&self) -> Option<&str> {
+        match self {
+            Self::Function(name) => Some(name),
+            Self::Source => Some("source"),
+            Self::Isolated => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -236,7 +248,16 @@ impl Computed {
 #[derive(Debug, Clone)]
 struct Frame {
     kind: FrameKind,
+    line: u32,
+    file: Option<Arc<str>>,
     saved: FxHashMap<Box<str>, Option<Variable>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallSite {
+    function: Option<String>,
+    line: u32,
+    file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +267,12 @@ pub struct VarsSnapshot {
     pub script_name: String,
     #[serde(default)]
     pub last_background: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<CallSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -415,6 +442,8 @@ pub struct Vars {
     pipestatus_single: Option<Status>,
     funcname: OnceCell<Variable>,
     frames: Vec<Frame>,
+    file: Option<Arc<str>>,
+    first_line: u32,
     positional: Positional,
     script_name: String,
     last_background: Option<i32>,
@@ -432,6 +461,8 @@ impl Clone for Vars {
             pipestatus_single: self.pipestatus_single,
             funcname: OnceCell::new(),
             frames: self.frames.clone(),
+            file: self.file.clone(),
+            first_line: self.first_line,
             positional: self.positional.clone(),
             script_name: self.script_name.clone(),
             last_background: self.last_background,
@@ -465,6 +496,8 @@ impl Vars {
             pipestatus_single: None,
             funcname: OnceCell::new(),
             frames: Vec::new(),
+            file: None,
+            first_line: 1,
             positional: Positional::default(),
             script_name: "koa".to_string(),
             last_background: None,
@@ -483,11 +516,27 @@ impl Vars {
         }
     }
 
-    fn function_names(&self) -> impl Iterator<Item = &str> {
-        self.frames.iter().rev().filter_map(|f| match &f.kind {
-            FrameKind::Function(name) => Some(&**name),
-            FrameKind::Isolated => None,
-        })
+    fn calls(&self) -> impl Iterator<Item = (&str, &Frame)> {
+        let frames = self.frames.iter().rev();
+        frames.filter_map(|frame| Some((frame.kind.call()?, frame)))
+    }
+
+    pub fn call_line(&self, depth: usize) -> Option<(u32, Option<&str>)> {
+        let (_, frame) = self.calls().nth(depth)?;
+        Some((frame.line, frame.file.as_deref()))
+    }
+
+    pub fn call_name(&self, depth: usize) -> &str {
+        self.calls().nth(depth).map_or("main", |(name, _)| name)
+    }
+
+    pub fn file(&self) -> Option<&Arc<str>> {
+        self.file.as_ref()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let set = self.store.table.iter().filter(|(_, v)| v.value.is_set());
+        set.map(|(name, _)| &**name)
     }
 
     fn table_mut(&mut self) -> &mut FxHashMap<Box<str>, Variable> {
@@ -596,13 +645,11 @@ impl Vars {
             return self.pipestatus.get().filter(|v| v.value.is_set());
         }
         if name == "FUNCNAME" {
-            let mut names = self.function_names().peekable();
-            return names.peek().is_some().then(|| {
+            return self.in_function().then(|| {
+                let names = self.calls().map(|(name, _)| name.to_string());
                 self.funcname.get_or_init(|| Variable {
                     value: VarValue::Indexed(
-                        (0..)
-                            .zip(names.map(str::to_string).chain(["main".to_string()]))
-                            .collect(),
+                        (0..).zip(names.chain(["main".to_string()])).collect(),
                     ),
                     ..Variable::default()
                 })
@@ -645,6 +692,14 @@ impl Vars {
         self.dynamic.lineno = line;
     }
 
+    pub(crate) fn take_first_line(&mut self) -> u32 {
+        std::mem::replace(&mut self.first_line, 1)
+    }
+
+    pub fn lineno(&self) -> u32 {
+        self.dynamic.lineno
+    }
+
     pub fn get_scalar(&self, name: &str) -> Option<&str> {
         self.get(name)?.value.first()
     }
@@ -673,6 +728,7 @@ impl Vars {
     }
 
     pub fn set_bash_source(&mut self, file: &str) {
+        self.file = Some(file.into());
         self.table_mut().insert(
             "BASH_SOURCE".into(),
             Variable {
@@ -708,6 +764,14 @@ impl Vars {
 
     pub fn set_last_background(&mut self, pid: i32) {
         self.last_background = Some(pid);
+    }
+
+    pub(crate) fn pipestatus(&self) -> PipeStatus {
+        (self.pipestatus.clone(), self.pipestatus_single)
+    }
+
+    pub(crate) fn restore_pipestatus(&mut self, held: PipeStatus) {
+        (self.pipestatus, self.pipestatus_single) = held;
     }
 
     pub fn set_pipestatus(&mut self, codes: &[Status]) {
@@ -1047,14 +1111,29 @@ impl Vars {
             .any(|frame| matches!(frame.kind, FrameKind::Function(_)))
     }
 
-    pub fn push_function(&mut self, name: &str) {
-        self.push_frame(FrameKind::Function(name.into()));
+    pub fn push_function(&mut self, name: &str, file: Option<Arc<str>>) {
+        let current = match file {
+            Some(file) => self.file.replace(file),
+            None => self.file.clone(),
+        };
+        self.enter(FrameKind::Function(name.into()), current);
+    }
+
+    pub fn push_source(&mut self, file: &str) {
+        let current = self.file.replace(file.into());
+        self.enter(FrameKind::Source, current);
     }
 
     pub fn push_frame(&mut self, kind: FrameKind) {
+        self.enter(kind, self.file.clone());
+    }
+
+    fn enter(&mut self, kind: FrameKind, file: Option<Arc<str>>) {
         self.funcname = OnceCell::new();
         self.frames.push(Frame {
             kind,
+            line: self.dynamic.lineno,
+            file,
             saved: FxHashMap::default(),
         });
     }
@@ -1064,6 +1143,8 @@ impl Vars {
             return;
         };
         self.funcname = OnceCell::new();
+        self.dynamic.lineno = frame.line;
+        self.file = frame.file;
         for (name, old) in frame.saved {
             let exported = [self.store.table.get(&name), old.as_ref()]
                 .into_iter()
@@ -1116,6 +1197,21 @@ impl Vars {
             positional: self.positional.to_vec(),
             script_name: self.script_name.clone(),
             last_background: self.last_background,
+            calls: self
+                .frames
+                .iter()
+                .filter(|frame| frame.kind != FrameKind::Isolated)
+                .map(|frame| CallSite {
+                    function: match &frame.kind {
+                        FrameKind::Function(name) => Some(name.to_string()),
+                        _ => None,
+                    },
+                    line: frame.line,
+                    file: frame.file.as_deref().map(str::to_string),
+                })
+                .collect(),
+            file: self.file.as_deref().map(str::to_string),
+            line: self.dynamic.lineno,
         }
     }
 
@@ -1129,6 +1225,21 @@ impl Vars {
             .collect();
         vars.has_refs = vars.store.table.values().any(|v| v.refers.is_some());
         vars.positional = snapshot.positional.into();
+        vars.frames = snapshot
+            .calls
+            .into_iter()
+            .map(|call| Frame {
+                kind: match call.function {
+                    Some(name) => FrameKind::Function(name.into()),
+                    None => FrameKind::Source,
+                },
+                line: call.line,
+                file: call.file.map(Arc::from),
+                saved: FxHashMap::default(),
+            })
+            .collect();
+        vars.file = snapshot.file.map(Arc::from);
+        vars.first_line = snapshot.line.max(1);
         vars.script_name = snapshot.script_name;
         vars.last_background = snapshot.last_background;
         vars

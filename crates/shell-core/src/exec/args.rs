@@ -122,6 +122,10 @@ impl<'a> Args<'a> {
         Ok(out)
     }
 
+    pub fn has_flags(&self) -> bool {
+        !self.given.is_empty()
+    }
+
     pub fn has(&self, key: &str) -> bool {
         self.given.iter().any(|(flag, _)| flag.is(key))
     }

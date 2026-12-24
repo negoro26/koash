@@ -304,8 +304,11 @@ pub(crate) fn launch_external(
     };
     let (stdin, stdout, stderr) = (std_fd(0)?, std_fd(1)?, std_fd(2)?);
     let mut extra_fds = Vec::new();
-    for (number, endpoint) in fds.iter().filter(|(n, _)| *n >= 3) {
-        if let Some(fd) = child_fd(endpoint, Some(plan), &mut shared)? {
+    for (number, endpoint) in fds.iter() {
+        if number >= 3
+            && !session.is_coproc_end(endpoint)
+            && let Some(fd) = child_fd(endpoint, Some(plan), &mut shared)?
+        {
             extra_fds.push((number as i32, fd));
         }
     }

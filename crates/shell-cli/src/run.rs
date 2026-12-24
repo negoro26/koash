@@ -182,6 +182,9 @@ pub fn execute(run: Run) -> ExitCode {
                 eprintln!("koa: {message}");
                 return ExitCode::from(1);
             }
+            if session.vars.in_function() {
+                session.begin_call();
+            }
         }
         None => {
             for diag in session.take_reports().diags {

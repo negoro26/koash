@@ -6,8 +6,8 @@ glob-scan	crates/shell-core/src/sys/pattern.rs	34d56c5fe3684b79ea6cfdab68aaffbd9
 glob-scan	crates/shell-core/tests/unit/sys/pattern/equiv.rs	4f2a3badb38fae676420f4bf5a580276851f13ce
 glob-scan	crates/shell-core/tests/unit/sys/pattern/matching.rs	acc224e4c61265eb165e8b2150346feea09c2472
 glob-scan	crates/shell-core/tests/unit/sys/pattern/spec.rs	82aac88c2ac9e3e7d0690213e50efa8e4beaadee
-window	crates/shell-builtins/src/builtins/cat.rs	efdfacde128fe0a1d3ef3dd48113acfe2bb93696
-window	crates/shell-builtins/src/builtins/common.rs	0d4103144d032711ef2c3f0edfa7b6952541f9a4
+window	crates/shell-builtins/src/builtins/cat.rs	55232dd6f7b7889217c1c59a35a06f1399d8c20f
+window	crates/shell-builtins/src/builtins/common.rs	a76f3b27612fd011d9fc9a19d1f94ea8bcf6f905
 window	crates/shell-builtins/src/builtins/first.rs	81d33a500dd00b7571f65a10f118086802aaa01b
 window	crates/shell-builtins/src/builtins/head.rs	cdb02cab329aab4ea7c164e9323641bb3ab0a126
 window	crates/shell-builtins/src/builtins/last.rs	7a11a49de5b4761cebf2e11823bb338a776bf155
@@ -15,8 +15,8 @@ window	crates/shell-builtins/src/builtins/skip.rs	cc414585c1343a4f8923b522102514
 window	crates/shell-builtins/src/builtins/slice.rs	ab073d4e78254080ca860c745bc3a93599615d85
 window	crates/shell-builtins/src/fuse.rs	3c5dc9b836e73622770f6d9d800f330c871b469a
 window	crates/shell-core/src/exec/builtin.rs	5b29b3b1551e8567496ada55c76b3df6c62ffb91
-grep	crates/shell-builtins/src/builtins/cat.rs	efdfacde128fe0a1d3ef3dd48113acfe2bb93696
-grep	crates/shell-builtins/src/builtins/common.rs	0d4103144d032711ef2c3f0edfa7b6952541f9a4
+grep	crates/shell-builtins/src/builtins/cat.rs	55232dd6f7b7889217c1c59a35a06f1399d8c20f
+grep	crates/shell-builtins/src/builtins/common.rs	a76f3b27612fd011d9fc9a19d1f94ea8bcf6f905
 grep	crates/shell-builtins/src/builtins/grep.rs	c0cb9b2e1997a3ea2560e0be5a4d2bb18deb02e9
 grep	crates/shell-builtins/src/fuse/grep_rule.rs	10578055dcc5f10a667e55bce591ede168dca2ee
 late	crates/shell-builtins/src/builtins/ls.rs	7040f91b7190ca5655d1f3f5e4ad19c411e96c9a

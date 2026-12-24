@@ -26,7 +26,8 @@ fn run_eval(
     if text.trim().is_empty() {
         return Status::OK;
     }
-    match run_text(session, &text, sink.terminal(), registry) {
+    let line = session.vars.lineno();
+    match run_text(session, &text, line, sink.terminal(), registry) {
         Ok(flow) => {
             if flow != Flow::Next {
                 session.request_flow(flow);

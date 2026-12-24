@@ -58,21 +58,26 @@ A script can start with `#!/usr/bin/env koa`. `koa -c` and `koa FILE` parse the 
 
 ### Bash compatibility
 
-Functions, arrays, associative arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `source`, `eval` and `trap` (`EXIT`, `ERR`, `RETURN` and signals) run inside koa. `time CMD` prints real, user and sys time on stderr. `$(...)` and `( )` run on a saved copy of the shell state. The bash-oracle corpus in `scripts/posix-cases/` compares koa with bash on every change.
+Functions, arrays, associative arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `select`, `coproc`, `source`, `eval` and `trap` (`EXIT`, `ERR`, `RETURN`, `DEBUG` and signals) run inside koa. `time CMD` prints real, user and sys time on stderr. `$(...)` and `( )` run on a saved copy of the shell state. The bash-oracle corpus in `scripts/posix-cases/` compares koa with bash on every change.
 
 These differences are deliberate:
 
 | Area | koa | bash |
 | --- | --- | --- |
 | Syntax errors | Rejected at parse time. Nothing in the text runs. | Runs the lines before the error. |
-| `coproc`, `select` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
+| `declare -f`, `type` | Print a function as it was written. A one-line `{ a; b; }` gets one command per line. | Print it reformatted. |
+| `select NAME [WORD]` without `in` or `do` | The [table command](#tables-and-formats). | A syntax error. |
+| `select` menus | As wide as `COLUMNS`, or 80 columns. | As wide as the terminal. |
 | Extended patterns (`@(a\|b)`, `!(x)`) | The syntax always parses. Outside `[[ ]]`, `shopt -s extglob` decides when the pattern runs whether it is extended or plain text. | `extglob` must be on when the line is read, or the line is a syntax error. |
 | `!(cmd)` at the start of a command | Always a negated subshell. | With `extglob` on, a file name pattern. |
 | `${x@P}` | Refuses `\!`, `\#`, `\j`, `\l`, `\v` and `\V` with `E_UNSUPPORTED`. `\s` is `koa`. | Supported. |
 | `declare -n r='a[1]'` | Refused: a reference names a whole variable, not one element. | Supported. |
-| `disown`, `compgen`, `complete`, `caller`, `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
-| `DEBUG` trap | Accepted, never runs. | Runs. |
-| `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit`, `cdable_vars` and `extglob`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` and `set -a` print a warning and are ignored. | All implemented. |
+| `complete`, `compopt` | `complete` accepts rules and ignores them: Tab uses koa's own completion, and `complete -p` finds no rule. `compopt` returns 1. | Tab follows the rules. |
+| `compgen` | `-a`, `-b`, `-c`, `-d`, `-e`, `-f`, `-k`, `-v`, `-A` with those kinds or `function`, `-G`, `-W`, `-X`, `-P` and `-S`. Names come sorted. Any other option is an error. | Also completes users, groups, jobs, signals and others, and runs `-F` and `-C`. |
+| `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
+| `DEBUG` trap | Runs as in bash. The status of the trap never skips a command, because `extdebug` is not implemented. | With `extdebug`, a failing trap skips the command. |
+| `BASH_COMMAND` | Set for `DEBUG` traps, and when a trap exists and a command fails or ends the shell. A simple command has one space between its words, and every other command is as it was written. | Always set, reformatted. |
+| `set` and `shopt` options | `errexit`, `errtrace`, `functrace`, `nounset`, `noclobber`, `noglob`, `allexport` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit`, `cdable_vars` and `extglob`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` prints a warning and is ignored. | All implemented. |
 | `globstar` | On by default, as in zsh. | Off by default. |
 | Recursion without end | Stops with `E_NESTING`: functions at 2000 calls; `eval`, `source`, traps and expansions at a shared limit that a plain `eval` reaches after about 24000 levels. | Often crashes. |
 | Brace expansion over 1048576 words | Fails with `E_EXPANSION`. | Leaves the word literal. |

@@ -11,7 +11,7 @@ use shell_core::exec::traps::EXIT;
 
 static SIGNATURE: Signature = Signature {
     name: "trap",
-    description: "Run a command when the shell exits (EXIT) or a command fails (ERR)",
+    description: "Run a command on a signal, on exit (EXIT), after a failure (ERR) or before each command (DEBUG)",
     placement: Placement::SoleStage,
     tx: TxPolicy::Skip,
     ..Signature::BASE
@@ -47,7 +47,7 @@ fn display_name(name: &str) -> String {
 
 fn listing(session: &Session) -> String {
     let mut out = String::new();
-    for (name, command) in &session.traps {
+    for (name, command) in session.traps.iter() {
         let _ = writeln!(
             out,
             "trap -- {} {}",
@@ -127,12 +127,7 @@ fn set_traps(session: &mut Session, args: &[String], sink: &Sink) -> Status {
                 session.traps.remove(&name);
             }
             Some(command) => {
-                if name == "DEBUG" && !command.is_empty() {
-                    sink.stderr_line(
-                        "koa: W_UNSUPPORTED: trap: DEBUG not implemented, the command never runs",
-                    );
-                }
-                session.traps.insert(name, command.to_string());
+                session.traps.insert(&name, command.to_string());
             }
         }
     }

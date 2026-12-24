@@ -286,11 +286,13 @@ fn compound(src: &str, c: &Compound) -> String {
             let kw = if words.is_some() { " in" } else { "" };
             format!("for {var}{kw}{list}; do {} done", i(body))
         }
+        CompoundKind::Select { .. } | CompoundKind::Coproc { .. } => c.span.slice(src).to_string(),
         CompoundKind::ArithFor {
             init,
             cond,
             step,
             body,
+            ..
         } => format!(
             "for (({};{};{})); do {} done",
             opt(init),
@@ -690,7 +692,7 @@ fn here_documents() {
 }
 
 #[test]
-fn where_glue_and_unsupported_constructs() {
+fn where_glue_and_words_that_look_like_other_constructs() {
     for op in [">=", "<=", ">", "<", "==", "!="] {
         let want = [
             "L(where)".to_string(),
@@ -702,17 +704,6 @@ fn where_glue_and_unsupported_constructs() {
     }
     assert!(first_simple("where n > 2").redirections.is_empty());
     assert_eq!(first_simple("where >f").redirections.len(), 1);
-    for src in [
-        "coproc cat",
-        "select x in a b; do echo; done",
-        "select x in a b",
-    ] {
-        assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");
-        assert!(
-            parse(src).unwrap_err().hint.is_some(),
-            "{src:?} lacks a hint"
-        );
-    }
     assert_eq!(
         args("echo @(a b|c;d)e x!(\"a)\"|$v(f)) !(a)"),
         [
@@ -747,6 +738,13 @@ fn where_glue_and_unsupported_constructs() {
         "case $x in *) :;; esac",
         "select name",
         "select a b c",
+        "while a | select x; do :; done",
+        "select x in a b; do echo; done",
+        "select x; do echo; done",
+        "coproc cat",
+        "coproc NAME { cat; }",
+        "coproc NAME (cat)",
+        "coproc while :; do :; done 2>&1",
         "a | select x y",
     ] {
         assert!(parse(src).is_ok(), "{src:?}");

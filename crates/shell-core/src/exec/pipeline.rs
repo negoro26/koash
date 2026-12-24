@@ -48,15 +48,24 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(terminal: Terminal, registry: &'static dyn Registry, source: &'a str) -> Self {
+        Self::from_line(terminal, registry, source, 1)
+    }
+
+    fn from_line(
+        terminal: Terminal,
+        registry: &'static dyn Registry,
+        source: &'a str,
+        line: u32,
+    ) -> Self {
         Self {
             terminal,
             registry,
             source,
-            cursor: Cell::new((0, 1)),
+            cursor: Cell::new((0, line)),
         }
     }
 
-    fn line_at(&self, offset: usize) -> u32 {
+    pub(crate) fn line_at(&self, offset: usize) -> u32 {
         let bytes = self.source.as_bytes();
         let (from, line) = self.cursor.get();
         let target = offset.min(bytes.len());
@@ -73,7 +82,7 @@ impl<'a> Ctx<'a> {
 
 pub(crate) enum Inline<'a> {
     Builtin(&'static dyn Builtin),
-    Function(Function),
+    Function(Arc<Function>),
     Compound(&'a Compound),
     Define(&'a FunctionDef),
 }
@@ -225,7 +234,15 @@ pub fn run_program(
     for notice in reap_background_jobs(session) {
         notices.stderr_line(&notice);
     }
-    run_parsed(session, program, sink.terminal(), registry);
+    let line = session.vars.take_first_line();
+    run_parsed(session, program, line, sink.terminal(), registry);
+    if let Some(item) = program.items.last()
+        && session.exit_requested().is_none()
+        && session.traps.used()
+    {
+        let ctx = Ctx::new(sink.terminal(), registry, &program.source);
+        traps::note_command(session, &item.pipeline, Flow::Next, &ctx);
+    }
     session.fds.retire_run();
     session.end_exec();
     session.last_status
@@ -234,10 +251,11 @@ pub fn run_program(
 pub fn run_parsed(
     session: &mut Session,
     program: &Program,
+    line: u32,
     terminal: Terminal,
     registry: &'static dyn Registry,
 ) -> Flow {
-    let ctx = Ctx::new(terminal, registry, &program.source);
+    let ctx = Ctx::from_line(terminal, registry, &program.source, line);
     let items = &program.items;
     let mut at = 0;
     loop {
@@ -265,11 +283,12 @@ pub fn run_parsed(
 pub fn run_text(
     session: &mut Session,
     text: &str,
+    line: u32,
     terminal: Terminal,
     registry: &'static dyn Registry,
 ) -> Result<Flow, StructuredDiagnostic> {
     let program = session.parse(text)?;
-    Ok(run_parsed(session, &program, terminal, registry))
+    Ok(run_parsed(session, &program, line, terminal, registry))
 }
 
 pub(crate) fn stop(session: &mut Session, status: Status) -> Flow {
@@ -287,7 +306,7 @@ pub(crate) fn killed(session: &mut Session) -> bool {
     killed
 }
 
-fn is_checked(pipeline: &Pipeline) -> bool {
+pub(crate) fn is_checked(pipeline: &Pipeline) -> bool {
     match pipeline.commands.as_slice() {
         [Command::Compound(c)] => matches!(
             c.kind,
@@ -333,9 +352,17 @@ fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut u
         if !session.jobs.is_empty() && !session.interactive() {
             reap_background_jobs_silent(session);
         }
+        if !session.coprocs.is_empty() {
+            session.retire_coprocs();
+        }
         session
             .vars
             .set_lineno(ctx.line_at(item.pipeline.span.start));
+        let announced = std::mem::take(&mut session.announced);
+        let watched = traps::has_err(session) && !announced;
+        if session.debug_armed() && !announced && traps::announce(session, &item.pipeline, ctx) {
+            return Flow::Exit;
+        }
         let background = matches!(item.op, Some(ListOp::Background));
         let guarded = matches!(item.op, Some(ListOp::And | ListOp::Or)) || item.pipeline.negated;
         if guarded {
@@ -364,6 +391,9 @@ fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut u
             session.last_status = status;
             return stop(session, status);
         }
+        if !end.status.is_ok() || end.flow != Flow::Next {
+            traps::note_command(session, &item.pipeline, end.flow, ctx);
+        }
         if end.flow != Flow::Next {
             return end.flow;
         }
@@ -372,7 +402,9 @@ fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut u
         }
         if !end.status.is_ok() && !guarded && is_checked(&item.pipeline) && !session.in_condition()
         {
-            traps::fire_err(session, ctx.terminal, ctx.registry);
+            if watched {
+                traps::fire_err(session, ctx);
+            }
             if session.errexit_active() {
                 return stop(session, end.status);
             }
@@ -450,7 +482,7 @@ fn flow_after(session: &mut Session) -> Flow {
     }
 }
 
-fn run_pipeline(
+pub(crate) fn run_pipeline(
     session: &mut Session,
     pipeline: &Pipeline,
     background: bool,
@@ -467,9 +499,13 @@ fn run_pipeline(
             status
         }
     };
-    let whole = |session: &Session| {
+    let whole = |session: &mut Session| {
         let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
-        detach::stage(session, ctx, text)
+        let mut commands = pipeline.commands.iter();
+        session.announced = commands.all(|command| matches!(command, Command::Simple(_)));
+        let stage = detach::stage(session, ctx, text);
+        session.announced = false;
+        stage
     };
     let expands_in_child = background
         && !pipeline
@@ -606,6 +642,7 @@ fn run_inline(
                 Function {
                     def: Arc::new((*def).clone()),
                     source: Arc::from(ctx.source),
+                    file: session.vars.file().cloned(),
                     exported: false,
                 },
             );
@@ -811,7 +848,10 @@ fn build_simple<'a>(
         };
         let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
         if !alone && (function.is_some() || sole) {
-            let mut stage = detach::stage(session, ctx, argv_text(&env, &argv))?;
+            session.announced = true;
+            let stage = detach::stage(session, ctx, argv_text(&env, &argv));
+            session.announced = false;
+            let mut stage = stage?;
             stage.redirs = &simple.redirections;
             return Ok(stage);
         }
@@ -1090,8 +1130,12 @@ fn settle_copies(
 }
 
 fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bool) -> StagesEnd {
-    let ambient = session.fds.clone();
     let single = stages.len() == 1;
+    let ambient = if single {
+        session.fds.clone()
+    } else {
+        session.without_coprocs(&session.fds)
+    };
     let mut link = Link::None;
     let mut launched = Launched::default();
     let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());

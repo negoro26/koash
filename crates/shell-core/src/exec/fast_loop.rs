@@ -231,7 +231,7 @@ fn run_for_compiled<'a>(
                 fast.flush(session, status);
             }
             let mut rest = std::iter::once(tok).chain(items);
-            return iterate_for_strs(session, var, body, ctx, &mut rest, status);
+            return iterate_for_strs(session, var, body, ctx, &mut rest, status, |_| Ok(()));
         };
         fast.slots[loop_slot] = val;
         fast.written[loop_slot] = true;
@@ -494,7 +494,7 @@ impl AccLoop {
             };
             let mut rest = iter_default_ifs(&output[start..]);
             let var = fast.names[loop_slot].clone();
-            return iterate_for_strs(session, &var, body, ctx, &mut rest, status);
+            return iterate_for_strs(session, &var, body, ctx, &mut rest, status, |_| Ok(()));
         }
         if ran_any {
             let status = self.flush(session, fast, loop_slot, acc, last_i);

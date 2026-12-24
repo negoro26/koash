@@ -1,26 +1,32 @@
 use crate::value::Status;
 use crate::{Flow, Session};
 use nix::sys::signal::Signal;
+use shell_syntax::ast::{Command, Name, Pipeline, SimpleCommand, WordPart};
 
 use super::builtin::Registry;
-use super::pipeline::run_text;
+use super::pipeline::{Ctx, is_checked, run_text};
 use super::sink::{Base, Sink, Terminal};
+use super::spell;
+
+pub use crate::state::traps::{DEBUG, ERR, RETURN};
 
 pub const EXIT: &str = "EXIT";
-pub const ERR: &str = "ERR";
-pub const RETURN: &str = "RETURN";
 
-fn run(session: &mut Session, text: &str, terminal: Terminal, registry: &'static dyn Registry) {
-    if let Err(diag) = run_text(session, text, terminal, registry) {
+fn run(
+    session: &mut Session,
+    name: &'static str,
+    text: &str,
+    line: u32,
+    terminal: Terminal,
+    registry: &'static dyn Registry,
+) {
+    let status = session.last_status;
+    session.busy_traps.push(name);
+    if let Err(diag) = run_text(session, text, line, terminal, registry) {
         Sink::from_fds(&session.fds, terminal).diag(&diag);
     }
-}
-
-pub(crate) fn fire_err(session: &mut Session, terminal: Terminal, registry: &'static dyn Registry) {
-    if session.call_depth() > 0 {
-        return;
-    }
-    run_once(session, ERR, terminal, registry);
+    session.busy_traps.pop();
+    session.last_status = status;
 }
 
 fn run_once(
@@ -35,20 +41,125 @@ fn run_once(
     let Some(text) = session.traps.get(name).cloned() else {
         return;
     };
-    let status = session.last_status;
-    session.busy_traps.push(name);
-    run(session, &text, terminal, registry);
-    session.busy_traps.pop();
-    session.last_status = status;
+    let line = session.vars.lineno();
+    run(session, name, &text, line, terminal, registry);
+    session.vars.set_lineno(line);
 }
 
-pub(crate) fn enter_function(session: &mut Session) -> Option<String> {
-    session.traps.remove(RETURN)
+fn publish_command(session: &mut Session, text: String) {
+    if session.busy_traps.is_empty()
+        && let Some(name) = Name::parse("BASH_COMMAND")
+    {
+        let _ = session.vars.set_scalar(&name, text);
+    }
+}
+
+fn passed_on(session: &Session, command: &SimpleCommand, flow: Flow) -> bool {
+    match command.words.first().map(|word| word.parts.as_slice()) {
+        Some([WordPart::Literal { text, .. }]) => {
+            session.function(text).is_some()
+                || flow != Flow::Next && matches!(text.as_str(), "eval" | "source" | ".")
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn note_command(session: &mut Session, pipeline: &Pipeline, flow: Flow, ctx: &Ctx<'_>) {
+    if !session.traps.used() || !session.busy_traps.is_empty() {
+        return;
+    }
+    let text = match pipeline.commands.last() {
+        Some(Command::Simple(simple)) if passed_on(session, simple, flow) => return,
+        Some(Command::Compound(_)) if !is_checked(pipeline) => return,
+        Some(command) => spell::command(ctx, command),
+        None => return,
+    };
+    publish_command(session, text);
+}
+
+pub(crate) fn fire_debug(
+    session: &mut Session,
+    terminal: Terminal,
+    registry: &'static dyn Registry,
+    command: Option<String>,
+) -> bool {
+    if let Some(command) = command {
+        publish_command(session, command);
+    }
+    let pipestatus = session.vars.pipestatus();
+    run_once(session, DEBUG, terminal, registry);
+    session.vars.restore_pipestatus(pipestatus);
+    session.exit_requested().is_some()
+}
+
+pub(crate) fn announce(session: &mut Session, pipeline: &Pipeline, ctx: &Ctx<'_>) -> bool {
+    let line = session.vars.lineno();
+    for command in &pipeline.commands {
+        if let Command::Simple(simple) = command
+            && session.debug_armed()
+        {
+            session.vars.set_lineno(ctx.line_at(simple.span.start));
+            let text = spell::simple(ctx, simple);
+            if fire_debug(session, ctx.terminal, ctx.registry, Some(text)) {
+                return true;
+            }
+        }
+    }
+    session.vars.set_lineno(line);
+    false
+}
+
+pub(crate) fn has_err(session: &Session) -> bool {
+    session.traps.used() && session.traps.contains_key(ERR)
+}
+
+pub(crate) fn fire_err(session: &mut Session, ctx: &Ctx<'_>) {
+    run_once(session, ERR, ctx.terminal, ctx.registry);
+}
+
+#[derive(Default)]
+pub struct Withheld([Option<String>; 3]);
+
+const WITHHELD: [&str; 3] = [DEBUG, RETURN, ERR];
+
+fn withhold(session: &mut Session, names: &[&str]) -> Withheld {
+    if session.traps.is_empty() {
+        return Withheld::default();
+    }
+    let options = session.options;
+    Withheld(WITHHELD.map(|name| {
+        let inherited = if name == ERR {
+            options.errtrace
+        } else {
+            options.functrace
+        };
+        (names.contains(&name) && !inherited)
+            .then(|| session.traps.remove(name))
+            .flatten()
+    }))
+}
+
+pub fn enter_source(session: &mut Session) -> Withheld {
+    withhold(session, &[DEBUG])
+}
+
+pub(crate) fn enter_function(session: &mut Session) -> Withheld {
+    withhold(session, &WITHHELD)
+}
+
+pub fn resume(session: &mut Session, withheld: Withheld) {
+    for (name, text) in WITHHELD.into_iter().zip(withheld.0) {
+        if let Some(text) = text
+            && (name == RETURN || session.traps.get(name).is_none_or(String::is_empty))
+        {
+            session.traps.insert(name, text);
+        }
+    }
 }
 
 pub(crate) fn leave_function(
     session: &mut Session,
-    inherited: Option<String>,
+    withheld: Withheld,
     flow: Flow,
     terminal: Terminal,
     registry: &'static dyn Registry,
@@ -57,9 +168,7 @@ pub(crate) fn leave_function(
         return;
     }
     run_once(session, RETURN, terminal, registry);
-    if let Some(text) = inherited {
-        session.traps.insert(RETURN.to_string(), text);
-    }
+    resume(session, withheld);
 }
 
 pub(crate) fn fire_pending(
@@ -75,9 +184,7 @@ pub(crate) fn fire_pending(
         let Some(text) = session.traps.get(name).cloned() else {
             continue;
         };
-        let status = session.last_status;
-        run(session, &text, terminal, registry);
-        session.last_status = status;
+        run(session, name, &text, 1, terminal, registry);
     }
 }
 
@@ -92,7 +199,7 @@ pub(crate) fn run_exit_trap(
     };
     session.clear_exit();
     session.last_status = status;
-    run(session, &text, terminal, registry);
+    run(session, EXIT, &text, 1, terminal, registry);
     session.exit_requested().unwrap_or(status)
 }
 

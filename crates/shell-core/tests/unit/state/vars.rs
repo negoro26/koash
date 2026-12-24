@@ -21,7 +21,7 @@ fn isolated_frame_restores_every_touched_variable() {
 fn local_shadows_and_restores_the_outer_value() {
     let mut vars = Vars::new();
     vars.set_scalar(&name("x"), "outer".into()).expect("set");
-    vars.push_function("f");
+    vars.push_function("f", None);
     vars.declare_local(&name("x")).expect("local");
     assert_eq!(vars.get_scalar("x"), None);
     vars.set_scalar(&name("x"), "inner".into()).expect("set");

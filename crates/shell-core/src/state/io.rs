@@ -1,7 +1,7 @@
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::stat::{SFlag, fstat};
@@ -120,6 +120,10 @@ impl Endpoint {
             (Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
+    }
+
+    pub(crate) fn is_file(&self, fd: &Weak<OwnedFd>) -> bool {
+        matches!(self, Self::File(open) if std::ptr::eq(Arc::as_ptr(open), fd.as_ptr()))
     }
 
     fn lives_only_for_one_run(&self) -> bool {
@@ -268,6 +272,10 @@ impl Fds {
         } else {
             self.0.retain(|(n, _)| *n != fd);
         }
+    }
+
+    pub(crate) fn close_where(&mut self, over: impl Fn(u32, &Endpoint) -> bool) {
+        self.0.retain(|(n, endpoint)| !over(*n, endpoint));
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, &Endpoint)> {

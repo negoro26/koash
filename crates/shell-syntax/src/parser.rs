@@ -1,13 +1,13 @@
 use crate::ast::{
     AssignValue, Assignment, CaseArm, CaseEnd, Command, Compound, CompoundKind, CondBranch,
-    FunctionDef, FunctionName, ListItem, ListOp, Name, Pipeline, Program, RedirectKind,
+    FdVariable, FunctionDef, FunctionName, ListItem, ListOp, Name, Pipeline, Program, RedirectKind,
     Redirection, SimpleCommand, Timing, Word, WordPart,
 };
 use crate::code::Code;
 use crate::lexer::{AssignHead, NextWordRole, PResult, SyntaxError, Token, TokenKind};
 use crate::reserved::{self, Role};
 use crate::span::Span;
-use crate::word::{merge_literals, plain_text};
+use crate::word::{Mode, merge_literals, plain_text};
 
 pub(crate) const NO_STOP: &[&str] = &[];
 
@@ -387,7 +387,7 @@ impl<'a> Parser<'a> {
                 span: self.sp(start, end),
             });
         }
-        let first = self.parse_command()?;
+        let first = self.parse_command(false)?;
         let mut span = first.span();
         if let Some((start, _)) = bang {
             span = span.merge(self.sp(start, start));
@@ -421,7 +421,7 @@ impl<'a> Parser<'a> {
                     "provide a command on the right-hand side of `|`",
                 ));
             }
-            let command = self.parse_command()?;
+            let command = self.parse_command(true)?;
             span = span.merge(command.span());
             commands.push(command);
         }
@@ -461,7 +461,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_command(&mut self) -> PResult<Command> {
+    fn parse_command(&mut self, piped: bool) -> PResult<Command> {
         match self.look()? {
             Op::Word => {
                 match self.front_text().and_then(reserved::lookup) {
@@ -474,14 +474,8 @@ impl<'a> Parser<'a> {
                     Some(r) if r.role != Role::Context => return Err(self.reserved_error(r)),
                     _ => {}
                 }
-                if self.front_is_word("select") && self.select_loop()? {
-                    return Err(self.err(
-                        false,
-                        Code::Unsupported,
-                        "`select` loops are not supported",
-                        self.front(),
-                        "run it explicitly with `bash -c 'select ...'`",
-                    ));
+                if self.front_is_word("select") && self.ahead_of(|p| p.select_loop(piped))? {
+                    return self.parse_keyword("select").map(Command::Compound);
                 }
                 self.parse_simple()
             }
@@ -498,7 +492,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn select_loop(&mut self) -> PResult<bool> {
+    fn ahead_of<T>(&mut self, look: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
         let (ahead, pos, last_end, resume, dangling) = (
             self.ahead.take(),
             self.pos,
@@ -506,7 +500,7 @@ impl<'a> Parser<'a> {
             self.resume.take(),
             self.dangling,
         );
-        let out = self.select_words_in();
+        let out = look(self);
         self.ahead = ahead;
         self.pos = pos;
         self.last_end = last_end;
@@ -515,7 +509,7 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn select_words_in(&mut self) -> PResult<bool> {
+    fn select_loop(&mut self, piped: bool) -> PResult<bool> {
         self.skip_newlines()?;
         self.look()?;
         let named = matches!(
@@ -529,18 +523,44 @@ impl<'a> Parser<'a> {
             return Ok(false);
         }
         self.bump();
+        let ended = self.look()? == Op::Semi;
+        if ended {
+            self.bump();
+        }
         self.skip_newlines()?;
-        self.look()?;
-        Ok(self.front_is_word("in"))
+        Ok(!ended && self.front_is_word("in") || !piped && self.front_is_word("do"))
+    }
+
+    fn names_coproc(&mut self) -> PResult<bool> {
+        if self.look()? != Op::Word || self.front_text().is_some_and(opens_compound) {
+            return Ok(false);
+        }
+        self.bump();
+        Ok(self.look()? == Op::LParen || self.front_text().is_some_and(opens_compound))
+    }
+
+    fn parse_coproc(&mut self) -> PResult<CompoundKind> {
+        self.lead();
+        let name = if self.ahead_of(Self::names_coproc)? {
+            Some(self.take_word("a coprocess name")?)
+        } else {
+            None
+        };
+        let command = self.guarded(|p| p.parse_command(false))?;
+        let span = command.span();
+        Ok(CompoundKind::Coproc {
+            name,
+            body: Box::new(Pipeline {
+                commands: vec![command],
+                negated: false,
+                timed: None,
+                span,
+            }),
+        })
     }
 
     fn reserved_error(&self, reserved: &reserved::Reserved) -> Box<SyntaxError> {
         let (word, at) = (reserved.word, self.front());
-        if reserved.role == Role::Unsupported {
-            let hint = format!("run it explicitly with `bash -c '{word} ...'`");
-            let message = format!("`{word}` is not supported");
-            return self.err(false, Code::Unsupported, message, at, &hint);
-        }
         let hint = match word {
             "then" => "`then` belongs after an `if` or `elif` condition",
             "elif" | "else" | "fi" => "`fi` closes an `if`; check that the `if` is open",
@@ -576,7 +596,8 @@ impl<'a> Parser<'a> {
                     body,
                 }
             }
-            "for" => self.parse_for(opener)?,
+            "for" | "select" => self.parse_for(opener)?,
+            "coproc" => self.parse_coproc()?,
             "case" => self.parse_case(opener)?,
             "{" => {
                 let items = self.nonempty(&["}"], opener, "}")?;
@@ -668,7 +689,8 @@ impl<'a> Parser<'a> {
     fn parse_for(&mut self, opener: Opener) -> PResult<CompoundKind> {
         let op = self.look()?;
         let at = self.front();
-        if op == Op::LParen && self.byte_at(at.0 + 1) == Some(b'(') {
+        let menu = opener.word == "select";
+        if !menu && op == Op::LParen && self.byte_at(at.0 + 1) == Some(b'(') {
             return self.parse_arith_for(opener, at.0);
         }
         let word = self.take_word("a loop variable name")?;
@@ -691,7 +713,11 @@ impl<'a> Parser<'a> {
             words = Some(list);
         }
         let body = self.for_body(opener)?;
-        Ok(CompoundKind::For { var, words, body })
+        Ok(if menu {
+            CompoundKind::Select { var, words, body }
+        } else {
+            CompoundKind::For { var, words, body }
+        })
     }
 
     fn for_body(&mut self, opener: Opener) -> PResult<Vec<ListItem>> {
@@ -711,8 +737,10 @@ impl<'a> Parser<'a> {
         let step = self.arith_clause()?;
         self.arith_close("the `for` header")?;
         self.last_end = self.pos;
+        let header = self.sp(paren + 2, self.pos - 2);
         let body = self.for_body(opener)?;
         Ok(CompoundKind::ArithFor {
+            header,
             init,
             cond,
             step,
@@ -821,9 +849,7 @@ impl<'a> Parser<'a> {
         let op = self.look()?;
         let body = match (op, self.front_text().and_then(reserved::lookup)) {
             (Op::LParen, _) => self.parse_paren_command()?,
-            (Op::Word, Some(r)) if COMPOUND_OPENERS.contains(&r.word) => {
-                self.parse_keyword(r.word)?
-            }
+            (Op::Word, Some(r)) if opens_compound(r.word) => self.parse_keyword(r.word)?,
             _ => {
                 return Err(self.err(
                     op == Op::Eof,
@@ -973,10 +999,7 @@ impl<'a> Parser<'a> {
         else {
             return Err(self.unexpected("a redirection"));
         };
-        let named = self
-            .slice(op.start, op.end)
-            .strip_prefix('{')
-            .and_then(|text| Name::parse(text.split_once('}')?.0));
+        let named = self.fd_variable(op.start, op.end)?;
         if self.look()? != Op::Word {
             return Err(self.err(
                 self.front_op() == Op::Eof,
@@ -1014,6 +1037,28 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn fd_variable(&self, start: usize, end: usize) -> PResult<Option<FdVariable>> {
+        let Some((place, _)) = self
+            .slice(start, end)
+            .strip_prefix('{')
+            .and_then(|text| text.split_once('}'))
+        else {
+            return Ok(None);
+        };
+        let (name, subscript) = match place.split_once('[') {
+            Some((name, rest)) => (name, rest.strip_suffix(']')),
+            None => (place, None),
+        };
+        let index = subscript
+            .map(|text| {
+                let at = start + 1 + name.len() + 1;
+                self.child(text, self.coords.sub(at, at + text.len()))
+                    .word(Mode::Subscript)
+            })
+            .transpose()?;
+        Ok(Name::parse(name).map(|name| FdVariable { name, index }))
+    }
+
     fn where_operator(&mut self) -> Option<Word> {
         let comparison = self.ahead.take_if(|tok| {
             matches!(
@@ -1033,6 +1078,10 @@ impl<'a> Parser<'a> {
         self.last_end = end;
         Some(self.literal_word(self.slice(start, end), (start, end)))
     }
+}
+
+fn opens_compound(word: &str) -> bool {
+    COMPOUND_OPENERS.contains(&word)
 }
 
 fn expects_where_operator(words: &[Word]) -> bool {
