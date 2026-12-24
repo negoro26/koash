@@ -1,5 +1,5 @@
 use super::sink::{Sink, Terminal};
-use crate::sys::pattern::Pattern;
+use crate::sys::pattern::Matcher;
 use crate::value::{Code, Status, StructuredDiagnostic};
 use crate::{Function, Session};
 use shell_syntax::ast::{
@@ -7,7 +7,7 @@ use shell_syntax::ast::{
 };
 
 use super::cond;
-use super::expand::iter_default_ifs;
+use super::expand::{globs, iter_default_ifs};
 use super::fast_loop;
 use super::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
 use super::redirect;
@@ -223,10 +223,7 @@ fn for_in(
             Ok(output) => output,
             Err(out) => return out,
         };
-        if session.vars.ifs() == " \t\n"
-            && (session.options.noglob
-                || memchr::memchr3(b'*', b'?', b'[', output.as_bytes()).is_none())
-        {
+        if session.vars.ifs() == " \t\n" && !globs(&output, &session.options) {
             return run_for_default_ifs(session, var, body, ctx, &output);
         }
         let (items, _lease) = match expand(session, ctx, true, |e| {
@@ -435,11 +432,8 @@ fn arm_matches(
 ) -> Run<bool> {
     for word in patterns {
         let text = expand(session, ctx, true, |e| e.pattern(word))?;
-        let fold = session.options.nocasematch;
-        if Pattern::compile(&[(&text, false)])
-            .folded(fold)
-            .matches(subject)
-        {
+        let (extglob, fold) = (session.options.extglob, session.options.nocasematch);
+        if Matcher::compile(&[(&text, false)], extglob, fold).matches(subject) {
             return Ok(true);
         }
     }

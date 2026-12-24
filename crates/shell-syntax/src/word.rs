@@ -1,6 +1,6 @@
 use crate::ast::{
     ArrayElement, DefaultKind, ListItem, Name, Param, ParamExpansion, ParamOp, ReplaceMode,
-    Special, Subscript, Word, WordPart,
+    Special, Subscript, Transform, Word, WordPart,
 };
 use crate::code::Code;
 use crate::lexer::{AssignHead, PResult, Skip, SyntaxError};
@@ -191,7 +191,7 @@ fn push_part(parts: &mut Vec<WordPart>, floor: usize, part: WordPart) {
     }
 }
 
-fn ansi_decode(s: &[u8]) -> String {
+pub fn ansi_decode(s: &[u8]) -> String {
     let mut out = Vec::new();
     let mut i = 0;
     let digits = |i: &mut usize, radix: u32, max: usize, (mut value, mut count): (u32, usize)| {
@@ -247,6 +247,10 @@ fn ansi_decode(s: &[u8]) -> String {
         out.truncate(nul);
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_prompt(text: &str) -> Result<Word, SyntaxError> {
+    Parser::new(text).word(Mode::Heredoc).map_err(|e| *e)
 }
 
 impl<'a> Parser<'a> {
@@ -381,22 +385,23 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn check_extglob(&mut self, parts: &[WordPart], at: usize) -> PResult<()> {
-        let glob = at
+    fn opens_group(&self, parts: &[WordPart], at: usize) -> bool {
+        let operator = at
             .checked_sub(1)
             .and_then(|i| self.byte_at(i))
             .is_some_and(|b| b"?*+@!".contains(&b));
-        let literal = matches!(parts.last(), Some(WordPart::Literal { span, .. }) if span.end == self.sp(at, at).end);
-        if !glob || !literal {
-            return Ok(());
+        let Some(WordPart::Literal { text, span }) = parts.last() else {
+            return false;
+        };
+        if !operator || span.end != self.sp(at, at).end {
+            return false;
         }
-        Err(self.err(
-            false,
-            Code::Unsupported,
-            "extglob patterns such as `@(a|b)` are not supported",
-            (at - 1, at + 1),
-            "use a `case` with several patterns, or run it explicitly with `bash -c '...'`",
-        ))
+        let negates = parts.len() == 1 && text == "!";
+        let defines = || {
+            let rest = self.bytes.get(at + 1..).unwrap_or_default();
+            rest.iter().find(|b| !matches!(b, b' ' | b'\t')) == Some(&b')')
+        };
+        !(self.leads && (negates || defines()))
     }
 
     pub(crate) fn word_parts(
@@ -408,6 +413,7 @@ impl<'a> Parser<'a> {
         let mut head = None;
         let mut floor = 0;
         let mut nest = 0usize;
+        let mut group = self.pos;
         if assign {
             head = self.assign_head(&mut parts)?;
             if head.is_some() {
@@ -457,28 +463,41 @@ impl<'a> Parser<'a> {
                         floor = parts.len();
                     }
                 }
-                b'<' | b'>' if mode == Mode::Command && self.byte_at(at + 1) == Some(b'(') => {
+                b'<' | b'>'
+                    if mode == Mode::Command && nest == 0 && self.byte_at(at + 1) == Some(b'(') =>
+                {
                     parts.push(self.lex_process_subst(b == b'>')?);
                 }
                 _ => {
                     match (mode, b) {
                         (Mode::Regex, b'(') | (Mode::AssignSubscript, b'[') => nest += 1,
-                        (Mode::Regex, b')') => nest = nest.saturating_sub(1),
+                        (Mode::Command | Mode::Elem, b'(')
+                            if nest > 0 || self.opens_group(&parts, at) =>
+                        {
+                            if nest == 0 {
+                                group = at - 1;
+                            }
+                            nest += 1;
+                        }
+                        (Mode::Regex | Mode::Command | Mode::Elem, b')') if nest > 0 => nest -= 1,
                         (Mode::AssignSubscript, b']') if nest == 0 => break,
                         (Mode::AssignSubscript, b']') => nest -= 1,
-                        _ => {
-                            if b == b'(' {
-                                self.check_extglob(&parts, at)?;
-                            }
-                            if has(stops, b) && !(mode == Mode::Regex && nest > 0) {
-                                break;
-                            }
-                        }
+                        _ if has(stops, b) && nest == 0 => break,
+                        _ => {}
                     }
                     self.pos += 1;
                     self.lit(&mut parts, floor, at);
                 }
             }
+        }
+        if nest > 0 && matches!(mode, Mode::Command | Mode::Elem) {
+            return Err(self.err(
+                true,
+                Code::UnexpectedEof,
+                "unterminated extended pattern",
+                (group, group + 2),
+                "add a closing `)`",
+            ));
         }
         Ok((parts, head))
     }
@@ -718,10 +737,6 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn unsupported_param(&self, start: usize, what: &str, hint: &str) -> Box<SyntaxError> {
-        self.err(false, Code::Unsupported, what, (start, self.pos), hint)
-    }
-
     fn brace_body(&mut self, start: usize, in_dq: bool) -> PResult<WordPart> {
         let next = self.byte_at(self.pos + 1);
         let prefix = match self.byte() {
@@ -941,17 +956,15 @@ impl<'a> Parser<'a> {
                     pattern,
                 }
             }
-            (b'@', Some(b'Q')) if self.byte_at(self.pos + 1) == Some(b'}') => {
-                self.pos += 2;
-                ParamOp::Quote
-            }
-            (b'@', None) => return Err(self.unclosed_brace(start)),
-            (b'@', _) => {
-                return Err(self.unsupported_param(
-                    start,
-                    "only the `@Q` transformation is supported in `${...}`",
-                    "run the other transformation explicitly with `bash -c '...'`",
-                ));
+            (b'@', letter) => {
+                let Some(end) = scan::skip(self.bytes, self.pos, b'}') else {
+                    return Err(self.unclosed_brace(start));
+                };
+                let how = letter
+                    .and_then(Transform::parse)
+                    .filter(|_| end == self.pos + 2);
+                self.pos = end;
+                how.map_or(ParamOp::Invalid, ParamOp::Transform)
             }
             _ => {
                 self.pos -= 1;
@@ -963,6 +976,7 @@ impl<'a> Parser<'a> {
     fn lex_array(&mut self) -> PResult<WordPart> {
         let start = self.pos;
         self.pos += 1;
+        self.leads = false;
         let elements = self.nested(|p| {
             let mut elements: Vec<ArrayElement> = Vec::new();
             loop {

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use crate::sys::pattern::Pattern;
+use crate::sys::pattern::Matcher;
 use crate::sys::test_eval::{TestContext, binary, unary};
 use crate::value::{Code, Status};
 use crate::{Key, Session, VarValue};
@@ -176,10 +176,7 @@ pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run
             let subject = string(session, ctx, subject)?;
             let text = expand(session, ctx, true, |e| e.pattern(pattern))?;
             let fold = session.options.nocasematch;
-            Ok(Pattern::compile(&[(&text, false)])
-                .folded(fold)
-                .matches(&subject)
-                != *negated)
+            Ok(Matcher::compile(&[(&text, false)], true, fold).matches(&subject) != *negated)
         }
         TestExpr::Regex { subject, pattern } => {
             let subject = string(session, ctx, subject)?;

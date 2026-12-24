@@ -354,8 +354,40 @@ pub enum ParamOp {
         all: bool,
         pattern: Option<Word>,
     },
-    Quote,
+    Transform(Transform),
     Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transform {
+    Quote,
+    Upper,
+    Capital,
+    Lower,
+    Escape,
+    Prompt,
+    Assign,
+    Attributes,
+    Pairs,
+    Words,
+}
+
+impl Transform {
+    pub fn parse(letter: u8) -> Option<Self> {
+        Some(match letter {
+            b'Q' => Self::Quote,
+            b'U' => Self::Upper,
+            b'u' => Self::Capital,
+            b'L' => Self::Lower,
+            b'E' => Self::Escape,
+            b'P' => Self::Prompt,
+            b'A' => Self::Assign,
+            b'a' => Self::Attributes,
+            b'K' => Self::Pairs,
+            b'k' => Self::Words,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

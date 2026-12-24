@@ -96,6 +96,27 @@ fn compound<K>(
     out
 }
 
+pub(super) fn pairs(value: &VarValue) -> Option<String> {
+    let value_of = |text: &String| quote(text, Quote::Double);
+    match value {
+        VarValue::Indexed(map) if !map.is_empty() => {
+            let pairs = map
+                .iter()
+                .map(|(at, text)| format!("{at} {}", value_of(text)));
+            Some(pairs.collect::<Vec<_>>().join(" "))
+        }
+        VarValue::Assoc(map) if !map.is_empty() => {
+            let pairs = map.iter();
+            Some(
+                pairs
+                    .map(|(name, text)| format!("{} {} ", key(name), value_of(text)))
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
 pub fn assignment_rhs(value: &VarValue, scalar: Quote) -> Option<String> {
     match value {
         VarValue::Unset => None,

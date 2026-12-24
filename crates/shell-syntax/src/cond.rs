@@ -53,6 +53,7 @@ impl<'a> Parser<'a> {
     }
 
     fn test_not(&mut self) -> PResult<TestExpr> {
+        self.lead();
         self.look()?;
         if self.eat_word("!") {
             let inner = self.guarded(|p| p.test_not())?;

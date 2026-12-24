@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::state::budget::{Budget, Overrun};
 use crate::state::options::Options;
-use crate::sys::pattern::Pattern;
+use crate::sys::pattern::{Matcher, opens_group};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -21,8 +21,12 @@ pub struct Sym {
     pub kind: Kind,
 }
 
-pub fn has_meta(syms: &[Sym]) -> bool {
+pub fn has_meta(syms: &[Sym], extglob: bool) -> bool {
     syms.iter().any(|s| is_meta(*s))
+        || (extglob
+            && syms.windows(2).any(|pair| {
+                opens_group(pair[0].ch, pair[1].ch) && pair.iter().all(|s| s.kind != Kind::Quoted)
+            }))
 }
 
 fn is_meta(sym: Sym) -> bool {
@@ -60,7 +64,7 @@ pub fn expand(
                 continue;
             }
             if i + 1 == last
-                && let Some(pattern) = compile(segments[i + 1], dotglob, options.nocaseglob)
+                && let Some(pattern) = compile(segments[i + 1], options)
             {
                 let mut next = Vec::new();
                 for candidate in &candidates {
@@ -111,7 +115,7 @@ pub fn expand(
             i += 1;
             continue;
         }
-        let Some(pattern) = compile(segment, dotglob, options.nocaseglob) else {
+        let Some(pattern) = compile(segment, options) else {
             let literal: String = segment.iter().map(|s| s.ch).collect();
             for candidate in &mut candidates {
                 *candidate = join(candidate, &literal);
@@ -402,18 +406,22 @@ fn join(base: &str, name: &str) -> String {
 }
 
 struct Compiled {
-    pattern: Pattern,
-    dot_first: bool,
+    pattern: Matcher,
+    dotglob: bool,
 }
 
 impl Compiled {
     fn matches(&self, name: &str) -> bool {
-        (self.dot_first || !name.starts_with('.')) && self.pattern.matches(name)
+        if self.dotglob {
+            self.pattern.matches(name)
+        } else {
+            self.pattern.matches_visible(name)
+        }
     }
 }
 
-fn compile(segment: &[Sym], dotglob: bool, fold: bool) -> Option<Compiled> {
-    if !has_meta(segment) {
+fn compile(segment: &[Sym], options: &Options) -> Option<Compiled> {
+    if !has_meta(segment, options.extglob) {
         return None;
     }
     let mut runs: Vec<(String, bool)> = Vec::new();
@@ -426,8 +434,8 @@ fn compile(segment: &[Sym], dotglob: bool, fold: bool) -> Option<Compiled> {
     }
     let runs: Vec<(&str, bool)> = runs.iter().map(|(t, q)| (t.as_str(), *q)).collect();
     Some(Compiled {
-        pattern: Pattern::compile(&runs).folded(fold),
-        dot_first: dotglob || segment.first().is_some_and(|s| s.ch == '.'),
+        pattern: Matcher::compile(&runs, options.extglob, options.nocaseglob),
+        dotglob: options.dotglob,
     })
 }
 

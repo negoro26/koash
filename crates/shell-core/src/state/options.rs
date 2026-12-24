@@ -41,6 +41,7 @@ live_options! {
     ShiftVerbose => shift_verbose,
     InheritErrexit => inherit_errexit,
     CdableVars => cdable_vars,
+    Extglob => extglob,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +139,7 @@ static TABLE: [OptionDef; 86] = [
     shopt("execfail", OFF),
     shopt("expand_aliases", ON),
     shopt("extdebug", OFF),
-    shopt("extglob", OFF),
+    shopt("extglob", Effect::Live(Opt::Extglob)),
     shopt("extquote", ON),
     shopt("failglob", Effect::Live(Opt::Failglob)),
     shopt("force_fignore", ON),
@@ -237,6 +238,8 @@ pub struct Options {
     #[serde(default)]
     pub cdable_vars: bool,
     #[serde(default)]
+    pub extglob: bool,
+    #[serde(default)]
     flipped: [u64; 2],
 }
 
@@ -261,6 +264,7 @@ impl Default for Options {
             shift_verbose: false,
             inherit_errexit: false,
             cdable_vars: false,
+            extglob: false,
             flipped: [0; 2],
         }
     }

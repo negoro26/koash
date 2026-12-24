@@ -85,7 +85,7 @@ fn param_shape(p: &ParamExpansion) -> String {
             "case:{upper}:{all}:{}",
             pattern.as_ref().map_or(String::new(), sh)
         ),
-        ParamOp::Quote => "quote".to_string(),
+        ParamOp::Transform(how) => format!("{how:?}").to_lowercase(),
         ParamOp::Invalid => "invalid".to_string(),
     };
     format!("{name}|{op}")
@@ -698,21 +698,27 @@ fn where_glue_and_unsupported_constructs() {
         "coproc cat",
         "select x in a b; do echo; done",
         "select x in a b",
-        "echo @(a|b)",
-        "echo !(a)",
-        "echo +(a)",
-        "echo *(a)",
-        "echo ?(a)",
-        "case x in @(a|b)) :;; esac",
-        "[[ $x == +(a|b) ]]",
-        "echo ${x/@(a)/b}",
-        "echo ${x@U}",
     ] {
         assert_eq!(err_code(src), "E_UNSUPPORTED", "{src:?}");
         assert!(
             parse(src).unwrap_err().hint.is_some(),
             "{src:?} lacks a hint"
         );
+    }
+    assert_eq!(
+        args("echo @(a b|c;d)e x!(\"a)\"|$v(f)) !(a)"),
+        [
+            "L(echo)",
+            "L(@(a b|c;d)e)",
+            "L(x!()D[L(a))]L(|)P(v|get)L((f)))",
+            "L(!(a))"
+        ]
+    );
+    for src in ["echo @(a|b", "a=(+(b)", "case x in !(a"] {
+        assert!(needs_more_input(src), "{src:?}");
+    }
+    for src in ["echo a(b)", "echo \\@(a)", "echo $x(a)"] {
+        assert_eq!(err_code(src), "E_UNEXPECTED_TOKEN", "{src:?}");
     }
     assert_eq!(
         args("echo \"@(a)\" '*(b)' \\@\\(a\\) a@b $x* *.c?"),

@@ -75,6 +75,7 @@ pub struct Parser<'a> {
     pub(crate) depth: usize,
     pub(crate) dangling: bool,
     pub(crate) in_test: bool,
+    pub(crate) leads: bool,
     pub(crate) expanded: bool,
     pub(crate) last_end: usize,
 }
@@ -93,6 +94,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             dangling: false,
             in_test: false,
+            leads: false,
             expanded: false,
             last_end: 0,
         }
@@ -183,6 +185,10 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn front_op(&self) -> Op {
         self.ahead.as_ref().map_or(Op::Eof, |t| op_of(&t.kind))
+    }
+
+    pub(crate) fn lead(&mut self) {
+        self.leads = self.ahead.is_none();
     }
 
     pub(crate) fn look(&mut self) -> PResult<Op> {
@@ -304,6 +310,7 @@ impl<'a> Parser<'a> {
         self.guarded(|p| {
             let mut items = Vec::with_capacity(1);
             loop {
+                p.lead();
                 p.skip_newlines()?;
                 if p.at_stop(stop)? {
                     return Ok(items);
@@ -328,6 +335,7 @@ impl<'a> Parser<'a> {
             let tok = self.bump();
             span = span.merge(self.sp(tok.start, tok.end));
             if op != ListOp::Seq && op != ListOp::Background {
+                self.lead();
                 self.skip_newlines()?;
                 if self.at_stop(stop)? {
                     let sym = if op == ListOp::And { "&&" } else { "||" };
@@ -351,6 +359,7 @@ impl<'a> Parser<'a> {
         while self.look()? == Op::Word && (self.front_is_word("!") || self.front_is_word("time")) {
             let tok = self.bump();
             let mut end = tok.end;
+            self.lead();
             if self.slice(tok.start, tok.end) == "!" {
                 negated = !negated;
             } else if timed.is_none() {
@@ -358,6 +367,7 @@ impl<'a> Parser<'a> {
                 if self.look()? == Op::Word && self.front_is_word("-p") {
                     timed = Some(Timing::Posix);
                     end = self.bump().end;
+                    self.lead();
                 }
             }
             bang = Some((bang.map_or(tok.start, |b| b.0), end));
@@ -388,6 +398,7 @@ impl<'a> Parser<'a> {
             {
                 self.add_stderr_dup(left, (pipe.start, pipe.end));
             }
+            self.lead();
             self.skip_newlines()?;
             if matches!(
                 self.look()?,
@@ -774,6 +785,7 @@ impl<'a> Parser<'a> {
 
     fn parse_function_keyword(&mut self) -> PResult<Command> {
         let keyword = self.bump();
+        self.lead();
         self.look()?;
         let at = self.front();
         let word = self.take_word("a function name")?;

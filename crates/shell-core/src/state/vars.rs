@@ -93,6 +93,29 @@ pub struct Variable {
     pub getopts: Option<GetoptsCursor>,
 }
 
+impl Variable {
+    pub fn attributes(&self) -> String {
+        let kind = match self.value {
+            VarValue::Indexed(_) => "a",
+            VarValue::Assoc(_) => "A",
+            _ => "",
+        };
+        let mut out = String::from(kind);
+        for (on, letter) in [
+            (self.integer, 'i'),
+            (self.readonly, 'r'),
+            (self.exported, 'x'),
+            (self.case == CaseAttr::Upper, 'u'),
+            (self.case == CaseAttr::Lower, 'l'),
+        ] {
+            if on {
+                out.push(letter);
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetoptsCursor {
     pub optind: usize,
@@ -192,6 +215,14 @@ impl Computed {
             "BASHOPTS" => Self::BashOpts,
             _ => return None,
         })
+    }
+
+    fn attributes(self) -> &'static str {
+        match self {
+            Self::ShellOpts | Self::BashOpts => "r",
+            _ if self.readonly() => "ir",
+            _ => "i",
+        }
     }
 
     fn readonly(self) -> bool {
@@ -478,6 +509,25 @@ impl Vars {
         }
     }
 
+    pub fn resolved<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut name = name;
+        for _ in 0..MAX_REFERENCES {
+            match self.reference(name) {
+                Some(target) => name = target,
+                None => break,
+            }
+        }
+        name
+    }
+
+    pub fn attributes(&self, name: &str) -> String {
+        match (self.get(name), Computed::of(name)) {
+            (_, Some(computed)) => computed.attributes().to_string(),
+            (Some(var), None) => var.attributes(),
+            (None, None) => String::new(),
+        }
+    }
+
     fn follow(&self, name: &Name) -> Option<Name> {
         let mut target = self.reference(name.as_str())?;
         for _ in 0..MAX_REFERENCES {
@@ -520,13 +570,7 @@ impl Vars {
     }
 
     pub fn get(&self, name: &str) -> Option<&Variable> {
-        let mut name = name;
-        for _ in 0..MAX_REFERENCES {
-            match self.reference(name) {
-                Some(target) => name = target,
-                None => break,
-            }
-        }
+        let name = self.resolved(name);
         if name == "PIPESTATUS" {
             if let Some(code) = self.pipestatus_single {
                 return Some(self.pipestatus.get_or_init(|| Variable {
