@@ -237,7 +237,7 @@ pub(crate) fn spawn_procsubst(
         .and_then(|rest| rest.strip_suffix(')'))
         .ok_or_else(|| fail("process substitution", &"malformed body"))?;
     let argv = detach::argv(ctx, body.to_string())?;
-    let state = detach::state_file(&session.handoff_with_jobs())?;
+    let state = session.trace_deeper(|s| detach::state_file(&s.handoff_with_jobs()))?;
     let (reader, writer) = pipe().map_err(|e| fail("pipe", &e.diag.message))?;
     let mut shared = Vec::new();
     let mut stdio = |fds: &Fds, num: u32| -> Result<Stdio, StructuredDiagnostic> {

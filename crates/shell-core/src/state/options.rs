@@ -25,6 +25,7 @@ macro_rules! live_options {
 }
 
 live_options! {
+    Xtrace => xtrace,
     Errtrace => errtrace,
     Functrace => functrace,
     Allexport => allexport,
@@ -117,7 +118,7 @@ static TABLE: [OptionDef; 86] = [
     set("privileged", Some('p'), OFF),
     set("verbose", Some('v'), OFF),
     set("vi", None, OFF),
-    set("xtrace", Some('x'), OFF),
+    set("xtrace", Some('x'), Effect::Live(Opt::Xtrace)),
     shopt("array_expand_once", OFF),
     shopt("assoc_expand_once", OFF),
     shopt("autocd", OFF),
@@ -211,6 +212,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
     #[serde(default)]
+    pub xtrace: bool,
+    #[serde(default)]
     pub errtrace: bool,
     #[serde(default)]
     pub functrace: bool,
@@ -255,6 +258,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            xtrace: false,
             errtrace: false,
             functrace: false,
             allexport: false,

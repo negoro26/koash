@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use shell_core::state::options::{Effect, OptionId, Options, Scope};
+use shell_core::state::options::{OptionId, Options, Scope};
 use shell_rpc::Mebibytes;
 
 pub enum Input {
@@ -114,8 +114,7 @@ struct Start {
 impl Start {
     fn set(&mut self, id: Option<OptionId>, on: bool, spelling: &str) -> Result<(), String> {
         let id = id.ok_or_else(|| format!("{spelling}: invalid option"))?;
-        let default = Options::default().get(id);
-        if on != default && !matches!(id.def().effect, Effect::Live(_)) {
+        if !Options::can_set(id, on) {
             let name = id.def().name;
             let shown = match spelling.contains(name) {
                 true => String::new(),
@@ -124,7 +123,7 @@ impl Start {
             return Err(format!("{spelling}{shown}: not supported"));
         }
         self.flags.retain(|(set, _)| *set != id);
-        if on != default {
+        if on != Options::default().get(id) {
             self.flags.push((id, on));
         }
         Ok(())

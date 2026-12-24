@@ -14,6 +14,7 @@ use super::arith::plain;
 use super::diagnostics::diag;
 use super::expand::nested;
 use super::pipeline::{Ctx, Outcome, Run, expand, failure, report};
+use super::xtrace;
 
 pub fn regex_error(written: &str, message: &str) -> String {
     let reason = message
@@ -136,18 +137,39 @@ fn regex_match(
     Ok(captures.is_match())
 }
 
+#[inline]
+fn trace<'a>(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    negated: bool,
+    left: Option<&str>,
+    sign: impl FnOnce() -> &'a str,
+    right: &str,
+) {
+    if session.options.xtrace {
+        let not = if negated { "! " } else { "" };
+        let left = left.map_or(String::new(), |left| format!("{} ", xtrace::operand(left)));
+        let text = format!("[[ {not}{left}{} {} ]]", sign(), xtrace::operand(right));
+        xtrace::line(session, ctx, &text);
+    }
+}
+
 pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> {
+    term(session, ctx, expr, false)
+}
+
+fn term(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr, negated: bool) -> Run<bool> {
     session
         .enter(1)
         .map_err(|diag| failure(session, ctx, &nested(diag), true))?;
-    let value = evaluate(session, ctx, expr);
+    let value = evaluate(session, ctx, expr, negated);
     session.leave(1);
     value
 }
 
-fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> {
+fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr, negated: bool) -> Run<bool> {
     match expr {
-        TestExpr::Not(inner) => eval(session, ctx, inner).map(|v| !v),
+        TestExpr::Not(inner) => term(session, ctx, inner, !negated).map(|v| !v),
         TestExpr::And(terms) => {
             for term in terms {
                 if !eval(session, ctx, term)? {
@@ -164,9 +186,15 @@ fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> 
             }
             Ok(false)
         }
-        TestExpr::NonEmpty(word) => Ok(!string(session, ctx, word)?.is_empty()),
+        TestExpr::NonEmpty(word) => {
+            let operand = string(session, ctx, word)?;
+            trace(session, ctx, negated, None, || "-n", &operand);
+            Ok(!operand.is_empty())
+        }
         TestExpr::Unary(op, word) => {
             let operand = string(session, ctx, word)?;
+            let sign = || xtrace::unary_operator(ctx, word);
+            trace(session, ctx, negated, None, sign, &operand);
             if *op == UnaryTest::VarSet
                 && let Some(set) = subscripted_is_set(session, ctx, &operand)?
             {
@@ -176,8 +204,10 @@ fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> 
         }
         TestExpr::Binary(op, left, right) => {
             use BinaryTest::{IntEq, IntGe, IntGt, IntLe, IntLt, IntNe};
+            let sign = || xtrace::operator(ctx, left, right);
             if matches!(op, IntEq | IntNe | IntLt | IntLe | IntGt | IntGe) {
                 let (l, r) = (string(session, ctx, left)?, string(session, ctx, right)?);
+                trace(session, ctx, negated, Some(&l), sign, &r);
                 let (l, r) = (number(session, ctx, &l)?, number(session, ctx, &r)?);
                 return Ok(match op {
                     IntEq => l == r,
@@ -189,22 +219,29 @@ fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> 
                 });
             }
             let (l, r) = (string(session, ctx, left)?, string(session, ctx, right)?);
+            trace(session, ctx, negated, Some(&l), sign, &r);
             with_context(session, |tc| binary(*op, &l, &r, tc))
                 .map_err(|e| failed(session, ctx, Code::Test, format!("{e:?}")))
         }
         TestExpr::Match {
-            negated,
-            subject,
+            negated: differs,
+            subject: left,
             pattern,
         } => {
-            let subject = string(session, ctx, subject)?;
+            let subject = string(session, ctx, left)?;
             let text = expand(session, ctx, true, |e| e.pattern(pattern))?;
+            let sign = || xtrace::operator(ctx, left, pattern);
+            trace(session, ctx, negated, Some(&subject), sign, &text);
             let fold = session.options.nocasematch;
-            Ok(Matcher::compile(&[(&text, false)], true, fold).matches(&subject) != *negated)
+            Ok(Matcher::compile(&[(&text, false)], true, fold).matches(&subject) != *differs)
         }
-        TestExpr::Regex { subject, pattern } => {
-            let subject = string(session, ctx, subject)?;
+        TestExpr::Regex {
+            subject: left,
+            pattern,
+        } => {
+            let subject = string(session, ctx, left)?;
             let source = expand(session, ctx, true, |e| e.regex(pattern))?;
+            trace(session, ctx, negated, Some(&subject), || "=~", &source.0);
             regex_match(session, ctx, &subject, &source)
         }
     }

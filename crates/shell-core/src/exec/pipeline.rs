@@ -31,6 +31,7 @@ use super::wiring::{
     Copying, Launched, Link, Plan, any_open_for_output, copy_files, finish_foreground,
     launch_external, pipe, read_bounded, read_pipe_watching,
 };
+use super::xtrace;
 
 pub use crate::Flow;
 
@@ -829,6 +830,8 @@ fn build_simple<'a>(
         end_temporary(session, saved);
         expanded?;
     }
+    let shown = std::mem::take(&mut session.trace_shown);
+    let traced = (session.options.xtrace && !shown && !argv.is_empty()).then(|| argv.clone());
     let bypass = peel_command(&mut argv);
     let replaces = argv.first().is_some_and(|name| name == "exec");
     if replaces && argv.len() > 1 {
@@ -850,9 +853,14 @@ fn build_simple<'a>(
         };
         let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
         if !alone && (function.is_some() || sole) {
+            if let Some(argv) = &traced {
+                xtrace::command(session, ctx, &env, argv);
+            }
             session.announced = true;
+            session.trace_shown = traced.is_some();
             let stage = detach::stage(session, ctx, argv_text(&env, &argv));
             session.announced = false;
+            session.trace_shown = false;
             let mut stage = stage?;
             stage.redirs = &simple.redirections;
             return Ok(stage);
@@ -872,6 +880,9 @@ fn build_simple<'a>(
             }
         }
     };
+    if let Some(argv) = traced {
+        xtrace::command(session, ctx, &env, &argv);
+    }
     if alone && !matches!(kind, Kind::Inline(Inline::Function(_))) {
         let last = argv.last().map_or("", String::as_str);
         session.vars.set_last_arg(last);

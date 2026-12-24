@@ -313,6 +313,8 @@ pub struct Session {
     pub(crate) shell_chain: Vec<u32>,
     pub(crate) jobs_from: usize,
     pub(crate) inherited_jobs: Vec<Job>,
+    pub(crate) trace_depth: u32,
+    pub(crate) trace_shown: bool,
     pub(crate) exit_request: Option<Status>,
     pub(crate) flow: Flow,
     pub(crate) condition_depth: u32,
@@ -368,6 +370,8 @@ impl Session {
             shell_chain: vec![0],
             jobs_from: 0,
             inherited_jobs: Vec::new(),
+            trace_depth: 0,
+            trace_shown: false,
             exit_request: None,
             flow: Flow::Next,
             condition_depth: 0,
@@ -452,6 +456,11 @@ impl Session {
             && let Some(name) = Name::parse("OPTIND")
         {
             let _ = session.vars.set_scalar(&name, "1".to_string());
+        }
+        if session.vars.get("PS4").is_none()
+            && let Some(name) = Name::parse("PS4")
+        {
+            let _ = session.vars.set_scalar(&name, "+ ".to_string());
         }
         if interactive && isatty(0).unwrap_or(false) {
             session.claim_terminal()?;
@@ -721,6 +730,13 @@ impl Session {
         inherited
             .chain(own.filter(|job| !job.disowned && shells.contains(&job.shell)))
             .collect()
+    }
+
+    pub fn trace_deeper<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.trace_depth += 1;
+        let out = body(self);
+        self.trace_depth -= 1;
+        out
     }
 
     pub(crate) fn hide_outer_jobs(&mut self) {

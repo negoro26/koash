@@ -6,6 +6,7 @@ use shell_syntax::parse_expanded_arith;
 
 use super::diagnostics::diag;
 use super::expand::{ExpandError, Expanded, Expander, Failure, unbound};
+use super::xtrace;
 
 const MAX_DEPTH: u32 = 64;
 const TEXT_COST: u32 = 3;
@@ -102,6 +103,20 @@ impl Expander<'_> {
 
     pub fn arith_command(&mut self, expr: &Arith) -> Expanded<i64> {
         self.arith(expr).map_err(plain)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn arith_traced(&mut self, expr: &Arith, written: &str) -> Expanded<i64> {
+        if let Arith::Source(pieces) = expr {
+            let text = self.source_text(pieces)?;
+            let gap = &written[written.trim_end().len()..];
+            let shown = format!("(( {}{gap} ))", text.trim_end());
+            xtrace::line(self.session, self.ctx, &shown);
+            return self.expanded_text(&text, true).map_err(plain);
+        }
+        xtrace::line(self.session, self.ctx, &format!("(( {written} ))"));
+        self.arith_command(expr)
     }
 
     fn operand(&mut self, expr: &Arith, root: bool) -> Expanded<i64> {

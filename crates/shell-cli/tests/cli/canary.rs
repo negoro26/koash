@@ -894,6 +894,25 @@ const CHANNELS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "channel:xtrace",
+        &[
+            "set -x; echo {v} \"a ${{n}} b\" x{v}; set +x",
+            "set -x; x={v} y=\"a ${{n}}'b\"; a[0]={v}; a=({v}); A={v} true; set +x",
+            "set -x; [[ {v} == {v} ]]; [[ ${{n}} != {v}* ]]; [[ {v} -eq 1 ]]; [[ -f {v} ]]; [[ ! {v} ]]; set +x",
+            "set -x; [[ x == {v} ]]; set +x",
+            "set -x; [[ x =~ {v} ]]; set +x",
+            "set -x; [[ x =~ a|{v} ]]; [[ x == [{v}] ]]; set +x",
+            "set -x; (( ${{n}} + 1 )); let \"x = ${{n}}\"; set +x",
+            "set -x; case {v} in {v}) ;; esac; for i in {v}; do : \"$i\"; done; set +x",
+            "set -x; export X={v}; declare Y={v}; readonly \"Z$RANDOM\"={v}; set +x",
+            "set -x; f() { local l={v}; echo \"$1\" | /bin/cat; }; f {v}; f {v} | cat; eval 'echo {v}'; echo $(echo {v}); set +x",
+            "set -x; { echo {v}; } & wait; cat <(echo {v}); set +x",
+            "PS4='+${{n}} '; set -x; echo a; x=$(echo b); set +x; PS4='+ '",
+            "BASH_XTRACEFD=1; set -x; echo {v} | /bin/cat; set +x; unset BASH_XTRACEFD",
+            "sleep 1 > {v} & jobs; jobs -l | cat; echo \"$(jobs)\"",
+        ],
+    ),
+    (
         "channel:redirection error",
         &[
             "echo x > {v}/nope/x",

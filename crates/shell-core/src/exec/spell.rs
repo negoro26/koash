@@ -92,11 +92,17 @@ pub(crate) fn case_head(ctx: &Ctx<'_>, word: &Word) -> String {
     format!("case {} in ", word.span.slice(ctx.source))
 }
 
-pub(crate) fn header_part(ctx: &Ctx<'_>, compound: &Compound, at: usize) -> String {
+pub(crate) fn header_part<'a>(ctx: &Ctx<'a>, compound: &Compound, at: usize) -> &'a str {
     let CompoundKind::ArithFor { header, .. } = &compound.kind else {
-        return String::new();
+        return "";
     };
     let part = header.slice(ctx.source).split(';').nth(at);
     let part = part.unwrap_or("").trim_start();
-    format!("(({}))", if part.is_empty() { "1" } else { part })
+    if part.is_empty() { "1" } else { part }
+}
+
+pub(crate) fn arith_body<'a>(ctx: &Ctx<'a>, compound: &Compound) -> &'a str {
+    let text = without_redirections(ctx, compound);
+    let inner = text.strip_prefix("((").and_then(|t| t.strip_suffix("))"));
+    inner.unwrap_or(text)
 }

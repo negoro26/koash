@@ -27,7 +27,7 @@ fn run_eval(
         return Status::OK;
     }
     let line = session.vars.lineno();
-    match run_text(session, &text, line, sink.terminal(), registry) {
+    match session.trace_deeper(|s| run_text(s, &text, line, sink.terminal(), registry)) {
         Ok(flow) => {
             if flow != Flow::Next {
                 session.request_flow(flow);

@@ -441,6 +441,7 @@ pub struct Vars {
     pipestatus: OnceCell<Variable>,
     pipestatus_single: Option<Status>,
     funcname: OnceCell<Variable>,
+    bash_source: OnceCell<Variable>,
     frames: Vec<Frame>,
     file: Option<Arc<str>>,
     first_line: u32,
@@ -460,6 +461,7 @@ impl Clone for Vars {
             pipestatus: self.pipestatus.clone(),
             pipestatus_single: self.pipestatus_single,
             funcname: OnceCell::new(),
+            bash_source: OnceCell::new(),
             frames: self.frames.clone(),
             file: self.file.clone(),
             first_line: self.first_line,
@@ -495,6 +497,7 @@ impl Vars {
             pipestatus: OnceCell::new(),
             pipestatus_single: None,
             funcname: OnceCell::new(),
+            bash_source: OnceCell::new(),
             frames: Vec::new(),
             file: None,
             first_line: 1,
@@ -655,6 +658,15 @@ impl Vars {
                 })
             });
         }
+        if name == "BASH_SOURCE" {
+            let current = self.file.as_ref()?;
+            let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
+            let files = std::iter::once(current).chain(callers);
+            return Some(self.bash_source.get_or_init(|| Variable {
+                value: VarValue::Indexed((0..).zip(files.map(ToString::to_string)).collect()),
+                ..Variable::default()
+            }));
+        }
         self.store.table.get(name)
     }
 
@@ -729,13 +741,7 @@ impl Vars {
 
     pub fn set_bash_source(&mut self, file: &str) {
         self.file = Some(file.into());
-        self.table_mut().insert(
-            "BASH_SOURCE".into(),
-            Variable {
-                value: VarValue::Indexed(BTreeMap::from([(0, file.to_string())])),
-                ..Variable::default()
-            },
-        );
+        self.bash_source = OnceCell::new();
     }
 
     pub fn positional(&self) -> &[String] {
@@ -1130,6 +1136,7 @@ impl Vars {
 
     fn enter(&mut self, kind: FrameKind, file: Option<Arc<str>>) {
         self.funcname = OnceCell::new();
+        self.bash_source = OnceCell::new();
         self.frames.push(Frame {
             kind,
             line: self.dynamic.lineno,
@@ -1143,6 +1150,7 @@ impl Vars {
             return;
         };
         self.funcname = OnceCell::new();
+        self.bash_source = OnceCell::new();
         self.dynamic.lineno = frame.line;
         self.file = frame.file;
         for (name, old) in frame.saved {

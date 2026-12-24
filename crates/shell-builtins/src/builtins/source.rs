@@ -79,7 +79,7 @@ fn source_file(
         session.vars.push_source(&path.to_string_lossy());
     }
     let withheld = traps::enter_source(session);
-    let flow = run_parsed(session, &program, 1, sink.terminal(), registry);
+    let flow = session.trace_deeper(|s| run_parsed(s, &program, 1, sink.terminal(), registry));
     traps::resume(session, withheld);
     session.vars.pop_frame();
     session.end_call();

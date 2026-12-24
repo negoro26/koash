@@ -19,6 +19,7 @@ mod transform;
 pub mod traps;
 pub mod walk;
 pub mod wiring;
+mod xtrace;
 
 pub use builtin::{
     Builtin, EMPTY_REGISTRY, EmptyRegistry, Flag, FusedStage, InputMode, Placement, ReadBound,

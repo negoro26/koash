@@ -22,7 +22,12 @@ fn run(
 ) {
     let status = session.last_status;
     session.busy_traps.push(name);
-    if let Err(diag) = run_text(session, text, line, terminal, registry) {
+    let ran = if name == EXIT {
+        run_text(session, text, line, terminal, registry)
+    } else {
+        session.trace_deeper(|s| run_text(s, text, line, terminal, registry))
+    };
+    if let Err(diag) = ran {
         Sink::from_fds(&session.fds, terminal).diag(&diag);
     }
     session.busy_traps.pop();

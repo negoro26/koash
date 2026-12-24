@@ -114,6 +114,13 @@ pub(crate) struct SessionState {
     announced: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     traced: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    trace_depth: u32,
+    trace_shown: bool,
+}
+
+fn is_zero(depth: &u32) -> bool {
+    *depth == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +197,8 @@ impl Session {
                 .traced()
                 .map(|(name, action)| (name.clone(), action.clone()))
                 .collect(),
+            trace_depth: self.trace_depth,
+            trace_shown: self.trace_shown,
         }
     }
 
@@ -208,6 +217,8 @@ impl Session {
         self.functions = state.functions;
         self.ignored_on_entry = state.ignored_on_entry;
         self.announced = state.announced;
+        self.trace_depth = state.trace_depth;
+        self.trace_shown = state.trace_shown;
         for (name, action) in state.traced {
             self.traps.insert(&name, action);
         }

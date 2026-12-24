@@ -4,7 +4,7 @@ use crate::state::options::Options;
 use crate::sys::brace;
 use crate::sys::pathname::{expand as pathname_expand, has_meta};
 use crate::sys::pattern::Matcher;
-use crate::value::{Code, Status, StructuredDiagnostic};
+use crate::value::{Code, PATTERN_SPECIAL, REGEX_SPECIAL, Status, StructuredDiagnostic};
 use crate::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue};
 use shell_syntax::ast::{
     Arith, AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion,
@@ -16,6 +16,7 @@ use super::diagnostics::diag;
 use super::pipeline::{Ctx, run_list};
 use super::quote::{Quote, assignment_rhs, pairs, quote};
 use super::transform::{change_case, decode_prompt};
+use super::xtrace;
 
 pub enum Failure {
     Unbound(String),
@@ -478,12 +479,12 @@ impl<'a> Expander<'a> {
     }
 
     pub fn pattern(&mut self, word: &Word) -> Expanded<String> {
-        self.escaped(word, "\\*?[]()|!@+", None)
+        self.escaped(word, PATTERN_SPECIAL, None)
     }
 
     pub fn regex(&mut self, word: &Word) -> Expanded<(String, String)> {
         let mut written = String::new();
-        let source = self.escaped(word, "\\.+*?()|[]{}^$", Some(&mut written))?;
+        let source = self.escaped(word, REGEX_SPECIAL, Some(&mut written))?;
         Ok((source, written))
     }
 
@@ -772,6 +773,7 @@ impl<'a> Expander<'a> {
                 let (endpoint, buffer) = Endpoint::buffer();
                 let ctx = self.ctx;
                 let status = self.session.scoped(|s| {
+                    s.trace_depth += 1;
                     s.options.errexit &= s.options.inherit_errexit;
                     s.fds.set(1, endpoint);
                     run_list(s, body, ctx);
@@ -1335,7 +1337,7 @@ impl<'a> Expander<'a> {
         }
     }
 
-    fn prompt(&mut self, text: &str) -> Expanded<String> {
+    pub(super) fn prompt(&mut self, text: &str) -> Expanded<String> {
         let text = decode_prompt(text, self.session)
             .map_err(|message| StructuredDiagnostic::new(Code::Unsupported, message, None, None))?;
         let word = parse_prompt(&text).map_err(|err| error(Code::BadSubst, err.message))?;
@@ -1606,10 +1608,12 @@ impl<'a> Expander<'a> {
             (Some(index), AssignValue::Scalar(word)) => {
                 let key = self.element_key(&a.name, index)?;
                 let text = self.string(word)?;
+                self.trace_assignment(a, Some(&text));
                 return self.assign_element(&a.name, key, text, a.append);
             }
             (None, AssignValue::Scalar(word)) => {
                 let text = self.string(word)?;
+                self.trace_assignment(a, Some(&text));
                 return self.assign_scalar(&a.name, text, a.append);
             }
             (_, AssignValue::Array(elements)) => elements,
@@ -1650,8 +1654,16 @@ impl<'a> Expander<'a> {
                 }
             }
         }
+        self.trace_assignment(a, None);
         self.session.vars.put_elements(&a.name, items, a.append)?;
         Ok(())
+    }
+
+    #[inline]
+    fn trace_assignment(&mut self, a: &Assignment, value: Option<&str>) {
+        if self.session.options.xtrace {
+            xtrace::assignment(self.session, self.ctx, a, value);
+        }
     }
 }
 
