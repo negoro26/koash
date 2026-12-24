@@ -3,9 +3,9 @@ use std::io::{Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
-use crate::Session;
 use crate::value::Code;
 use crate::value::StructuredDiagnostic;
+use crate::{Session, SessionSnapshot};
 use nix::sys::memfd::{MemFdCreateFlag, memfd_create};
 use shell_syntax::Span;
 use shell_syntax::ast::{Command, RedirectKind};
@@ -50,21 +50,17 @@ pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> St
 
 pub const STATE_FD: i32 = 63;
 
-fn state_file(session: &Session) -> Result<OwnedFd, StructuredDiagnostic> {
+pub(crate) fn state_file(state: &SessionSnapshot) -> Result<OwnedFd, StructuredDiagnostic> {
     let fd = memfd_create(c"koa-state", MemFdCreateFlag::MFD_CLOEXEC)
         .map_err(|e| diag_cause(Code::Spawn, "state handoff", e))?;
     let mut file = File::from(fd);
-    session.handoff().write_to(&mut file)?;
+    state.write_to(&mut file)?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| diag_cause(Code::Spawn, "state handoff", e))?;
     Ok(file.into())
 }
 
-pub(crate) fn handoff(
-    session: &Session,
-    ctx: &Ctx<'_>,
-    text: String,
-) -> Result<(Vec<String>, OwnedFd), StructuredDiagnostic> {
+pub(crate) fn argv(ctx: &Ctx<'_>, text: String) -> Result<Vec<String>, StructuredDiagnostic> {
     let exe = std::env::current_exe().map_err(|e| diag_cause(Code::Spawn, "current_exe", e))?;
     let mut argv = vec![exe.to_string_lossy().into_owned()];
     for arg in ctx.terminal.child_args() {
@@ -74,7 +70,7 @@ pub(crate) fn handoff(
     argv.push(STATE_FD.to_string());
     argv.push("-c".to_string());
     argv.push(text);
-    Ok((argv, state_file(session)?))
+    Ok(argv)
 }
 
 pub(crate) fn stage<'a>(
@@ -82,6 +78,6 @@ pub(crate) fn stage<'a>(
     ctx: &Ctx<'_>,
     text: String,
 ) -> Result<Stage<'a>, StructuredDiagnostic> {
-    let (argv, state) = handoff(session, ctx, text)?;
-    Ok(Stage::new(Kind::Detached(state), argv))
+    let state = state_file(&session.handoff())?;
+    Ok(Stage::new(Kind::Detached(state), argv(ctx, text)?))
 }

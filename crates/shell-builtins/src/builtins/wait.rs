@@ -321,7 +321,7 @@ fn wait_for(session: &mut Session, id: usize, through_stops: bool) -> Outcome {
         other => other,
     };
     match outcome {
-        Outcome::Finished(code) => session.retire_job(id, code),
+        Outcome::Finished(code) => session.retire_job(id, code, true),
         Outcome::Stopped(_) => {
             if let Some(job) = session.jobs.iter_mut().find(|j| j.id == id) {
                 job.state = JobState::Stopped;

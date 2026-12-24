@@ -1,6 +1,6 @@
 use shell_syntax::ast::{
-    Command, Compound, CompoundKind, FdVariable, Name, RedirectKind, Redirection, SimpleCommand,
-    Word, WordPart,
+    Command, Compound, CompoundKind, FdVariable, Name, Pipeline, RedirectKind, Redirection,
+    SimpleCommand, Word, WordPart,
 };
 
 use super::pipeline::Ctx;
@@ -50,6 +50,17 @@ pub(crate) fn simple(ctx: &Ctx<'_>, command: &SimpleCommand) -> String {
     pieces.join(" ")
 }
 
+pub(crate) fn pipeline(ctx: &Ctx<'_>, pipeline: &Pipeline) -> String {
+    let spelled = pipeline.commands.iter().map(|command| match command {
+        Command::Simple(command) => Some(simple(ctx, command)),
+        _ => None,
+    });
+    match spelled.collect::<Option<Vec<_>>>() {
+        Some(commands) if !pipeline.negated => commands.join(" | "),
+        _ => pipeline.span.slice(ctx.source).trim_end().to_string(),
+    }
+}
+
 pub(crate) fn command(ctx: &Ctx<'_>, command: &Command) -> String {
     match command {
         Command::Simple(command) => simple(ctx, command),
@@ -81,11 +92,17 @@ pub(crate) fn case_head(ctx: &Ctx<'_>, word: &Word) -> String {
     format!("case {} in ", word.span.slice(ctx.source))
 }
 
-pub(crate) fn header_part(ctx: &Ctx<'_>, compound: &Compound, at: usize) -> String {
+pub(crate) fn header_part<'a>(ctx: &Ctx<'a>, compound: &Compound, at: usize) -> &'a str {
     let CompoundKind::ArithFor { header, .. } = &compound.kind else {
-        return String::new();
+        return "";
     };
     let part = header.slice(ctx.source).split(';').nth(at);
     let part = part.unwrap_or("").trim_start();
-    format!("(({}))", if part.is_empty() { "1" } else { part })
+    if part.is_empty() { "1" } else { part }
+}
+
+pub(crate) fn arith_body<'a>(ctx: &Ctx<'a>, compound: &Compound) -> &'a str {
+    let text = without_redirections(ctx, compound);
+    let inner = text.strip_prefix("((").and_then(|t| t.strip_suffix("))"));
+    inner.unwrap_or(text)
 }

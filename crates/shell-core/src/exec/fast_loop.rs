@@ -572,6 +572,7 @@ struct FastLoop {
 fn can_fast_loop(session: &Session) -> bool {
     session.traps.values().all(String::is_empty)
         && !session.options.errexit
+        && !session.options.xtrace
         && !session.vars.has_isolated_frame()
         && !session.vars.has_refs()
 }

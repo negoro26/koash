@@ -21,13 +21,14 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Disown, &SIGNATURE, run_disown);
 
+pub(super) fn latest_first(jobs: &[&Job]) -> impl Iterator<Item = usize> {
+    let stopped = jobs.iter().rev().filter(|j| j.state == JobState::Stopped);
+    let running = jobs.iter().rev().filter(|j| j.state == JobState::Running);
+    stopped.chain(running).map(|job| job.id)
+}
+
 pub(super) fn find(jobs: &[&Job], spec: &str) -> Result<usize, String> {
     let missing = || format!("{spec}: no such job");
-    let latest_first = || {
-        let stopped = jobs.iter().rev().filter(|j| j.state == JobState::Stopped);
-        let running = jobs.iter().rev().filter(|j| j.state == JobState::Running);
-        stopped.chain(running).map(|job| job.id)
-    };
     let Some(name) = spec.strip_prefix('%') else {
         let pid = spec.parse::<i32>().ok();
         return jobs
@@ -37,8 +38,10 @@ pub(super) fn find(jobs: &[&Job], spec: &str) -> Result<usize, String> {
             .ok_or_else(missing);
     };
     let found = match name {
-        "" | "%" | "+" => latest_first().next(),
-        "-" => latest_first().nth(1).or_else(|| latest_first().next()),
+        "" | "%" | "+" => latest_first(jobs).next(),
+        "-" => latest_first(jobs)
+            .nth(1)
+            .or_else(|| latest_first(jobs).next()),
         _ => match name.parse::<usize>() {
             Ok(id) => jobs.iter().map(|job| job.id).find(|known| *known == id),
             Err(_) => {

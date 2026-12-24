@@ -18,6 +18,7 @@ pub enum InputMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     Any,
+    Unlisted,
     SoleStage,
 }
 

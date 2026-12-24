@@ -22,7 +22,12 @@ fn run(
 ) {
     let status = session.last_status;
     session.busy_traps.push(name);
-    if let Err(diag) = run_text(session, text, line, terminal, registry) {
+    let ran = if name == EXIT {
+        run_text(session, text, line, terminal, registry)
+    } else {
+        session.trace_deeper(|s| run_text(s, text, line, terminal, registry))
+    };
+    if let Err(diag) = ran {
         Sink::from_fds(&session.fds, terminal).diag(&diag);
     }
     session.busy_traps.pop();
@@ -167,8 +172,14 @@ pub(crate) fn leave_function(
     if matches!(flow, Flow::Exit | Flow::Abort) {
         return;
     }
-    run_once(session, RETURN, terminal, registry);
+    fire_return(session, terminal, registry);
     resume(session, withheld);
+}
+
+pub fn fire_return(session: &mut Session, terminal: Terminal, registry: &'static dyn Registry) {
+    if session.flow == Flow::Next && session.exit_requested().is_none() {
+        run_once(session, RETURN, terminal, registry);
+    }
 }
 
 pub(crate) fn fire_pending(

@@ -15,6 +15,7 @@ use crate::{
 };
 use nix::unistd::Pid;
 use shell_syntax::Span;
+use shell_syntax::ast::Pipeline;
 
 use super::builtin::ReadBound;
 use super::detach::{self, STATE_FD};
@@ -51,6 +52,7 @@ pub(crate) struct Plan<'scope, 'env> {
     pub ctx: &'env Ctx<'env>,
     pub scope: &'scope Scope<'scope, 'env>,
     pub background: bool,
+    pub pipeline: &'env Pipeline,
 }
 
 pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), SpawnError> {
@@ -234,7 +236,8 @@ pub(crate) fn spawn_procsubst(
         .get(2..)
         .and_then(|rest| rest.strip_suffix(')'))
         .ok_or_else(|| fail("process substitution", &"malformed body"))?;
-    let (argv, state) = detach::handoff(session, ctx, body.to_string())?;
+    let argv = detach::argv(ctx, body.to_string())?;
+    let state = session.trace_deeper(|s| detach::state_file(&s.handoff_with_jobs()))?;
     let (reader, writer) = pipe().map_err(|e| fail("pipe", &e.diag.message))?;
     let mut shared = Vec::new();
     let mut stdio = |fds: &Fds, num: u32| -> Result<Stdio, StructuredDiagnostic> {

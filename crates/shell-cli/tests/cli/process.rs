@@ -445,3 +445,116 @@ fn output_that_cannot_reach_the_shells_stdout_fails_the_command_in_every_surface
     }
     Ok(())
 }
+
+#[test]
+fn start_flags_combine_in_every_order() -> Test {
+    let dir = Scratch::new("start-flags")?;
+    std::fs::write(dir.join("s.sh"), "echo \"$0|$1\"\n")?;
+    let strict = "echo \"$-|$0|$*\"; false | true; echo after";
+    for args in [
+        &["-euo", "pipefail", "-c", strict, "n", "a", "b"][..],
+        &["-eu", "-o", "pipefail", "-c", strict, "n", "a", "b"],
+        &["-c", "-euo", "pipefail", strict, "n", "a", "b"],
+        &["-ceuo", "pipefail", "--", strict, "n", "a", "b"],
+        &[
+            "--norc",
+            "-e",
+            "--noprofile",
+            "-uo",
+            "pipefail",
+            "--login",
+            "-c",
+            strict,
+            "n",
+            "a",
+            "b",
+        ],
+        &["-oeu", "pipefail", "-lc", strict, "n", "a", "b"],
+    ] {
+        let out = run(&dir, KOA, args, None)?;
+        let (flags, rest) = out.stdout.split_once('|').ok_or("no flags")?;
+        assert!(
+            flags.contains('e') && flags.contains('u'),
+            "{args:?} {flags}"
+        );
+        assert_eq!((rest, out.code), ("n|a b\n", 1), "{args:?} {}", out.stderr);
+    }
+    for (args, stdout) in [
+        (&["-e", "+e", "-c", "false; echo on"][..], "on\n"),
+        (
+            &["-o", "errexit", "+o", "errexit", "-c", "false; echo on"],
+            "on\n",
+        ),
+        (&["-O", "nullglob", "-c", "echo x /nope*"], "x\n"),
+        (
+            &["-O", "nullglob", "+O", "nullglob", "-c", "echo /nope*"],
+            "/nope*\n",
+        ),
+        (&["--noprofile", "--norc", "s.sh", "-c"], "s.sh|-c\n"),
+        (&["-", "s.sh", "a"], "s.sh|a\n"),
+        (&["-norc", "-noprofile", "-c", "echo hi"], "hi\n"),
+        (&["--rcfile", "missing", "-c", "echo hi"], "hi\n"),
+        (
+            &["--init-file", "s.sh", "-ic", "echo hi", "n", "a"],
+            "n|a\nhi\n",
+        ),
+        (&["--norc", "--rcfile", "s.sh", "-ic", "echo hi"], "hi\n"),
+    ] {
+        let out = run(&dir, KOA, args, None)?;
+        assert_eq!((out.stdout.as_str(), out.code), (stdout, 0), "{args:?}");
+    }
+    let piped = run(
+        &dir,
+        KOA,
+        &["-es", "--", "a"],
+        Some("echo $1\nfalse\necho no\n"),
+    )?;
+    assert_eq!((piped.stdout.as_str(), piped.code), ("a\n", 1));
+    Ok(())
+}
+
+#[test]
+fn start_flags_koa_cannot_honour_are_refused_with_status_2() -> Test {
+    let dir = Scratch::new("bad-start-flags")?;
+    for (args, message) in [
+        (&["--bogus", "-c", "echo hi"][..], "--bogus: invalid option"),
+        (&["--bogus"], "--bogus: invalid option"),
+        (&["-z", "-c", "echo hi"], "-z: invalid option"),
+        (&["--posix", "-c", "echo hi"], "--posix: not supported"),
+        (&["-vc", "echo hi"], "-v (verbose): not supported"),
+        (&["-o", "posix", "-c", "echo hi"], "-o posix: not supported"),
+        (
+            &["-o", "bogus", "-c", "echo hi"],
+            "-o bogus: invalid option",
+        ),
+        (
+            &["-O", "lastpipe", "-c", "echo hi"],
+            "-O lastpipe: not supported",
+        ),
+        (&["+B", "-c", "echo hi"], "+B (braceexpand): not supported"),
+        (&["--rcfile"], "--rcfile requires a file"),
+        (&["-c"], "-c requires a command string"),
+        (&["-euo"], "-o requires an option name"),
+    ] {
+        let out = run(&dir, KOA, args, None)?;
+        assert_eq!((out.stdout.as_str(), out.code), ("", 2), "{args:?}");
+        assert_eq!(out.stderr, format!("koa: {message}\n"), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn jobs_reports_a_finished_job_one_time_and_only_where_it_was_started() -> Test {
+    let dir = Scratch::new("finished-jobs")?;
+    let out = koa(
+        &dir,
+        "(exit 3) & while [ -n \"$(jobs)\" ]; do sleep 0.01; done; jobs -p; jobs -r; jobs -n; jobs",
+    )?;
+    assert_eq!(
+        out.stdout,
+        format!("[1]+  {:<27}(exit 3)\n", "Exit 3"),
+        "{}",
+        out.stderr
+    );
+    Ok(())
+}

@@ -9,7 +9,7 @@ use crate::policy::confine::Ceiling;
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::io::Fds;
 use crate::state::options::Options;
-use crate::state::session::{Flow, Function, Functions, Session};
+use crate::state::session::{Flow, Function, Functions, JobNote, Session};
 use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
 use crate::state::vars::{FrameKind, Vars, VarsSnapshot};
 use crate::stored_path;
@@ -114,6 +114,13 @@ pub(crate) struct SessionState {
     announced: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     traced: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    trace_depth: u32,
+    trace_shown: bool,
+}
+
+fn is_zero(depth: &u32) -> bool {
+    *depth == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +130,8 @@ pub struct SessionSnapshot {
     vars: VarsSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox: Option<SandboxPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    jobs: Vec<JobNote>,
 }
 
 impl SessionSnapshot {
@@ -167,6 +176,8 @@ struct Saved {
     exit_request: Option<Status>,
     owns_process: bool,
     shell: u32,
+    jobs_from: usize,
+    last_background: Option<i32>,
 }
 
 impl Session {
@@ -186,6 +197,8 @@ impl Session {
                 .traced()
                 .map(|(name, action)| (name.clone(), action.clone()))
                 .collect(),
+            trace_depth: self.trace_depth,
+            trace_shown: self.trace_shown,
         }
     }
 
@@ -204,6 +217,8 @@ impl Session {
         self.functions = state.functions;
         self.ignored_on_entry = state.ignored_on_entry;
         self.announced = state.announced;
+        self.trace_depth = state.trace_depth;
+        self.trace_shown = state.trace_shown;
         for (name, action) in state.traced {
             self.traps.insert(&name, action);
         }
@@ -233,9 +248,12 @@ impl Session {
             exit_request: self.exit_request.take(),
             owns_process: std::mem::replace(&mut self.owns_process, false),
             shell: self.shell,
+            jobs_from: self.jobs_from,
+            last_background: self.vars.last_background(),
         };
         self.shells += 1;
         self.shell = self.shells;
+        self.shell_chain.push(self.shell);
         self.vars.push_frame(FrameKind::Isolated);
         saved
     }
@@ -249,6 +267,9 @@ impl Session {
         self.exit_request = saved.exit_request;
         self.owns_process = saved.owns_process;
         self.shell = saved.shell;
+        self.shell_chain.pop();
+        self.jobs_from = saved.jobs_from;
+        self.vars.set_last_background(saved.last_background);
         self.flow = Flow::Next;
         self.last_status = status;
     }
@@ -265,6 +286,7 @@ impl Session {
             state: self.state(),
             vars: self.vars.snapshot(),
             sandbox: None,
+            jobs: Vec::new(),
         }
     }
 
@@ -272,6 +294,13 @@ impl Session {
         SessionSnapshot {
             sandbox: Some(self.sandbox().clone()),
             ..self.snapshot()
+        }
+    }
+
+    pub(crate) fn handoff_with_jobs(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            jobs: self.job_notes(),
+            ..self.handoff()
         }
     }
 
@@ -300,6 +329,7 @@ impl Session {
             self.seal_deny_all();
             return Err(refusal.into_diag());
         }
+        self.inherit_jobs(std::mem::take(&mut snapshot.jobs));
         self.adopt(snapshot);
         Ok(())
     }

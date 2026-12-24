@@ -23,6 +23,7 @@ pub use datum::Datum;
 pub use fit::{TableStyle, render_fitted};
 pub use json::{Records, StructuredRecord, write_json_str, write_u64_ascii};
 pub use line::Line;
+pub(crate) use redact::{PATTERN_SPECIAL, REGEX_SPECIAL};
 pub use redact::{Redactor, SeenSecrets};
 pub use rows::{CellValue, Record, RowSink, Rows};
 pub use schema::{ColType, Column, Schema, TextForm};

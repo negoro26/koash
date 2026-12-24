@@ -24,12 +24,14 @@ use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
 use super::quote::{Quote, quote};
 use super::redirect;
 use super::sink::{Base, Sink, Terminal};
+use super::spell;
 use super::timing;
 use super::traps;
 use super::wiring::{
     Copying, Launched, Link, Plan, any_open_for_output, copy_files, finish_foreground,
     launch_external, pipe, read_bounded, read_pipe_watching,
 };
+use super::xtrace;
 
 pub use crate::Flow;
 
@@ -577,6 +579,7 @@ pub(crate) fn run_pipeline(
             ctx,
             scope,
             background,
+            pipeline,
         };
         run_stages(session, stages.as_slice(), &plan, pipefail)
     });
@@ -827,6 +830,12 @@ fn build_simple<'a>(
         end_temporary(session, saved);
         expanded?;
     }
+    let traced = if session.options.xtrace {
+        let shown = std::mem::take(&mut session.trace_shown);
+        (!shown && !argv.is_empty()).then(|| argv.clone())
+    } else {
+        None
+    };
     let bypass = peel_command(&mut argv);
     let replaces = argv.first().is_some_and(|name| name == "exec");
     if replaces && argv.len() > 1 {
@@ -848,9 +857,14 @@ fn build_simple<'a>(
         };
         let sole = builtin.is_some_and(|b| b.signature().placement == Placement::SoleStage);
         if !alone && (function.is_some() || sole) {
+            if let Some(argv) = &traced {
+                xtrace::command(session, ctx, &env, argv);
+            }
             session.announced = true;
+            session.trace_shown = traced.is_some();
             let stage = detach::stage(session, ctx, argv_text(&env, &argv));
             session.announced = false;
+            session.trace_shown = false;
             let mut stage = stage?;
             stage.redirs = &simple.redirections;
             return Ok(stage);
@@ -870,6 +884,9 @@ fn build_simple<'a>(
             }
         }
     };
+    if let Some(argv) = traced {
+        xtrace::command(session, ctx, &env, &argv);
+    }
     if alone && !matches!(kind, Kind::Inline(Inline::Function(_))) {
         let last = argv.last().map_or("", String::as_str);
         session.vars.set_last_arg(last);
@@ -957,7 +974,12 @@ fn starts_directly(session: &Session, ctx: &Ctx<'_>, command: &Command) -> bool 
         Some([WordPart::Literal { text, .. }]) => text,
         _ => return false,
     };
-    simple.assignments.is_empty()
+    let quiet = |a: &Assignment| {
+        a.index.is_none()
+            && !a.append
+            && matches!(&a.value, AssignValue::Scalar(word) if expands_quietly(word))
+    };
+    simple.assignments.iter().all(quiet)
         && ctx.registry.lookup(name).is_none()
         && session.function(name).is_none()
         && simple.words.iter().all(expands_quietly)
@@ -1397,19 +1419,14 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             aborted,
         };
     };
-    let summary = stages
-        .iter()
-        .map(Stage::summary)
-        .collect::<Vec<_>>()
-        .join(" | ");
     if plan.background {
         let last = launched.last_pid.unwrap_or(pgid);
-        session.vars.set_last_background(last.as_raw());
+        session.vars.set_last_background(Some(last.as_raw()));
         let id = session.add_job(
             pgid,
             launched.pids,
             launched.last_pid.map_or(Last::None, Last::Live),
-            summary,
+            spell::pipeline(plan.ctx, plan.pipeline),
             JobState::Running,
         );
         if session.shell() == 0 && (session.interactive() || !session.owns_process) {
@@ -1422,6 +1439,11 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             aborted,
         };
     }
+    let summary = stages
+        .iter()
+        .map(Stage::summary)
+        .collect::<Vec<_>>()
+        .join(" | ");
     let watch = launched.last_pid.filter(|_| last_done.is_none());
     let finished = finish_foreground(
         session,

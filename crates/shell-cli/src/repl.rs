@@ -6,6 +6,7 @@ use shell_core::value::Status;
 use shell_core::{Session, reap_background_jobs};
 use shell_syntax::needs_more_input;
 
+use crate::invocation::{Flags, StartupFile};
 use crate::surface::{self, SurfaceMode};
 use crate::tui::{LineEditor, ReadLineResult};
 
@@ -25,7 +26,7 @@ fn exec_line(session: &mut Session, sink: &Base, line: &str) -> Status {
     }
 }
 
-pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
+pub fn run_interactive(force_tsp: bool, startup_file: StartupFile, flags: Flags) -> ExitCode {
     let mut session = match Session::new(true) {
         Ok(s) => s,
         Err(diag) => {
@@ -37,10 +38,13 @@ pub fn run_interactive(force_tsp: bool, read_rc: bool) -> ExitCode {
     session
         .vars
         .set_last_arg(&crate::run::invoked_path(&session));
+    for (id, on) in flags {
+        session.set_option(id, on);
+    }
 
     let mut editor = LineEditor::new();
     let sink = Base::tty(surface::terminal(SurfaceMode::detect(force_tsp)));
-    if read_rc && let Some(code) = crate::rc::run_startup_file(&mut session, &sink) {
+    if let Some(code) = crate::rc::run_startup_file(&mut session, &sink, startup_file) {
         return ExitCode::from(code);
     }
     let mut pending = String::new();

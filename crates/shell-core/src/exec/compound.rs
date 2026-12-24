@@ -15,6 +15,7 @@ use super::redirect;
 use super::select;
 use super::spell;
 use super::traps;
+use super::xtrace;
 
 const MAX_CALL_DEPTH: u32 = 2000;
 
@@ -97,11 +98,47 @@ fn announce_now(
     Ok(())
 }
 
+#[inline]
+fn trace(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>, text: impl FnOnce() -> String) {
+    if session.options.xtrace {
+        session.vars.set_lineno(ctx.line_at(compound.span.start));
+        xtrace::line(session, ctx, text().trim_end());
+    }
+}
+
+#[inline]
+fn eval_shown<'a>(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    expr: &Arith,
+    written: impl FnOnce() -> &'a str,
+) -> Run<i64> {
+    if session.options.xtrace {
+        return eval_traced(session, compound, ctx, expr, written());
+    }
+    eval(session, ctx, expr)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_traced(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    expr: &Arith,
+    written: &str,
+) -> Run<i64> {
+    session.vars.set_lineno(ctx.line_at(compound.span.start));
+    expand(session, ctx, true, |e| e.arith_traced(expr, written))
+}
+
 fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
     let written = || spell::without_redirections(ctx, compound).to_string();
     match &compound.kind {
         CompoundKind::Brace(items) => list(session, items, ctx),
         CompoundKind::Subshell(items) => Outcome::of(session.scoped(|s| {
+            s.hide_outer_jobs();
             s.fds = s.without_coprocs(&s.fds);
             run_list(s, items, ctx);
             traps::run_exit_trap(s, ctx.terminal, ctx.registry)
@@ -138,17 +175,17 @@ fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcom
             |_| Ok(()),
         ),
         CompoundKind::For { var, words, body } => {
+            let text = || spell::loop_head(ctx, "for", var, words.as_deref());
             let head = |s: &mut Session| {
-                announce(s, compound, ctx, || {
-                    spell::loop_head(ctx, "for", var, words.as_deref())
-                })
+                trace(s, compound, ctx, text);
+                announce(s, compound, ctx, text)
             };
             for_in(session, var, words.as_deref(), body, ctx, head)
         }
         CompoundKind::Select { var, words, body } => {
-            if let Err(out) = announce(session, compound, ctx, || {
-                spell::loop_head(ctx, "select", var, words.as_deref())
-            }) {
+            let text = || spell::loop_head(ctx, "select", var, words.as_deref());
+            trace(session, compound, ctx, text);
+            if let Err(out) = announce(session, compound, ctx, text) {
                 return out;
             }
             select::run(session, ctx, var, words.as_deref(), body)
@@ -160,19 +197,15 @@ fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcom
             step,
             body,
             ..
-        } => {
-            let part = |s: &mut Session, at: usize| {
-                announce(s, compound, ctx, || spell::header_part(ctx, compound, at))
-            };
-            arith_for(
-                session,
-                [init.as_ref(), cond.as_ref(), step.as_ref()],
-                body,
-                ctx,
-                part,
-            )
-        }
+        } => arith_for(
+            session,
+            [init.as_ref(), cond.as_ref(), step.as_ref()],
+            body,
+            ctx,
+            compound,
+        ),
         CompoundKind::Case { word, arms } => {
+            trace(session, compound, ctx, || spell::case_head(ctx, word));
             if let Err(out) = announce(session, compound, ctx, || spell::case_head(ctx, word)) {
                 return out;
             }
@@ -204,8 +237,11 @@ fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcom
             finished(session, status)
         }
         CompoundKind::Arith(expr) => {
-            match announce(session, compound, ctx, written).and_then(|()| eval(session, ctx, expr))
-            {
+            match announce(session, compound, ctx, written).and_then(|()| {
+                eval_shown(session, compound, ctx, expr, || {
+                    spell::arith_body(ctx, compound)
+                })
+            }) {
                 Ok(value) => Outcome::of(Status::from_success(value != 0)),
                 Err(out) => out,
             }
@@ -466,19 +502,41 @@ pub(super) fn resume_after_body_fail(
     iterate_from(session, ctx, body, status, head, tail)
 }
 
+#[cold]
+#[inline(never)]
+fn watched_part(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    at: usize,
+    expr: Option<&Arith>,
+) -> Run<i64> {
+    let written = spell::header_part(ctx, compound, at);
+    announce(session, compound, ctx, || format!("(({written}))"))?;
+    match expr {
+        Some(expr) => eval_shown(session, compound, ctx, expr, || written),
+        None => {
+            trace(session, compound, ctx, || "(( 1 ))".to_string());
+            Ok(1)
+        }
+    }
+}
+
 #[inline(never)]
 fn arith_for(
     session: &mut Session,
     [init, cond, step]: [Option<&Arith>; 3],
     body: &[ListItem],
     ctx: &Ctx<'_>,
-    part: impl Fn(&mut Session, usize) -> Run<()>,
+    compound: &Compound,
 ) -> Outcome {
     if let Some(outcome) = fast_loop::try_arith_for(session, init, cond, step, body, ctx) {
         return outcome;
     }
     let run = |s: &mut Session, at: usize, expr: Option<&Arith>| {
-        part(s, at)?;
+        if s.options.xtrace || s.debug_armed() {
+            return watched_part(s, compound, ctx, at, expr);
+        }
         expr.map_or(Ok(1), |expr| eval(s, ctx, expr))
     };
     if let Err(out) = run(session, 0, init) {

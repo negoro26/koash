@@ -10,7 +10,10 @@ const MASK: &str = "[REDACTED]";
 const MAX_LINE_NEEDLES: usize = 512;
 const MAX_LINE_BYTES: usize = SeenSecrets::MAX_BYTES;
 
-const FORMS: [fn(&str) -> String; 12] = [
+pub(crate) const PATTERN_SPECIAL: &str = "\\*?[]()|!@+";
+pub(crate) const REGEX_SPECIAL: &str = "\\.+*?()|[]{}^$";
+
+const FORMS: [fn(&str) -> String; 14] = [
     str::to_string,
     json_escaped,
     json_ascii,
@@ -23,6 +26,8 @@ const FORMS: [fn(&str) -> String; 12] = [
     ansi_c_ascii,
     ansi_c_printf,
     printf_quoted,
+    |secret| backslashed(secret, PATTERN_SPECIAL),
+    |secret| backslashed(secret, REGEX_SPECIAL),
 ];
 
 #[derive(Default, Clone)]
@@ -93,6 +98,16 @@ fn json_ascii(secret: &str) -> String {
 fn double_quoted(secret: &str) -> String {
     secret.chars().fold(String::new(), |mut out, ch| {
         if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+        out
+    })
+}
+
+fn backslashed(secret: &str, special: &str) -> String {
+    secret.chars().fold(String::new(), |mut out, ch| {
+        if special.contains(ch) {
             out.push('\\');
         }
         out.push(ch);
