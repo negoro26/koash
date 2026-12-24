@@ -72,6 +72,7 @@ pub struct Parser<'a> {
     pub(crate) ahead: Option<Token>,
     pub(crate) next_role: NextWordRole,
     pub(crate) resume: Option<usize>,
+    pub(crate) heredocs: Vec<(usize, usize)>,
     pub(crate) depth: usize,
     pub(crate) dangling: bool,
     pub(crate) in_test: bool,
@@ -91,6 +92,7 @@ impl<'a> Parser<'a> {
             ahead: None,
             next_role: NextWordRole::Plain,
             resume: None,
+            heredocs: Vec::new(),
             depth: 0,
             dangling: false,
             in_test: false,
@@ -814,6 +816,7 @@ impl<'a> Parser<'a> {
     }
 
     fn finish_function(&mut self, start: usize, name: FunctionName) -> PResult<Command> {
+        let before = self.heredocs.len();
         self.skip_newlines()?;
         let op = self.look()?;
         let body = match (op, self.front_text().and_then(reserved::lookup)) {
@@ -831,10 +834,17 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
+        let own = &self.heredocs[before..];
+        let heredocs = own
+            .iter()
+            .find(|(body, _)| *body > self.last_end)
+            .zip(own.last())
+            .map(|((from, _), (_, to))| self.sp(*from, *to));
         Ok(Command::Function(FunctionDef {
             name,
             body: Box::new(body),
             span: self.sp(start, self.last_end),
+            heredocs,
         }))
     }
 

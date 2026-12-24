@@ -12,6 +12,7 @@ use shell_core::value::{Code, Status, Value};
 use shell_core::{ByteSource, Endpoint, Session, Stream, VarValue, Variable};
 use shell_syntax::ast::Name;
 
+use super::declare::Target;
 use super::fs_ops::fail;
 use crate::builtin;
 use shell_core::exec::args::Args;
@@ -629,9 +630,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             fail(session, Code::Read, err.to_string());
         }
     } else {
-        let mut names = Vec::with_capacity(args.operands.len());
+        let mut targets = Vec::with_capacity(args.operands.len());
         for operand in &args.operands {
-            let Some(name) = Name::parse(operand) else {
+            let Some(target) = Target::parse(operand) else {
                 fail(
                     session,
                     Code::Read,
@@ -639,19 +640,19 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 );
                 return Ok(Value::Empty);
             };
-            names.push(name);
+            targets.push(target);
         }
         let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
-        let last = names.len() - 1;
-        for (i, name) in names.iter().enumerate() {
+        let last = targets.len() - 1;
+        for (i, target) in targets.iter().enumerate() {
             let word = if i < last {
                 splitter.next_word().unwrap_or_default()
             } else {
                 splitter.last_word()
             };
             let value = String::from_utf8_lossy(&word).into_owned();
-            if let Err(err) = session.vars.set_scalar(name, value) {
-                fail(session, Code::Read, err.to_string());
+            if let Err(diag) = target.assign(session, value) {
+                session.report(diag);
                 return Ok(Value::Empty);
             }
         }

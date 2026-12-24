@@ -124,6 +124,7 @@ A builtin that shares its name with a coreutils, grep, findutils or procps progr
 | Area | koa | System program |
 | --- | --- | --- |
 | `$( )` over invalid UTF-8 | A variable holds text, so each invalid sequence becomes `U+FFFD`. | bash keeps the bytes. |
+| `BASH_FUNC_f%%` in the environment with another line after the function | Ignores the value and says so. | bash defines `f` and drops the other lines. |
 | `cat a b \| grep x`, where `a` has no final newline | The rows of each file stay apart. | The last line of `a` and the first line of `b` are one line of the stream. |
 
 ### Safe edits with hashline

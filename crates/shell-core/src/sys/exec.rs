@@ -327,6 +327,7 @@ fn prepare(
     if let Some(pairs) = session.vars.exported_env() {
         command.env_clear().envs(pairs.iter().map(|(k, v)| (k, v)));
     }
+    command.envs(session.exported_functions());
     command.envs(spec.env.iter().map(|(k, v)| (k, v)));
     let program_path = command.get_program().to_owned();
     command.env("_", program_path);
@@ -485,7 +486,7 @@ pub fn resume_group(pgid: Pid) {
     let _ = killpg(pgid, Signal::SIGCONT);
 }
 
-const FINISHED_JOBS_KEPT: usize = 64;
+const FINISHED_JOBS_KEPT: usize = 4096;
 
 fn poll_job(job: &mut Job) -> Option<Status> {
     loop {

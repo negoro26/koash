@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use shell_core::exec::sink::Terminal;
-use shell_core::value::{Code, Value};
-use shell_core::{CaseAttr, Session, VarValue, Variable};
+use shell_core::value::{Code, Status, StructuredDiagnostic, Value};
+use shell_core::{CaseAttr, Function, Session, VarValue, Variable};
 use shell_syntax::ast::{Assignment, Command, Name};
 
 use super::fs_ops::fail;
@@ -109,6 +109,7 @@ static EXPORT_SIG: Signature = Signature {
     description: "Export environment variables",
     flags: &[
         Flag::short_switch('n', "remove the export attribute"),
+        Flag::short_switch('f', "export functions"),
         Flag::short_switch('p', "display declarations"),
     ],
     strict_options: true,
@@ -156,8 +157,22 @@ pub(super) static READONLY: Decl = Decl {
 };
 pub(super) static EXPORT: Decl = Decl { spec: &EXPORT_SPEC };
 
+enum FunctionList {
+    Names,
+    Attributes,
+    Definitions,
+}
+
 enum Request<'a> {
-    Functions(&'a [&'a str]),
+    Functions {
+        list: FunctionList,
+        exported: bool,
+        names: &'a [&'a str],
+    },
+    ExportFunctions {
+        names: &'a [&'a str],
+        on: bool,
+    },
     Declarations {
         keep: fn(&Variable) -> bool,
         names: &'a [&'a str],
@@ -173,10 +188,42 @@ enum Request<'a> {
 
 fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
     let names = &args.operands[..];
+    if spec.implied == Implied::Export && args.has("f") {
+        return if names.is_empty() {
+            Request::Functions {
+                list: FunctionList::Definitions,
+                exported: true,
+                names,
+            }
+        } else {
+            Request::ExportFunctions {
+                names,
+                on: !args.has("n"),
+            }
+        };
+    }
     match spec.listing {
         Listing::Declare => {
-            if args.has("f") || args.has("F") {
-                return Request::Functions(names);
+            if args.has("F") {
+                return Request::Functions {
+                    list: if names.is_empty() || args.has("p") {
+                        FunctionList::Attributes
+                    } else {
+                        FunctionList::Names
+                    },
+                    exported: args.has("x"),
+                    names,
+                };
+            }
+            if args.has("f") && args.has("x") && !names.is_empty() {
+                return Request::ExportFunctions { names, on: true };
+            }
+            if args.has("f") {
+                return Request::Functions {
+                    list: FunctionList::Names,
+                    exported: args.has("x"),
+                    names,
+                };
             }
             if args.has("p") {
                 return Request::Declarations {
@@ -236,7 +283,19 @@ fn run_decl(spec: &Spec, session: &mut Session, args: &[String]) -> Run {
         return Ok(Value::Empty);
     }
     match request(spec, &args, session.vars.in_function()) {
-        Request::Functions(names) => Ok(list_functions(session, names)),
+        Request::Functions {
+            list,
+            exported,
+            names,
+        } => Ok(list_functions(session, &list, exported, names)),
+        Request::ExportFunctions { names, on } => {
+            for name in names {
+                if !session.export_function(name, on) {
+                    refuse(session, spec, format!("{name}: not a function"));
+                }
+            }
+            Ok(Value::Empty)
+        }
         Request::Declarations { keep, names } => {
             Ok(list_declarations(session, spec.sig.name, names, keep))
         }
@@ -439,6 +498,9 @@ fn apply_operand(
                 refuse(session, spec, err);
                 return false;
             }
+            if session.options.allexport && !local && !session.vars.is_set(op.name.as_str()) {
+                session.vars.set_exported(&op.name, true);
+            }
             true
         }
         Action::Element(subscript) => {
@@ -532,6 +594,51 @@ fn is_array(session: &Session, name: &Name) -> bool {
     )
 }
 
+pub(super) struct Target<'a> {
+    name: Name,
+    subscript: &'a str,
+}
+
+impl<'a> Target<'a> {
+    pub(super) fn parse(text: &'a str) -> Option<Self> {
+        let op = parse_operand(text).filter(|op| matches!(op.action, Action::Bare))?;
+        let subscript = &text[op.name.as_str().len()..];
+        (subscript != "[]").then_some(Self {
+            name: op.name,
+            subscript,
+        })
+    }
+
+    pub(super) fn whole(&self) -> Option<&Name> {
+        self.subscript.is_empty().then_some(&self.name)
+    }
+
+    pub(super) fn assign(
+        &self,
+        session: &mut Session,
+        text: String,
+    ) -> Result<(), StructuredDiagnostic> {
+        let ctx = Ctx::new(Terminal::PLAIN, &crate::BUILTINS, "");
+        let mut expander = Expander::new(session, &ctx);
+        if self.subscript.is_empty() {
+            return expander
+                .assign_scalar(&self.name, text, false)
+                .map_err(|err| err.diag);
+        }
+        let place = format!("{}{}", self.name, self.subscript);
+        let assignment = sole_assignment(&format!("{place}={}", quote(&text, Quote::Single)))
+            .ok_or_else(|| {
+                StructuredDiagnostic::new(
+                    Code::Subscript,
+                    format!("{place}: bad array subscript"),
+                    None,
+                    None,
+                )
+            })?;
+        expander.assign(&assignment).map_err(|err| err.diag)
+    }
+}
+
 fn sole_assignment(source: &str) -> Option<Assignment> {
     let mut program = shell_syntax::parse(source).ok()?;
     let item = program.items.pop().filter(|_| program.items.is_empty())?;
@@ -574,18 +681,36 @@ fn assign_source(
     }
 }
 
-fn list_functions(session: &mut Session, names: &[&str]) -> Value {
+fn describe_function(name: &str, function: &Function, list: &FunctionList) -> String {
+    let attributes = if function.exported { "fx" } else { "f" };
+    match list {
+        FunctionList::Names => name.to_string(),
+        FunctionList::Attributes => format!("declare -{attributes} {name}"),
+        FunctionList::Definitions => {
+            format!("{}\ndeclare -{attributes} {name}", function.text())
+        }
+    }
+}
+
+fn list_functions(
+    session: &mut Session,
+    list: &FunctionList,
+    exported: bool,
+    names: &[&str],
+) -> Value {
     let mut lines = Vec::new();
     if names.is_empty() {
-        for name in session.functions.keys() {
-            lines.push(name.to_string());
+        for (name, function) in session.functions.iter() {
+            if function.exported || !exported {
+                lines.push(describe_function(name.as_str(), function, list));
+            }
         }
     } else {
         for name in names {
-            if session.functions.contains_key(*name) {
-                lines.push((*name).to_string());
+            if let Some(function) = session.function(name) {
+                lines.push(describe_function(name, function, list));
             } else {
-                fail(session, Code::Func, format!("declare: {name}: not found"));
+                session.report_status(Status::FAILURE);
             }
         }
     }

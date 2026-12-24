@@ -57,7 +57,7 @@ fn run_set(session: &mut Session, args: &[String]) -> Run {
     let mut ignored = Vec::new();
     for (id, enable) in changes {
         let changes_state = session.options.get(id) != enable;
-        session.options.set(id, enable);
+        session.set_option(id, enable);
         if changes_state && matches!(id.def().effect, Effect::Inert { .. }) {
             ignored.push(id.def().name);
         }

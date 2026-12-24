@@ -127,6 +127,7 @@ codes! {
     UnexpectedToken => "E_UNEXPECTED_TOKEN",
     Unsupported => "E_UNSUPPORTED",
     UnterminatedHeredoc => "E_UNTERMINATED_HEREDOC",
+    FuncWarning => "W_FUNC",
     GetoptsWarning => "W_GETOPTS",
     GrepWarning => "W_GREP",
     PrintfWarning => "W_PRINTF",
@@ -138,7 +139,8 @@ impl Code {
         match self {
             Self::Args | Self::Ls | Self::Grep => Status::USAGE,
             Self::Killed => Status::KILLED,
-            Self::GetoptsWarning
+            Self::FuncWarning
+            | Self::GetoptsWarning
             | Self::GrepWarning
             | Self::PrintfWarning
             | Self::UnsupportedWarning => Status::OK,

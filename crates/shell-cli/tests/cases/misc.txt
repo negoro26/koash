@@ -305,7 +305,7 @@ interactive-comments
 #### options koa ignores prints exactly one notice and still runs
 ## stderr: xtrace
 ## stderr: monitor
-## stderr: allexport, keyword
+## stderr: keyword
 set -x; echo hi; set -ex; echo hi; set -o monitor; echo hi; set -euxo pipefail; echo hi; set -o allexport -o keyword; echo hi
 ---
 hi
@@ -313,6 +313,13 @@ hi
 hi
 hi
 hi
+
+#### a function in the environment is ignored when a second line follows it
+## stderr: W_FUNC
+env 'BASH_FUNC_f%%=() { echo hi; }
+echo more' /proc/$$/exe -c 'declare -F; f 2>/dev/null; echo $?'
+---
+127
 
 #### set -C refuses to overwrite an existing file and >| overrides it
 ## setup: : > a.txt

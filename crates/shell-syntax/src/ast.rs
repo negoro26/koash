@@ -216,6 +216,7 @@ pub struct FunctionDef {
     pub name: FunctionName,
     pub body: Box<Compound>,
     pub span: Span,
+    pub heredocs: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

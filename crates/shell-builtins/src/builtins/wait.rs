@@ -6,10 +6,13 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shell_core::value::Status;
-use shell_core::{JobState, KillSwitch, Session};
+use shell_core::{FinishedJob, JobState, KillSwitch, Session, reap_background_jobs_silent};
 
+use super::common::usage_error;
+use super::declare::Target;
 use crate::alone;
-use shell_core::exec::builtin::{Placement, Signature};
+use shell_core::exec::args::Args;
+use shell_core::exec::builtin::{Flag, Placement, Signature};
 use shell_core::exec::sink::Sink;
 
 const POLL_MIN: Duration = Duration::from_millis(1);
@@ -60,90 +63,227 @@ enum Outcome {
 static SIGNATURE: Signature = Signature {
     name: "wait",
     description: "Wait for background jobs to finish",
+    flags: &[
+        Flag::short_switch('n', "wait for the next job to finish"),
+        Flag::short_switch('f', "wait for the end of a job, not for a stop"),
+        Flag::valued('p', "", "store the process id of the job in a variable"),
+    ],
+    strict_options: true,
     placement: Placement::SoleStage,
     ..Signature::BASE
 };
 
 alone!(Wait, &SIGNATURE, wait_alone);
 
+const USAGE: &str = "wait [-fn] [-p var] [id ...]";
+
+struct Collected {
+    pid: Option<Pid>,
+    status: Status,
+}
+
+const NOTHING: Collected = Collected {
+    pid: None,
+    status: Status::NOT_FOUND,
+};
+
 fn wait_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let _guard = InterruptGuard::install(session.interactive());
-    let mut status = Status::OK;
-    if args.is_empty() {
+    let args = match Args::parse(&SIGNATURE, args) {
+        Ok(args) => args,
+        Err(diag) => {
+            sink.diag(&diag);
+            return Status::USAGE;
+        }
+    };
+    let target = match args.value("p").map(|text| (text, Target::parse(text))) {
+        None => None,
+        Some((_, Some(target))) => Some(target),
+        Some((text, None)) => {
+            sink.diag(&usage_error(
+                format!("wait: `{text}': not a valid identifier"),
+                USAGE,
+            ));
+            return Status::FAILURE;
+        }
+    };
+    if let Some(name) = target.as_ref().and_then(Target::whole)
+        && let Err(err) = session.vars.unset(name)
+    {
+        sink.stderr_line(&format!("koa: wait: {err}"));
+        return Status::FAILURE;
+    }
+    let through_stops = args.has("f");
+    let waited = if args.has("n") {
+        wait_next(session, sink, &args.operands, through_stops)
+    } else {
+        wait_each(session, sink, &args.operands, through_stops)
+    };
+    let done = match waited {
+        Ok(done) => done,
+        Err(status) => return status,
+    };
+    if let Some((target, pid)) = target.zip(done.pid)
+        && let Err(diag) = target.assign(session, pid.to_string())
+    {
+        sink.diag(&diag);
+        return Status::FAILURE;
+    }
+    done.status
+}
+
+fn wait_each(
+    session: &mut Session,
+    sink: &Sink,
+    operands: &[&str],
+    through_stops: bool,
+) -> Result<Collected, Status> {
+    if operands.is_empty() {
         let running: Vec<usize> = session
             .jobs
             .iter()
-            .filter(|j| j.state == JobState::Running)
+            .filter(|j| j.shell == session.shell() && (through_stops || running(j.state)))
             .map(|j| j.id)
             .collect();
         for id in running {
-            if settle(session, sink, id, &mut status).is_some() {
-                return status;
-            }
+            settle(session, sink, id, through_stops)?;
         }
-        return Status::OK;
+        return Ok(Collected {
+            pid: None,
+            status: Status::OK,
+        });
     }
-    for arg in args {
-        let id = match resolve(session, arg) {
-            Target::Job(id) => id,
-            Target::Finished(code) => {
-                status = code;
-                continue;
-            }
-            Target::Unknown => {
-                sink.stderr_line(&format!("wait: {arg}: not a job or child of this shell"));
-                status = Status::NOT_FOUND;
-                continue;
-            }
+    let mut last = NOTHING;
+    for operand in operands {
+        last = match resolve(session, sink, operand) {
+            Some(id) => settle(session, sink, id, through_stops)?,
+            None => NOTHING,
         };
-        if let Some(early) = settle(session, sink, id, &mut status) {
-            return early;
-        }
     }
-    status
+    Ok(last)
 }
 
-fn settle(session: &mut Session, sink: &Sink, id: usize, status: &mut Status) -> Option<Status> {
-    match wait_for(session, id) {
-        Outcome::Finished(code) => {
-            *status = code;
-            None
-        }
-        Outcome::Stopped(code) => Some(report_stopped(session, sink, id, code)),
-        Outcome::Interrupted => Some(Status::INTERRUPTED),
-        Outcome::Killed => Some(Status::KILLED),
+fn wait_next(
+    session: &mut Session,
+    sink: &Sink,
+    operands: &[&str],
+    through_stops: bool,
+) -> Result<Collected, Status> {
+    let wanted: Vec<usize> = operands
+        .iter()
+        .filter_map(|operand| resolve(session, sink, operand))
+        .collect();
+    if wanted.is_empty() && !operands.is_empty() {
+        return Ok(NOTHING);
     }
-}
-
-enum Target {
-    Job(usize),
-    Finished(Status),
-    Unknown,
-}
-
-fn resolve(session: &Session, operand: &str) -> Target {
-    let finished = |matches: &dyn Fn(&(usize, Pid, Status)) -> bool| {
-        session
-            .finished_jobs
+    let mut delay = POLL_MIN;
+    loop {
+        reap_background_jobs_silent(session);
+        let known = wanted
             .iter()
-            .rev()
-            .find(|entry| matches(entry))
-            .map_or(Target::Unknown, |&(_, _, code)| Target::Finished(code))
-    };
-    if let Some(id) = operand.strip_prefix('%') {
-        return match id.parse() {
-            Ok(id) if session.jobs.iter().any(|j| j.id == id) => Target::Job(id),
-            Ok(id) => finished(&|&(job, _, _)| job == id),
-            Err(_) => Target::Unknown,
-        };
+            .find(|id| finished(session, **id).is_some_and(|job| job.waited))
+            .copied();
+        let shell = session.shell();
+        let of_interest = |id: usize| wanted.is_empty() || wanted.contains(&id);
+        let next = known.or_else(|| {
+            session
+                .finished_jobs
+                .iter()
+                .find(|job| job.shell == shell && !job.waited && of_interest(job.id))
+                .map(|job| job.id)
+        });
+        if let Some(id) = next {
+            return Ok(collect(session, id));
+        }
+        let pending = session.jobs.iter().any(|job| {
+            job.shell == shell && of_interest(job.id) && (through_stops || running(job.state))
+        });
+        if !pending {
+            return Ok(NOTHING);
+        }
+        if INTERRUPTED.swap(false, Ordering::SeqCst) {
+            return Err(Status::INTERRUPTED);
+        }
+        if session.kill.is_killed() {
+            return Err(Status::KILLED);
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(POLL_MAX);
     }
-    let Ok(pid) = operand.parse().map(Pid::from_raw) else {
-        return Target::Unknown;
-    };
-    match session.jobs.iter().find(|j| j.pids.contains(&pid)) {
-        Some(job) => Target::Job(job.id),
-        None => finished(&|&(_, finished, _)| finished == pid),
+}
+
+fn running(state: JobState) -> bool {
+    state == JobState::Running
+}
+
+fn finished(session: &Session, id: usize) -> Option<&FinishedJob> {
+    session.finished_jobs.iter().rev().find(|job| job.id == id)
+}
+
+fn collect(session: &mut Session, id: usize) -> Collected {
+    let mut jobs = session.finished_jobs.iter_mut().rev();
+    match jobs.find(|job| job.id == id) {
+        Some(job) => {
+            job.waited = true;
+            Collected {
+                pid: Some(job.pid),
+                status: job.status,
+            }
+        }
+        None => NOTHING,
     }
+}
+
+fn settle(
+    session: &mut Session,
+    sink: &Sink,
+    id: usize,
+    through_stops: bool,
+) -> Result<Collected, Status> {
+    if finished(session, id).is_some() {
+        return Ok(collect(session, id));
+    }
+    match wait_for(session, id, through_stops) {
+        Outcome::Finished(status) => Ok(Collected {
+            status,
+            ..collect(session, id)
+        }),
+        Outcome::Stopped(code) => Err(report_stopped(session, sink, id, code)),
+        Outcome::Interrupted => Err(Status::INTERRUPTED),
+        Outcome::Killed => Err(Status::KILLED),
+    }
+}
+
+fn resolve(session: &Session, sink: &Sink, operand: &str) -> Option<usize> {
+    let shell = session.shell();
+    let mut jobs = session.jobs.iter().filter(|job| job.shell == shell);
+    let mut done = session
+        .finished_jobs
+        .iter()
+        .rev()
+        .filter(|job| job.shell == shell);
+    let found = match operand.strip_prefix('%') {
+        Some(id) => id.parse::<usize>().ok().and_then(|id| {
+            jobs.any(|job| job.id == id)
+                .then_some(id)
+                .or_else(|| done.find(|job| job.id == id).map(|job| job.id))
+        }),
+        None => operand
+            .parse::<i32>()
+            .ok()
+            .map(Pid::from_raw)
+            .and_then(|pid| {
+                jobs.find(|job| job.pids.contains(&pid) || job.last.pid() == Some(pid))
+                    .map(|job| job.id)
+                    .or_else(|| done.find(|job| job.pid == pid).map(|job| job.id))
+            }),
+    };
+    if found.is_none() {
+        sink.stderr_line(&format!(
+            "wait: {operand}: not a job or child of this shell"
+        ));
+    }
+    found
 }
 
 fn report_stopped(session: &Session, sink: &Sink, id: usize, code: Status) -> Status {
@@ -157,12 +297,12 @@ fn report_stopped(session: &Session, sink: &Sink, id: usize, code: Status) -> St
     code
 }
 
-fn wait_for(session: &mut Session, id: usize) -> Outcome {
+fn wait_for(session: &mut Session, id: usize, through_stops: bool) -> Outcome {
     let Some(job) = session.jobs.iter().find(|j| j.id == id) else {
         return Outcome::Finished(Status::NOT_FOUND);
     };
     let (pids, last) = (job.pids.clone(), job.last);
-    let outcome = match wait_pids(&pids, last.pid(), &session.kill) {
+    let outcome = match wait_pids(&pids, last.pid(), &session.kill, through_stops) {
         Outcome::Finished(code) => Outcome::Finished(last.status().unwrap_or(code)),
         other => other,
     };
@@ -178,7 +318,17 @@ fn wait_for(session: &mut Session, id: usize) -> Outcome {
     outcome
 }
 
-fn wait_pids(pids: &[Pid], last_pid: Option<Pid>, kill: &KillSwitch) -> Outcome {
+fn wait_pids(
+    pids: &[Pid],
+    last_pid: Option<Pid>,
+    kill: &KillSwitch,
+    through_stops: bool,
+) -> Outcome {
+    let flags = if through_stops {
+        WaitPidFlag::WNOHANG
+    } else {
+        WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG
+    };
     let mut status = Status::NOT_FOUND;
     for &pid in pids {
         let mut delay = POLL_MIN;
@@ -189,7 +339,7 @@ fn wait_pids(pids: &[Pid], last_pid: Option<Pid>, kill: &KillSwitch) -> Outcome 
             if kill.is_killed() {
                 return Outcome::Killed;
             }
-            let code = match waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG)) {
+            let code = match waitpid(pid, Some(flags)) {
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {
                     std::thread::sleep(delay);
                     delay = (delay * 2).min(POLL_MAX);

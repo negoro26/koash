@@ -172,13 +172,21 @@ pub fn execute(run: Run) -> ExitCode {
         session.options.command = true;
     }
     session.vars.set_last_arg(&invoked_path(&session));
-    if let Some(fd) = run.state_fd {
-        debug_assert_eq!(fd, STATE_FD);
-        let adopted = load_state(fd)
-            .and_then(|snapshot| session.adopt_handoff(snapshot).map_err(|d| d.to_string()));
-        if let Err(message) = adopted {
-            eprintln!("koa: {message}");
-            return ExitCode::from(1);
+    match run.state_fd {
+        Some(fd) => {
+            debug_assert_eq!(fd, STATE_FD);
+            session.take_reports();
+            let adopted = load_state(fd)
+                .and_then(|snapshot| session.adopt_handoff(snapshot).map_err(|d| d.to_string()));
+            if let Err(message) = adopted {
+                eprintln!("koa: {message}");
+                return ExitCode::from(1);
+            }
+        }
+        None => {
+            for diag in session.take_reports().diags {
+                eprintln!("koa: {diag}");
+            }
         }
     }
     if let Some(name) = run.name {
@@ -191,7 +199,7 @@ pub fn execute(run: Run) -> ExitCode {
         session.vars.set_positional(run.args);
     }
     for id in run.flags {
-        session.options.set(id, true);
+        session.set_option(id, true);
     }
     let sink = Base::tty(surface::terminal(SurfaceMode::detect(run.tsp)));
     let failed = match run.input {
