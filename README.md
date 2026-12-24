@@ -11,9 +11,11 @@ File and table commands such as `ls`, `cat` and `grep` return tables instead of 
 
 ## Install
 
+The release binary is statically linked and profile-guided (`scripts/pgo.sh`). The Arch package is static but not profile-guided, and a source build is neither.
+
 ### Release tarball
 
-Each `v*` tag runs the release workflow. It publishes `koash-vX.Y.Z-TARGET.tar.gz` and a `.sha256` file for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` on the [Releases](https://github.com/negoro26/koash/releases) page. The archive holds `koa`, `README.md` and `LICENSE`. The binary is statically linked and profile-guided (`scripts/pgo.sh`).
+Each `v*` tag runs the release workflow. It publishes `koash-vX.Y.Z-TARGET.tar.gz` and a `.sha256` file for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` on the [Releases](https://github.com/negoro26/koash/releases) page. The archive holds `koa`, `README.md` and `LICENSE`.
 
 ```bash
 sha256sum -c koash-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
@@ -23,7 +25,7 @@ install -m755 koash-vX.Y.Z-x86_64-unknown-linux-gnu/koa ~/.local/bin/koa
 
 ### Arch Linux
 
-The `PKGBUILD` in this repository builds the tag that matches its `pkgver`, with the same static link flags, and installs `/usr/bin/koa`. It needs `cargo`.
+The `PKGBUILD` in this repository builds the tag that matches its `pkgver` and installs `/usr/bin/koa`. It needs `cargo`.
 
 ```bash
 makepkg -si
@@ -31,7 +33,7 @@ makepkg -si
 
 ### From source
 
-`rust-toolchain.toml` pins Rust 1.100.1, which rustup installs on the first build. These builds are dynamic and not profile-guided.
+`rust-toolchain.toml` pins Rust 1.100.1, which rustup installs on the first build.
 
 ```bash
 cargo install --git https://github.com/negoro26/koash --locked
@@ -59,7 +61,7 @@ A script can start with `#!/usr/bin/env koa`. `koa -c` and `koa FILE` parse the 
 
 ### Bash compatibility
 
-Functions, arrays, associative arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `select`, `coproc`, `source`, `eval` and `trap` (`EXIT`, `ERR`, `RETURN`, `DEBUG` and signals) run inside koa. `time CMD` prints real, user and sys time on stderr. `$(...)` and `( )` run on a saved copy of the shell state. The bash-oracle corpus in `scripts/posix-cases/` compares koa with bash on every change.
+Functions, arrays, associative arrays, `case`, `[[ ]]`, `(( ))`, here-documents, process substitution, `select`, `coproc`, `source`, `eval` and `trap` (`EXIT`, `ERR`, `RETURN`, `DEBUG` and signals) run inside koa. `time CMD` prints real, user and sys time on stderr. `$(...)` and `( )` run on a saved copy of the shell state.
 
 These differences are deliberate:
 
@@ -138,7 +140,7 @@ A builtin that shares its name with a coreutils, grep, findutils or procps progr
 
 ### Safe edits with hashline
 
-`cat`, `grep`, `head` and `tail` return `file`, `line`, `hash` and `text` columns. The `hash` is a 3-character tag of the line text, without its line ending. It uses the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` compares tags without regard to case.
+`cat`, `grep`, `head` and `tail` return `file`, `line`, `hash` and `text` columns. The `hash` is a 3-character tag of the line text. It uses the lowercase Crockford base32 alphabet (`0123456789abcdefghjkmnpqrstvwxyz`). `patch` compares tags without regard to case.
 
 `patch` edits a line only if the line still has the tag you give. After a change by anyone else, it fails with `E_HASH_MISMATCH` and writes nothing. A tag holds 15 bits, so about 1 in 32768 changed lines keeps its tag.
 
@@ -180,7 +182,7 @@ End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `ki
 
 ### The interactive shell
 
-Before the first prompt, koa runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file. An empty `KOA_RC` or `--norc` runs none. `-c`, scripts and RPC never read it. A syntax error prints `file:line:col: message`, and the rest of the file still runs.
+Before the first prompt, koa runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file. An empty `KOA_RC` runs none. `-c`, scripts and RPC never read it. koa reports a syntax error and still runs the rest of the file.
 
 The prompt parses one line at a time, so put multi-line `if`, loops and functions in a file.
 
@@ -219,15 +221,18 @@ A response is `{"id":..,"result":{..}}` or `{"id":..,"error":{"code":"E_..","mes
 | `session.schemas` | none | `schemas`: name, description, flags, columns and `reads_input` of every builtin. |
 | `exec` | see below | Events, ending in `completed`. |
 
-Each session keeps its own directory, variables, functions, aliases, options and undo ledger. It expires after 15 idle minutes; `KOA_SESSION_IDLE_SECS` at server start sets this in seconds (default 900). Expiry is the knob for long-running jobs: it ends the session and everything it started, running jobs included, so a job that must outlive the timeout needs a longer server value, since a request can only ask for a shorter one. The worker checks for expiry on a schedule derived from the session's own idle time: a quarter of the idle time, at most 30 seconds. A fork copies directory, variables, functions, aliases and options into a new session that has its own undo ledger and expires after 5 idle minutes, or the server's value when that is shorter. Changes in the fork stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent.
+Each session keeps its own directory, variables, functions, aliases, options and undo ledger. A fork copies directory, variables, functions, aliases and options into a new session that has its own undo ledger. Changes in the fork stay there. With `isolated: true` the fork also refuses to remove the parent's working directory and expires with the parent.
 
-Each session is its own `koa --worker` process and stays until it expires, so a client that makes many forks should close the ones it is done with. A session ends when it is closed, when it expires idle, when its worker dies — killed, crashed or OOM — or when the server exits; whenever a session ends, koa kills every command and background job it started, `setsid` and double-forked processes included. On SIGTERM, SIGINT or stdin EOF the monitor kills every session's processes before it exits. The one exception is a SIGKILLed monitor: it runs no handler, so each worker ends its own session as the control socket closes and its supervisor sweeps the rest, a worker that cannot exit taking the supervisor's two-second grace. `session.close` ends the worker, deletes its undo store, and replies after the process has exited. It also ends the session's isolated forks, and their isolated forks in turn. Forks made without `isolated` keep running. If a worker has not exited after 5 seconds, `still_running` in the reply lists its id; the id is already gone either way. A request still in flight on a closed session gets `E_SESSION_LOST` or, if the kill finished it first, `completed`. Any later request to a closed id, including a second `session.close`, gets `E_SESSION_NOT_FOUND`. Without `session.close`, a client that makes forks faster than they expire can run the host out of processes, and `session.fork` then fails with `E_SPAWN` or `E_RPC_THREAD`.
+`session.close` ends the worker, deletes its undo store, and replies after the process has exited. It also ends the session's isolated forks, and their isolated forks in turn. Forks made without `isolated` keep running. If a worker has not exited after 5 seconds, `still_running` in the reply lists its id; the id is already gone either way. A request still in flight on a closed session gets `E_SESSION_LOST` or, if the kill finished it first, `completed`. Any later request to a closed id, including a second `session.close`, gets `E_SESSION_NOT_FOUND`. A client that makes many forks should close the ones it is done with: forks made faster than they expire can run the host out of processes, and `session.fork` then fails with `E_SPAWN` or `E_RPC_THREAD`.
+
 ### Session processes and limits
 
-The server only routes requests. Each session runs in its own worker process, started by `session.create`, `session.restore`, `session.fork` or an `exec` with `auto_create`, so one session's crash or memory blow-up cannot reach another. The `pid` in `process_spawned` is the worker's.
+The server only routes requests. Each session runs in its own `koa --worker` process, started by `session.create`, `session.restore`, `session.fork` or an `exec` with `auto_create`, so one session's crash or memory blow-up cannot reach another. The `pid` in `process_spawned` is the worker's.
 
+- **End of a session.** A session ends when it is closed, when it expires idle, when its worker dies (killed, crashed or out of memory) or when the server exits. koa then kills every command and background job it started, `setsid` and double-forked processes included. On SIGTERM, SIGINT or stdin EOF the monitor does this for every session before it exits. A SIGKILLed monitor runs no handler: each worker ends its own session as the control socket closes and its supervisor sweeps the rest, and a worker that cannot exit takes the supervisor's two-second grace.
+- **Expiry.** A session expires after 15 idle minutes. `KOA_SESSION_IDLE_SECS` at server start sets this in seconds (default 900). A fork expires after 5 idle minutes, or the server's value when that is shorter. `session.create` and `session.fork` may ask for a shorter `idle_secs`, never a longer one. Expiry also ends running jobs, so a job that must outlive the timeout needs a longer server value. The worker checks every quarter of the session's idle time, at most 30 seconds apart.
 - **Worker loss.** If a worker is killed, aborts or hits its memory limit, its pending requests get `E_SESSION_LOST` (the message says how it ended), and later requests for the session get `E_SESSION_NOT_FOUND`.
-- **Limits.** `session.create`, `session.fork` and `session.restore` answer with `limits`: `{"memory_mb": N, "idle_secs": N, "cgroup": true|false}`, what that session got. A session starts with the server's memory default, a quarter of the memory the monitor can use (total RAM, or the monitor's own `memory.max` when that is tighter), clamped to between 2 and 16 GiB; `KOA_SESSION_MEMORY_MB` at server start overrides it, and a value below 1 GiB refuses to start. A request only attenuates: `memory_mb` must be at most the server's value, or the parent's for a fork, and a larger request is refused with `E_PARAM` naming the ceiling; a fork that asks for nothing inherits its parent's value. `session.create` and `session.fork` may likewise ask for a shorter `idle_secs`, never a longer one. Where cgroup v2 is delegated to you, the server gives each session its own cgroup: `memory.max` of that size, swap off, `pids.max` 1024 and a low `cpu.weight`, so a CPU bomb slows the session that is bombing but cannot starve the monitor, which keeps routing and answering for the others. The cgroup is then the limit: workers take no rlimit cap, and a session whose cgroup cannot be set up is refused rather than run unbounded. Without delegation the worker sets the data segment limit of every process in the session, itself included, to soft = hard = that size: the cap is per process, inherited by every child, and cannot be raised, since raising a hard limit needs a privilege the session does not have; set `KOA_SESSION_CGROUPS=off` to force this. The server logs the memory it resolved, where it came from, and the mechanism it found at start. When a worker dies or expires its cgroup is killed and removed, or, without cgroups, every process in its session is killed. A worker itself never leaves a core dump. Programs it starts follow the `ulimit -c` they inherit.
+- **Limits.** `session.create`, `session.fork` and `session.restore` answer with `limits`: `{"memory_mb": N, "idle_secs": N, "cgroup": true|false}`, what that session got. A session starts with the server's memory default, a quarter of the memory the monitor can use (total RAM, or the monitor's own `memory.max` when that is tighter), clamped to between 2 and 16 GiB; `KOA_SESSION_MEMORY_MB` at server start overrides it, and a value below 1 GiB refuses to start. A request only attenuates: `memory_mb` must be at most the server's value, or the parent's for a fork, and a larger request is refused with `E_PARAM` naming the ceiling; a fork that asks for nothing inherits its parent's value. Where cgroup v2 is delegated to you, the server gives each session its own cgroup: `memory.max` of that size, swap off, `pids.max` 1024 and a low `cpu.weight`, so a CPU bomb slows the session that is bombing but cannot starve the monitor, which keeps routing and answering for the others. The cgroup is then the limit: workers take no rlimit cap, and a session whose cgroup cannot be set up is refused rather than run unbounded. Without delegation the worker sets the data segment limit of every process in the session, itself included, to soft = hard = that size: the cap is per process, inherited by every child, and cannot be raised, since raising a hard limit needs a privilege the session does not have; set `KOA_SESSION_CGROUPS=off` to force this. The server logs the memory it resolved, where it came from, and the mechanism it found at start. When a worker dies or expires its cgroup is killed and removed, or, without cgroups, every process in its session is killed. A worker itself never leaves a core dump. Programs it starts follow the `ulimit -c` they inherit.
 - **Accident containment, not a sandbox.** An unconfined session runs as your user and can leave the cgroup limit: it can write its own cgroup files and raise the `memory.max` they carry; the rlimit fallback cannot be lifted from inside a session. A session confined by `writable_paths` cannot write cgroupfs. A dedicated systemd unit for the server needs `OOMPolicy=continue`, or the first session that hits its memory limit makes systemd stop the unit.
 - **Session count.** At most `KOA_MAX_SESSIONS` sessions (default 256) are live at once; `session.create`, an `exec` with `auto_create`, `session.fork` and `session.restore` beyond that get `E_SESSION_LIMIT`.
 - **Stalled workers.** A worker that stops in the middle of a line for 30 seconds is ended with `E_SESSION_LOST`.
@@ -247,7 +252,7 @@ The server only routes requests. Each session runs in its own worker process, st
 | `max_output_bytes` | Cuts the output. See [output limits](#output-limits-and-spills). |
 | `format` | `json` (default) sends tables as `records` in `stream_chunk`. `compact` sends one `compact` string. `text` sends `stdout` text. |
 | `stream_rules` | List of `name`, `pattern` and `abort_on_match` (default `true`). A line that contains the pattern sends `rule_triggered`. With `abort_on_match` the run ends with exit code 1. |
-| `auto_create` | Creates the session if `session_id` does not exist. The policy of that exec becomes its ceiling. |
+| `auto_create` | Creates the session if `session_id` does not exist. See [policies](#policies) for its ceiling. |
 | `initial_cwd` | Starting directory of an auto-created session. |
 
 `exec` streams these events, each with the request `id`:
@@ -275,7 +280,7 @@ An exec can only narrow the ceiling:
 - `dry_run` is true if the ceiling or the exec sets it.
 - Every `writable_paths` entry of the exec must lie under a ceiling path, or the exec is blocked. The exec's list replaces the ceiling's list, and an empty one makes the exec read-only. An exec that leaves the list out keeps the ceiling's.
 
-koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. Dynamic commands such as `eval` and `source` are blocked under a confining policy. The check reads the name as written: `$cmd` with `cmd=source` passes it and runs, still held to the policy. [Sandbox guarantees](#sandbox-guarantees-and-limits) says what the kernel enforces and what it cannot.
+koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. Dynamic commands such as `eval` and `source` are blocked under a confining policy. This check is [not the guarantee](#sandbox-guarantees-and-limits).
 
 ### Attach variables
 
@@ -297,7 +302,7 @@ With only `KOA_SOCK` set, koa runs the command itself when the server is unreach
 
 Two runs are exempt: the interactive prompt, where a person is typing, and koa's own background children, which carry the policy of the session that started them. `-n` runs nothing and is also exempt. A confined child does not get `KOA_SOCK`.
 
-The ceiling comes from the first command in a session. Give every `KOA_SESSION` the same policy variables each time.
+The first command in a session sets its [ceiling](#policies), so give every `KOA_SESSION` the same policy variables each time.
 
 ### Output limits and spills
 
@@ -341,7 +346,7 @@ Inside koa:
 - Each writable root is opened when the exec is admitted and held until it ends. `cp`, `mv`, `rm`, `mkdir`, `tee`, `patch`, redirections and `undo` resolve their targets beneath it. A path that leaves the root by `..` or by an absolute symlink is refused. `cp -r` and `rm -r` never follow a link inside the tree.
 - Under `dry_run`, koa starts no external program. The executor refuses each one where it would spawn it, so function names, `command`, `exec`, `trap` bodies and `$(...)` inside arithmetic cannot get one past it. Only koa's own child process for background jobs, pipeline stages and process substitutions still starts, with the same policy. `dry_run` also refuses `tee`, `uniq` and any builtin given an option that koa leaves to the real program. `cat` reads regular files, `/dev/null` and process substitutions (up to 16 MiB from a substitution) and refuses any other device, FIFO, `/dev/stdin` and `/dev/fd/N`.
 
-The command-name check only gives an early, readable `policy_blocked`. The kernel, the in-process roots and the refusal to spawn under `dry_run` are the guarantee. The check is not a sandbox: `/usr/bin/touch` and `bash -c` pass it, and with `writable_paths` only Landlock stops their writes.
+The command-name check only gives an early, readable `policy_blocked`. The kernel, the in-process roots and the refusal to spawn under `dry_run` are the guarantee. The check reads names as written and is not a sandbox: `$cmd` with `cmd=source` passes it and runs, still held to the policy. `/usr/bin/touch` and `bash -c` pass it too, and with `writable_paths` only Landlock stops their writes.
 
 Landlock cannot enforce these, so a policy does not stop them:
 
@@ -363,10 +368,10 @@ Known gap, called I1: below ABI 6 a confined command can kill its own supervisor
 | Format and lint | `cargo fmt --check`, `taplo fmt --check`, `typos`, `cargo deny check`, `cargo machete`, `cargo clippy -D warnings`. |
 | Tests | `cargo nextest run`. Flaky tests fail. `crates/shell-cli/tests/cli` drives the built binary and the RPC server, including a policy-by-effect-route matrix, secret canaries for redaction, and tests that compare duplicated facts such as option names and hashline tags. |
 | Speed | `scripts/bench.py KOA --bash BASH` runs 33 everyday scripts in koa and bash and 14 operations at two sizes. It fails when koa is slower than bash or a cost grows faster than its input. Run by hand on a quiet machine, not in CI. |
-| Real-binary checks | `scripts/run-verify.py` runs every `scripts/verify-*.py` against the built `koa`. They compare builtins with bash, Python and GNU coreutils, and drive the terminal through a pty. |
+| Real-binary checks | `scripts/run-verify.py` runs every `scripts/verify-*.py` against the built `koa`. They compare builtins with bash, Python and GNU coreutils, run the bash-oracle corpus in `scripts/posix-cases/`, and drive the terminal through a pty. |
 | Fuzz gate | `scripts/fuzz-gate.py` runs `scripts/fuzz-posix.py` at seed 1 over 2000 snippets under bash and koa. Every divergence class must be in `scripts/fuzz-known.json` with a reason. A listed class that stops reproducing also fails the gate. `seen` holds a hash of the full scripts and outputs already explained, so the gate minimizes only a failure it has not seen in that exact form. |
 
-`check.sh` needs `cargo-nextest`, `cargo-deny`, `cargo-machete`, `taplo`, `typos`, `python3`, bash and GNU coreutils. For deeper fuzzing and for the bash-oracle corpus:
+`check.sh` needs `cargo-nextest`, `cargo-deny`, `cargo-machete`, `taplo`, `typos`, `python3`, bash and GNU coreutils. To run the corpus alone, or to search deeper:
 
 ```bash
 python3 scripts/verify-posix.py target/debug/koa
@@ -378,15 +383,7 @@ KOA_UNDO_DEPTH=5 cargo test -p shell-builtins --release --locked --test undo_led
 
 `proofs/glob` and `proofs/fusion` are Lean 4 models of the pattern matcher and of the `cat | first|last|skip` window. Lean proves them for all inputs of the model. The Rust code is not proved. Differential tests compare it with the model, up to a count. `check.sh` and CI do not build the Lean proofs.
 
-Three skills under `.omp/skills/` check what `check.sh` does not:
-
-| Skill | Run | Checks |
-| --- | --- | --- |
-| `verify-proofs` | `bash .omp/skills/verify-proofs/run.sh all` | The Lean proofs still describe the code they guard, and the differentials pass. `run.sh drift` lists covered files that changed. |
-| `verify-policy-ceiling` | `python3 .omp/skills/verify-policy-ceiling/run.py` | A TLA+ model of the session policy ceiling, with a replay of scenarios against a built `koa`. |
-| `verify-koa` | `python3 .omp/skills/verify-koa/koactl.py doctor` | Drives the real binary through the prompt, `-c` and RPC in a scratch directory and records evidence. |
-
-Run `verify-proofs` after a change to the pattern matcher or the fusion code, and `verify-policy-ceiling` after a change to sessions, the policy or the socket.
+The skills in `.omp/skills/` say how to run the checks that `check.sh` leaves out. Use `verify-proofs` after a change to the pattern matcher or the fusion code, and `verify-policy-ceiling`, a TLA+ model of the session policy ceiling with a replay against a built `koa`, after a change to sessions, the policy or the socket. `verify-koa` shows how to drive koa over RPC by hand.
 
 ## License
 
