@@ -638,6 +638,17 @@ impl Vars {
 
     pub fn get(&self, name: &str) -> Option<&Variable> {
         let name = self.resolved(name);
+        if matches!(name.as_bytes().first(), Some(b'P' | b'F' | b'B'))
+            && matches!(name, "PIPESTATUS" | "FUNCNAME" | "BASH_SOURCE")
+        {
+            return self.computed(name);
+        }
+        self.store.table.get(name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn computed(&self, name: &str) -> Option<&Variable> {
         if name == "PIPESTATUS" {
             if let Some(code) = self.pipestatus_single {
                 return Some(self.pipestatus.get_or_init(|| Variable {
@@ -658,16 +669,13 @@ impl Vars {
                 })
             });
         }
-        if name == "BASH_SOURCE" {
-            let current = self.file.as_ref()?;
-            let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
-            let files = std::iter::once(current).chain(callers);
-            return Some(self.bash_source.get_or_init(|| Variable {
-                value: VarValue::Indexed((0..).zip(files.map(ToString::to_string)).collect()),
-                ..Variable::default()
-            }));
-        }
-        self.store.table.get(name)
+        let current = self.file.as_ref()?;
+        let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
+        let files = std::iter::once(current).chain(callers);
+        Some(self.bash_source.get_or_init(|| Variable {
+            value: VarValue::Indexed((0..).zip(files.map(ToString::to_string)).collect()),
+            ..Variable::default()
+        }))
     }
 
     pub fn scalar(&self, name: &str, options: &Options) -> Option<Cow<'_, str>> {

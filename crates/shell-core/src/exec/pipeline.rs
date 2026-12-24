@@ -830,8 +830,12 @@ fn build_simple<'a>(
         end_temporary(session, saved);
         expanded?;
     }
-    let shown = std::mem::take(&mut session.trace_shown);
-    let traced = (session.options.xtrace && !shown && !argv.is_empty()).then(|| argv.clone());
+    let traced = if session.options.xtrace {
+        let shown = std::mem::take(&mut session.trace_shown);
+        (!shown && !argv.is_empty()).then(|| argv.clone())
+    } else {
+        None
+    };
     let bypass = peel_command(&mut argv);
     let replaces = argv.first().is_some_and(|name| name == "exec");
     if replaces && argv.len() > 1 {

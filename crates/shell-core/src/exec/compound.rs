@@ -115,10 +115,22 @@ fn eval_shown<'a>(
     written: impl FnOnce() -> &'a str,
 ) -> Run<i64> {
     if session.options.xtrace {
-        session.vars.set_lineno(ctx.line_at(compound.span.start));
-        return expand(session, ctx, true, |e| e.arith_traced(expr, written()));
+        return eval_traced(session, compound, ctx, expr, written());
     }
     eval(session, ctx, expr)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_traced(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    expr: &Arith,
+    written: &str,
+) -> Run<i64> {
+    session.vars.set_lineno(ctx.line_at(compound.span.start));
+    expand(session, ctx, true, |e| e.arith_traced(expr, written))
 }
 
 fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
@@ -490,6 +502,26 @@ pub(super) fn resume_after_body_fail(
     iterate_from(session, ctx, body, status, head, tail)
 }
 
+#[cold]
+#[inline(never)]
+fn watched_part(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    at: usize,
+    expr: Option<&Arith>,
+) -> Run<i64> {
+    let written = spell::header_part(ctx, compound, at);
+    announce(session, compound, ctx, || format!("(({written}))"))?;
+    match expr {
+        Some(expr) => eval_shown(session, compound, ctx, expr, || written),
+        None => {
+            trace(session, compound, ctx, || "(( 1 ))".to_string());
+            Ok(1)
+        }
+    }
+}
+
 #[inline(never)]
 fn arith_for(
     session: &mut Session,
@@ -502,10 +534,10 @@ fn arith_for(
         return outcome;
     }
     let run = |s: &mut Session, at: usize, expr: Option<&Arith>| {
-        let written = || spell::header_part(ctx, compound, at);
-        announce(s, compound, ctx, || format!("(({}))", written()))?;
-        let one = Arith::Number(1);
-        eval_shown(s, compound, ctx, expr.unwrap_or(&one), written)
+        if s.options.xtrace || s.debug_armed() {
+            return watched_part(s, compound, ctx, at, expr);
+        }
+        expr.map_or(Ok(1), |expr| eval(s, ctx, expr))
     };
     if let Err(out) = run(session, 0, init) {
         return out;
