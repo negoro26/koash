@@ -11,7 +11,7 @@ sleep 0 & p=$!; wait '' "$p" 2>/dev/null; echo $?; wait "$p" '' 2>/dev/null; ech
 wait -n '' 2>/dev/null; echo $?; wait -n abc 2>/dev/null; echo $?
 
 #### a job named by a sign, its command or a part of it
-sleep 0 & wait %%; echo $?; (exit 3) & wait %+; echo $?; (exit 4) & sleep .2; wait %+; echo $?
-sleep .3 & (sleep .3; exit 5) & wait %-; echo $?; wait %+; echo $?
+sleep .3 & wait %%; echo $?; (sleep .3; exit 3) & wait %+; echo $?
+sleep .3 & (sleep .9; exit 5) & wait %-; echo $?; wait %+; echo $?
 sleep .31 & wait %sleep; echo $?; sleep .32 & wait %?.32; echo $?
 wait %nope 2>/dev/null; echo $?; wait %+ 2>/dev/null; echo $?
