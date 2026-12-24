@@ -7,13 +7,16 @@ mod source;
 mod alias;
 mod bg;
 mod builtin;
+mod caller;
 pub(crate) mod cat;
 mod cd;
 mod command;
+mod compgen;
 mod count;
 mod cp;
 mod declare;
 mod dirstack;
+mod disown;
 mod echo;
 mod env;
 mod eval;
@@ -172,6 +175,11 @@ pub static REGISTRY: &[&dyn Builtin] = &[
     &command::Command,
     &builtin::BuiltinCmd,
     &jobs::Jobs,
+    &disown::Disown,
+    &caller::Caller,
+    &compgen::Compgen,
+    &compgen::Complete,
+    &compgen::Compopt,
     &fg::Fg,
     &bg::Bg,
     &wait::Wait,

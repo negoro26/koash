@@ -123,7 +123,7 @@ fn deliver(session: &Session, target: Target, sig: Option<Signal>) -> Result<(),
     let job = session
         .jobs
         .iter()
-        .find(|j| j.id == id)
+        .find(|j| j.id == id && !j.disowned)
         .ok_or("no such job")?;
     let send = |sig: Option<Signal>| {
         if job.pgid != session.shell_pgid {

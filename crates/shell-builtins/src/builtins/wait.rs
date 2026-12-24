@@ -142,7 +142,9 @@ fn wait_each(
         let running: Vec<usize> = session
             .jobs
             .iter()
-            .filter(|j| j.shell == session.shell() && (through_stops || running(j.state)))
+            .filter(|j| {
+                j.shell == session.shell() && !j.disowned && (through_stops || running(j.state))
+            })
             .map(|j| j.id)
             .collect();
         for id in running {
@@ -196,7 +198,10 @@ fn wait_next(
             return Ok(collect(session, id));
         }
         let pending = session.jobs.iter().any(|job| {
-            job.shell == shell && of_interest(job.id) && (through_stops || running(job.state))
+            job.shell == shell
+                && !job.disowned
+                && of_interest(job.id)
+                && (through_stops || running(job.state))
         });
         if !pending {
             return Ok(NOTHING);
@@ -264,7 +269,7 @@ fn resolve(session: &Session, sink: &Sink, operand: &str) -> Option<usize> {
         .filter(|job| job.shell == shell);
     let found = match operand.strip_prefix('%') {
         Some(id) => id.parse::<usize>().ok().and_then(|id| {
-            jobs.any(|job| job.id == id)
+            jobs.any(|job| job.id == id && !job.disowned)
                 .then_some(id)
                 .or_else(|| done.find(|job| job.id == id).map(|job| job.id))
         }),

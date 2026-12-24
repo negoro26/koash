@@ -99,12 +99,17 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     read(session, args, None, input)
 }
 
-fn copy_reader(mut reader: impl Read, out: &mut StreamOut, buf: &mut [u8]) -> io::Result<bool> {
+fn copy_reader(
+    mut reader: impl Read,
+    at_once: bool,
+    out: &mut StreamOut,
+    buf: &mut [u8],
+) -> io::Result<bool> {
     loop {
         match reader.read(buf) {
             Ok(0) => return Ok(true),
             Ok(n) => {
-                if out.write_bytes(&buf[..n]).is_err() {
+                if out.write_bytes(&buf[..n]).is_err() || at_once && out.flush_buf().is_err() {
                     return Ok(false);
                 }
             }
@@ -125,13 +130,15 @@ fn stream_raw_operands(
         if *operand == "-" {
             match stdin.take() {
                 Some(Value::Empty) => match open_stdin_reader(&session.fds) {
-                    Ok(Some((reader, _))) => match copy_reader(reader, &mut out, &mut buf) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            fail_io(session, Code::Cat, "cat: -".to_string(), &e);
+                    Ok(Some((reader, regular))) => {
+                        match copy_reader(reader, !regular, &mut out, &mut buf) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                fail_io(session, Code::Cat, "cat: -".to_string(), &e);
+                            }
                         }
-                    },
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         fail_io(session, Code::Cat, "cat: -".to_string(), &e);
@@ -153,7 +160,7 @@ fn stream_raw_operands(
                     break;
                 }
             }
-            Ok(OperandRead::File(file)) => match copy_reader(file, &mut out, &mut buf) {
+            Ok(OperandRead::File(file)) => match copy_reader(file, false, &mut out, &mut buf) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {

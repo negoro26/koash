@@ -25,6 +25,8 @@ macro_rules! live_options {
 }
 
 live_options! {
+    Errtrace => errtrace,
+    Functrace => functrace,
     Allexport => allexport,
     Errexit => errexit,
     Pipefail => pipefail,
@@ -93,8 +95,8 @@ static TABLE: [OptionDef; 86] = [
     set("braceexpand", Some('B'), ON),
     set("emacs", None, OFF),
     set("errexit", Some('e'), Effect::Live(Opt::Errexit)),
-    set("errtrace", Some('E'), OFF),
-    set("functrace", Some('T'), OFF),
+    set("errtrace", Some('E'), Effect::Live(Opt::Errtrace)),
+    set("functrace", Some('T'), Effect::Live(Opt::Functrace)),
     set("hashall", Some('h'), ON),
     set("histexpand", Some('H'), OFF),
     set("history", None, OFF),
@@ -209,6 +211,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
     #[serde(default)]
+    pub errtrace: bool,
+    #[serde(default)]
+    pub functrace: bool,
+    #[serde(default)]
     pub allexport: bool,
     pub errexit: bool,
     pub pipefail: bool,
@@ -249,6 +255,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            errtrace: false,
+            functrace: false,
             allexport: false,
             errexit: false,
             pipefail: false,

@@ -16,7 +16,7 @@ alone!(Jobs, &SIGNATURE, list_jobs);
 
 fn list_jobs(session: &mut Session, _args: &[String], sink: &Sink) -> Status {
     let mut out = String::new();
-    for job in &session.jobs {
+    for job in session.jobs.iter().filter(|job| !job.disowned) {
         let state = match job.state {
             JobState::Running => "Running",
             JobState::Stopped => "Stopped",

@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use shell_core::value::{
     Code, Record, RecordBatch, Rows, Schema, Status, StructuredDiagnostic, Value, record,
 };
-use shell_core::{Session, find_executable, find_executables};
+use shell_core::{Function, Session, find_executable, find_executables};
 
 use super::common::usage_error;
+use super::declare::definition;
 use super::lookup;
 use crate::builtin;
 use shell_core::exec::args::Args;
@@ -90,14 +91,17 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
         for resolved in found {
             match (mode, resolved) {
                 (Mode::Table, resolved) => {
-                    let path_text;
+                    let text;
                     let (kind, detail) = match resolved {
                         Resolved::Alias(val) => ("alias", val),
-                        Resolved::Function(body) => ("function", body),
+                        Resolved::Function(function) => {
+                            text = definition(name, function);
+                            ("function", text.as_str())
+                        }
                         Resolved::Builtin => ("builtin", ""),
                         Resolved::External(path) => {
-                            path_text = path.display().to_string();
-                            ("external", path_text.as_str())
+                            text = path.display().to_string();
+                            ("external", text.as_str())
                         }
                     };
                     rows.push(&TypeRow { name, kind, detail });
@@ -139,7 +143,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
 
 pub(super) enum Resolved<'a> {
     Alias(&'a str),
-    Function(&'a str),
+    Function(&'a Function),
     Builtin,
     External(PathBuf),
 }
@@ -148,9 +152,7 @@ pub(super) fn resolve<'a>(session: &'a Session, name: &str) -> Option<Resolved<'
     if let Some(val) = session.aliases.get(name) {
         Some(Resolved::Alias(val.as_str()))
     } else if let Some(function) = session.function(name) {
-        Some(Resolved::Function(
-            function.def.body.span.slice(&function.source),
-        ))
+        Some(Resolved::Function(function))
     } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
         Some(Resolved::Builtin)
     } else {
@@ -164,9 +166,7 @@ fn resolve_all<'a>(session: &'a Session, name: &str) -> Vec<Resolved<'a>> {
         found.push(Resolved::Alias(val.as_str()));
     }
     if let Some(function) = session.function(name) {
-        found.push(Resolved::Function(
-            function.def.body.span.slice(&function.source),
-        ));
+        found.push(Resolved::Function(function));
     }
     if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
         found.push(Resolved::Builtin);
@@ -188,34 +188,10 @@ fn type_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
             "builtin" => format!("{name} is a shell builtin"),
             "external" => format!("{name} is {detail}"),
             "alias" => format!("{name} is aliased to `{detail}'"),
-            "function" => function_text(name, detail),
+            "function" => format!("{name} is a function\n{detail}"),
             _ => String::new(),
         };
         out.extend_from_slice(line.as_bytes());
         out.push(b'\n');
     }
-}
-
-fn function_text(name: &str, body: &str) -> String {
-    let body = body.trim();
-    let body = body
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-        .unwrap_or(body);
-    let statements: Vec<&str> = body
-        .split(';')
-        .map(str::trim)
-        .filter(|stmt| !stmt.is_empty())
-        .collect();
-    let mut out = format!("{name} is a function\n{name} () \n{{ \n");
-    for (i, stmt) in statements.iter().enumerate() {
-        out.push_str("    ");
-        out.push_str(stmt);
-        if i + 1 < statements.len() {
-            out.push(';');
-        }
-        out.push('\n');
-    }
-    out.push('}');
-    out
 }

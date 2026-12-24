@@ -10,6 +10,7 @@ use crate::policy::landlock::SandboxPolicy;
 use crate::state::io::Fds;
 use crate::state::options::Options;
 use crate::state::session::{Flow, Function, Session};
+use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
 use crate::state::vars::{FrameKind, Vars, VarsSnapshot};
 use crate::stored_path;
 
@@ -54,6 +55,7 @@ mod function_text {
                     let function = Function {
                         def: Arc::new(def),
                         source: Arc::clone(&source),
+                        file: None,
                         exported: false,
                     };
                     functions.insert(function.def.name.clone(), function);
@@ -110,6 +112,9 @@ pub(crate) struct SessionState {
     #[serde(with = "function_text")]
     functions: Arc<BTreeMap<FunctionName, Function>>,
     ignored_on_entry: HashSet<String>,
+    announced: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    traced: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +163,7 @@ impl ForkImage {
 struct Saved {
     state: SessionState,
     positional: Vec<String>,
-    traps: BTreeMap<String, String>,
+    traps: Traps,
     fds: Fds,
     exit_request: Option<Status>,
     owns_process: bool,
@@ -177,6 +182,11 @@ impl Session {
             soft_limits: self.soft_limits.clone(),
             functions: Arc::clone(&self.functions),
             ignored_on_entry: self.ignored_on_entry.clone(),
+            announced: self.announced,
+            traced: self
+                .traced()
+                .map(|(name, action)| (name.clone(), action.clone()))
+                .collect(),
         }
     }
 
@@ -194,15 +204,28 @@ impl Session {
         self.apply_file_limit();
         self.functions = state.functions;
         self.ignored_on_entry = state.ignored_on_entry;
+        self.announced = state.announced;
+        for (name, action) in state.traced {
+            self.traps.insert(&name, action);
+        }
+    }
+
+    fn traced(&self) -> impl Iterator<Item = (&String, &String)> {
+        let traced = |name: &str| match name {
+            ERR => self.options.errtrace,
+            DEBUG | RETURN => self.options.functrace,
+            _ => false,
+        };
+        self.traps.iter().filter(move |(name, _)| traced(name))
     }
 
     fn enter_scope(&mut self) -> Saved {
-        let traps = std::mem::take(&mut self.traps);
-        self.traps = traps
-            .iter()
-            .filter(|(_, action)| action.is_empty())
+        let ignored = self.traps.iter().filter(|(_, action)| action.is_empty());
+        let kept: BTreeMap<_, _> = ignored
+            .chain(self.traced())
             .map(|(name, action)| (name.clone(), action.clone()))
             .collect();
+        let traps = std::mem::replace(&mut self.traps, kept.into());
         let saved = Saved {
             state: self.state(),
             positional: self.vars.positional().to_vec(),

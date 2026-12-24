@@ -177,7 +177,13 @@ pub enum CompoundKind {
         words: Option<Vec<Word>>,
         body: Vec<ListItem>,
     },
+    Select {
+        var: Name,
+        words: Option<Vec<Word>>,
+        body: Vec<ListItem>,
+    },
     ArithFor {
+        header: Span,
         init: Option<Arith>,
         cond: Option<Arith>,
         step: Option<Arith>,
@@ -189,6 +195,10 @@ pub enum CompoundKind {
     },
     Arith(Arith),
     Test(TestExpr),
+    Coproc {
+        name: Option<Word>,
+        body: Box<Pipeline>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,7 +596,7 @@ test_ops!(BinaryTest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redirection {
     pub fd: Option<u32>,
-    pub named: Option<Name>,
+    pub named: Option<FdVariable>,
     pub kind: RedirectKind,
     pub target: Word,
     pub span: Span,
@@ -605,6 +615,12 @@ pub enum RedirectKind {
     AppendBoth,
     HereDoc,
     HereString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FdVariable {
+    pub name: Name,
+    pub index: Option<Word>,
 }
 
 impl Redirection {

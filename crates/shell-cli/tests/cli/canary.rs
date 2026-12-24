@@ -696,6 +696,27 @@ const DRIVERS: &[(&str, &[&str])] = &[
             "jobs {v}",
         ],
     ),
+    ("disown", &["disown {v}", "disown %{n}", "disown -{v}"]),
+    (
+        "caller",
+        &["caller {v}", "printf 'caller; caller 0\\n' > {v}; . ./{v}"],
+    ),
+    (
+        "compgen",
+        &[
+            "compgen -W \"$(printf %q {v})\"",
+            "compgen -P {v} -W x",
+            ": > {v}; compgen -f",
+            ": > {v}; compgen -G '*'",
+            "compgen -A {v}",
+            "compgen -W \"x\" -{v}",
+        ],
+    ),
+    (
+        "complete",
+        &["complete -p {v}", "complete -W {v}", "complete -{v}"],
+    ),
+    ("compopt", &["compopt -o {v}"]),
     ("fg", &["fg {v}", "fg %{n}"]),
     ("bg", &["bg {v}", "bg %{n}"]),
     (

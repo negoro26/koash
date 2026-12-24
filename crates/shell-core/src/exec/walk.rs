@@ -64,7 +64,7 @@ fn compound<'a>(c: &'a shell_syntax::ast::Compound, visit: Visit<'_, 'a>) -> Con
             walk_items(cond, visit)?;
             walk_items(body, visit)?;
         }
-        CompoundKind::For { words, body, .. } => {
+        CompoundKind::For { words, body, .. } | CompoundKind::Select { words, body, .. } => {
             if let Some(words) = words {
                 words.iter().try_for_each(|w| word(w, visit))?;
             }
@@ -75,6 +75,7 @@ fn compound<'a>(c: &'a shell_syntax::ast::Compound, visit: Visit<'_, 'a>) -> Con
             cond,
             step,
             body,
+            ..
         } => {
             for expr in [init, cond, step].into_iter().flatten() {
                 arith(expr, visit)?;
@@ -90,6 +91,12 @@ fn compound<'a>(c: &'a shell_syntax::ast::Compound, visit: Visit<'_, 'a>) -> Con
         }
         CompoundKind::Arith(expr) => arith(expr, visit)?,
         CompoundKind::Test(expr) => test(expr, visit)?,
+        CompoundKind::Coproc { name, body } => {
+            name.iter().try_for_each(|w| word(w, visit))?;
+            body.commands
+                .iter()
+                .try_for_each(|command| command_node(command, visit))?;
+        }
     }
     redirections(&c.redirections, visit)
 }
@@ -98,7 +105,11 @@ fn redirections<'a>(redirs: &'a [Redirection], visit: Visit<'_, 'a>) -> ControlF
     if !redirs.is_empty() {
         visit(Node::Redirections(redirs))?;
     }
-    redirs.iter().try_for_each(|r| word(&r.target, visit))
+    redirs.iter().try_for_each(|r| {
+        let index = r.named.as_ref().and_then(|named| named.index.as_ref());
+        index.into_iter().try_for_each(|w| word(w, visit))?;
+        word(&r.target, visit)
+    })
 }
 
 fn test<'a>(expr: &'a TestExpr, visit: Visit<'_, 'a>) -> ControlFlow<String> {

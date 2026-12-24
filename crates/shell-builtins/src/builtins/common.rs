@@ -294,7 +294,7 @@ pub(crate) fn job_index(
     default: Option<usize>,
 ) -> Option<usize> {
     match arg.and_then(|s| s.trim_start_matches('%').parse::<usize>().ok()) {
-        Some(id) => session.jobs.iter().position(|j| j.id == id),
+        Some(id) => session.jobs.iter().position(|j| j.id == id && !j.disowned),
         None => default,
     }
 }

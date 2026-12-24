@@ -304,11 +304,21 @@ impl<'a> Parser<'a> {
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
             .count();
+        let closes = match rest.get(n) {
+            Some(b'[') => {
+                n + rest[n..]
+                    .iter()
+                    .take_while(|b| !b" \t\n\"'`(){}<>|&;".contains(b))
+                    .count()
+            }
+            _ => n,
+        };
         let opens = self.byte_at(start) == Some(b'{')
-            && matches!(rest.get(n..), Some([b'}', b'<' | b'>', ..]))
-            && rest.get(n + 2) != Some(&b'(');
+            && (closes == n || closes > n + 2 && rest[closes - 1] == b']')
+            && matches!(rest.get(closes..), Some([b'}', b'<' | b'>', ..]))
+            && rest.get(closes + 2) != Some(&b'(');
         (opens && Name::parse(self.slice(start + 1, start + 1 + n)).is_some())
-            .then_some(start + n + 2)
+            .then_some(start + closes + 2)
     }
 }
 

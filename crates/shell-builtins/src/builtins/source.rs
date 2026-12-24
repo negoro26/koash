@@ -8,6 +8,7 @@ use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
 use shell_core::exec::diagnostics::syntax_error_line;
 use shell_core::exec::pipeline::run_parsed;
 use shell_core::exec::sink::Sink;
+use shell_core::exec::traps;
 
 static SIGNATURE: Signature = Signature {
     name: "source",
@@ -60,7 +61,15 @@ fn run_source(
     };
     let saved = (args.len() > 1).then(|| session.vars.replace_positional(args[1..].to_vec()));
     session.begin_call();
-    let flow = run_parsed(session, &program, sink.terminal(), registry);
+    if path == session.cwd.join(file) {
+        session.vars.push_source(file);
+    } else {
+        session.vars.push_source(&path.to_string_lossy());
+    }
+    let withheld = traps::enter_source(session);
+    let flow = run_parsed(session, &program, 1, sink.terminal(), registry);
+    traps::resume(session, withheld);
+    session.vars.pop_frame();
     session.end_call();
     if let Some(saved) = saved {
         session.vars.set_positional(saved);

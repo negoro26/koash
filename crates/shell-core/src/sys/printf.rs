@@ -479,7 +479,7 @@ impl<'a> Scanner<'a> {
         };
         match c {
             b'%' if i == start + 1 => self.out.push(b'%'),
-            b's' | b'b' | b'c' | b'q' => self.conv_text(&spec, c),
+            b's' | b'b' | b'c' | b'q' | b'Q' => self.conv_text(&spec, c),
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => self.conv_int(&spec, c),
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => self.conv_float(&spec, c),
             b'(' => return self.time_conversion(&spec, fmt, start, i),
@@ -587,13 +587,17 @@ impl<'a> Scanner<'a> {
             b's' => arg.as_bytes().to_vec(),
             b'c' => vec![arg.as_bytes().first().copied().unwrap_or(0)],
             b'q' => quote(arg).into_bytes(),
+            b'Q' => {
+                let end = spec.prec.unwrap_or(usize::MAX).min(arg.len());
+                quote(&arg[..arg.floor_char_boundary(end)]).into_bytes()
+            }
             _ => {
                 let (decoded, saw_c) = decode_escapes(arg, true);
                 self.stop |= saw_c;
                 decoded
             }
         };
-        if conv != b'c' {
+        if !matches!(conv, b'c' | b'Q') {
             bytes.truncate(spec.prec.unwrap_or(usize::MAX));
         }
         self.emit(spec, "", &bytes, false);

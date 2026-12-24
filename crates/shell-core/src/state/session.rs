@@ -4,7 +4,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
@@ -19,11 +19,12 @@ use crate::policy::confine::{Ceiling, Gate, WriteRoots};
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::budget::Pool;
 use crate::state::cwd::{Cwd, deleted_process_cwd};
-use crate::state::io::Fds;
+use crate::state::io::{Endpoint, Fds};
 use crate::state::kill::KillSwitch;
 use crate::state::ledger::Ledger;
 use crate::state::options::{OptionId, Options};
 use crate::state::scope::ForkImage;
+use crate::state::traps::{DEBUG, Traps};
 use crate::state::vars::Vars;
 
 fn same_directory(a: &Path, b: &Path) -> bool {
@@ -109,6 +110,7 @@ pub enum Flow {
 pub struct Function {
     pub def: Arc<FunctionDef>,
     pub source: Arc<str>,
+    pub file: Option<Arc<str>>,
     pub exported: bool,
 }
 
@@ -147,6 +149,7 @@ impl Function {
                 Some(Self {
                     def: Arc::new(def),
                     source: Arc::from(program.source),
+                    file: Some("environment".into()),
                     exported: true,
                 })
             }
@@ -208,6 +211,14 @@ pub struct Job {
     pub command: String,
     pub state: JobState,
     pub shell: u32,
+    pub disowned: bool,
+}
+
+pub(crate) struct Coproc {
+    pub(crate) job: usize,
+    pub(crate) shell: u32,
+    pub(crate) names: [Name; 2],
+    pub(crate) ends: [(u32, Weak<OwnedFd>); 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -268,12 +279,13 @@ pub struct Session {
     pub fds: Fds,
     pub(crate) procsubst: Vec<u32>,
     pub functions: Arc<BTreeMap<FunctionName, Function>>,
-    pub traps: BTreeMap<String, String>,
+    pub traps: Traps,
     pub ignored_on_entry: HashSet<String>,
     pub last_status: Status,
     pub shell_pgid: Pid,
     pub(crate) terminal: Option<Terminal>,
     pub jobs: Vec<Job>,
+    pub(crate) coprocs: Vec<Coproc>,
     pub finished_jobs: Vec<FinishedJob>,
     pub next_job_id: usize,
     pub(crate) shell: u32,
@@ -283,6 +295,7 @@ pub struct Session {
     pub(crate) condition_depth: u32,
     pub(crate) calls: u32,
     nesting: u32,
+    pub(crate) announced: bool,
     pub(crate) busy_traps: Vec<&'static str>,
     pub(crate) loops: u32,
     pub owns_process: bool,
@@ -318,12 +331,13 @@ impl Session {
             fds: Fds::default(),
             procsubst: Vec::new(),
             functions: Arc::default(),
-            traps: BTreeMap::new(),
+            traps: Traps::default(),
             ignored_on_entry: HashSet::new(),
             last_status: Status::OK,
             shell_pgid: getpgrp(),
             terminal: None,
             jobs: Vec::new(),
+            coprocs: Vec::new(),
             finished_jobs: Vec::new(),
             next_job_id: 1,
             shell: 0,
@@ -333,6 +347,7 @@ impl Session {
             condition_depth: 0,
             calls: 0,
             nesting: 0,
+            announced: false,
             busy_traps: Vec::new(),
             loops: 0,
             owns_process: false,
@@ -438,7 +453,7 @@ impl Session {
             let rc = unsafe { nix::libc::sigaction(sig as i32, std::ptr::null(), &mut old) };
             if rc == 0 && old.sa_sigaction == nix::libc::SIG_IGN {
                 self.ignored_on_entry.insert(name.to_string());
-                self.traps.insert(name.to_string(), String::new());
+                self.traps.insert(name, String::new());
             }
         }
     }
@@ -554,6 +569,10 @@ impl Session {
 
     pub fn end_condition(&mut self) {
         self.condition_depth = self.condition_depth.saturating_sub(1);
+    }
+
+    pub(crate) fn debug_armed(&self) -> bool {
+        self.traps.traces_commands() && !self.busy_traps.contains(&DEBUG)
     }
 
     pub fn call_depth(&self) -> u32 {
@@ -731,7 +750,7 @@ impl Session {
     pub fn fork_image(&self, isolated: bool) -> ForkImage {
         ForkImage {
             snapshot: self.snapshot(),
-            traps: self.traps.clone(),
+            traps: BTreeMap::clone(&self.traps),
             taint: self.taint,
             seen_secrets: (*self.seen_secrets).clone(),
             origin: self.origin.clone(),
@@ -742,7 +761,7 @@ impl Session {
 
     pub fn from_fork_image(image: ForkImage, ceiling: Ceiling) -> Self {
         let mut child = Self::restore(image.snapshot);
-        child.traps = image.traps;
+        child.traps = image.traps.into();
         child.taint = image.taint;
         child.seen_secrets = Arc::new(image.seen_secrets);
         child.origin = image.origin;
@@ -964,9 +983,39 @@ impl Session {
             command,
             state,
             shell: self.shell,
+            disowned: false,
         });
         self.publish_job_groups();
         id
+    }
+
+    pub(crate) fn is_coproc_end(&self, endpoint: &Endpoint) -> bool {
+        let mut ends = self.coprocs.iter().flat_map(|coproc| &coproc.ends);
+        ends.any(|(_, end)| endpoint.is_file(end))
+    }
+
+    pub(crate) fn without_coprocs(&self, fds: &Fds) -> Fds {
+        let mut fds = fds.clone();
+        if !self.coprocs.is_empty() {
+            fds.close_where(|fd, endpoint| fd > 2 && self.is_coproc_end(endpoint));
+        }
+        fds
+    }
+
+    pub(crate) fn retire_coprocs(&mut self) {
+        let (shell, jobs) = (self.shell, &self.jobs);
+        let over = |coproc: &mut Coproc| {
+            coproc.shell == shell && !jobs.iter().any(|job| job.id == coproc.job)
+        };
+        let ended: Vec<Coproc> = self.coprocs.extract_if(.., over).collect();
+        for coproc in ended {
+            for name in &coproc.names {
+                let _ = self.vars.unset(name);
+            }
+            self.fds.close_where(|fd, open| {
+                coproc.ends.iter().any(|(n, e)| *n == fd && open.is_file(e))
+            });
+        }
     }
 
     pub fn remove_job(&mut self, id: usize) -> Option<Job> {

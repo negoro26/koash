@@ -1,6 +1,7 @@
 use shell_core::Session;
 use shell_core::value::Status;
 
+use super::declare::definition;
 use super::type_::{Resolved, resolve};
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
@@ -23,7 +24,10 @@ fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
             format!("alias {name}={}", quote(value, Quote::Single)),
             format!("{name} is aliased to `{value}'"),
         ),
-        Resolved::Function(_) => (name.to_string(), format!("{name} is a function")),
+        Resolved::Function(function) => (
+            name.to_string(),
+            format!("{name} is a function\n{}", definition(name, function)),
+        ),
         Resolved::Builtin => (name.to_string(), format!("{name} is a shell builtin")),
         Resolved::External(path) => {
             let path = path.to_string_lossy().into_owned();
