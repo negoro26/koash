@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::common::{RpcClient, Scratch, Test, children_of, kill, newest_supervisor_of, signal};
+use crate::common::{
+    REPLY_TIMEOUT, RpcClient, Scratch, Test, children_of, kill, newest_supervisor_of, signal,
+    spawn_server_with_env,
+};
 
 fn no_cgroups() -> (&'static str, &'static OsStr) {
     ("KOA_SESSION_CGROUPS", OsStr::new("off"))
@@ -155,6 +158,31 @@ fn terminating_the_server_kills_every_shape_of_every_session() -> Test {
             || all_gone(base, &[0, 1, 2, 3]),
         );
     }
+    Ok(())
+}
+
+#[test]
+fn terminating_a_socket_server_kills_every_shape_and_its_workers() -> Test {
+    let dir = Scratch::new("session-end-socket")?;
+    let sock = dir.join("koa.sock");
+    let server = spawn_server_with_env(&dir, &sock, &[no_cgroups()])?;
+    let mut rpc = RpcClient::connect_to(&sock, REPLY_TIMEOUT)?;
+    let sid = rpc.create_session()?;
+    let base = unique_base();
+    start(&mut rpc, &sid, base, &[0, 1, 2, 3])?;
+    let pid = server.0.id();
+    let workers = [newest_supervisor_of(pid)?, worker_body_of(pid)?];
+    signal(pid, "TERM");
+    wait_until(
+        "a worker or a shape outlived the server",
+        Duration::from_secs(10),
+        || {
+            all_gone(base, &[0, 1, 2, 3])
+                && workers
+                    .iter()
+                    .all(|worker| !std::path::Path::new(&format!("/proc/{worker}")).exists())
+        },
+    );
     Ok(())
 }
 

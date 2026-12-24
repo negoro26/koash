@@ -57,6 +57,26 @@ fn a_worker_that_dies_answers_its_pending_request_and_leaves_other_sessions_alon
 }
 
 #[test]
+fn process_spawned_names_the_worker_that_belongs_to_the_session() -> Test {
+    let dir = Scratch::new("rpc-worker-pid")?;
+    let (mut rpc, one) = RpcClient::session(&dir)?;
+    let two = new_session(&mut rpc)?;
+    let mut pids = vec![u64::from(rpc.pid())];
+    for sid in [&one, &two] {
+        let events = rpc.exec(sid, "echo $$", None)?;
+        let pid = events
+            .iter()
+            .find(|e| e["event"] == "process_spawned")
+            .and_then(|e| e["pid"].as_u64())
+            .ok_or_else(|| format!("no process_spawned: {events:?}"))?;
+        assert_eq!(stream(&events, "stdout"), format!("{pid}\n"), "{events:?}");
+        assert!(!pids.contains(&pid), "{pid} is shared: {pids:?}");
+        pids.push(pid);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_fork_pipelined_behind_an_exec_sees_what_the_exec_did() -> Test {
     let dir = Scratch::new("rpc-fork-pipelined")?;
     let (mut rpc, parent) = RpcClient::session(&dir)?;
