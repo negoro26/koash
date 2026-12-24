@@ -29,6 +29,7 @@ fn context(cwd: &Path) -> TestContext<'_> {
     TestContext {
         cwd,
         var_is_set: &var_is_set,
+        is_reference: &|_| false,
         option_is_set: &option_is_set,
     }
 }

@@ -67,6 +67,7 @@ static DECLARE_SIG: Signature = Signature {
         Flag::short_switch('g', "global scope"),
         Flag::short_switch('u', "uppercase values on assignment"),
         Flag::short_switch('l', "lowercase values on assignment"),
+        Flag::short_switch('n', "make the name a reference to another variable"),
         Flag::short_switch('p', "display declarations"),
         Flag::short_switch('f', "display function definitions"),
         Flag::short_switch('F', "display function names only"),
@@ -84,6 +85,7 @@ static LOCAL_SIG: Signature = Signature {
         Flag::short_switch('i', "integer arithmetic"),
         Flag::short_switch('x', "export"),
         Flag::short_switch('r', "read only"),
+        Flag::short_switch('n', "make the name a reference to another variable"),
     ],
     strict_options: true,
     ..Signature::BASE
@@ -182,6 +184,12 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
                     names,
                 };
             }
+            if names.is_empty() && args.has("n") {
+                return Request::Declarations {
+                    keep: |var| var.refers.is_some(),
+                    names,
+                };
+            }
             if names.is_empty() {
                 return Request::Variables;
             }
@@ -191,7 +199,7 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
         }
         Listing::Only(_) | Listing::Nothing => {}
     }
-    if args.has("n") {
+    if args.has("n") && spec.implied == Implied::Export {
         return Request::Unexport(names);
     }
     let local = match spec.locality {
@@ -206,6 +214,7 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
             export: args.has("x") || spec.implied == Implied::Export,
             readonly: args.has("r") || spec.implied == Implied::Readonly,
             case: case_attr(args),
+            reference: args.has("n"),
         },
         local,
         names,
@@ -213,6 +222,14 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
 }
 
 fn run_decl(spec: &Spec, session: &mut Session, args: &[String]) -> Run {
+    if let [flag, names @ ..] = args
+        && flag == "+n"
+    {
+        for name in names.iter().filter_map(|name| Name::parse(name)) {
+            session.vars.drop_reference(&name, true);
+        }
+        return Ok(Value::Empty);
+    }
     let args = Args::parse(spec.sig, args)?;
     if spec.locality == Locality::Always && !session.vars.in_function() {
         refuse(session, spec, "can only be used in a function");
@@ -263,6 +280,7 @@ struct Attributes {
     export: bool,
     readonly: bool,
     case: CaseAttr,
+    reference: bool,
 }
 
 fn array_kind(args: &Args) -> Option<ArrayKind> {
@@ -383,6 +401,22 @@ fn apply_operand(
     if local && let Err(err) = session.vars.declare_local(&op.name) {
         refuse(session, spec, err);
         return false;
+    }
+    if attrs.reference {
+        let current = session.vars.declared(op.name.as_str());
+        let target = match op.action {
+            Action::Scalar(text) => text.to_string(),
+            Action::Element(_) => operand.to_string(),
+            Action::Bare => current
+                .and_then(|var| var.refers.as_deref().or(var.value.first()))
+                .unwrap_or_default()
+                .to_string(),
+        };
+        if let Err(err) = session.vars.refer(&op.name, &target) {
+            refuse(session, spec, err);
+            return false;
+        }
+        return true;
     }
     let existing = session
         .vars
@@ -575,7 +609,7 @@ fn list_declarations(
         for operand in operands {
             match Name::parse(operand) {
                 Some(name) => {
-                    let found = session.vars.get(name.as_str()).cloned();
+                    let found = session.vars.declared(name.as_str()).cloned();
                     match found {
                         Some(var) => lines.push(render_declaration(name.as_str(), &var)),
                         None => {
@@ -618,6 +652,11 @@ fn join_lines(lines: Vec<String>) -> Value {
 }
 
 fn render_declaration(name: &str, var: &Variable) -> String {
+    match var.refers.as_deref() {
+        Some("") => return format!("declare -n {name}"),
+        Some(target) => return format!("declare -n {name}=\"{target}\""),
+        None => {}
+    }
     let mut attrs = String::new();
     match &var.value {
         VarValue::Indexed(_) => attrs.push('a'),

@@ -23,10 +23,12 @@ pub fn regex_error(written: &str, message: &str) -> String {
 
 pub fn with_context<R>(session: &Session, f: impl FnOnce(&TestContext) -> R) -> R {
     let var_is_set = |name: &str| session.vars.is_set(name);
+    let is_reference = |name: &str| session.vars.reference(name).is_some();
     let option = |name: &str| session.options.is_set_named(name);
     f(&TestContext {
         cwd: &session.cwd,
         var_is_set: &var_is_set,
+        is_reference: &is_reference,
         option_is_set: &option,
     })
 }

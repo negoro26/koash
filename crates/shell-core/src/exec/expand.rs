@@ -810,6 +810,11 @@ impl<'a> Expander<'a> {
         let positional = || session.vars.positional().to_vec();
         Ok(match param {
             Param::Indirect(inner) => {
+                if let Param::Named(name) = &**inner
+                    && let Some(target) = session.vars.reference(name.as_str())
+                {
+                    return Ok(Val::One(target.to_string()));
+                }
                 return match self.indirect(inner)? {
                     Some(target) => self.lookup(&target),
                     None => Ok(Val::Unset),

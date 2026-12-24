@@ -66,7 +66,7 @@ These differences are deliberate:
 | --- | --- | --- |
 | Syntax errors | Rejected at parse time. Nothing in the text runs. | Runs the lines before the error. |
 | `coproc`, `select`, extglob (`@(a\|b)`, `+(x)`), `${x@op}` other than `@Q` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
-| `declare -n` | Refused when it runs with `E_ARGS: declare: unknown option '-n'` and status 2. | Supported. |
+| `declare -n r='a[1]'` | Refused: a reference names a whole variable, not one element. | Supported. |
 | `disown`, `compgen`, `complete`, `caller`, `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
 | `DEBUG` trap | Accepted, never runs. | Runs. |
 | `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit` and `cdable_vars`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `extglob`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` and `set -a` print a warning and are ignored. | All implemented. |

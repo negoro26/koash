@@ -514,6 +514,7 @@ test_ops!(UnaryTest {
     NotEmpty = "-n",
     OptionSet = "-o",
     VarSet = "-v",
+    Reference = "-R",
 });
 
 test_ops!(BinaryTest {
