@@ -1,3 +1,7 @@
+mod extended;
+
+pub use extended::{Matcher, opens_group};
+
 type CharTest = fn(&char) -> bool;
 
 const POSIX: [(&str, CharTest); 12] = [

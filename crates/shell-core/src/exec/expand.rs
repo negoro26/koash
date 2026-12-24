@@ -1,19 +1,21 @@
 use crate::state::budget::{Budget, Lease, Overrun};
 use crate::state::io::decimal;
+use crate::state::options::Options;
 use crate::sys::brace;
 use crate::sys::pathname::{expand as pathname_expand, has_meta};
-use crate::sys::pattern::Pattern;
+use crate::sys::pattern::Matcher;
 use crate::value::{Code, Status, StructuredDiagnostic};
 use crate::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue};
-use shell_syntax::Span;
 use shell_syntax::ast::{
     Arith, AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion,
-    ParamOp, RedirectKind, ReplaceMode, Special, Subscript, Word, WordPart,
+    ParamOp, RedirectKind, ReplaceMode, Special, Subscript, Transform, Word, WordPart,
 };
+use shell_syntax::{Span, ansi_decode, parse_prompt};
 
 use super::diagnostics::diag;
 use super::pipeline::{Ctx, run_list};
-use super::quote::{Quote, quote};
+use super::quote::{Quote, assignment_rhs, pairs, quote};
+use super::transform::{change_case, decode_prompt};
 
 pub enum Failure {
     Unbound(String),
@@ -80,12 +82,14 @@ fn unsupported(what: &str) -> ExpandError {
     .into()
 }
 
+const MAX_PROMPT_DEPTH: u32 = 64;
+
 enum End {
     Prefix,
     Suffix,
 }
 
-fn trim_slice<'a>(value: &'a str, pat: &Pattern, longest: bool, end: End) -> &'a str {
+fn trim_slice<'a>(value: &'a str, pat: &Matcher, longest: bool, end: End) -> &'a str {
     match end {
         End::Prefix => pat
             .match_prefix(value, longest)
@@ -117,7 +121,7 @@ fn substitute(out: &mut String, with: &str, matched: &str, patsub: bool) {
     }
 }
 
-fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str, patsub: bool) -> String {
+fn replace(pat: &Matcher, value: &str, mode: ReplaceMode, with: &str, patsub: bool) -> String {
     let mode = match mode {
         ReplaceMode::All if value.is_empty() => ReplaceMode::First,
         mode => mode,
@@ -138,15 +142,16 @@ fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str, patsub: bo
             Some(start) => splice(start, value.len()),
             None => value.to_string(),
         },
-        ReplaceMode::First => match pat.find(value, 0) {
+        ReplaceMode::First => match pat.finder(value).find(0) {
             Some((start, end)) => splice(start, end),
             None => value.to_string(),
         },
         ReplaceMode::All => {
             let mut out = String::with_capacity(value.len());
             let mut at = 0;
+            let mut finder = pat.finder(value);
             while at <= value.len() {
-                match pat.find(value, at) {
+                match finder.find(at) {
                     Some((start, end)) if end > start => {
                         out.push_str(&value[at..start]);
                         substitute(&mut out, with, &value[start..end], patsub);
@@ -156,7 +161,9 @@ fn replace(pat: &Pattern, value: &str, mode: ReplaceMode, with: &str, patsub: bo
                         let Some(c) = value[start..].chars().next() else {
                             break;
                         };
-                        out.push_str(&value[at..start + c.len_utf8()]);
+                        out.push_str(&value[at..start]);
+                        substitute(&mut out, with, "", patsub);
+                        out.push(c);
                         at = start + c.len_utf8();
                     }
                     None => break,
@@ -255,8 +262,15 @@ fn sole_list(parts: &[WordPart]) -> bool {
 fn is_glob(text: &str) -> bool {
     let bytes = text.as_bytes();
     memchr::memchr3(b'{', b'*', b'?', bytes).is_some()
+        || memchr::memchr(b'(', bytes).is_some()
         || memchr::memchr(b'[', bytes)
             .is_some_and(|at| memchr::memchr(b']', &bytes[at..]).is_some())
+}
+
+pub(crate) fn globs(value: &str, options: &Options) -> bool {
+    !options.noglob
+        && (memchr::memchr3(b'*', b'?', b'[', value.as_bytes()).is_some()
+            || (options.extglob && value.contains('(')))
 }
 
 fn pure_word(word: &Word) -> bool {
@@ -301,7 +315,8 @@ fn scalar_param(p: &ParamExpansion) -> bool {
     };
     scalar
         && match &p.op {
-            ParamOp::Get | ParamOp::Length | ParamOp::Quote | ParamOp::Invalid => true,
+            ParamOp::Get | ParamOp::Length | ParamOp::Invalid => true,
+            ParamOp::Transform(how) => *how != Transform::Prompt,
             ParamOp::Case { pattern, .. } => pattern.as_ref().is_none_or(pure_word),
             ParamOp::Default { word, .. } => pure_word(word),
             ParamOp::TrimPrefix { pattern, .. } | ParamOp::TrimSuffix { pattern, .. } => {
@@ -455,7 +470,7 @@ impl<'a> Expander<'a> {
     }
 
     pub fn pattern(&mut self, word: &Word) -> Expanded<String> {
-        self.escaped(word, "\\*?[]", None)
+        self.escaped(word, "\\*?[]()|!@+", None)
     }
 
     pub fn regex(&mut self, word: &Word) -> Expanded<(String, String)> {
@@ -549,9 +564,7 @@ impl<'a> Expander<'a> {
         value: String,
         out: &mut Vec<String>,
     ) -> Expanded<()> {
-        if self.session.options.noglob
-            || memchr::memchr3(b'*', b'?', b'[', value.as_bytes()).is_none()
-        {
+        if !globs(&value, &self.session.options) {
             split_value(&value, self.session.vars.ifs(), out);
             return Ok(());
         }
@@ -567,7 +580,8 @@ impl<'a> Expander<'a> {
 
     fn glob_fields(&mut self, syms: &[Sym], out: &mut Vec<String>) -> Expanded<()> {
         for field in split_fields(syms, self.session.vars.ifs()) {
-            if !self.session.options.noglob && has_meta(&field.syms) {
+            let options = &self.session.options;
+            if !options.noglob && has_meta(&field.syms, options.extglob) {
                 let matches = pathname_expand(
                     &field.syms,
                     &self.session.cwd,
@@ -633,9 +647,11 @@ impl<'a> Expander<'a> {
                     let start = text.len();
                     self.param(p, quoted, text)?;
                     let ifs = self.session.vars.ifs();
+                    let extglob = self.session.options.extglob;
                     if !quoted
-                        && text[start..]
-                            .contains(|c: char| ifs.contains(c) || matches!(c, '*' | '?' | '['))
+                        && text[start..].contains(|c: char| {
+                            ifs.contains(c) || matches!(c, '*' | '?' | '[') || (extglob && c == '(')
+                        })
                     {
                         return Ok(false);
                     }
@@ -905,9 +921,10 @@ impl<'a> Expander<'a> {
         Ok(out)
     }
 
-    fn compile(&mut self, word: &Word, fold: bool) -> Expanded<(String, Pattern)> {
+    fn compile(&mut self, word: &Word, fold: bool) -> Expanded<(String, Matcher)> {
         let text = self.pattern(word)?;
-        let pat = Pattern::compile(&[(&text, false)]).folded(fold);
+        let extglob = self.session.options.extglob;
+        let pat = Matcher::compile(&[(&text, false)], extglob, fold);
         Ok((text, pat))
     }
 
@@ -947,7 +964,10 @@ impl<'a> Expander<'a> {
             return Ok(());
         }
         let target = match &p.param {
-            Param::Indirect(inner) if matches!(p.op, ParamOp::Slice { .. }) => {
+            Param::Indirect(inner)
+                if matches!(p.op, ParamOp::Slice { .. } | ParamOp::Transform(_))
+                    && !self.names_reference(inner) =>
+            {
                 self.indirect(inner)?
             }
             _ => None,
@@ -1146,9 +1166,156 @@ impl<'a> Expander<'a> {
                 };
                 val.map(|s| change_case(s, *upper, *all, pat.as_ref()))
             }
-            ParamOp::Quote => val.map(|s| quote(&s, Quote::Single)),
+            ParamOp::Transform(how) => {
+                self.transform(*how, target.as_ref().unwrap_or(&p.param), val, quoted)?
+            }
         };
         self.emit(val, quoted, out)
+    }
+
+    fn transform(
+        &mut self,
+        how: Transform,
+        param: &Param,
+        val: Val,
+        quoted: bool,
+    ) -> Expanded<Val> {
+        Ok(match how {
+            Transform::Quote => val.map(|s| quote(&s, Quote::Single)),
+            Transform::Upper => val.map(|s| change_case(s, true, true, None)),
+            Transform::Capital => val.map(|s| change_case(s, true, false, None)),
+            Transform::Lower => val.map(|s| change_case(s, false, true, None)),
+            Transform::Escape => val.map(|s| ansi_decode(s.as_bytes())),
+            Transform::Prompt => match val {
+                Val::Unset => Val::Unset,
+                Val::One(s) => Val::One(self.prompt(&s)?),
+                Val::Many(items, joined) => {
+                    let items = items.iter().map(|s| self.prompt(s));
+                    Val::Many(items.collect::<Expanded<_>>()?, joined)
+                }
+            },
+            Transform::Assign => self.assignment(param, val, quoted),
+            Transform::Attributes => {
+                let attributes = match param {
+                    Param::Named(name) | Param::Element { name, .. } => {
+                        self.session.vars.attributes(name.as_str())
+                    }
+                    _ => String::new(),
+                };
+                match val {
+                    Val::Many(_, joined)
+                        if attributes.is_empty() && matches!(param, Param::Element { .. }) =>
+                    {
+                        Val::Many(Vec::new(), joined)
+                    }
+                    Val::Many(items, joined) => Val::Many(vec![attributes; items.len()], joined),
+                    _ => Val::One(attributes),
+                }
+            }
+            Transform::Pairs | Transform::Words => {
+                let var = match (param, &val) {
+                    (Param::Element { name, .. }, Val::Many(..)) => {
+                        self.session.vars.get(name.as_str())
+                    }
+                    _ => None,
+                };
+                match (var.map(|v| &v.value), val) {
+                    (
+                        Some(value @ (VarValue::Indexed(_) | VarValue::Assoc(_))),
+                        Val::Many(items, joined),
+                    ) => Val::Many(
+                        if how == Transform::Pairs {
+                            pairs(value).into_iter().collect()
+                        } else {
+                            let keys = value.keys().into_iter();
+                            keys.zip(items).flat_map(|(k, v)| [k, v]).collect()
+                        },
+                        joined,
+                    ),
+                    (_, val) => val.map(|s| quote(&s, Quote::Single)),
+                }
+            }
+        })
+    }
+
+    fn assignment(&self, param: &Param, val: Val, quoted: bool) -> Val {
+        let vars = &self.session.vars;
+        let apart = quoted && vars.ifs().contains(' ');
+        let (name, val) = match (param, val) {
+            (Param::Named(name) | Param::Element { name, .. }, val) => {
+                (vars.resolved(name.as_str()), val)
+            }
+            (Param::Special(_), Val::Many(items, joined)) => {
+                let mut items: Vec<String> =
+                    items.iter().map(|s| quote(s, Quote::Single)).collect();
+                if apart && !joined && !items.is_empty() {
+                    items.splice(..0, ["set".to_string(), "--".to_string()]);
+                } else if let Some(first) = items.first_mut() {
+                    first.insert_str(0, "set -- ");
+                }
+                return Val::Many(items, joined);
+            }
+            _ => return Val::Unset,
+        };
+        let attributes = vars.attributes(name);
+        let value = vars.get(name).map(|v| &v.value);
+        let whole = matches!(
+            param,
+            Param::Element {
+                index: Subscript::All | Subscript::Joined,
+                ..
+            }
+        );
+        if whole
+            && let Some(value @ (VarValue::Indexed(_) | VarValue::Assoc(_))) = value
+            && let Some(rhs) = assignment_rhs(value, Quote::Double)
+        {
+            let text = format!("{name}={rhs}");
+            return if apart && !matches!(val, Val::Many(_, true)) {
+                Val::Many(
+                    vec!["declare".to_string(), format!("-{attributes}"), text],
+                    false,
+                )
+            } else {
+                Val::One(format!("declare -{attributes} {text}"))
+            };
+        }
+        let text = match val {
+            Val::Unset => None,
+            Val::One(text) => Some(text),
+            Val::Many(items, joined) => match items.into_iter().next() {
+                Some(text) => Some(text),
+                None => return Val::Many(Vec::new(), joined),
+            },
+        };
+        let rhs = text.map(|text| format!("={}", quote(&text, Quote::Single)));
+        match (attributes.is_empty(), rhs) {
+            (true, None) => Val::Unset,
+            (true, Some(rhs)) => Val::One(format!("{name}{rhs}")),
+            (false, rhs) => Val::One(format!(
+                "declare -{attributes} {name}{}",
+                rhs.unwrap_or_default()
+            )),
+        }
+    }
+
+    fn prompt(&mut self, text: &str) -> Expanded<String> {
+        if self.depth >= MAX_PROMPT_DEPTH {
+            return Err(error(
+                Code::Nesting,
+                "`@P` expansions are nested too deeply",
+            ));
+        }
+        let text = decode_prompt(text, self.session)
+            .map_err(|message| StructuredDiagnostic::new(Code::Unsupported, message, None, None))?;
+        let word = parse_prompt(&text).map_err(|err| error(Code::BadSubst, err.message))?;
+        let held = (self.session.last_status, self.subst_status);
+        self.depth += 1;
+        let mut out = String::new();
+        let done = self.parts(&word.parts, true, &mut out);
+        self.depth -= 1;
+        (self.session.last_status, self.subst_status) = held;
+        done.map(|()| out)
     }
 
     fn slice_bounds(
@@ -1222,6 +1389,10 @@ impl<'a> Expander<'a> {
         }
         let items = args.iter().skip(from as usize - 1);
         Ok(items.take(limit).cloned().collect())
+    }
+
+    fn names_reference(&self, param: &Param) -> bool {
+        matches!(param, Param::Named(name) if self.session.vars.reference(name.as_str()).is_some())
     }
 
     fn indirect(&mut self, param: &Param) -> Expanded<Option<Param>> {
@@ -1471,31 +1642,6 @@ fn substring(s: &str, offset: i64, length: Option<i64>) -> Expanded<String> {
         .skip(start as usize)
         .take((end - start) as usize)
         .collect())
-}
-
-fn change_case(s: String, upper: bool, all: bool, pattern: Option<&Pattern>) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut convert = |c: char| {
-        if pattern.is_none_or(|pat| pat.matches(c.encode_utf8(&mut [0; 4]))) {
-            if upper {
-                out.extend(c.to_uppercase());
-            } else {
-                out.extend(c.to_lowercase());
-            }
-        } else {
-            out.push(c);
-        }
-    };
-    let mut chars = s.chars();
-    if all {
-        chars.for_each(convert);
-        return out;
-    }
-    if let Some(first) = chars.next() {
-        convert(first);
-    }
-    out.push_str(chars.as_str());
-    out
 }
 
 pub(crate) struct Field {

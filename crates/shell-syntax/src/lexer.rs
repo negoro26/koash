@@ -219,6 +219,12 @@ impl<'a> Parser<'a> {
             }
             return Ok(self.token(TokenKind::Newline, start, end));
         }
+        let word = self.lex_solid(start, b, test);
+        self.leads = false;
+        word
+    }
+
+    fn lex_solid(&mut self, start: usize, b: u8, test: bool) -> PResult<Token> {
         let at = if b.is_ascii_digit() && !test {
             start
                 + self.bytes[start..]

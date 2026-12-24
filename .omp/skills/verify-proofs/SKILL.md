@@ -23,6 +23,7 @@ Lean proves each law for a model. The Rust is only compared with the model by di
 
 ## Not covered
 
+- Extended patterns (`@(a|b)`, `!(x)`): `sys/pattern/extended.rs` matches them beside the proved matcher, which it does not change. `tests/unit/sys/extended_pattern.rs` compares it with the definition on every small input.
 - Pathname expansion's directory walk and `**`; `globset` (`ls --filter`, `grep --include`).
 - `Pattern::folded` (nocasematch, nocaseglob): Lean sees a folded pattern only as the character sets koa's own predicate accepts, so the predicate itself is checked by the table in `equiv.rs` against bash. Folding applies to literals and ranges, never to POSIX classes, as in bash.
 - Bounded pipe reads for `cmd | first N` and `head` (`read_bounded`): `FirstCut` describes them, no differential runs them.

@@ -24,6 +24,7 @@ pub use lexer::{SyntaxError, Token, TokenKind, needs_more_input};
 pub use parser::Parser;
 pub use span::Span;
 pub use status::Status;
+pub use word::{ansi_decode, parse_prompt};
 
 pub fn parse(input: &str) -> Result<Program, SyntaxError> {
     Parser::parse(input)

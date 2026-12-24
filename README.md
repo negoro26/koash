@@ -65,11 +65,14 @@ These differences are deliberate:
 | Area | koa | bash |
 | --- | --- | --- |
 | Syntax errors | Rejected at parse time. Nothing in the text runs. | Runs the lines before the error. |
-| `coproc`, `select`, extglob (`@(a\|b)`, `+(x)`), `${x@op}` other than `@Q` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
+| `coproc`, `select` | Rejected at parse time with `E_UNSUPPORTED`. | Supported. |
+| Extended patterns (`@(a\|b)`, `!(x)`) | The syntax always parses. Outside `[[ ]]`, `shopt -s extglob` decides when the pattern runs whether it is extended or plain text. | `extglob` must be on when the line is read, or the line is a syntax error. |
+| `!(cmd)` at the start of a command | Always a negated subshell. | With `extglob` on, a file name pattern. |
+| `${x@P}` | Refuses `\!`, `\#`, `\j`, `\l`, `\v` and `\V` with `E_UNSUPPORTED`. `\s` is `koa`. | Supported. |
 | `declare -n r='a[1]'` | Refused: a reference names a whole variable, not one element. | Supported. |
 | `disown`, `compgen`, `complete`, `caller`, `enable`, `bind`, `fc`, `suspend`, `logout` | Not implemented (`command not found`). | Builtins. |
 | `DEBUG` trap | Accepted, never runs. | Runs. |
-| `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit` and `cdable_vars`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `extglob`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` and `set -a` print a warning and are ignored. | All implemented. |
+| `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit`, `cdable_vars` and `extglob`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` and `set -a` print a warning and are ignored. | All implemented. |
 | `globstar` | On by default, as in zsh. | Off by default. |
 | Brace expansion over 1048576 words | Fails with `E_EXPANSION`. | Leaves the word literal. |
 | `printf %(...)T` | Implemented with the C library's `strftime`. A session `TZ` that differs from the `TZ` koa started with fails with `E_UNSUPPORTED` instead of printing the wrong time. | Follows `TZ` assignments. |

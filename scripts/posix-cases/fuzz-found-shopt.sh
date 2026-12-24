@@ -168,11 +168,6 @@ shopt dotglob -q 2>/dev/null; echo rc=$?
 shopt -s lastpipe; echo rc=$?
 shopt lastpipe; echo rc=$?
 
-#### shopt-refuses-extglob
-## koa-divergence: koa rejects extglob patterns at parse time and refuses to turn the option on; bash accepts it
-shopt -s extglob; echo rc=$?
-shopt extglob; echo rc=$?
-
 #### shopt-refuses-compat-levels
 ## koa-divergence: koa does not implement bash compatibility levels and refuses to turn them on; bash accepts them
 shopt -s compat44; echo rc=$?

@@ -657,26 +657,7 @@ fn render_declaration(name: &str, var: &Variable) -> String {
         Some(target) => return format!("declare -n {name}=\"{target}\""),
         None => {}
     }
-    let mut attrs = String::new();
-    match &var.value {
-        VarValue::Indexed(_) => attrs.push('a'),
-        VarValue::Assoc(_) => attrs.push('A'),
-        _ => {}
-    }
-    if var.integer {
-        attrs.push('i');
-    }
-    if var.readonly {
-        attrs.push('r');
-    }
-    if var.exported {
-        attrs.push('x');
-    }
-    match var.case {
-        CaseAttr::Upper => attrs.push('u'),
-        CaseAttr::Lower => attrs.push('l'),
-        CaseAttr::Plain => {}
-    }
+    let attrs = var.attributes();
     let mut out = if attrs.is_empty() {
         String::from("declare -- ")
     } else {

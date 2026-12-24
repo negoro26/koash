@@ -1,8 +1,8 @@
-glob-match	crates/shell-core/src/sys/pattern.rs	5ea7ef576d683a86f2ba5b483abe4f31a4a0ea77
+glob-match	crates/shell-core/src/sys/pattern.rs	34d56c5fe3684b79ea6cfdab68aaffbd934d456b
 glob-match	crates/shell-core/tests/unit/sys/pattern/equiv.rs	4f2a3badb38fae676420f4bf5a580276851f13ce
 glob-match	crates/shell-core/tests/unit/sys/pattern/matching.rs	acc224e4c61265eb165e8b2150346feea09c2472
 glob-match	crates/shell-core/tests/unit/sys/pattern/spec.rs	82aac88c2ac9e3e7d0690213e50efa8e4beaadee
-glob-scan	crates/shell-core/src/sys/pattern.rs	5ea7ef576d683a86f2ba5b483abe4f31a4a0ea77
+glob-scan	crates/shell-core/src/sys/pattern.rs	34d56c5fe3684b79ea6cfdab68aaffbd934d456b
 glob-scan	crates/shell-core/tests/unit/sys/pattern/equiv.rs	4f2a3badb38fae676420f4bf5a580276851f13ce
 glob-scan	crates/shell-core/tests/unit/sys/pattern/matching.rs	acc224e4c61265eb165e8b2150346feea09c2472
 glob-scan	crates/shell-core/tests/unit/sys/pattern/spec.rs	82aac88c2ac9e3e7d0690213e50efa8e4beaadee
