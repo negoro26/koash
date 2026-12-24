@@ -82,9 +82,9 @@ speed() {
   if [[ ${GITHUB_REF:-} == refs/heads/main ]]; then
     cp "$new" "$main"
   elif [[ ! -e $main ]]; then
-    git fetch -q --depth 1 origin main
+    git fetch -q origin main
     tree=$(mktemp -d)
-    git --work-tree="$tree" restore --source FETCH_HEAD .
+    git archive FETCH_HEAD | tar -x -C "$tree"
     (cd "$tree" && cargo build --locked --release --bin koa --target-dir "$tree/target")
     cp "$tree/target/release/koa" "$main"
     rm -r "$tree"
