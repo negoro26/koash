@@ -6,10 +6,11 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use shell_core::value::Status;
-use shell_core::{FinishedJob, JobState, KillSwitch, Session, reap_background_jobs_silent};
+use shell_core::{FinishedJob, Job, JobState, KillSwitch, Session, reap_background_jobs_silent};
 
 use super::common::usage_error;
 use super::declare::Target;
+use super::disown::find;
 use crate::alone;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, Placement, Signature};
@@ -158,8 +159,8 @@ fn wait_each(
     let mut last = NOTHING;
     for operand in operands {
         last = match resolve(session, sink, operand) {
-            Some(id) => settle(session, sink, id, through_stops)?,
-            None => NOTHING,
+            Ok(id) => settle(session, sink, id, through_stops)?,
+            Err(status) => Collected { pid: None, status },
         };
     }
     Ok(last)
@@ -173,7 +174,7 @@ fn wait_next(
 ) -> Result<Collected, Status> {
     let wanted: Vec<usize> = operands
         .iter()
-        .filter_map(|operand| resolve(session, sink, operand))
+        .filter_map(|operand| resolve(session, sink, operand).ok())
         .collect();
     if wanted.is_empty() && !operands.is_empty() {
         return Ok(NOTHING);
@@ -259,36 +260,44 @@ fn settle(
     }
 }
 
-fn resolve(session: &Session, sink: &Sink, operand: &str) -> Option<usize> {
+fn resolve(session: &Session, sink: &Sink, operand: &str) -> Result<usize, Status> {
+    let digits = !operand.is_empty() && operand.bytes().all(|b| b.is_ascii_digit());
+    let pid = operand.parse::<i32>().ok().filter(|_| digits);
+    if pid.is_none() && !operand.starts_with('%') {
+        sink.stderr_line(&format!("wait: `{operand}': not a pid or valid job spec"));
+        return Err(Status::FAILURE);
+    }
     let shell = session.shell();
-    let mut jobs = session.jobs.iter().filter(|job| job.shell == shell);
+    let of_shell = session.jobs.iter().filter(|job| job.shell == shell);
     let mut done = session
         .finished_jobs
         .iter()
         .rev()
         .filter(|job| job.shell == shell);
-    let found = match operand.strip_prefix('%') {
-        Some(id) => id.parse::<usize>().ok().and_then(|id| {
-            jobs.any(|job| job.id == id && !job.disowned)
-                .then_some(id)
-                .or_else(|| done.find(|job| job.id == id).map(|job| job.id))
-        }),
-        None => operand
-            .parse::<i32>()
-            .ok()
-            .map(Pid::from_raw)
-            .and_then(|pid| {
-                jobs.find(|job| job.pids.contains(&pid) || job.last.pid() == Some(pid))
-                    .map(|job| job.id)
-                    .or_else(|| done.find(|job| job.pid == pid).map(|job| job.id))
-            }),
+    let found = match (operand.strip_prefix('%'), pid.map(Pid::from_raw)) {
+        (Some(name), _) => {
+            let jobs: Vec<&Job> = of_shell.filter(|job| !job.disowned).collect();
+            find(&jobs, operand).ok().or_else(|| {
+                let named = |job: &&FinishedJob| match name {
+                    "" | "%" | "+" => !job.waited,
+                    _ => name.parse() == Ok(job.id),
+                };
+                done.find(named).map(|job| job.id)
+            })
+        }
+        (None, Some(pid)) => of_shell
+            .filter(|job| job.pids.contains(&pid) || job.last.pid() == Some(pid))
+            .map(|job| job.id)
+            .next()
+            .or_else(|| done.find(|job| job.pid == pid).map(|job| job.id)),
+        (None, None) => None,
     };
     if found.is_none() {
         sink.stderr_line(&format!(
             "wait: {operand}: not a job or child of this shell"
         ));
     }
-    found
+    found.ok_or(Status::NOT_FOUND)
 }
 
 fn report_stopped(session: &Session, sink: &Sink, id: usize, code: Status) -> Status {
