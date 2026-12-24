@@ -62,6 +62,13 @@ pub(crate) fn error(code: Code, message: impl Into<String>) -> ExpandError {
     }
 }
 
+pub(crate) fn nested(diag: StructuredDiagnostic) -> ExpandError {
+    ExpandError {
+        diag,
+        failure: Failure::Abort,
+    }
+}
+
 fn over(overrun: Overrun, what: &str) -> ExpandError {
     StructuredDiagnostic::new(
         Code::Expansion,
@@ -82,7 +89,8 @@ fn unsupported(what: &str) -> ExpandError {
     .into()
 }
 
-const MAX_PROMPT_DEPTH: u32 = 64;
+const PARAM_COST: u32 = 3;
+const SUBST_COST: u32 = 2;
 
 enum End {
     Prefix,
@@ -739,7 +747,22 @@ impl<'a> Expander<'a> {
         found.unwrap_or_else(|| format!("~{}", user.unwrap_or_default()))
     }
 
+    pub(crate) fn deeper<T>(
+        &mut self,
+        cost: u32,
+        f: impl FnOnce(&mut Self) -> Expanded<T>,
+    ) -> Expanded<T> {
+        self.session.enter(cost).map_err(nested)?;
+        let out = f(self);
+        self.session.leave(cost);
+        out
+    }
+
     pub(crate) fn command_subst(&mut self, body: &[ListItem]) -> Expanded<String> {
+        self.deeper(SUBST_COST, |e| e.substituted(body))
+    }
+
+    fn substituted(&mut self, body: &[ListItem]) -> Expanded<String> {
         if !self.run {
             return Ok(String::new());
         }
@@ -827,9 +850,9 @@ impl<'a> Expander<'a> {
         Ok(match param {
             Param::Indirect(inner) => {
                 if let Param::Named(name) = &**inner
-                    && let Some(target) = session.vars.reference(name.as_str())
+                    && session.vars.reference(name.as_str()).is_some()
                 {
-                    return Ok(Val::One(target.to_string()));
+                    return Ok(Val::One(session.vars.resolved(name.as_str()).to_string()));
                 }
                 return match self.indirect(inner)? {
                     Some(target) => self.lookup(&target),
@@ -943,6 +966,13 @@ impl<'a> Expander<'a> {
                 None => {}
             }
         }
+        if scalar_param(p) {
+            return self.param_value(p, quoted, out);
+        }
+        self.deeper(PARAM_COST, |e| e.param_value(p, quoted, out))
+    }
+
+    fn param_value(&mut self, p: &ParamExpansion, quoted: bool, out: &mut dyn Out) -> Expanded<()> {
         if let Param::Named(name) = &p.param
             && let ParamOp::TrimPrefix { longest, pattern }
             | ParamOp::TrimSuffix { longest, pattern } = &p.op
@@ -1167,7 +1197,13 @@ impl<'a> Expander<'a> {
                 val.map(|s| change_case(s, *upper, *all, pat.as_ref()))
             }
             ParamOp::Transform(how) => {
-                self.transform(*how, target.as_ref().unwrap_or(&p.param), val, quoted)?
+                let (named, val) = match &p.param {
+                    Param::Indirect(inner) if self.names_reference(inner) => {
+                        (&**inner, self.referenced(inner, val))
+                    }
+                    param => (target.as_ref().unwrap_or(param), val),
+                };
+                self.transform(*how, named, val, quoted)?
             }
         };
         self.emit(val, quoted, out)
@@ -1300,20 +1336,12 @@ impl<'a> Expander<'a> {
     }
 
     fn prompt(&mut self, text: &str) -> Expanded<String> {
-        if self.depth >= MAX_PROMPT_DEPTH {
-            return Err(error(
-                Code::Nesting,
-                "`@P` expansions are nested too deeply",
-            ));
-        }
         let text = decode_prompt(text, self.session)
             .map_err(|message| StructuredDiagnostic::new(Code::Unsupported, message, None, None))?;
         let word = parse_prompt(&text).map_err(|err| error(Code::BadSubst, err.message))?;
         let held = (self.session.last_status, self.subst_status);
-        self.depth += 1;
         let mut out = String::new();
         let done = self.parts(&word.parts, true, &mut out);
-        self.depth -= 1;
         (self.session.last_status, self.subst_status) = held;
         done.map(|()| out)
     }
@@ -1393,6 +1421,20 @@ impl<'a> Expander<'a> {
 
     fn names_reference(&self, param: &Param) -> bool {
         matches!(param, Param::Named(name) if self.session.vars.reference(name.as_str()).is_some())
+    }
+
+    fn referenced(&self, param: &Param, name: Val) -> Val {
+        let Param::Named(reference) = param else {
+            return name;
+        };
+        let var = self.session.vars.get(reference.as_str());
+        match var.map(|var| &var.value) {
+            None | Some(VarValue::Unset) => Val::Unset,
+            Some(VarValue::Scalar(_)) => name,
+            Some(value) => value
+                .first()
+                .map_or(Val::Unset, |text| Val::One(text.to_string())),
+        }
     }
 
     fn indirect(&mut self, param: &Param) -> Expanded<Option<Param>> {

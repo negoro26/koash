@@ -20,13 +20,26 @@ pub(crate) fn fire_err(session: &mut Session, terminal: Terminal, registry: &'st
     if session.call_depth() > 0 {
         return;
     }
-    let Some(text) = session.traps.remove(ERR) else {
+    run_once(session, ERR, terminal, registry);
+}
+
+fn run_once(
+    session: &mut Session,
+    name: &'static str,
+    terminal: Terminal,
+    registry: &'static dyn Registry,
+) {
+    if session.busy_traps.contains(&name) {
+        return;
+    }
+    let Some(text) = session.traps.get(name).cloned() else {
         return;
     };
     let status = session.last_status;
+    session.busy_traps.push(name);
     run(session, &text, terminal, registry);
+    session.busy_traps.pop();
     session.last_status = status;
-    session.traps.entry(ERR.to_string()).or_insert(text);
 }
 
 pub(crate) fn enter_function(session: &mut Session) -> Option<String> {
@@ -43,11 +56,7 @@ pub(crate) fn leave_function(
     if matches!(flow, Flow::Exit | Flow::Abort) {
         return;
     }
-    if let Some(text) = session.traps.get(RETURN).cloned() {
-        let status = session.last_status;
-        run(session, &text, terminal, registry);
-        session.last_status = status;
-    }
+    run_once(session, RETURN, terminal, registry);
     if let Some(text) = inherited {
         session.traps.insert(RETURN.to_string(), text);
     }

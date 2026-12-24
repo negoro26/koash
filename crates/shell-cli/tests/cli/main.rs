@@ -7,6 +7,7 @@ mod effects;
 mod fusion;
 mod hermetic;
 mod limits;
+mod nesting;
 mod process;
 mod rpc;
 mod session_end;

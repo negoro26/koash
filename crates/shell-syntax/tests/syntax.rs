@@ -141,7 +141,9 @@ fn arith(expr: &Arith) -> String {
         Arith::CommandSubst(items) => format!("$({})", items.len()),
         Arith::Expand(w) => format!("X({})", shape(&w.parts)),
         Arith::Unary(op, e) => format!("({}{})", ["+", "-", "!", "~"][*op as usize], arith(e)),
-        Arith::Binary(op, a, b) => format!("({} {} {})", arith(a), BINARY[*op as usize], arith(b)),
+        Arith::Binary(first, rest) => rest.iter().fold(arith(first), |done, (op, operand)| {
+            format!("({done} {} {})", BINARY[*op as usize], arith(operand))
+        }),
         Arith::Assign { op, target, value } => {
             let op = op.map_or("", |o| BINARY[o as usize]);
             format!("({} {op}= {})", arith(target), arith(value))
@@ -157,7 +159,9 @@ fn arith(expr: &Arith) -> String {
                 false => format!("({}{sym})", arith(target)),
             }
         }
-        Arith::Ternary(c, a, b) => format!("({} ? {} : {})", arith(c), arith(a), arith(b)),
+        Arith::Ternary(arms, other) => arms.iter().rev().fold(arith(other), |no, (cond, yes)| {
+            format!("({} ? {} : {no})", arith(cond), arith(yes))
+        }),
     }
 }
 
@@ -179,8 +183,12 @@ fn test_shape(e: &TestExpr) -> String {
         TestExpr::Regex { subject, pattern } => format!("R({},{})", s(subject), s(pattern)),
         TestExpr::NonEmpty(w) => format!("N({})", s(w)),
         TestExpr::Not(e) => format!("!{}", t(e)),
-        TestExpr::And(a, b) => format!("({} && {})", t(a), t(b)),
-        TestExpr::Or(a, b) => format!("({} || {})", t(a), t(b)),
+        TestExpr::And(terms) => {
+            format!("({})", terms.iter().map(t).collect::<Vec<_>>().join(" && "))
+        }
+        TestExpr::Or(terms) => {
+            format!("({})", terms.iter().map(t).collect::<Vec<_>>().join(" || "))
+        }
     }
 }
 
@@ -886,10 +894,10 @@ fn alias_expansion() {
             "case ll in ll) ll;; esac; ll => case ll in ll) ls -l;; esac; ls -l",
             "cat <<EOF\nll\nEOF\nll => cat <<EOF\nll\nEOF\nls -l",
         ],
-        |src| expand_aliases(src, aliases).into_owned(),
+        |src| expand_aliases(src, aliases).unwrap().into_owned(),
     );
     assert!(matches!(
-        expand_aliases("echo a", aliases),
+        expand_aliases("echo a", aliases).unwrap(),
         std::borrow::Cow::Borrowed(_)
     ));
 }

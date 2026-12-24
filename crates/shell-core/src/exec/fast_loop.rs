@@ -13,6 +13,8 @@ use super::compound::{
 use super::expand::iter_default_ifs;
 use super::pipeline::{Ctx, Flow, Outcome, killed};
 
+const MAX_CHAIN: usize = 64;
+
 pub(super) fn try_for_default_ifs(
     session: &mut Session,
     var: &Name,
@@ -849,16 +851,27 @@ impl FastLoop {
             Arith::Unary(op, inner) => {
                 CArith::Unary(*op, Box::new(self.compile_arith(session, inner)?))
             }
-            Arith::Binary(op, a, b) => CArith::Binary(
-                *op,
-                Box::new(self.compile_arith(session, a)?),
-                Box::new(self.compile_arith(session, b)?),
-            ),
-            Arith::Ternary(c, y, n) => CArith::Ternary(
-                Box::new(self.compile_arith(session, c)?),
-                Box::new(self.compile_arith(session, y)?),
-                Box::new(self.compile_arith(session, n)?),
-            ),
+            Arith::Binary(first, rest) if rest.len() <= MAX_CHAIN => {
+                let mut value = self.compile_arith(session, first)?;
+                for (op, operand) in rest {
+                    let operand = self.compile_arith(session, operand)?;
+                    value = CArith::Binary(*op, Box::new(value), Box::new(operand));
+                }
+                value
+            }
+            Arith::Ternary(arms, other) if arms.len() <= MAX_CHAIN => {
+                let arms = arms
+                    .iter()
+                    .map(|(cond, yes)| {
+                        let cond = self.compile_arith(session, cond)?;
+                        Some((cond, self.compile_arith(session, yes)?))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let other = self.compile_arith(session, other)?;
+                arms.into_iter().rev().fold(other, |no, (cond, yes)| {
+                    CArith::Ternary(Box::new(cond), Box::new(yes), Box::new(no))
+                })
+            }
             Arith::Assign { op, target, value } => {
                 let Arith::Var(name) = target.as_ref() else {
                     return None;
@@ -887,6 +900,8 @@ impl FastLoop {
                 }
             }
             Arith::Element { .. }
+            | Arith::Binary(..)
+            | Arith::Ternary(..)
             | Arith::Param(_)
             | Arith::CommandSubst(_)
             | Arith::Expand(_)

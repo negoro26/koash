@@ -258,6 +258,8 @@ impl Refusal {
     }
 }
 
+const MAX_NESTING: u32 = 24_000;
+
 pub struct Session {
     retained: Pool,
     pub cwd: Cwd,
@@ -280,6 +282,8 @@ pub struct Session {
     pub(crate) flow: Flow,
     pub(crate) condition_depth: u32,
     pub(crate) calls: u32,
+    nesting: u32,
+    pub(crate) busy_traps: Vec<&'static str>,
     pub(crate) loops: u32,
     pub owns_process: bool,
     pub mutated_files: Vec<String>,
@@ -328,6 +332,8 @@ impl Session {
             flow: Flow::Next,
             condition_depth: 0,
             calls: 0,
+            nesting: 0,
+            busy_traps: Vec::new(),
             loops: 0,
             owns_process: false,
             mutated_files: Vec::new(),
@@ -562,6 +568,23 @@ impl Session {
         self.calls = self.calls.saturating_sub(1);
     }
 
+    pub(crate) fn enter(&mut self, cost: u32) -> Result<(), StructuredDiagnostic> {
+        if self.nesting + cost > MAX_NESTING {
+            return Err(StructuredDiagnostic::new(
+                Code::Nesting,
+                "maximum nesting level exceeded",
+                None,
+                None,
+            ));
+        }
+        self.nesting += cost;
+        Ok(())
+    }
+
+    pub(crate) fn leave(&mut self, cost: u32) {
+        self.nesting -= cost;
+    }
+
     pub fn loop_depth(&self) -> u32 {
         self.loops
     }
@@ -678,7 +701,7 @@ impl Session {
         if self.aliases.is_empty() {
             return shell_syntax::parse(src);
         }
-        let expanded = shell_syntax::expand_aliases(src, |name| self.aliases.get(name).cloned());
+        let expanded = shell_syntax::expand_aliases(src, |name| self.aliases.get(name).cloned())?;
         shell_syntax::parse(&expanded).map_err(|mut err| {
             if expanded != src {
                 err.span = shell_syntax::Span::new(0, src.len());

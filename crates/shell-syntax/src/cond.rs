@@ -34,22 +34,30 @@ impl<'a> Parser<'a> {
 
     fn test_or(&mut self) -> PResult<TestExpr> {
         self.guarded(|p| {
-            let mut lhs = p.test_and()?;
+            let first = p.test_and()?;
+            if p.look()? != Op::OrIf {
+                return Ok(first);
+            }
+            let mut terms = vec![first];
             while p.look()? == Op::OrIf {
                 p.bump();
-                lhs = TestExpr::Or(Box::new(lhs), Box::new(p.test_and()?));
+                terms.push(p.test_and()?);
             }
-            Ok(lhs)
+            Ok(TestExpr::Or(terms))
         })
     }
 
     fn test_and(&mut self) -> PResult<TestExpr> {
-        let mut lhs = self.test_not()?;
+        let first = self.test_not()?;
+        if self.look()? != Op::AndIf {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
         while self.look()? == Op::AndIf {
             self.bump();
-            lhs = TestExpr::And(Box::new(lhs), Box::new(self.test_not()?));
+            terms.push(self.test_not()?);
         }
-        Ok(lhs)
+        Ok(TestExpr::And(terms))
     }
 
     fn test_not(&mut self) -> PResult<TestExpr> {

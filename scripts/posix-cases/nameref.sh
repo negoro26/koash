@@ -10,3 +10,9 @@ put() { local -n _m=$1; _m[$2]=$3; }; declare -A conf; put conf host h1; put con
 
 #### the reference itself can be seen and changed
 declare -n r=x; x=5; echo "${!r}"; declare -p r; y=6; declare -n r=y; echo "$r"; [[ -v r ]] && echo set; declare -n e; e=x; echo "$e"; [[ -R r ]] && echo ref; [[ -R x ]] || echo plain; declare +n r; echo "$r"; export -n x
+
+#### transforms of the name a nameref holds
+declare -rx rx=v; declare -n r=rx; echo "${!r@A}|${!r@a}|${!r@Q}|${!r@U}"
+declare -n r2=r; echo "${!r2}" "${!r2@A}"
+declare -i n; declare -n rn=n; echo "[${!rn@A}][${!rn@a}]"; declare -n un=nosuch; echo "[${!un@A}][${!un@a}]"
+f() { local -n q=$1; echo "${!q} ${!q@A} ${q@A}"; }; x=5; f x

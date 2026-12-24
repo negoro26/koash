@@ -303,6 +303,17 @@ pub(crate) fn run_list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>)
 }
 
 fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut usize) -> Flow {
+    if let Err(diag) = session.enter(1) {
+        report(session, ctx, &diag);
+        session.last_status = Status::FAILURE;
+        return stop(session, Status::FAILURE);
+    }
+    let flow = run_each(session, items, ctx, at);
+    session.leave(1);
+    flow
+}
+
+fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut usize) -> Flow {
     let base = *at;
     let mut prev_op: Option<ListOp> = None;
     for (index, item) in items.iter().enumerate() {
