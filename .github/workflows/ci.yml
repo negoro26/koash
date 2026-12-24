@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [lint, tests 1/3, tests 2/3, tests 3/3, binary 1/2, binary 2/2, fuzz, platform]
+        step: [lint, tests 1/3, tests 2/3, tests 3/3, binary 1/2, binary 2/2, fuzz, platform, speed]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +22,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-deny,cargo-machete,cargo-nextest,taplo-cli,typos-cli" }
       - uses: Swatinem/rust-cache@v2
-        with: { shared-key: "${{ contains('lint platform', matrix.step) && matrix.step || 'tests' }}", save-if: "${{ github.ref == 'refs/heads/main' && contains('lint platform tests 1/3', matrix.step) }}" }
+        with: { shared-key: "${{ contains('lint platform speed', matrix.step) && matrix.step || 'tests' }}", save-if: "${{ github.ref == 'refs/heads/main' && contains('lint platform speed tests 1/3', matrix.step) }}" }
       - name: Make the GNU coreutils the default ones
         run: for tool in /usr/bin/gnu*; do sudo ln -sf "$tool" "/usr/bin/${tool#/usr/bin/gnu}"; done
+      - uses: actions/cache/restore@v4
+        if: matrix.step == 'speed'
+        with: { path: ~/.cache/koa-speed, key: "koa-speed-${{ github.sha }}", restore-keys: koa-speed- }
       - run: scripts/check.sh ${{ matrix.step }}
+      - uses: actions/cache/save@v4
+        if: matrix.step == 'speed' && github.ref == 'refs/heads/main'
+        with: { path: ~/.cache/koa-speed, key: "koa-speed-${{ github.sha }}" }
