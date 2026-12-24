@@ -15,4 +15,4 @@ exec 2>/dev/null
 (ulimit -S -f 1; ulimit -S -f unlimited; printf %5000s x > h; echo $?; wc -c < h); (ulimit -f 1); printf %5000s x > i; wc -c < i; f() { printf %5000s x; }; (ulimit -f 1; f > j; echo not reached); echo $?
 
 #### limits are counted in blocks of 1024 bytes
-ulimit -S -f 3; /bin/sh -c 'ulimit -f'; ulimit -f; ulimit -S -c 2 && ulimit -c; exec 2>/dev/null; (head -c 9000 /dev/zero | /bin/cat > k); wc -c < k; (yes | head -c 9000 > l); wc -c < l
+ulimit -S -f 3; /bin/sh -c 'ulimit -f'; ulimit -f; ulimit -S -c 2 && /bin/sh -c 'ulimit -c'

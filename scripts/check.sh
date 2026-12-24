@@ -2,10 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mode="${1:-all}"
 step() { printf '\n== %s\n' "$*"; }
 
-run_lint() {
+lint() {
   bash scripts/hard-constraints.sh
   step "rustfmt"
   cargo fmt --all --check
@@ -38,39 +37,62 @@ run_lint() {
     exit 1
   fi
   echo "proofs and the ceiling model match the covered code"
-}
-
-run_build_and_test() {
-  step "clippy"
-  cargo clippy --workspace --all-targets --locked -- -D warnings
   step "regex features"
   if cargo tree --locked -e features -i regex-automata --depth 1 | grep -qF 'feature "dfa-build"'; then
     echo "regex-automata dfa-build is enabled again; a dependency turned on regex-automata default features (130 KiB of code and a slower Unicode regex start) - find it with cargo tree -e features -i regex-automata and drop or replace that dependency" >&2
     exit 1
   fi
-  step "tests"
-  cargo nextest run --workspace --locked
-  step "real-binary checks"
-  cargo build --locked --bin koa
-  koa="$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa"
-  python3 scripts/run-verify.py "$koa"
-  step "fuzz gate"
-  python3 scripts/fuzz-gate.py "$koa"
+  step "clippy"
+  cargo clippy --workspace --all-targets --locked -- -D warnings
 }
 
-case "$mode" in
-  all)
-    run_lint
-    run_build_and_test
-    ;;
-  --lint-only)
-    run_lint
-    ;;
-  --build-only)
-    run_build_and_test
-    ;;
+tests() {
+  cargo nextest run --workspace --locked ${1:+--partition "slice:$1"}
+}
+
+koa_with() {
+  cargo build --locked --bin koa
+  python3 "$1" "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa"
+}
+
+binary() { koa_with scripts/run-verify.py; }
+fuzz() { koa_with scripts/fuzz-gate.py; }
+
+platform() {
+  local volume image=/tmp/koa-btrfs.img
+  rustup target add x86_64-unknown-linux-musl
+  cargo build --locked --target x86_64-unknown-linux-musl --bin koa
+  volume=$(mktemp -d)
+  truncate -s 2G "$image"
+  mkfs.btrfs -q "$image"
+  sudo mount -o loop "$image" "$volume"
+  sudo chown "$USER" "$volume"
+  KOA_TEST_REFLINK_DIR=$volume cargo nextest run -p shell-cli --test cli --locked a_file_over_the_copy_budget
+  sudo umount "$volume"
+  rm "$image"
+}
+
+all() {
+  local logs failed=0 pids=() name
+  logs=$(mktemp -d)
+  for name in lint tests binary fuzz; do
+    "$0" "$name" >"$logs/$name" 2>&1 &
+    pids+=("$name:$!")
+  done
+  for name in "${pids[@]}"; do
+    wait "${name#*:}" && continue
+    failed=1
+    cat "$logs/${name%:*}"
+  done
+  rm -r "$logs"
+  ((failed)) || echo "lint, tests, binary checks and fuzz gate passed"
+  return "$failed"
+}
+
+case "${1:-all}" in
+  all | lint | tests | binary | fuzz | platform) "${@:-all}" ;;
   *)
-    echo "usage: $0 [--lint-only|--build-only]" >&2
+    echo "usage: $0 [lint | tests [N/M] | binary | fuzz | platform]" >&2
     exit 2
     ;;
 esac

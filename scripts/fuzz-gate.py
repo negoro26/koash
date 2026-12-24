@@ -29,7 +29,7 @@ def bash_series():
 
 
 def run_fuzzer(koa, report):
-    jobs = min(4, os.cpu_count() or 2)
+    jobs = len(os.sched_getaffinity(0))
     argv = [
         sys.executable, HERE / "fuzz-posix.py", koa,
         "--seed", str(SEED), "--count", str(COUNT), "--jobs", str(jobs), "--json", report,

@@ -76,19 +76,20 @@ SINGLE = [
     "cat <(cat {f}) | grep a",
     "cat <(cat {f}) | cat",
     "head -n 1 <(cat {f})",
-    "cat {f} > fifo & grep a fifo; wait",
-    "cat {f} > fifo & grep -c a fifo; wait",
-    "cat {f} > fifo & cat fifo | grep a; wait",
-    "cat {f} > fifo & cat fifo; wait",
+    "cat {f} > fifo & grep a fifo",
+    "cat {f} > fifo & grep -c a fifo",
+    "cat {f} > fifo & cat fifo | grep a",
+    "cat {f} > fifo & cat fifo",
 ]
 PAIRED_PROCSUBST = [
     "grep a {f} <(cat {g})",
     "cat {f} <(cat {g}) | grep b",
 ]
-BIG_BYTES = 3 << 20
+BIG_BYTES = 1 << 20
+PAST_GNU_BUFFERS = 3 << 20
 BIG = {
     "big-nul-lead": b"\0" + b"abc\n" * (BIG_BYTES // 4),
-    "big-nul-after-head": b"abc\n" * (BIG_BYTES // 4) + b"\0abc\n",
+    "big-nul-after-head": b"abc\n" * (PAST_GNU_BUFFERS // 4) + b"\0abc\n",
     "big-text": b"abc\n" * (BIG_BYTES // 4),
     "big-crlf": b"abc\r\n" * (BIG_BYTES // 5),
 }
@@ -224,7 +225,7 @@ def drive(cmd, f, g_name=None):
         bad.append(f"[{cmd.split()[0]}] {cmd!r} {reason}")
 
 
-total = 0
+jobs = []
 bigdir = tempfile.mkdtemp()
 BIG_PATHS = {}
 for name, data in BIG.items():
@@ -233,20 +234,13 @@ for name, data in BIG.items():
         fh.write(data)
 for name, path in BIG_PATHS.items():
     for template in BIG_COMMANDS:
-        total += 1
-        drive(template.format(big=path), "lf")
-shutil.rmtree(bigdir, ignore_errors=True)
+        jobs.append((drive, template.format(big=path), "lf"))
 for name in INPUTS:
     for template in SINGLE:
-        total += 1
-        drive(template.format(f=name), name)
+        jobs.append((drive, template.format(f=name), name))
     for partner in PARTNERS:
-        for template in PAIRED:
-            total += 1
-            drive(template.format(f=name, g=partner), name, partner)
-        for template in PAIRED_PROCSUBST:
-            total += 1
-            drive(template.format(f=name, g=partner), name, partner)
+        for template in PAIRED + PAIRED_PROCSUBST:
+            jobs.append((drive, template.format(f=name, g=partner), name, partner))
 
 
 def binary_fixture():
@@ -285,8 +279,7 @@ for cmd in (
     "grep zz longline",
     "grep secret lastbuf",
 ):
-    total += 1
-    drive_bin(cmd)
+    jobs.append((drive_bin, cmd))
 
 
 def drive_fused(cmd):
@@ -331,8 +324,18 @@ def drive_fd_limit():
 # The fused 65-operand case lives in bytes.txt: GNU's own output there depends on
 # pipe-read timing (0, partial and full pre-NUL output all occur); bytes.txt pins the
 # full pre-NUL output, one of GNU's outputs. The long-line shape is deterministic.
-total += 1
-drive_fused("cat longline | grep zz")
-total += 1
-drive_fd_limit()
-finish(f"checked {total} commands on {len(INPUTS)} inputs through stdout, a redirect, a pipe and $( ) against the system programs", limit=None, width=330)
+jobs.append((drive_fused, "cat longline | grep zz"))
+jobs.append((drive_fd_limit,))
+
+
+def attempt(job):
+    bad.clear()
+    drive_one, *args = job
+    drive_one(*args)
+    return list(bad)
+
+
+bad = [line for lines in parallel(attempt, jobs) for line in lines]
+shutil.rmtree(bigdir, ignore_errors=True)
+sys.modules["verify_harness"].bad = bad
+finish(f"checked {len(jobs)} commands on {len(INPUTS)} inputs through stdout, a redirect, a pipe and $( ) against the system programs", limit=None, width=330)

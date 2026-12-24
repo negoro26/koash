@@ -71,7 +71,7 @@ readonly r1=1
 readonly -p | while IFS= read -r l; do case $l in *r1=*) echo "$l";; esac; done
 export x1=1
 export -n x1
-export -p | while IFS= read -r l; do case $l in *x1*) echo "$l";; esac; done
+export -p | while IFS= read -r l; do case $l in *' x1'*) echo "$l";; esac; done
 declare -p r1
 f() { local -r l1=1; declare l2=2; declare -g g1=3; declare -p l1 l2; }
 f

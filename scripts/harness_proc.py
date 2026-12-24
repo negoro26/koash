@@ -2,6 +2,7 @@ import ctypes
 import fcntl
 import functools
 import json
+import multiprocessing
 import os
 import select
 import shutil
@@ -23,6 +24,17 @@ def subreaper():
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
+
+
+def cores():
+    return len(os.sched_getaffinity(0))
+
+
+def parallel(work, jobs, workers=None):
+    """Runs work over jobs in forked workers and yields the results in order. Each worker reaps only its own strays."""
+    pool = multiprocessing.get_context("fork").Pool(workers or cores(), initializer=subreaper.cache_clear)
+    with pool:
+        yield from pool.imap(work, jobs)
 
 
 def children():
