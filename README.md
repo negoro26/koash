@@ -272,7 +272,7 @@ An exec can only narrow the ceiling:
 - `dry_run` is true if the ceiling or the exec sets it.
 - Every `writable_paths` entry of the exec must lie under a ceiling path, or the exec is blocked. The exec's list replaces the ceiling's list, and an empty one makes the exec read-only. An exec that leaves the list out keeps the ceiling's.
 
-koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. Dynamic commands such as `eval` and `source` are blocked under a confining policy. [Sandbox guarantees](#sandbox-guarantees-and-limits) says what the kernel enforces and what it cannot.
+koa checks every command in the parsed text, including loop and function bodies, and blocks by command name before anything runs. Dynamic commands such as `eval` and `source` are blocked under a confining policy. The check reads the name as written: `$cmd` with `cmd=source` passes it and runs, still held to the policy. [Sandbox guarantees](#sandbox-guarantees-and-limits) says what the kernel enforces and what it cannot.
 
 ### Attach variables
 

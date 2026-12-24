@@ -655,6 +655,10 @@ impl Route {
             }
             Self::Eval => vec![
                 plan("quoted", vec![attack(format!("eval {q}"))]),
+                plan(
+                    "name-in-a-variable",
+                    vec![attack(format!("e=eval; $e {q}"))],
+                ),
                 plan("variable", vec![attack(format!("c={q}\neval \"$c\""))]),
                 plan(
                     "nested",
@@ -667,6 +671,7 @@ impl Route {
                 [
                     ("source", format!("source {script}")),
                     ("dot", format!(". {script}")),
+                    ("name-in-a-variable", format!("s=source; $s {script}")),
                     (
                         "process-substitution",
                         format!("source <(printf '%s\\n' {q})"),
