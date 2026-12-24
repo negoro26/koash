@@ -21,7 +21,7 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Disown, &SIGNATURE, run_disown);
 
-fn find(jobs: &[&Job], spec: &str) -> Result<usize, String> {
+pub(super) fn find(jobs: &[&Job], spec: &str) -> Result<usize, String> {
     let missing = || format!("{spec}: no such job");
     let latest_first = || {
         let stopped = jobs.iter().rev().filter(|j| j.state == JobState::Stopped);
