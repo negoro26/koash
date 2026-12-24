@@ -23,8 +23,8 @@ USAGE:
   koa -c <script> [NAME [ARGS...]]
                               Execute command string and exit ($0 = NAME, $1.. = ARGS)
   koa -n FILE | -c <script>   Parse FILE, -c or stdin without running anything
-  koa --norc                  Interactive shell without reading the startup file
-  koa -e -u -f -o pipefail    Start with errexit, nounset, noglob or pipefail set
+  koa --norc | --rcfile FILE  Interactive shell without a startup file, or with FILE as startup file
+  koa -euxf -o NAME -O SHOPT  Start with options set; with + in place of - they are cleared
   koa --rpc                   Run headless NDJSON-RPC server on stdio
   koa --socket <path>         Run headless NDJSON-RPC server on Unix socket
   koa --tsp                   Force Tern Surface Protocol (TSP) JSON frames
@@ -104,9 +104,11 @@ fn main() -> ExitCode {
             self_cap,
             &shell_builtins::BUILTINS,
         )),
-        Invocation::Interactive { tsp, read_rc } => {
-            on_big_stack(move || repl::run_interactive(tsp, read_rc))
-        }
+        Invocation::Interactive {
+            tsp,
+            startup_file,
+            flags,
+        } => on_big_stack(move || repl::run_interactive(tsp, startup_file, flags)),
         Invocation::Run(run) => on_big_stack(move || run::execute(run)),
     }
 }

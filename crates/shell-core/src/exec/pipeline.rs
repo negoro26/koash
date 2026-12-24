@@ -24,6 +24,7 @@ use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
 use super::quote::{Quote, quote};
 use super::redirect;
 use super::sink::{Base, Sink, Terminal};
+use super::spell;
 use super::timing;
 use super::traps;
 use super::wiring::{
@@ -577,6 +578,7 @@ pub(crate) fn run_pipeline(
             ctx,
             scope,
             background,
+            pipeline,
         };
         run_stages(session, stages.as_slice(), &plan, pipefail)
     });
@@ -1397,19 +1399,14 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             aborted,
         };
     };
-    let summary = stages
-        .iter()
-        .map(Stage::summary)
-        .collect::<Vec<_>>()
-        .join(" | ");
     if plan.background {
         let last = launched.last_pid.unwrap_or(pgid);
-        session.vars.set_last_background(last.as_raw());
+        session.vars.set_last_background(Some(last.as_raw()));
         let id = session.add_job(
             pgid,
             launched.pids,
             launched.last_pid.map_or(Last::None, Last::Live),
-            summary,
+            spell::pipeline(plan.ctx, plan.pipeline),
             JobState::Running,
         );
         if session.shell() == 0 && (session.interactive() || !session.owns_process) {
@@ -1422,6 +1419,11 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             aborted,
         };
     }
+    let summary = stages
+        .iter()
+        .map(Stage::summary)
+        .collect::<Vec<_>>()
+        .join(" | ");
     let watch = launched.last_pid.filter(|_| last_done.is_none());
     let finished = finish_foreground(
         session,

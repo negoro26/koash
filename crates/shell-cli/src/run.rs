@@ -9,7 +9,7 @@ use shell_core::{Session, SessionSnapshot};
 use shell_syntax::{Status, SyntaxError, parse};
 
 use crate::attach;
-use crate::invocation::{Input, Run};
+use crate::invocation::{Input, Run, StartupFile};
 use crate::surface::{self, SurfaceMode};
 
 fn load_state(fd: i32) -> Result<SessionSnapshot, String> {
@@ -201,10 +201,16 @@ pub fn execute(run: Run) -> ExitCode {
     if !run.args.is_empty() {
         session.vars.set_positional(run.args);
     }
-    for id in run.flags {
-        session.set_option(id, true);
+    for (id, on) in run.flags {
+        session.set_option(id, on);
     }
     let sink = Base::tty(surface::terminal(SurfaceMode::detect(run.tsp)));
+    if let Some(path) = run.startup_file
+        && let Some(code) =
+            crate::rc::run_startup_file(&mut session, &sink, StartupFile::Named(path))
+    {
+        return ExitCode::from(code);
+    }
     let failed = match run.input {
         Input::Stdin => run_lines(&mut session, &text, &label, &sink, OnSyntaxError::Stop),
         _ => run_whole(&mut session, &text, &label, &sink),

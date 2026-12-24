@@ -21,6 +21,21 @@ static SIGNATURE: Signature = Signature {
 
 alone!(Source, &SIGNATURE, run_source, registry);
 
+fn run_source(
+    session: &mut Session,
+    args: &[String],
+    sink: &Sink,
+    registry: &'static dyn Registry,
+) -> Status {
+    let Some(file) = args.first() else {
+        sink.stderr_line("koa: source: filename argument required");
+        return Status::USAGE;
+    };
+    let status = source_file(session, file, args, sink, registry);
+    traps::fire_return(session, sink.terminal(), registry);
+    status
+}
+
 fn locate(session: &Session, file: &str) -> PathBuf {
     if !file.contains('/')
         && let Some(path) = session.vars.get_scalar("PATH")
@@ -33,16 +48,13 @@ fn locate(session: &Session, file: &str) -> PathBuf {
     session.cwd.join(file)
 }
 
-fn run_source(
+fn source_file(
     session: &mut Session,
+    file: &str,
     args: &[String],
     sink: &Sink,
     registry: &'static dyn Registry,
 ) -> Status {
-    let Some(file) = args.first() else {
-        sink.stderr_line("koa: source: filename argument required");
-        return Status::USAGE;
-    };
     let path = locate(session, file);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,

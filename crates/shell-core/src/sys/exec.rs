@@ -516,7 +516,10 @@ fn poll_job(job: &mut Job) -> Option<Status> {
     for pid in job.pids.clone() {
         loop {
             match wait_child(pid, false) {
-                Ok(Some(WaitStatus::Stopped(..))) => job.state = JobState::Stopped,
+                Ok(Some(WaitStatus::Stopped(..))) => {
+                    job.noticed &= job.state == JobState::Stopped;
+                    job.state = JobState::Stopped;
+                }
                 Ok(Some(status)) => {
                     if let Some((pid, code)) = finished(status)
                         && let Some(code) = job.exited(pid, code)
@@ -553,7 +556,7 @@ pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
         .collect();
     let mut notices = Vec::with_capacity(done.len());
     for (id, code, notice) in done {
-        session.retire_job(id, code);
+        session.retire_job(id, code, true);
         notices.push(notice);
     }
     let excess = session
@@ -574,7 +577,7 @@ pub fn reap_background_jobs_silent(session: &mut Session) {
         .filter_map(|job| Some((job.id, poll_job(job)?)))
         .collect();
     for (id, code) in done {
-        session.retire_job(id, code);
+        session.retire_job(id, code, false);
     }
     let excess = session
         .finished_jobs

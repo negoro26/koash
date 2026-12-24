@@ -762,8 +762,8 @@ impl Vars {
         self.last_background
     }
 
-    pub fn set_last_background(&mut self, pid: i32) {
-        self.last_background = Some(pid);
+    pub fn set_last_background(&mut self, pid: Option<i32>) {
+        self.last_background = pid;
     }
 
     pub(crate) fn pipestatus(&self) -> PipeStatus {

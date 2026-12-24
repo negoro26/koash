@@ -52,6 +52,7 @@ codes! {
     HashMismatch => "E_HASH_MISMATCH",
     History => "E_HISTORY",
     InvalidAnchor => "E_INVALID_ANCHOR",
+    Jobs => "E_JOBS",
     Json => "E_JSON",
     Kill => "E_KILL",
     Killed => "E_KILLED",

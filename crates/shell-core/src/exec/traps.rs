@@ -167,8 +167,14 @@ pub(crate) fn leave_function(
     if matches!(flow, Flow::Exit | Flow::Abort) {
         return;
     }
-    run_once(session, RETURN, terminal, registry);
+    fire_return(session, terminal, registry);
     resume(session, withheld);
+}
+
+pub fn fire_return(session: &mut Session, terminal: Terminal, registry: &'static dyn Registry) {
+    if session.flow == Flow::Next && session.exit_requested().is_none() {
+        run_once(session, RETURN, terminal, registry);
+    }
 }
 
 pub(crate) fn fire_pending(

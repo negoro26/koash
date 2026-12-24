@@ -5,6 +5,7 @@ use shell_core::Session;
 use shell_core::exec::Base;
 use shell_core::value::Status;
 
+use crate::invocation::StartupFile;
 use crate::run::{OnSyntaxError, run_lines};
 
 fn rc_path() -> Option<(PathBuf, bool)> {
@@ -15,8 +16,12 @@ fn rc_path() -> Option<(PathBuf, bool)> {
     }
 }
 
-pub fn run_startup_file(session: &mut Session, sink: &Base) -> Option<Status> {
-    let (path, explicit) = rc_path()?;
+pub fn run_startup_file(session: &mut Session, sink: &Base, file: StartupFile) -> Option<Status> {
+    let (path, explicit) = match file {
+        StartupFile::None => return None,
+        StartupFile::Default => rc_path()?,
+        StartupFile::Named(path) => (path, true),
+    };
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if !explicit && e.kind() == ErrorKind::NotFound => return None,
