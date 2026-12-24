@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{exec_request, exec_with_policy, mentions, new_session, peer, serve};
+use super::{blocked, exec_request, exec_with_policy, mentions, new_session, peer, serve};
 use crate::common::{
-    KOA, KillOnDrop, REPLY_TIMEOUT, RpcClient, Scratch, Test, hermetic, koa_args, koa_with,
-    server_run, spawn_server_with_env, stream, wait_socket,
+    KOA, KillOnDrop, REPLY_TIMEOUT, RpcClient, Scratch, Test, completed, hermetic, koa_args,
+    koa_with, server_run, spawn_server_with_env, stream, wait_socket,
 };
 
 #[test]
@@ -481,6 +481,45 @@ fn a_policy_variable_that_is_set_but_empty_or_unusable_is_an_error() -> Test {
             assert!(!dir.join("f").exists(), "{var}={value:?} ran the command");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn policies_hold_over_a_socket_and_an_exec_policy_ends_with_its_exec() -> Test {
+    let dir = Scratch::new("sock-policy")?;
+    let boxed = dir.join("box");
+    std::fs::create_dir(&boxed)?;
+    let (_server, sock) = serve(&dir)?;
+    let mut rpc = peer(&sock)?;
+    let limit = json!({"writable_paths": [boxed]});
+    let created = rpc.request("session.create", json!({"policy": limit}))?;
+    let sid = created
+        .last()
+        .and_then(|v| v["result"]["session_id"].as_str())
+        .ok_or("session.create reply")?
+        .to_string();
+    rpc.exec(&sid, "echo x > box/in", None)?;
+    assert!(boxed.join("in").exists());
+    let builtin = rpc.exec(&sid, "echo x > builtin", None)?;
+    assert!(blocked(&builtin), "{builtin:?}");
+    let program = rpc.exec(&sid, "/usr/bin/touch program", None)?;
+    assert_ne!(completed(&program)?["exit_code"], 0, "{program:?}");
+    let wider = json!({"writable_paths": [dir.to_path_buf()]});
+    let widened = exec_with_policy(&mut rpc, &sid, "echo x > wider", wider)?;
+    assert!(blocked(&widened), "{widened:?}");
+    for name in ["builtin", "program", "wider"] {
+        assert!(!dir.join(name).exists(), "{name} left the ceiling");
+    }
+
+    let free = rpc.create_session()?;
+    let limited = exec_with_policy(&mut rpc, &free, "echo x > limited", limit)?;
+    assert!(blocked(&limited), "{limited:?}");
+    rpc.exec(&free, "/usr/bin/touch free", None)?;
+    assert!(
+        dir.join("free").exists(),
+        "the exec policy outlived its exec"
+    );
+    assert!(!dir.join("limited").exists());
     Ok(())
 }
 

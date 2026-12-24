@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::{SECRET, exec_with, exec_with_policy, mentions, tainted_session};
-use crate::common::{RpcClient, Scratch, Test, completed, stream};
+use crate::common::{RpcClient, Scratch, Test, completed, koa, stream};
 
 #[test]
 fn a_secret_is_redacted_before_the_output_is_cut_and_before_it_spills() -> Test {
@@ -23,6 +23,18 @@ fn a_secret_is_redacted_before_the_output_is_cut_and_before_it_spills() -> Test 
     let spilled = std::fs::read_to_string(spill.trim_start_matches("spill://"))?;
     assert!(!spilled.contains(SECRET), "{spilled}");
     assert!(spilled.contains("[REDACTED]"), "{spilled}");
+    Ok(())
+}
+
+#[test]
+fn nothing_is_masked_before_the_taint_or_outside_rpc() -> Test {
+    let dir = Scratch::new("rpc-clean-secret")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    let show = format!("export API_TOKEN={SECRET}; echo $API_TOKEN");
+    let clean = rpc.exec(&sid, &show, None)?;
+    assert_eq!(stream(&clean, "stdout"), format!("{SECRET}\n"), "{clean:?}");
+    let local = koa(&dir, &format!("curl --version >/dev/null 2>&1; {show}"))?;
+    assert_eq!(local.stdout, format!("{SECRET}\n"), "{}", local.stderr);
     Ok(())
 }
 

@@ -380,3 +380,10 @@ $PWD/real
 ---
 trap -- '' SIGUSR1
 alive
+
+#### grep refuses conflicting matchers
+## setup: echo a > f
+## stderr: conflicting matchers
+grep -E -F a f; echo st=$?
+---
+st=2

@@ -33,10 +33,15 @@ cases = [
         {"alive": ""},
     ),
 ]
+history = []
 for label, steps, want in cases:
     home = fixture()
     converse(home, steps)
     got = {name: open(os.path.join(home, name)).read() for name in sorted(os.listdir(home)) if not name.startswith(".")}
     expect(got == want, f"{label}: files {got!r}, expected {want!r}")
+    with open(os.path.join(home, ".koa_history")) as lines:
+        history += [json.loads(line)["command"] for line in lines]
     dispose(home)
+expect("echo piped |\n/usr/bin/tee pipe.txt" in history, f"a continued command is not one history entry: {history!r}")
+expect(not any("dropped" in command for command in history), f"a cancelled command is in the history: {history!r}")
 finish("checked {checked} continuation cases")

@@ -256,3 +256,9 @@ help tx-log | select columns | to compact
 ---
 @schema:columns
 command, files, opaque_after, redo, tx_id
+
+#### undo and redo with nothing recorded succeed and print nothing
+undo; echo st=$?; redo; echo st=$?
+---
+st=0
+st=0
