@@ -966,6 +966,9 @@ impl<'a> Expander<'a> {
                 None => {}
             }
         }
+        if scalar_param(p) {
+            return self.param_value(p, quoted, out);
+        }
         self.deeper(PARAM_COST, |e| e.param_value(p, quoted, out))
     }
 

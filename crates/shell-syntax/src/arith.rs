@@ -358,22 +358,16 @@ impl<'a> Parser<'a> {
             let other = other.unwrap_or(Arith::Number(0));
             Arith::Ternary(arms.to_vec(), Box::new(other))
         };
+        let mut cond = self.arith_bin(1)?;
+        self.blanks(Skip::Newlines);
+        if self.byte() != Some(b'?') {
+            return Ok(cond);
+        }
         let mut arms = Vec::new();
         loop {
-            let cond = self.arith_bin(1).effects(|rest| {
-                if arms.is_empty() {
-                    rest
-                } else {
-                    Some(choice(&arms, rest))
-                }
-            })?;
             self.blanks(Skip::Newlines);
             if !self.eat(b"?") {
-                return Ok(if arms.is_empty() {
-                    cond
-                } else {
-                    Arith::Ternary(arms, Box::new(cond))
-                });
+                return Ok(Arith::Ternary(arms, Box::new(cond)));
             }
             let yes = self.arith_expr().effects(|rest| {
                 let mut arms = arms.clone();
@@ -388,6 +382,9 @@ impl<'a> Parser<'a> {
                     choice(&arms, None),
                 ));
             }
+            cond = self
+                .arith_bin(1)
+                .effects(|rest| Some(choice(&arms, rest)))?;
         }
     }
 

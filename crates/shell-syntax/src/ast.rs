@@ -504,7 +504,11 @@ impl Arith {
                 rest.push((op, operand));
                 Arith::Binary(first, rest)
             }
-            first => Arith::Binary(Box::new(first), vec![(op, operand)]),
+            first => {
+                let mut rest = Vec::with_capacity(2);
+                rest.push((op, operand));
+                Arith::Binary(Box::new(first), rest)
+            }
         }
     }
 }
