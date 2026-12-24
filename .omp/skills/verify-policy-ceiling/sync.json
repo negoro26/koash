@@ -238,10 +238,6 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "if !self.ceiling.policy().restricted() {"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
    "let gate = self.gate()?;"
   ],
   [
@@ -706,16 +702,15 @@
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "cb569b90e53c21ab",
+   "Session::blank": "c382f1e40a1cda76",
    "Session::ceiling": "d792a694764537c1",
-   "Session::confine_process": "675d1dc251e82c94",
+   "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "dc8a58a67590d40d",
    "Session::fork_image": "785fe42e0d0ea220",
    "Session::from_fork_image": "99fad129f9100e6d",
    "Session::gate": "84f98267bfc75356",
    "Session::landlock_ruleset": "f921438a67316c41",
-   "Session::prepare_confinement": "e340c3e3127f8ab4",
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",

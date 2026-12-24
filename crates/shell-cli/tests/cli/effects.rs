@@ -882,9 +882,6 @@ fn walk(root: &Path, dir: &Path, out: &mut Tree) -> Result<(), Box<dyn Error>> {
     for entry in entries {
         let path = entry?.path();
         let rel = path.strip_prefix(root)?.display().to_string();
-        if rel == "home/.koa" {
-            continue;
-        }
         let meta = fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
         let mut seen = Entry {
@@ -1010,9 +1007,6 @@ fn reseed_area(root: &Path, area: &str) -> Result<(), Box<dyn Error>> {
         "home" => {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
-                if path.file_name().is_some_and(|n| n == ".koa") {
-                    continue;
-                }
                 let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
             }
         }

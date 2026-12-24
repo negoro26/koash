@@ -10,7 +10,6 @@ use crate::value::{Code, StructuredDiagnostic};
 use crate::policy::confine::Gate;
 use crate::state::postimage::{Fingerprint, Postimages};
 use crate::state::undo_store::{Snapshot, SnapshotError, UndoStore};
-use crate::sys::fs_util::restore_file;
 
 fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::Rollback, &e, None)
@@ -56,7 +55,7 @@ fn save_state(
             path.display()
         ));
     }
-    match store.snapshot(path, meta.len(), copy_budget) {
+    match store.snapshot(path, copy_budget) {
         Ok(snapshot) => Ok(Preimage::File { snapshot, mode }),
         Err(SnapshotError::OverBudget) => Err(CAPTURE_LIMIT.to_string()),
         Err(SnapshotError::Io(e)) => Err(format!("cannot snapshot {}: {e}", path.display())),
@@ -70,10 +69,9 @@ fn restore_state(gate: &Gate, path: &Path, state: &Preimage) -> Result<(), Struc
             if let Some(parent) = place.parent() {
                 let _ = parent.mkdir_all(0o777);
             }
-            let from = snapshot.open().map_err(rollback_error)?;
             let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
             let mut file = place.open(flags, *mode).map_err(rollback_error)?;
-            restore_file(from, &mut file).map_err(rollback_error)?;
+            snapshot.restore(&mut file).map_err(rollback_error)?;
             file.set_permissions(Permissions::from_mode(*mode))
                 .map_err(rollback_error)
         }
@@ -222,12 +220,12 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    pub(crate) fn new(store: UndoStore) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             log: Vec::new(),
             redo: Vec::new(),
             floor: None,
-            store,
+            store: UndoStore::default(),
             next_id: 1,
             tx: Tx::Idle,
             spare: String::new(),
@@ -241,10 +239,6 @@ impl Ledger {
 
     pub fn redo_depth(&self) -> usize {
         self.redo.len()
-    }
-
-    pub(crate) fn prepare_undo_leaf(&mut self) -> std::io::Result<PathBuf> {
-        self.store.prepare()
     }
 
     pub(crate) fn begin(&mut self, command: &str) {
@@ -271,6 +265,7 @@ impl Ledger {
             Tx::Open { command, opaque } => {
                 let id = format!("tx_{:03}", self.next_id);
                 self.next_id += 1;
+                self.store.begin_entry();
                 let mut record = TxRecord::new(id, command);
                 record.opaque_after = opaque;
                 push_capped(&mut self.log, record);
@@ -423,6 +418,7 @@ impl Ledger {
     }
 
     fn save_replaced(&mut self, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
+        self.store.begin_entry();
         let mut saved = TxRecord::new(String::new(), String::new());
         for (root, descend) in absent_paths_first(txs) {
             walk(vec![root.clone()], |path| {

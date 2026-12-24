@@ -111,7 +111,6 @@ def tree(root):
         os.path.relpath(os.path.join(dirpath, name), root)
         for dirpath, dirs, files in os.walk(root)
         for name in dirs + files
-        if not os.path.relpath(dirpath, root).startswith(".koa") and name != ".koa"
     )
 
 

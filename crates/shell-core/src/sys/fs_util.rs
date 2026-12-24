@@ -1,6 +1,6 @@
 use std::fs::File;
+use std::io;
 use std::io::IoSliceMut;
-use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -15,7 +15,7 @@ use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
 
 const STRFTIME_BUFFER: usize = 128;
-const FICLONE: nix::libc::Ioctl = 0x4004_9409;
+const FICLONERANGE: nix::libc::Ioctl = 0x4020_940D;
 const PRIVATE_DIR: u32 = 0o700;
 const PRIVATE_FILE: u32 = 0o600;
 const LEASE_FILE: &str = "lease.lock";
@@ -108,11 +108,6 @@ impl DirFd {
         Ok(Self(fd))
     }
 
-    pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
-        let stat = fstat(self.0.as_raw_fd())?;
-        Ok((stat.st_dev, stat.st_ino))
-    }
-
     fn file(&self, name: impl AsRef<Path>, access: OFlag) -> io::Result<File> {
         let name = name.as_ref();
         let flags = access | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
@@ -130,7 +125,7 @@ impl DirFd {
     }
 
     pub(crate) fn create_new(&self, name: impl AsRef<Path>) -> io::Result<File> {
-        self.file(name, OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL)
+        self.file(name, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)
     }
 
     pub(crate) fn create_private_file(&self, name: &str) -> io::Result<File> {
@@ -143,8 +138,10 @@ impl DirFd {
         }
     }
 
-    pub(crate) fn open_file(&self, name: &str) -> io::Result<File> {
-        self.file(name, OFlag::O_RDONLY)
+    pub(crate) fn unnamed_file(&self) -> io::Result<File> {
+        let flags = OFlag::O_TMPFILE | OFlag::O_EXCL | OFlag::O_RDWR | OFlag::O_CLOEXEC;
+        let mode = Mode::from_bits_truncate(PRIVATE_FILE);
+        opened(openat(self.raw(), ".", flags, mode)).map(File::from)
     }
 
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
@@ -196,10 +193,6 @@ impl DirFd {
     fn untouched_for(&self) -> Option<Duration> {
         let file = File::from(self.0.try_clone().ok()?);
         file.metadata().ok()?.modified().ok()?.elapsed().ok()
-    }
-
-    fn sweep_unleased(&self) -> usize {
-        self.sweep_unleased_matching(|_| true)
     }
 
     pub(crate) fn sweep_unleased_matching(&self, keep: impl Fn(&str) -> bool) -> usize {
@@ -272,17 +265,34 @@ pub(crate) fn open_unfollowed(path: &Path) -> io::Result<File> {
     dir.file(name, OFlag::O_RDONLY)
 }
 
-pub(crate) fn reflink(src: &File, dst: &File) -> io::Result<()> {
-    let rc = unsafe { nix::libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+pub(crate) fn unnamed_beside(path: &Path) -> io::Result<File> {
+    let (dir, _) = split(path)?;
+    dir.unnamed_file()
 }
 
-pub(crate) fn restore_file(mut from: File, to: &mut File) -> io::Result<()> {
-    reflink(&from, to).or_else(|_| io::copy(&mut from, to).map(drop))
+#[repr(C)]
+struct CloneRange {
+    src_fd: i64,
+    src_offset: u64,
+    src_length: u64,
+    dest_offset: u64,
+}
+
+pub(crate) fn reflink_range(
+    src: &File,
+    src_offset: u64,
+    src_length: u64,
+    dst: &File,
+    dest_offset: u64,
+) -> io::Result<()> {
+    let range = CloneRange {
+        src_fd: src.as_raw_fd().into(),
+        src_offset,
+        src_length,
+        dest_offset,
+    };
+    let rc = unsafe { nix::libc::ioctl(dst.as_raw_fd(), FICLONERANGE, &raw const range) };
+    Ok(Errno::result(rc).map(drop)?)
 }
 
 /// The lock dies with its owner and is taken before the file gets its name, so a sweep never finds a live lease unlocked.
@@ -317,25 +327,6 @@ impl Lease {
 fn try_lock_exclusive(file: &File) -> bool {
     let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
     rc == 0
-}
-
-pub fn sweep_orphans(root: &Path) -> usize {
-    DirFd::open(root)
-        .and_then(|root| root.child(".koa", false))
-        .and_then(|state| state.child("undo", false))
-        .map_or(0, |undo| undo.sweep_unleased())
-}
-
-pub(crate) fn state_dir(root: &Path, create: bool) -> io::Result<DirFd> {
-    let state = DirFd::open(root)?.child(".koa", create)?;
-    if create {
-        match state.create_new(".gitignore") {
-            Ok(mut ignore) => ignore.write_all(b"*\n")?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(state)
 }
 
 pub(crate) fn format_time(format: &str, epoch: i64) -> Vec<u8> {

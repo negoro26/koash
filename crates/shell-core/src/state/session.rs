@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,6 @@ use crate::state::kill::KillSwitch;
 use crate::state::ledger::Ledger;
 use crate::state::options::Options;
 use crate::state::scope::ForkImage;
-use crate::state::undo_store::UndoStore;
 use crate::state::vars::Vars;
 
 fn same_directory(a: &Path, b: &Path) -> bool {
@@ -256,9 +255,6 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn blank(cwd: PathBuf, vars: Vars) -> Self {
-        static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-        let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
-        let undo_store = UndoStore::new(cwd.clone(), format!("{}-{uid}", std::process::id()));
         Self {
             retained: Pool::default(),
             origin: cwd.clone(),
@@ -287,7 +283,7 @@ impl Session {
             ceiling: Ceiling::unbounded(),
             pinned: None,
             fds_opened_under: SandboxPolicy::default(),
-            ledger: Ledger::new(undo_store),
+            ledger: Ledger::new(),
             taint: TaintLevel::TrustedLocal,
             seen_secrets: Arc::default(),
             protected_root: None,
@@ -761,34 +757,6 @@ impl Session {
         self.sandbox.ruleset(roots.as_deref())
     }
 
-    pub fn prepare_confinement(&mut self) -> Result<Vec<PathBuf>, StructuredDiagnostic> {
-        if !self.ceiling.policy().restricted() {
-            return Ok(Vec::new());
-        }
-        let mut leaves = Vec::new();
-        let spill = crate::state::spill::pin_worker_dir().map_err(|e| {
-            StructuredDiagnostic::new(
-                Code::Policy,
-                format!("cannot prepare spill directory: {e}"),
-                None,
-                None,
-            )
-        })?;
-        leaves.push(spill);
-        if !self.ceiling.policy().dry_run {
-            let undo = self.ledger.prepare_undo_leaf().map_err(|e| {
-                StructuredDiagnostic::new(
-                    Code::Policy,
-                    format!("cannot prepare undo directory: {e}"),
-                    None,
-                    None,
-                )
-            })?;
-            leaves.push(undo);
-        }
-        Ok(leaves)
-    }
-
     pub fn confine_process(&mut self) -> Result<bool, StructuredDiagnostic> {
         if !self.ceiling.policy().restricted() {
             return Ok(false);
@@ -798,11 +766,18 @@ impl Session {
             .policy()
             .enforceable_at(abi)
             .map_err(|message| StructuredDiagnostic::new(Code::Policy, message, None, None))?;
-        let leaves = self.prepare_confinement()?;
+        let spill = crate::state::spill::pin_worker_dir().map_err(|e| {
+            StructuredDiagnostic::new(
+                Code::Policy,
+                format!("cannot prepare spill directory: {e}"),
+                None,
+                None,
+            )
+        })?;
         let ruleset = self.ceiling.policy().ruleset_with_leaves(
             abi,
             self.ceiling.roots().map(Arc::as_ref),
-            &leaves,
+            &[spill],
         )?;
         crate::policy::landlock::confine_process(ruleset.as_ref())
     }

@@ -1,29 +1,40 @@
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::{Arc, Weak};
 
-use crate::sys::fs_util::{DirFd, Lease, open_unfollowed, reflink, state_dir};
+use nix::sys::resource::{Resource, getrlimit};
+
+use crate::state::spill;
+use crate::sys::fs_util::{open_unfollowed, reflink_range, unnamed_beside};
+
+const SHARED_ARENA_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Snapshot {
-    dir: Arc<DirFd>,
-    name: String,
+    arena: Arc<File>,
+    start: u64,
+    len: u64,
     copied: u64,
 }
 
 impl Snapshot {
-    pub(crate) fn open(&self) -> io::Result<std::fs::File> {
-        self.dir.open_file(&self.name)
+    pub(crate) fn restore(&self, to: &mut File) -> io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let whole_blocks = self.len.next_multiple_of(self.arena.metadata()?.blksize());
+        if reflink_range(&self.arena, self.start, whole_blocks, to, 0).is_ok() {
+            return to.set_len(self.len);
+        }
+        let mut from = self.arena.as_ref();
+        from.seek(SeekFrom::Start(self.start))?;
+        io::copy(&mut from.take(self.len), to).map(drop)
     }
 
     pub(crate) fn copied_bytes(&self) -> u64 {
         self.copied
-    }
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        let _ = self.dir.remove_file(&self.name);
     }
 }
 
@@ -32,94 +43,87 @@ pub(crate) enum SnapshotError {
     Io(io::Error),
 }
 
-struct Open {
-    dir: Arc<DirFd>,
-    undo: DirFd,
-    _lease: Lease,
+impl From<io::Error> for SnapshotError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
+#[derive(Default)]
 pub(crate) struct UndoStore {
-    root: PathBuf,
-    session_id: String,
-    next: u64,
-    open: Option<Open>,
+    arenas: Vec<(u64, Weak<File>)>,
 }
 
 impl UndoStore {
-    pub(crate) fn new(root: PathBuf, session_id: String) -> Self {
-        Self {
-            root,
-            session_id,
-            next: 0,
-            open: None,
-        }
-    }
-
-    pub(crate) fn prepare(&mut self) -> io::Result<PathBuf> {
-        let _ = self.walked_dir()?;
-        Ok(self.root.join(".koa").join("undo").join(&self.session_id))
+    pub(crate) fn begin_entry(&mut self) {
+        self.arenas.retain(|(_, arena)| {
+            arena
+                .upgrade()
+                .and_then(|arena| arena.metadata().ok())
+                .is_some_and(|meta| meta.len() < SHARED_ARENA_BYTES)
+        });
     }
 
     pub(crate) fn snapshot(
         &mut self,
         src: &Path,
-        len: u64,
         copy_budget: u64,
     ) -> Result<Snapshot, SnapshotError> {
-        self.next += 1;
-        let name = format!("snap-{}", self.next);
-        let dir = self.walked_dir().map_err(SnapshotError::Io)?;
-        let mut to = dir.create_private_file(&name).map_err(SnapshotError::Io)?;
-        let mut snap = Snapshot {
-            dir,
-            name,
-            copied: 0,
-        };
-        let mut from = open_unfollowed(src).map_err(SnapshotError::Io)?;
-        if reflink(&from, &to).is_ok() {
-            return Ok(snap);
+        let mut from = open_unfollowed(src)?;
+        let source = from.metadata()?;
+        let (limit, _) = getrlimit(Resource::RLIMIT_FSIZE).map_err(io::Error::from)?;
+        let arena = self.arena(src, source.dev(), source.len(), limit)?;
+        let meta = arena.metadata()?;
+        let (end, block) = (meta.len(), meta.blksize());
+
+        let start = end.next_multiple_of(block);
+        if reflink_range(&from, 0, 0, &arena, start).is_ok() {
+            let len = arena.metadata()?.len().saturating_sub(start);
+            arena.set_len((start + len).next_multiple_of(block))?;
+            return Ok(Snapshot {
+                arena,
+                start,
+                len,
+                copied: 0,
+            });
         }
-        if len > copy_budget {
+        if source.len() > copy_budget.min(limit) {
             return Err(SnapshotError::OverBudget);
         }
-        snap.copied = io::copy(&mut from, &mut to).map_err(SnapshotError::Io)?;
-        Ok(snap)
+        let mut to = arena.as_ref();
+        to.seek(SeekFrom::Start(end))?;
+        match io::copy(&mut from, &mut to) {
+            Ok(len) => Ok(Snapshot {
+                arena,
+                start: end,
+                len,
+                copied: len,
+            }),
+            Err(e) => {
+                arena.set_len(end)?;
+                Err(e.into())
+            }
+        }
     }
 
-    fn walked_dir(&mut self) -> io::Result<Arc<DirFd>> {
-        let Some(open) = &self.open else {
-            let (undo, dir) = walk(&self.root, &self.session_id, true)?;
-            let lease = Lease::acquire(&dir)?;
-            let dir = Arc::new(dir);
-            self.open = Some(Open {
-                dir: Arc::clone(&dir),
-                undo,
-                _lease: lease,
-            });
-            return Ok(dir);
+    fn arena(&mut self, src: &Path, dev: u64, len: u64, limit: u64) -> io::Result<Arc<File>> {
+        let fits = |arena: &Arc<File>| {
+            arena.metadata().is_ok_and(|meta| {
+                let block = meta.blksize();
+                let start = meta.len().next_multiple_of(block);
+                start.saturating_add(len.next_multiple_of(block)) <= limit
+            })
         };
-        let (_, current) = walk(&self.root, &self.session_id, false)?;
-        if current.identity()? != open.dir.identity()? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the undo store directory was replaced",
-            ));
+        let shared = self
+            .arenas
+            .iter()
+            .filter(|(of, _)| *of == dev)
+            .find_map(|(_, arena)| arena.upgrade().filter(fits));
+        if let Some(arena) = shared {
+            return Ok(arena);
         }
-        Ok(Arc::clone(&open.dir))
-    }
-}
-
-fn walk(root: &Path, session_id: &str, create: bool) -> io::Result<(DirFd, DirFd)> {
-    let undo = state_dir(root, create)?.child("undo", create)?;
-    let dir = undo.child(session_id, create)?;
-    Ok((undo, dir))
-}
-
-impl Drop for UndoStore {
-    fn drop(&mut self) {
-        if let Some(open) = &self.open {
-            open.dir.clear();
-            let _ = open.undo.remove_dir(&self.session_id);
-        }
+        let arena = Arc::new(unnamed_beside(src).or_else(|_| spill::unnamed_file())?);
+        self.arenas.push((dev, Arc::downgrade(&arena)));
+        Ok(arena)
     }
 }
