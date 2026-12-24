@@ -702,7 +702,7 @@
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "3cc88a1c0127bc64",
+   "Session::blank": "ac9f5d1edc642cb2",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
@@ -715,7 +715,7 @@
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "cf111449c69266ca"
+   "struct Session": "baa5c6b67b4a7616"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "d1bcff7abaf3af95",
