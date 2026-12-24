@@ -25,6 +25,7 @@ macro_rules! live_options {
 }
 
 live_options! {
+    Allexport => allexport,
     Errexit => errexit,
     Pipefail => pipefail,
     Noglob => noglob,
@@ -88,7 +89,7 @@ const fn shopt(name: &'static str, effect: Effect) -> OptionDef {
 }
 
 static TABLE: [OptionDef; 86] = [
-    set("allexport", Some('a'), OFF),
+    set("allexport", Some('a'), Effect::Live(Opt::Allexport)),
     set("braceexpand", Some('B'), ON),
     set("emacs", None, OFF),
     set("errexit", Some('e'), Effect::Live(Opt::Errexit)),
@@ -207,6 +208,8 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
+    #[serde(default)]
+    pub allexport: bool,
     pub errexit: bool,
     pub pipefail: bool,
     pub noglob: bool,
@@ -246,6 +249,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            allexport: false,
             errexit: false,
             pipefail: false,
             noglob: false,

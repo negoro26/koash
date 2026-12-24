@@ -18,7 +18,8 @@ simple!(Env, &SIGNATURE, run_env);
 
 fn run_env(session: &mut Session, _args: &[String]) -> Run {
     let mut rows = Rows::of::<EnvRow>(0);
-    for (key, value) in session.vars.environment() {
+    let variables = session.vars.environment().into_iter();
+    for (key, value) in variables.chain(session.exported_functions()) {
         let line = format!("{key}={value}");
         rows.push(&EnvRow {
             key: &key,

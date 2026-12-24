@@ -122,7 +122,7 @@ fn shopt_alone(session: &mut Session, args: &[String], sink: &Sink) -> Status {
         };
         if flags.set || flags.unset {
             if Options::can_set(id, flags.set) {
-                session.options.set(id, flags.set);
+                session.set_option(id, flags.set);
             } else {
                 sink.diag(&refusal(name, flags.set));
                 status = Status::FAILURE;

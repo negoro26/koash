@@ -18,14 +18,20 @@ mod function_text {
     use serde::de::Error;
     use serde::{Deserializer, Serializer};
 
+    const EXPORT: &str = "export -f ";
+
     pub fn serialize<S: Serializer>(
         functions: &Arc<BTreeMap<FunctionName, Function>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let text: String = functions
-            .values()
-            .flat_map(|function| [function.text(), "\n"])
-            .collect();
+        let mut text = String::new();
+        for (name, function) in &**functions {
+            text.push_str(&function.text());
+            text.push('\n');
+            if function.exported {
+                text.push_str(&format!("{EXPORT}{name}\n"));
+            }
+        }
         serializer.serialize_str(&text)
     }
 
@@ -35,23 +41,26 @@ mod function_text {
         let program =
             shell_syntax::parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)?;
         let source: Arc<str> = Arc::from(program.source.as_str());
-        Ok(Arc::new(
-            program
-                .items
-                .iter()
-                .flat_map(|item| &item.pipeline.commands)
-                .filter_map(|command| match command {
-                    Command::Function(def) => Some((
-                        def.name.clone(),
-                        Function {
-                            def: Arc::new(def.clone()),
-                            source: Arc::clone(&source),
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect(),
-        ))
+        let mut functions = BTreeMap::new();
+        for item in program.items {
+            if let Some(name) = item.pipeline.span.slice(&source).strip_prefix(EXPORT)
+                && let Some(function) = functions.get_mut(name)
+            {
+                let function: &mut Function = function;
+                function.exported = true;
+            }
+            for command in item.pipeline.commands {
+                if let Command::Function(def) = command {
+                    let function = Function {
+                        def: Arc::new(def),
+                        source: Arc::clone(&source),
+                        exported: false,
+                    };
+                    functions.insert(function.def.name.clone(), function);
+                }
+            }
+        }
+        Ok(Arc::new(functions))
     }
 }
 
@@ -153,6 +162,7 @@ struct Saved {
     fds: Fds,
     exit_request: Option<Status>,
     owns_process: bool,
+    shell: u32,
 }
 
 impl Session {
@@ -175,6 +185,7 @@ impl Session {
         self.dir_stack = state.dir_stack;
         self.aliases = state.aliases;
         self.options = state.options;
+        self.vars.set_export_all(self.options.allexport);
         self.last_status = state.last_status;
         if let Some(mask) = state.umask.filter(|mask| *mask != self.umask) {
             self.set_umask(mask);
@@ -199,7 +210,10 @@ impl Session {
             fds: self.fds.clone(),
             exit_request: self.exit_request.take(),
             owns_process: std::mem::replace(&mut self.owns_process, false),
+            shell: self.shell,
         };
+        self.shells += 1;
+        self.shell = self.shells;
         self.vars.push_frame(FrameKind::Isolated);
         saved
     }
@@ -212,6 +226,7 @@ impl Session {
         self.fds = saved.fds;
         self.exit_request = saved.exit_request;
         self.owns_process = saved.owns_process;
+        self.shell = saved.shell;
         self.flow = Flow::Next;
         self.last_status = status;
     }

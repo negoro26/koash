@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
@@ -12,7 +13,7 @@ use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
-use shell_syntax::ast::{FunctionDef, FunctionName, Name};
+use shell_syntax::ast::{Command, CompoundKind, FunctionDef, FunctionName, ListOp, Name};
 
 use crate::policy::confine::{Ceiling, Gate, WriteRoots};
 use crate::policy::landlock::SandboxPolicy;
@@ -21,7 +22,7 @@ use crate::state::cwd::{Cwd, deleted_process_cwd};
 use crate::state::io::Fds;
 use crate::state::kill::KillSwitch;
 use crate::state::ledger::Ledger;
-use crate::state::options::Options;
+use crate::state::options::{OptionId, Options};
 use crate::state::scope::ForkImage;
 use crate::state::vars::Vars;
 
@@ -108,11 +109,49 @@ pub enum Flow {
 pub struct Function {
     pub def: Arc<FunctionDef>,
     pub source: Arc<str>,
+    pub exported: bool,
 }
 
+const IMPORT_PREFIX: &str = "BASH_FUNC_";
+const IMPORT_SUFFIX: &str = "%%";
+
 impl Function {
-    pub fn text(&self) -> &str {
-        self.def.span.slice(&self.source)
+    pub fn text(&self) -> Cow<'_, str> {
+        self.text_from(self.def.span.start)
+    }
+
+    fn text_from(&self, start: usize) -> Cow<'_, str> {
+        let text = &self.source[start..self.def.span.end];
+        match self.def.heredocs {
+            Some(bodies) => Cow::Owned(format!("{text}\n{}", bodies.slice(&self.source))),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    fn env_value(&self) -> String {
+        let body = self.text_from(self.def.body.span.start);
+        match self.def.body.kind {
+            CompoundKind::Brace(_) => format!("() {body}"),
+            _ => format!("() {{ {body}\n}}"),
+        }
+    }
+
+    fn import(name: &str, value: &str) -> Option<Self> {
+        let mut program = shell_syntax::parse(&format!("{name} {value}")).ok()?;
+        let item = program.items.pop().filter(|_| program.items.is_empty())?;
+        if item.op == Some(ListOp::Background) {
+            return None;
+        }
+        match <[Command; 1]>::try_from(item.pipeline.commands) {
+            Ok([Command::Function(def)]) if def.name.as_str() == name && !name.contains('/') => {
+                Some(Self {
+                    def: Arc::new(def),
+                    source: Arc::from(program.source),
+                    exported: true,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -168,6 +207,16 @@ pub struct Job {
     pub last: Last,
     pub command: String,
     pub state: JobState,
+    pub shell: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FinishedJob {
+    pub id: usize,
+    pub pid: Pid,
+    pub status: Status,
+    pub shell: u32,
+    pub waited: bool,
 }
 
 impl Job {
@@ -223,8 +272,10 @@ pub struct Session {
     pub shell_pgid: Pid,
     pub(crate) terminal: Option<Terminal>,
     pub jobs: Vec<Job>,
-    pub finished_jobs: Vec<(usize, Pid, Status)>,
+    pub finished_jobs: Vec<FinishedJob>,
     pub next_job_id: usize,
+    pub(crate) shell: u32,
+    pub(crate) shells: u32,
     pub(crate) exit_request: Option<Status>,
     pub(crate) flow: Flow,
     pub(crate) condition_depth: u32,
@@ -271,6 +322,8 @@ impl Session {
             jobs: Vec::new(),
             finished_jobs: Vec::new(),
             next_job_id: 1,
+            shell: 0,
+            shells: 0,
             exit_request: None,
             flow: Flow::Next,
             condition_depth: 0,
@@ -347,6 +400,7 @@ impl Session {
         if !inherited {
             session.publish_pwd();
         }
+        session.import_functions();
         if session.vars.get("OPTIND").is_none()
             && let Some(name) = Name::parse("OPTIND")
         {
@@ -520,8 +574,76 @@ impl Session {
         self.loops = self.loops.saturating_sub(1);
     }
 
-    pub fn define_function(&mut self, name: FunctionName, function: Function) {
+    pub fn define_function(&mut self, name: FunctionName, mut function: Function) {
+        function.exported |= self.options.allexport
+            || self
+                .functions
+                .get(name.as_str())
+                .is_some_and(|old| old.exported);
         Arc::make_mut(&mut self.functions).insert(name, function);
+    }
+
+    pub fn export_function(&mut self, name: &str, on: bool) -> bool {
+        match Arc::make_mut(&mut self.functions).get_mut(name) {
+            Some(function) => {
+                function.exported = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn exported_functions(&self) -> impl Iterator<Item = (String, String)> {
+        self.functions
+            .iter()
+            .filter(|(_, function)| function.exported)
+            .map(|(name, function)| {
+                (
+                    format!("{IMPORT_PREFIX}{name}{IMPORT_SUFFIX}"),
+                    function.env_value(),
+                )
+            })
+    }
+
+    fn import_functions(&mut self) {
+        let mut refused = Vec::new();
+        let functions = Arc::make_mut(&mut self.functions);
+        self.vars.retain_foreign(|(key, value)| {
+            let name = key
+                .to_str()
+                .and_then(|key| key.strip_prefix(IMPORT_PREFIX)?.strip_suffix(IMPORT_SUFFIX));
+            let value = value.to_str().filter(|value| value.starts_with("() {"));
+            let (Some(name), Some(value)) = (name, value) else {
+                return true;
+            };
+            match Function::import(name, value) {
+                Some(function) => {
+                    functions.insert(function.def.name.clone(), function);
+                    false
+                }
+                None => {
+                    refused.push(name.to_string());
+                    true
+                }
+            }
+        });
+        for name in refused {
+            self.report(StructuredDiagnostic::new(
+                Code::FuncWarning,
+                format!("the environment's definition of function `{name}' is not one function definition, ignored"),
+                None,
+                None,
+            ));
+        }
+    }
+
+    pub fn set_option(&mut self, id: OptionId, on: bool) {
+        self.options.set(id, on);
+        self.vars.set_export_all(self.options.allexport);
+    }
+
+    pub fn shell(&self) -> u32 {
+        self.shell
     }
 
     pub fn function(&self, name: &str) -> Option<&Function> {
@@ -818,6 +940,7 @@ impl Session {
             last,
             command,
             state,
+            shell: self.shell,
         });
         self.publish_job_groups();
         id
@@ -834,7 +957,13 @@ impl Session {
         if let Some(job) = self.remove_job(id)
             && let Some(last) = job.last.pid()
         {
-            self.finished_jobs.push((id, last, code));
+            self.finished_jobs.push(FinishedJob {
+                id,
+                pid: last,
+                status: code,
+                shell: job.shell,
+                waited: false,
+            });
         }
     }
 

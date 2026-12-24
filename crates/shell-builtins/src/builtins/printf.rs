@@ -1,9 +1,9 @@
 use shell_core::Session;
 use shell_core::sys::printf::Clock;
 use shell_core::value::{Code, StructuredDiagnostic, Value};
-use shell_syntax::ast::Name;
 
 use super::common::usage_error;
+use super::declare::Target;
 use crate::simple;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
@@ -28,7 +28,7 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
     let parsed = Args::parse_leading(&SIGNATURE, args)?;
     let target = parsed.value("v");
     let var = match target {
-        Some(name) => Some(Name::parse(name).ok_or_else(|| {
+        Some(name) => Some(Target::parse(name).ok_or_else(|| {
             usage_error(format!("printf: `{name}': not a valid identifier"), USAGE)
         })?),
         None => None,
@@ -71,13 +71,8 @@ fn run_printf(session: &mut Session, args: &[String]) -> Run {
     }
     if let Some(var) = var {
         let text = String::from_utf8_lossy(&printed.bytes);
-        if let Err(err) = session.vars.set_scalar(&var, text.into_owned()) {
-            session.report(StructuredDiagnostic::new(
-                Code::Printf,
-                err.to_string(),
-                None,
-                None,
-            ));
+        if let Err(diag) = var.assign(session, text.into_owned()) {
+            session.report(diag);
         }
         return Ok(Value::Empty);
     }

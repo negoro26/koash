@@ -421,6 +421,7 @@ pub struct Vars {
     env: EnvView,
     dynamic: Dynamic,
     has_refs: bool,
+    export_all: bool,
 }
 
 impl Clone for Vars {
@@ -437,6 +438,7 @@ impl Clone for Vars {
             env: self.env.clone(),
             dynamic: self.dynamic.clone(),
             has_refs: self.has_refs,
+            export_all: self.export_all,
         };
         *LazyCell::force_mut(&mut vars.store) = Store::clone(&self.store);
         vars
@@ -469,6 +471,7 @@ impl Vars {
             env: EnvView::Stale,
             dynamic: Dynamic::default(),
             has_refs: false,
+            export_all: false,
         }
     }
 
@@ -489,6 +492,18 @@ impl Vars {
 
     fn table_mut(&mut self) -> &mut FxHashMap<Box<str>, Variable> {
         &mut LazyCell::force_mut(&mut self.store).table
+    }
+
+    pub(crate) fn set_export_all(&mut self, on: bool) {
+        self.export_all = on;
+    }
+
+    pub(crate) fn retain_foreign(&mut self, keep: impl FnMut(&(OsString, OsString)) -> bool) {
+        let foreign = &mut LazyCell::force_mut(&mut self.store).foreign;
+        let before = foreign.len();
+        foreign.retain(keep);
+        let changed = foreign.len() != before;
+        self.touch_env(changed);
     }
 
     pub fn has_refs(&self) -> bool {
@@ -785,12 +800,14 @@ impl Vars {
                 return Err(VarError::Readonly(name.to_string()));
             }
             let exported = var.exported;
-            (f(var), exported)
+            let result = f(var);
+            (result, exported || var.exported)
         } else {
             let mut var = Variable::default();
             let result = f(&mut var);
+            let exported = var.exported;
             table.insert(key.into(), var);
-            (result, false)
+            (result, exported)
         };
         self.touch_env(exported);
         result
@@ -838,6 +855,7 @@ impl Vars {
         }
         if self.frames.is_empty()
             && !self.has_refs
+            && !self.export_all
             && let Some(var) = LazyCell::get_mut(&mut self.store).and_then(|s| s.table.get_mut(key))
             && !var.readonly
             && !var.exported
@@ -860,7 +878,9 @@ impl Vars {
         {
             return Ok(());
         }
+        let export_all = self.export_all;
         self.modify(name, |var| {
+            var.exported |= export_all;
             let case = var.case;
             match &mut var.value {
                 VarValue::Indexed(map) => {
@@ -876,7 +896,9 @@ impl Vars {
     }
 
     pub fn append_scalar(&mut self, name: &Name, suffix: &str) -> Result<(), VarError> {
+        let export_all = self.export_all;
         self.modify(name, |var| {
+            var.exported |= export_all;
             let suffix = var.case.apply(suffix.to_string());
             match &mut var.value {
                 VarValue::Indexed(map) => map.entry(0).or_default().push_str(&suffix),

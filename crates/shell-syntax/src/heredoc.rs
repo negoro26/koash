@@ -66,6 +66,7 @@ impl<'a> Parser<'a> {
             };
             if whole == delimiter {
                 self.resume = Some(next);
+                self.heredocs.push((body_start, next));
                 return Ok((body_start, begin, quoted));
             }
             joined.clear();

@@ -595,6 +595,7 @@ fn run_inline(
                 Function {
                     def: Arc::new((*def).clone()),
                     source: Arc::from(ctx.source),
+                    exported: false,
                 },
             );
             Outcome::of(Status::OK)
@@ -1356,7 +1357,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             summary,
             JobState::Running,
         );
-        if session.interactive() || !session.owns_process {
+        if session.shell() == 0 && (session.interactive() || !session.owns_process) {
             plan.sink.stderr_line(&format!("[{id}] {last}"));
         }
         return StagesEnd {
