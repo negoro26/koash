@@ -1,59 +1,104 @@
 {
   "c3ec8314b070": {
-    "reason": "((  !v i++ )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "((  !v i++ )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "8b41d49e8fef"
+    ]
   },
   "4567a1048d17": {
-    "reason": "(( () )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "(( () )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "dec11a11af97"
+    ]
   },
   "4d963e22dc8d": {
-    "reason": "$((= )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "$((= )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "71c714979c67"
+    ]
   },
   "4a5818427920": {
-    "reason": "$((| )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "$((| )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "419e6f339a18"
+    ]
   },
   "9610b7beeb4e": {
-    "reason": "$((!v &)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "$((!v &)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "251b90bf896e"
+    ]
   },
   "d6e339b044d4": {
-    "reason": "(( y -= )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "(( y -= )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "d0f5ff69a586"
+    ]
   },
   "2ed958172f1b": {
-    "reason": "((+)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "((+)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "28198a9a32b8"
+    ]
   },
   "82c2db5816f7": {
-    "reason": "$((v << )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "$((v << )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "ed73f5b0eea0"
+    ]
   },
   "3b87006efd31": {
-    "reason": "(( x 63 )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "(( x 63 )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "86542c5ec38e"
+    ]
   },
   "68bfcea09fdd": {
-    "reason": "type reports ls as a shell builtin; bash reports /usr/bin/ls"
+    "reason": "type reports ls as a shell builtin; bash reports /usr/bin/ls",
+    "seen": [
+      "7c1c2ab74950"
+    ]
   },
   "3b0e12778cf2": {
     "reason": "echo $(<missing) under set -e: koa warns and continues, bash 5.2 aborts with exit 1",
     "bash": [
       "5.2"
+    ],
+    "seen": [
+      "a01ddfdf4f26"
     ]
   },
   "fbfef3384646": {
     "reason": "echo \"$(< missing)\" under set -e: koa warns and continues, bash 5.2 aborts with exit 1",
     "bash": [
       "5.2"
+    ],
+    "seen": [
+      "9fcfa9469214"
     ]
   },
   "aa867892cbdb": {
     "reason": "printf %d with an out-of-range integer: koa exits 1, bash 5.2 exits 0 (bash 5.3 exits 1)",
     "bash": [
       "5.2"
+    ],
+    "seen": [
+      "f53f9a5feae1"
     ]
   },
   "ca7fc5dc2199": {
     "reason": "$((32 || e ** 5 ** 40)): bash 5.2 rejects the exponent on the short-circuited side, koa does not evaluate it",
     "bash": [
       "5.2"
+    ],
+    "seen": [
+      "ec4f478cdeeb"
     ]
   },
   "a4572780ae7d": {
-    "reason": "((++y-y 255<<1)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands"
+    "reason": "((++y-y 255<<1)) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
+    "seen": [
+      "4d5fd01f84aa"
+    ]
   }
 }

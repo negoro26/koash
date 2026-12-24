@@ -5,9 +5,7 @@ cd "$(dirname "$0")/.."
 printf '\n== hard constraints\n'
 bad=0
 fail() { printf 'FAIL %s\n' "$*" >&2; bad=1; }
-exec_allow=(
-  "crates/shell-core/tests/unit/sys/test_eval.rs:#!/bin/sh"
-)
+exec_allow=()
 while IFS= read -r hit; do
   file=${hit%%:*}
   text=${hit#*:*:}

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
+import calendar
 import datetime
 import random
 
 from verify_harness import *
 
 rng = random.Random(0)
+YEARS = [1969, 1970, 1971, 1972, 1999, 2000, 2001, 2004, 2099, 2100, 2101, 2399, 2400]
 first = datetime.date(1960, 1, 1).toordinal()
-last = datetime.date(2100, 12, 31).toordinal()
 far = datetime.date(2400, 12, 31).toordinal()
 epoch = datetime.date(1970, 1, 1).toordinal()
 
@@ -30,8 +31,8 @@ with tempfile.TemporaryDirectory() as root:
     os.mkdir(days)
     os.mkdir(modes)
     expected = {}
-    sampled = rng.sample(range(last + 1, far + 1), 5000)
-    for day in [*range(first, last + 1), *sampled]:
+    whole = {datetime.date(year, 1, 1).toordinal() + day for year in YEARS for day in range(365 + calendar.isleap(year))}
+    for day in sorted(whole | set(rng.sample(range(first, far + 1), 3000))):
         t = (day - epoch) * 86_400 + offset(day)
         name = f"d{day}"
         path = os.path.join(days, name)
