@@ -32,7 +32,7 @@ def run_fuzzer(koa, report):
     jobs = len(os.sched_getaffinity(0))
     argv = [
         sys.executable, HERE / "fuzz-posix.py", koa,
-        "--seed", str(SEED), "--count", str(COUNT), "--jobs", str(jobs), "--json", report,
+        "--seed", str(SEED), "--count", str(COUNT), "--jobs", str(jobs), "--json", report, "--settled", KNOWN,
     ]
     res = subprocess.run(
         argv,

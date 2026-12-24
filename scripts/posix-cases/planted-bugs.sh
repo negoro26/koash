@@ -31,3 +31,6 @@ echo "\}" "\/" "a\}b" "\$x" "\\" "\a" "\'"
 set -- p q r; n=2; m=n
 echo "${!n}" "${!m}" "${!#}" "${#}" "${#n}"
 echo "${!}" "[${!:-none}]"
+
+#### a shift right inside a loop keeps the sign
+x=-8; for ((i = 0; i < 3; i++)); do ((x >>= 1)); y=$((x >> 1)); done; echo $x $y

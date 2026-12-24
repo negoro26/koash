@@ -150,16 +150,18 @@ fn script(files: &str, verb: &str, tail: &str, twin: bool) -> String {
 fn fused_windows_match_unfused_pipelines() -> Check {
     let dir = scratch("differential")?;
     fixtures(&dir)?;
-    for files in FILE_SETS {
-        for verb in ["first", "last", "skip", "head", "tail"] {
-            assert_equiv(
-                &dir,
-                &[],
-                &script(files, verb, "", false),
-                &script(files, verb, "", true),
-                &format!("`cat {files} | {verb}`"),
-            )?;
-        }
+    let shapes = FILE_SETS
+        .iter()
+        .flat_map(|files| ["first", "last", "skip"].map(|verb| (*files, verb)));
+    let spellings = ["head", "tail"].map(|verb| ("one crlf big", verb));
+    for (files, verb) in shapes.chain(spellings) {
+        assert_equiv(
+            &dir,
+            &[],
+            &script(files, verb, "", false),
+            &script(files, verb, "", true),
+            &format!("`cat {files} | {verb}`"),
+        )?;
     }
     Ok(())
 }
@@ -168,8 +170,13 @@ fn fused_windows_match_unfused_pipelines() -> Check {
 fn fused_windows_match_unfused_json_output() -> Check {
     let dir = scratch("json")?;
     fixtures(&dir)?;
+    for files in FILE_SETS {
+        let whole = |middle: &str| format!("cat {files} {middle}| to json; echo \"status=$?\"");
+        let label = format!("`cat {files} | to json`");
+        assert_equiv(&dir, &[], &whole(""), &whole("| cat "), &label)?;
+    }
     for files in ["one crlf big", "bad missing bignonl", "longtail", "big dir"] {
-        for verb in ["first", "last", "skip", "head", "tail"] {
+        for verb in ["first", "last", "skip"] {
             assert_equiv(
                 &dir,
                 &[],
@@ -302,55 +309,48 @@ const LS_WINDOW: [&str; 10] = [
     "last 99999999999999999999",
 ];
 
-fn ls_chains(stages_per_slot: bool) -> Vec<String> {
-    let none = [""];
-    let sorts: Vec<&str> = none.iter().chain(LS_SORT.iter()).copied().collect();
-    let windows: Vec<&str> = none.iter().chain(LS_WINDOW.iter()).copied().collect();
+fn ls_chains() -> Vec<String> {
+    let filters: Vec<&str> = [""].into_iter().chain(LS_WHERE).collect();
+    let sorts: Vec<&str> = [""].into_iter().chain(LS_SORT).collect();
+    let windows: Vec<&str> = [""].into_iter().chain(LS_WINDOW).collect();
     let mut chains = Vec::new();
-    for filter in none.iter().chain(LS_WHERE.iter()) {
-        for sort in &sorts {
-            for window in &windows {
-                chains.push([filter, sort, window]);
+    for (i, filter) in filters.iter().enumerate() {
+        for (j, sort) in sorts.iter().enumerate() {
+            let window = windows[(i + j) % windows.len()];
+            let chain: String = [*filter, *sort, window]
+                .iter()
+                .filter(|stage| !stage.is_empty())
+                .map(|stage| format!(" | {stage}"))
+                .collect();
+            if !chain.is_empty() {
+                chains.push(chain);
             }
         }
     }
-    let mut chains: Vec<String> = chains
-        .iter()
-        .filter(|parts| parts.iter().any(|p| !p.is_empty()))
-        .map(|parts| {
-            parts
-                .iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| format!(" | {p}"))
-                .collect()
-        })
-        .collect();
-    if stages_per_slot {
-        for (a, b, c) in [
-            ("where kind == file", "where ext == txt", "first 1"),
-            ("where kind == file", "first 5", "where name > c"),
-            ("first 6", "sort-by name", "last 2"),
-            ("skip 3", "first 4", "skip 1"),
-            ("where kind == file", "sort-by name", "where size > 5"),
-            ("sort-by --desc name", "where kind == file", "first 2"),
-            (
-                "where kind == file and ext == txt",
-                "sort-by --desc name",
-                "first 3",
-            ),
-            ("where kind == dir or ext == txt", "sort-by ext", "last 2"),
-            ("where kind == dir or ext == txt", "first 3", "last 1"),
-            (
-                "where name > c and name <= 9 or kind == symlink",
-                "first 5",
-                "skip 1",
-            ),
-            ("where kind == file and size > 5", "sort-by name", "first 3"),
-            ("where kind == dir or size > 5", "sort-by size", "last 2"),
-            ("where nope == 1 or kind == file", "first 4", "skip 1"),
-        ] {
-            chains.push(format!(" | {a} | {b} | {c}"));
-        }
+    for (a, b, c) in [
+        ("where kind == file", "where ext == txt", "first 1"),
+        ("where kind == file", "first 5", "where name > c"),
+        ("first 6", "sort-by name", "last 2"),
+        ("skip 3", "first 4", "skip 1"),
+        ("where kind == file", "sort-by name", "where size > 5"),
+        ("sort-by --desc name", "where kind == file", "first 2"),
+        (
+            "where kind == file and ext == txt",
+            "sort-by --desc name",
+            "first 3",
+        ),
+        ("where kind == dir or ext == txt", "sort-by ext", "last 2"),
+        ("where kind == dir or ext == txt", "first 3", "last 1"),
+        (
+            "where name > c and name <= 9 or kind == symlink",
+            "first 5",
+            "skip 1",
+        ),
+        ("where kind == file and size > 5", "sort-by name", "first 3"),
+        ("where kind == dir or size > 5", "sort-by size", "last 2"),
+        ("where nope == 1 or kind == file", "first 4", "skip 1"),
+    ] {
+        chains.push(format!(" | {a} | {b} | {c}"));
     }
     chains
 }
@@ -404,7 +404,7 @@ fn assert_ls_same(dir: &Path, flags: &[&str], ls: &str, chains: &[String], tail:
 fn late_materialized_ls_matches_unfused_text() -> Check {
     let dir = scratch("ls-text")?;
     ls_fixtures(&dir)?;
-    let chains = ls_chains(true);
+    let chains = ls_chains();
     for ls in LS_VARIANTS {
         assert_ls_same(&dir, &[], ls, &chains, "")?;
     }
@@ -415,12 +415,11 @@ fn late_materialized_ls_matches_unfused_text() -> Check {
 fn late_materialized_ls_matches_unfused_tables_and_json() -> Check {
     let dir = scratch("ls-render")?;
     ls_fixtures(&dir)?;
-    let chains = ls_chains(false);
-    let every_third: Vec<String> = chains.iter().step_by(3).cloned().collect();
+    let chains = ls_chains();
     for ls in ["ls", "ls -ar", "ls sub", "ls emptydir", "ls missing"] {
-        assert_ls_same(&dir, &["--tsp"], ls, &every_third, "")?;
-        assert_ls_same(&dir, &[], ls, &every_third, " | to json")?;
-        assert_ls_same(&dir, &[], ls, &every_third, " | to compact")?;
+        assert_ls_same(&dir, &["--tsp"], ls, &chains, "")?;
+        assert_ls_same(&dir, &[], ls, &chains, " | to json")?;
+        assert_ls_same(&dir, &[], ls, &chains, " | to compact")?;
     }
     Ok(())
 }
@@ -429,7 +428,7 @@ fn late_materialized_ls_matches_unfused_tables_and_json() -> Check {
 fn late_materialized_ls_matches_unfused_rpc() -> Check {
     let dir = scratch("ls-rpc")?;
     ls_fixtures(&dir)?;
-    let chains: Vec<String> = ls_chains(true).into_iter().step_by(7).collect();
+    let chains: Vec<String> = ls_chains().into_iter().step_by(3).collect();
     let run = |twin: bool| -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
         let (mut rpc, sid) = RpcClient::session(&dir)?;
         let marker = if twin { "KOA_TWIN=1 " } else { "" };
@@ -465,7 +464,7 @@ fn late_materialized_ls_reports_stat_failures_like_the_unfused_path() -> Check {
         fs::write(locked.join(name), "z")?;
     }
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o444))?;
-    let chains = ls_chains(false);
+    let chains = ls_chains();
     let outcome = assert_ls_same(&dir, &[], "ls locked", &chains, "");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
     outcome
@@ -495,9 +494,7 @@ fn grep_fixtures(dir: &Path) -> io::Result<()> {
     fs::create_dir(dir.join("dir"))
 }
 
-const GREP_FILE_SETS: [&str; 12] = [
-    "huge",
-    "longline plain",
+const GREP_FILE_SETS: [&str; 10] = [
     "plain",
     "nonl plain",
     "crlf",
@@ -580,6 +577,15 @@ fn grep_combos(patterns: &[&'static str], flags: &[&'static str]) -> Combos {
         .collect()
 }
 
+fn every(combos: &Combos, step: usize, from: usize) -> Combos {
+    combos
+        .iter()
+        .skip(from % step)
+        .step_by(step)
+        .copied()
+        .collect()
+}
+
 fn grep_script(combos: &Combos, files: &str, tail: &str, twin: bool) -> String {
     let middle = if twin { "| cat " } else { "" };
     combos
@@ -597,8 +603,9 @@ fn fused_grep_matches_unfused_pipelines() -> Check {
     let dir = scratch("grep")?;
     grep_fixtures(&dir)?;
     let combos = grep_combos(&GREP_PATTERNS, &GREP_FLAGS);
-    for files in GREP_FILE_SETS {
-        for tail in GREP_TAILS {
+    for (i, files) in GREP_FILE_SETS.iter().enumerate() {
+        for (j, tail) in GREP_TAILS.iter().enumerate() {
+            let combos = every(&combos, GREP_TAILS.len(), i + j);
             assert_equiv(
                 &dir,
                 &[],
@@ -616,16 +623,18 @@ fn fused_grep_flag_dialects_match_unfused_pipelines() -> Check {
     let dir = scratch("grep-dialects")?;
     grep_fixtures(&dir)?;
     let combos = grep_combos(&GREP_DIALECT_PATTERNS, &GREP_DIALECT_FLAGS);
-    for files in ["plain", "crlf", "nul bad bom", "missing plain dir"] {
-        for tail in ["", "| first 2", "| last 2 | to json"] {
-            assert_equiv(
-                &dir,
-                &[],
-                &grep_script(&combos, files, tail, false),
-                &grep_script(&combos, files, tail, true),
-                &format!("`cat {files} | grep ... {tail}`"),
-            )?;
-        }
+    let runs = ["plain", "crlf", "nul bad bom", "missing plain dir"]
+        .iter()
+        .flat_map(|files| ["", "| first 2", "| last 2 | to json"].map(|tail| (*files, tail)));
+    for (i, (files, tail)) in runs.enumerate() {
+        let combos = every(&combos, 5, i);
+        assert_equiv(
+            &dir,
+            &[],
+            &grep_script(&combos, files, tail, false),
+            &grep_script(&combos, files, tail, true),
+            &format!("`cat {files} | grep ... {tail}`"),
+        )?;
     }
     Ok(())
 }

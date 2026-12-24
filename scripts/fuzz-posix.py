@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import pathlib
 import random
 import re
 import shutil
@@ -1353,6 +1354,13 @@ def signature(text, reasons):
     return hashlib.sha1((norm + "|" + ",".join(sorted(reasons))).encode()).hexdigest()[:12]
 
 
+def fingerprint(body, reasons, want, got):
+    seen = [body.encode(), ",".join(sorted(reasons)).encode()]
+    for run in (want, got):
+        seen += [str(run["rc"]).encode(), run["out"], run["err"]]
+    return hashlib.sha1(b"\0".join(seen)).hexdigest()[:12]
+
+
 def preview(run):
     return {
         "rc": run["rc"],
@@ -1372,6 +1380,7 @@ def main():
     ap.add_argument("--shrink-limit", type=int, default=0)
     ap.add_argument("--shrink-budget", type=int, default=250)
     ap.add_argument("--no-shrink", action="store_true")
+    ap.add_argument("--settled", metavar="FILE", help="known classes; a failure whose full output is in `seen` is not minimized again")
     ap.add_argument("--json", metavar="FILE")
     ap.add_argument("--show", type=int, metavar="INDEX")
     args = ap.parse_args()
@@ -1388,49 +1397,55 @@ def main():
 
     def work(i):
         kinds, body = gen_snippet(args.seed, i)
-        status, _, _, reasons = compare(koa, body)
-        return i, kinds, body, status, reasons
+        status, want, got, reasons = compare(koa, body)
+        return i, kinds, body, status, reasons, want, got
 
     tally = {"pass": 0, "fail": 0, "invalid": 0, "bash-timeout": 0, "static-parse": 0, "unsupported": 0, "unstable": 0}
     failures = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for n, (i, kinds, body, status, reasons) in enumerate(pool.map(work, indexes), 1):
+        for n, (i, kinds, body, status, reasons, want, got) in enumerate(pool.map(work, indexes), 1):
             tally[status] += 1
             if status == "fail":
-                failures.append((i, kinds, body, reasons))
+                failures.append((i, kinds, body, reasons, want, got))
             if n % 1000 == 0:
                 print(f"... {n}/{args.count} run, {len(failures)} failing", file=sys.stderr)
 
     print(f"snippets {args.count} (seed {args.seed}, start {args.start}): {tally['pass']} pass, {tally['fail']} fail, {tally['invalid']} invalid-in-bash, {tally['static-parse']} static-parse (D2), {tally['unsupported']} unsupported (D9), {tally['bash-timeout']} bash-timeout, {tally['unstable']} unstable")
 
     by_reason = {}
-    for i, kinds, body, reasons in failures:
+    for i, _, _, reasons, _, _ in failures:
         by_reason.setdefault(tuple(sorted(reasons)), []).append(i)
     for reasons, idxs in sorted(by_reason.items(), key=lambda kv: -len(kv[1])):
         print(f"  {len(idxs):5d} x {', '.join(reasons)}")
 
+    settled = json.loads(pathlib.Path(args.settled).read_text(encoding="utf-8")) if args.settled else {}
+    settled = {mark: sig for sig, entry in settled.items() for mark in entry.get("seen", [])}
+
     def minimize(item):
-        i, _, body, reasons = item
+        i, _, body, reasons, want, got = item
+        mark = fingerprint(body, reasons, want, got)
+        if mark in settled:
+            return i, body, reasons, want, got, mark, settled[mark]
         small = body if args.no_shrink else shrink(koa, body, reasons, args.shrink_budget)
         status, want, got, small_reasons = compare(koa, small)
         if status != "fail":
             small = body
             status, want, got, small_reasons = compare(koa, small)
-        return i, small, small_reasons, want, got
+        return i, small, small_reasons, want, got, mark, signature(small, small_reasons)
 
     classes = {}
     ordered = sorted(failures, key=lambda f: (len(f[2]), f[0]))
     if args.shrink_limit:
         ordered = ordered[: args.shrink_limit]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for n, (i, small, small_reasons, want, got) in enumerate(pool.map(minimize, ordered), 1):
-            sig = signature(small, small_reasons)
+        for n, (i, small, small_reasons, want, got, mark, sig) in enumerate(pool.map(minimize, ordered), 1):
             entry = classes.get(sig)
             if entry is None:
                 classes[sig] = {
                     "count": 1,
                     "index": i,
                     "indices": [i],
+                    "seen": [mark],
                     "reasons": small_reasons,
                     "snippet": small,
                     "bash": preview(want),
@@ -1439,6 +1454,7 @@ def main():
             else:
                 entry["count"] += 1
                 entry["indices"].append(i)
+                entry["seen"].append(mark)
             if n % 200 == 0:
                 print(f"... shrunk {n}/{len(ordered)}", file=sys.stderr)
     shrunk = len(ordered)

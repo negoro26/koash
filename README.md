@@ -361,7 +361,7 @@ Known gap, called I1: below ABI 6 a confined command can kill its own supervisor
 | Tests | `cargo nextest run`. Flaky tests fail. `crates/shell-cli/tests/cli` drives the built binary and the RPC server, including a policy-by-effect-route matrix, secret canaries for redaction, and tests that compare duplicated facts such as option names and hashline tags. |
 | Speed | `scripts/bench.py KOA --bash BASH` runs 33 everyday scripts in koa and bash and 14 operations at two sizes. It fails when koa is slower than bash or a cost grows faster than its input. Run by hand on a quiet machine, not in CI. |
 | Real-binary checks | `scripts/run-verify.py` runs every `scripts/verify-*.py` against the built `koa`. They compare builtins with bash, Python and GNU coreutils, and drive the terminal through a pty. |
-| Fuzz gate | `scripts/fuzz-gate.py` runs `scripts/fuzz-posix.py` at seed 1 over 2000 snippets under bash and koa. Every divergence class must be in `scripts/fuzz-known.json` with a reason. A listed class that stops reproducing also fails the gate. |
+| Fuzz gate | `scripts/fuzz-gate.py` runs `scripts/fuzz-posix.py` at seed 1 over 2000 snippets under bash and koa. Every divergence class must be in `scripts/fuzz-known.json` with a reason. A listed class that stops reproducing also fails the gate. `seen` holds a hash of the full scripts and outputs already explained, so the gate minimizes only a failure it has not seen in that exact form. |
 
 `check.sh` needs `cargo-nextest`, `cargo-deny`, `cargo-machete`, `taplo`, `typos`, `python3`, bash and GNU coreutils. For deeper fuzzing and for the bash-oracle corpus:
 

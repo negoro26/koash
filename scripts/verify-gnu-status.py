@@ -34,7 +34,6 @@ CASES = {
         ("grep -c alpha f g", LIST), ("grep -c zzz f g", LIST), ("grep -c line f g", LIST),
         ("grep -c line f missing", LIST), ("grep -c zzz f missing", LIST),
         ("grep -EGc 'line|x' f", LIST), ("grep -GEc 'line|x' f", LIST), ("grep -PGc 'line|x' f", LIST),
-        ("grep -EGc 'line|x' f", LIST), ("grep -GEc 'line|x' f", LIST),
         ("grep -FEc line f", LIST), ("grep -E -P line f", LIST), ("grep -E -Ec 'line|x' f", LIST),
         ("grep -cH line f", LIST), ("grep -c . nonl", LIST), ("grep -c line - < f", LIST),
         ("grep -l line f g", LIST), ("grep -l zzz f", LIST), ("grep -l alpha f g", LIST),
@@ -140,7 +139,7 @@ CASES = {
         ("ls", SORTED), ("ls d", SORTED), ("ls missing", LIST), ("ls f missing", LIST), ("ls -a", SORTED),
         ("ls -1 d", SORTED), ("ls f", LIST), ("ls -A d", SORTED), ("ls -R d", LIST), ("ls -l d", LIST),
         ("ls -R d | cat", LIST), ("ls -R d > out; cat out", LIST), ("ls -AR d", LIST), ("ls d empty", LIST),
-        ("ls -r d f g", LIST), ("ls d missing f", LIST), ("ls d d/sub | grep :", LIST), ("ls -d d empty", LIST),
+        ("ls -r d f g", LIST), ("ls -r d", LIST), ("ls d missing f", LIST), ("ls d d/sub | grep :", LIST), ("ls -d d empty", LIST),
         ("ls -l missing", LIST), ("ls d/sub", SORTED), ("ls empty", SORTED), ("ls -a empty", SORTED),
         ("ls f g", SORTED), ("ls d f", LIST), ("ls locked", LIST), ("ls locked/x", LIST),
         ("ls -d d", LIST), ("ls --bogus", LIST), ("ls -X d", SORTED), ("ls d/*", LIST),
@@ -318,6 +317,7 @@ ALLOW = {
 }
 
 COVERED = set(CASES)
+WRITERS = {"mkdir", "rm", "cp", "mv", "tee"}
 EXEMPT = {
     "patch": "a different program: /usr/bin/patch applies diffs, the builtin applies hashline edits",
     "count": "a table verb; the system program of that name is unrelated",
@@ -463,6 +463,7 @@ mismatches = {}
 total = 0
 skipped = []
 ran = set()
+roots = None
 for name, cases in CASES.items():
     if name not in ORACLE_BUILTINS and not shutil.which(name):
         skipped.append(name)
@@ -470,14 +471,12 @@ for name, cases in CASES.items():
     for script, kind in cases:
         total += 1
         ran.add(script)
-        before = fixture_root(), fixture_root()
-        try:
-            g = run([ORACLE, "-c", script_for(script, True)], before[0])
-            k = run([koa, "-c", script_for(script, False)], before[1])
-            tree_g, tree_k = snapshot(before[0]), snapshot(before[1])
-        finally:
-            for root in before:
-                unlock(root)
+        if roots is None:
+            roots = fixture_root(), fixture_root()
+            fresh = snapshot(roots[0]), snapshot(roots[1])
+        g = run([ORACLE, "-c", script_for(script, True)], roots[0])
+        k = run([koa, "-c", script_for(script, False)], roots[1])
+        tree_g, tree_k = snapshot(roots[0]), snapshot(roots[1])
         verdict = judge(kind, name, g, k)
         if not verdict and tree_g != tree_k:
             only_g = sorted(set(tree_g) - set(tree_k))[:4]
@@ -487,7 +486,15 @@ for name, cases in CASES.items():
         key = script
         if verdict:
             mismatches[key] = (name, verdict, g[2].strip()[:100], k[2].strip()[:100])
-        dispose(*before)
+        if name in WRITERS or (tree_g, tree_k) != fresh:
+            for root in roots:
+                unlock(root)
+            dispose(*roots)
+            roots = None
+if roots:
+    for root in roots:
+        unlock(root)
+    dispose(*roots)
 
 for script, want in KOA_ONLY:
     total += 1

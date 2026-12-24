@@ -6,11 +6,13 @@ from verify_harness import *
 work = tempfile.mkdtemp()
 
 
-def running(tag):
-    out = subprocess.run(["pgrep", "-f", f"sleep {tag}$"], capture_output=True, text=True).stdout.split()
-    for pid in out:
+def end_sleeps(job, foreground):
+    """Kills both sleeps of a case and returns the ones of its background job."""
+    listed = subprocess.run(["pgrep", "-af", f"sleep ({job}|{foreground})$"], capture_output=True, text=True).stdout
+    found = [line.split(" ", 1) for line in listed.splitlines()]
+    for pid, _ in found:
         os.kill(int(pid), signal.SIGKILL)
-    return out
+    return [pid for pid, command in found if command.endswith(job)]
 
 
 def tag():
@@ -83,9 +85,7 @@ cases.append(("SIGHUP under nohup", nohup_hangup, f"/bin/sleep {t} & /bin/sleep 
 def left_running(case):
     _, run, line, t, f, _ = case
     run(line)
-    left = running(t)
-    running(f)
-    return left
+    return end_sleeps(t, f)
 
 
 for (label, _, line, _, _, keep), left in zip(cases, parallel(left_running, cases, len(cases))):

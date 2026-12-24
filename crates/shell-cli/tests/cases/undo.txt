@@ -105,6 +105,11 @@ echo a > f; echo b > f; undo > /dev/null; /bin/sh -c 'echo ext > f'; redo > /dev
 ---
 ext
 
+#### rollback over several changes of one file restores the oldest state
+echo 1 > f; echo 2 > f; echo 3 > f; rollback tx_002 > /dev/null; cat --raw f
+---
+1
+
 #### redo reapplies a rollback and the ledger is whole again
 echo 1 > f; echo 2 > f; echo 3 > f; rollback tx_002 > /dev/null; redo > /dev/null; undo > /dev/null; cat --raw f
 ---

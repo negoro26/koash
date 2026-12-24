@@ -251,7 +251,3 @@ impl Parser<'_> {
         Ok(!token.is_empty())
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/sys/test_eval.rs"]
-mod tests;

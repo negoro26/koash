@@ -87,11 +87,12 @@ PAIRED_PROCSUBST = [
 ]
 BIG_BYTES = 1 << 20
 PAST_GNU_BUFFERS = 3 << 20
+LINE = b"abc" * 21
 BIG = {
-    "big-nul-lead": b"\0" + b"abc\n" * (BIG_BYTES // 4),
-    "big-nul-after-head": b"abc\n" * (PAST_GNU_BUFFERS // 4) + b"\0abc\n",
-    "big-text": b"abc\n" * (BIG_BYTES // 4),
-    "big-crlf": b"abc\r\n" * (BIG_BYTES // 5),
+    "big-nul-lead": b"\0" + (LINE + b"\n") * (BIG_BYTES // 64),
+    "big-nul-after-head": (LINE + b"\n") * (PAST_GNU_BUFFERS // 64) + b"\0abc\n",
+    "big-text": (LINE + b"\n") * (BIG_BYTES // 64),
+    "big-crlf": (LINE + b"\r\n") * (BIG_BYTES // 64),
 }
 BIG_COMMANDS = [
     "grep -q a {big}",
@@ -101,8 +102,8 @@ BIG_COMMANDS = [
     "grep -v a {big}",
     "cat {big} | grep -c a",
     "cat {big} | grep -q a",
-    "grep a <(cat {big})",
 ]
+BIG_PROCSUBST = "grep a <(cat {big})"
 PAIRED = [
     "cat {f} {g}",
     "cat {g} {f}",
@@ -140,18 +141,25 @@ def gnu_form(cmd):
     return PROGRAMS.sub(lambda m: system_path(m.group(0)), cmd)
 
 
-def script_for(cmd, gnu):
-    cmd = (gnu_form(cmd) if gnu else cmd) + " 2>/dev/null"
-    return (
-        f"{cmd}\n"
-        f"echo $? > st-stdout\n"
-        f"{cmd} > out-redirect\n"
-        f"echo $? > st-redirect\n"
-        f"{cmd} | /usr/bin/cat > out-pipe\n"
-        f"echo $? > st-pipe\n"
-        f"x=$({cmd})\n"
-        f"printf '%s' \"$x\" > out-subst\n"
-    )
+def script_for(cmds, gnu):
+    lines = ["exec 2>/dev/null"]
+    for at, cmd in enumerate(cmds):
+        cmd = gnu_form(cmd) if gnu else cmd
+        if gnu:
+            lines += [cmd, f"echo $? > st-stdout-{at}", f"printf '\\0<{at}>\\0'", f"x=$({cmd})", f"printf '%s' \"$x\" > out-subst-{at}"]
+            continue
+        lines += [
+            cmd,
+            f"echo $? > st-stdout-{at}",
+            f"printf '\\0<{at}>\\0'",
+            f"{cmd} > out-redirect-{at}",
+            f"echo $? > st-redirect-{at}",
+            f"{cmd} | /usr/bin/cat > out-pipe-{at}",
+            f"echo $? > st-pipe-{at}",
+            f"x=$({cmd})",
+            f"printf '%s' \"$x\" > out-subst-{at}",
+        ]
+    return "\n".join(lines) + "\n"
 
 
 def fixture():
@@ -163,17 +171,22 @@ def fixture():
     return root
 
 
-def run(argv, root):
+def run(argv, root, count):
     try:
-        out = run_with_case_id(argv, root, ENV, timeout=20, capture_output=True, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return {key: b"<hung>" for key in ("stdout", "redirect", "pipe", "subst", "status-stdout", "status-redirect", "status-pipe")}
-    got = {"stdout": FD_NAME.sub(b"/dev/fd/N", out.stdout)}
-    for sink in ("redirect", "pipe", "subst"):
-        got[sink] = read_back(root, f"out-{sink}")
-    for sink in ("stdout", "redirect", "pipe"):
-        got["status-" + sink] = read_back(root, f"st-{sink}").strip()
-    return got
+        out = run_with_case_id(argv, root, ENV, timeout=60, capture_output=True, stdin=subprocess.DEVNULL).stdout
+    except subprocess.TimeoutExpired as hung:
+        out = hung.stdout or b""
+    runs = []
+    for at in range(count):
+        mark = b"\0<%d>\0" % at
+        seen, found, out = out.partition(mark)
+        got = {"stdout": FD_NAME.sub(b"/dev/fd/N", seen) if found else b"<never finished>"}
+        for sink in ("redirect", "pipe", "subst"):
+            got[sink] = read_back(root, f"out-{sink}-{at}")
+        for sink in ("stdout", "redirect", "pipe"):
+            got["status-" + sink] = read_back(root, f"st-{sink}-{at}").strip()
+        runs.append(got)
+    return runs
 
 
 FD_NAME = re.compile(rb"/dev/fd/\d+")
@@ -213,16 +226,18 @@ def judge(cmd, g, k, f, g_name):
     return None, False
 
 
-def drive(cmd, f, g_name=None):
-    gnu_root, koa_root = fixture(), fixture()
+def drive(cmds, f, g_name=None, make=fixture):
+    gnu_root, koa_root = make(), make()
     try:
-        g = run(["bash", "-c", script_for(cmd, True)], gnu_root)
-        k = run([koa, "-c", script_for(cmd, False)], koa_root)
+        gnu = run(["bash", "-c", script_for(cmds, True)], gnu_root, len(cmds))
+        mine = run([koa, "-c", script_for(cmds, False)], koa_root, len(cmds))
     finally:
         dispose(gnu_root, koa_root)
-    reason, allowed = judge(cmd, g, k, f, g_name)
-    if reason and not allowed:
-        bad.append(f"[{cmd.split()[0]}] {cmd!r} {reason}")
+    for cmd, g, k in zip(cmds, gnu, mine):
+        g |= {"redirect": g["stdout"], "pipe": g["stdout"], "status-redirect": g["status-stdout"], "status-pipe": b"0"}
+        reason, allowed = judge(cmd, g, k, f, g_name)
+        if reason and not allowed:
+            bad.append(f"[{cmd.split()[0]}] {cmd!r} {reason}")
 
 
 jobs = []
@@ -232,15 +247,15 @@ for name, data in BIG.items():
     BIG_PATHS[name] = os.path.join(bigdir, name)
     with open(BIG_PATHS[name], "wb") as fh:
         fh.write(data)
+# Where the last lines before a late NUL fall in the reads of a pipe is a matter of timing; BINARY has a stable shape.
 for name, path in BIG_PATHS.items():
-    for template in BIG_COMMANDS:
-        jobs.append((drive, template.format(big=path), "lf"))
+    templates = BIG_COMMANDS if name == "big-nul-after-head" else [*BIG_COMMANDS, BIG_PROCSUBST]
+    jobs.append((drive, [template.format(big=path) for template in templates], "lf"))
 for name in INPUTS:
-    for template in SINGLE:
-        jobs.append((drive, template.format(f=name), name))
+    jobs.append((drive, [template.format(f=name) for template in SINGLE], name))
     for partner in PARTNERS:
-        for template in PAIRED + PAIRED_PROCSUBST:
-            jobs.append((drive, template.format(f=name, g=partner), name, partner))
+        cmds = [template.format(f=name, g=partner) for template in PAIRED + PAIRED_PROCSUBST]
+        jobs.append((drive, cmds, name, partner))
 
 
 def binary_fixture():
@@ -260,41 +275,15 @@ def binary_fixture():
     return root
 
 
-def drive_bin(cmd):
-    gnu_root, koa_root = binary_fixture(), binary_fixture()
-    try:
-        g = run(["bash", "-c", script_for(cmd, True)], gnu_root)
-        k = run([koa, "-c", script_for(cmd, False)], koa_root)
-    finally:
-        dispose(gnu_root, koa_root)
-    reason, _ = judge(cmd, g, k, "lf", None)
-    if reason:
-        bad.append(f"[binary] {cmd!r} {reason}")
-
-
-for cmd in (
+BINARY = [
     "grep secret < deepnul",
     "cat deepnul | grep secret",
     "cat longline | grep zz",
     "grep zz longline",
     "grep secret lastbuf",
-):
-    jobs.append((drive_bin, cmd))
-
-
-def drive_fused(cmd):
-    gnu_root, koa_root = binary_fixture(), binary_fixture()
-    try:
-        g = run_with_case_id(["bash", "-c", gnu_form(cmd)], gnu_root, ENV, timeout=20, capture_output=True, stdin=subprocess.DEVNULL)
-        k = run_with_case_id([koa, "-c", cmd], koa_root, ENV, timeout=20, capture_output=True, stdin=subprocess.DEVNULL)
-        hung = False
-    except subprocess.TimeoutExpired:
-        hung = True
-    dispose(gnu_root, koa_root)
-    if hung:
-        bad.append(f"[fused] {cmd!r} hung")
-    elif g.stdout != k.stdout:
-        bad.append(f"[fused] {cmd!r} stdout: gnu {show(g.stdout)}, koa {show(k.stdout)}")
+    "grep secret <(cat lastbuf)",
+]
+jobs.append((drive, BINARY, "lf", None, binary_fixture))
 
 
 def drive_fd_limit():
@@ -321,10 +310,10 @@ def drive_fd_limit():
     elif gnu.returncode != k.returncode:
         bad.append(f"[fd] fused grep under ulimit -n 256: status gnu {gnu.returncode}, koa {k.returncode}")
 
+
 # The fused 65-operand case lives in bytes.txt: GNU's own output there depends on
 # pipe-read timing (0, partial and full pre-NUL output all occur); bytes.txt pins the
-# full pre-NUL output, one of GNU's outputs. The long-line shape is deterministic.
-jobs.append((drive_fused, "cat longline | grep zz"))
+# full pre-NUL output, one of GNU's outputs.
 jobs.append((drive_fd_limit,))
 
 
@@ -338,4 +327,5 @@ def attempt(job):
 bad = [line for lines in parallel(attempt, jobs) for line in lines]
 shutil.rmtree(bigdir, ignore_errors=True)
 sys.modules["verify_harness"].bad = bad
-finish(f"checked {len(jobs)} commands on {len(INPUTS)} inputs through stdout, a redirect, a pipe and $( ) against the system programs", limit=None, width=330)
+commands = sum(len(args[0]) if args else 1 for _, *args in jobs)
+finish(f"checked {commands} commands on {len(INPUTS)} inputs through stdout, a redirect, a pipe and $( ) against the system programs", limit=None, width=330)

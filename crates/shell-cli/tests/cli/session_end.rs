@@ -31,21 +31,25 @@ fn unique_base() -> u64 {
     62_000 + u64::from(std::process::id() % 300) * 100 + slot
 }
 
-fn sleeper_pids(seconds: u64) -> Vec<u32> {
-    let wanted = format!("sleep\0{seconds}\0");
+fn sleepers(base: u64, offsets: &[usize]) -> Vec<usize> {
+    let wanted: Vec<String> = offsets
+        .iter()
+        .map(|&offset| format!("sleep\0{}\0", base + offset as u64))
+        .collect();
+    let mut counts = vec![0; wanted.len()];
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        return counts;
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
-            String::from_utf8_lossy(&line)
-                .contains(&wanted)
-                .then_some(pid)
-        })
-        .collect()
+    for entry in entries.flatten() {
+        let Ok(line) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let line = String::from_utf8_lossy(&line);
+        for (count, sleep) in counts.iter_mut().zip(&wanted) {
+            *count += usize::from(line.contains(sleep));
+        }
+    }
+    counts
 }
 
 fn wait_until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) {
@@ -61,18 +65,14 @@ fn start(rpc: &mut RpcClient, sid: &str, base: u64, offsets: &[usize]) -> Test {
     for &offset in offsets {
         rpc.exec(sid, &all[offset], None)?;
     }
-    for &offset in offsets {
-        wait_until("every shape is running", Duration::from_secs(10), || {
-            sleeper_pids(base + offset as u64).len() == 1
-        });
-    }
+    wait_until("every shape is running", Duration::from_secs(10), || {
+        sleepers(base, offsets).iter().all(|&count| count == 1)
+    });
     Ok(())
 }
 
 fn all_gone(base: u64, offsets: &[usize]) -> bool {
-    offsets
-        .iter()
-        .all(|&offset| sleeper_pids(base + offset as u64).is_empty())
+    sleepers(base, offsets).iter().all(|&count| count == 0)
 }
 
 fn ended_by_close(rpc: &mut RpcClient, sid: &str) -> Test {

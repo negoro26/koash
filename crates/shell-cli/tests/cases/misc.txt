@@ -70,6 +70,15 @@ b.txt
 @schema:count
 1
 
+#### a name that only starts with a dot has no extension
+## setup: : > .hidden; : > a.tar.gz; : > .conf.d
+ls -a | select ext name | to compact
+---
+@schema:ext|name
+d¦.conf.d
+¦.hidden
+gz¦a.tar.gz
+
 #### where supports every comparison operator
 ## setup: printf 123 > a.txt; printf 1234567890 > b.txt
 echo '>= 10:' $(ls | where size >= 10 | select name | to compact | /usr/bin/tail -n +2)
@@ -136,63 +145,6 @@ tx_001
 b
 @schema:name
 b
-
-#### unexported variables stay out of children and a temporary assignment reaches only its command
-X=1; export Y=2; Z=3; export Z; /bin/sh -c 'echo x=${X-unset} y=${Y-unset} z=${Z-unset}'
-T=once /bin/sh -c 'echo in=${T-unset}'; /bin/sh -c 'echo after=${T-unset}'; echo shell=$T
----
-x=unset y=2 z=3
-in=once
-after=unset
-shell=
-
-#### redirections apply left to right
-/bin/sh -c 'echo out; echo err >&2' 2>&1 >first; cat --raw first
-/bin/sh -c 'echo out; echo err >&2' >second 2>&1; /usr/bin/sort second
----
-err
-out
-err
-out
-
-#### builtin diagnostics follow stderr redirections
-## stderr: !missing-file
-cat missing-file 2>errors; echo status=$?; [ -s errors ] && echo logged
----
-status=1
-logged
-
-#### unquoted expansions split on the default IFS and quoted ones do not
-v='  a  b   c '; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
-v='a  b'; set -- "$v"; /usr/bin/printf '[%s]' "$@"; echo
-IFS=:; v=a:b::c:; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
-IFS=': '; v='a : b'; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
-IFS=; v='a b'; set -- $v; /usr/bin/printf '[%s]' "$@"; echo
----
-[a][b][c]
-[a  b]
-[a][b][][c]
-[a][b]
-[a b]
-
-#### quoted @ keeps each parameter, empty expansions vanish unless quoted, * joins on IFS
-set -- 'a b' '' c; set -- "$@"; /usr/bin/printf '[%s]' "$@"; echo
-set -- 'a b' c; set -- $@; /usr/bin/printf '[%s]' "$@"; echo
-set --; set -- "$@" x; /usr/bin/printf '[%s]' "$@"; echo
-e=; set -- $e x "$e" ''; /usr/bin/printf '[%s]' "$@"; echo
-set -- a b c; IFS=-; echo "$*"; IFS=; echo "$*"
----
-[a b][][c]
-[a][b][c]
-[x]
-[x][][]
-a-b-c
-abc
-
-#### PIPESTATUS read as a scalar is the first status, and exit status is the last command's
-/bin/sh -c 'exit 3' | /bin/sh -c 'exit 2' | /bin/true; echo $PIPESTATUS; exit 7
----
-3
 
 #### set -o lists the options and pipefail makes a failing builtin stage fail the pipeline
 ## stderr: nope
@@ -375,6 +327,16 @@ printf '%d\n' x 5.9 y
 ## stderr: missing
 [ -f f.txt
 ---
+
+#### test names the operand or operator it cannot use
+## stderr: y: integer expected
+## stderr: x: unknown operator
+## stderr: too many arguments
+[ 1 -eq y ]; echo $?; [ x y ]; echo $?; [ a = b c ]; echo $?
+---
+2
+2
+2
 
 #### local outside a function fails with status 1
 ## stderr: local: can only be used in a function

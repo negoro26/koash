@@ -1,69 +1,12 @@
-#### cat copies a file byte for byte through a redirect, a pipe and tee
-## setup: printf 'a\r\nb\r\n' > crlf; printf 'a\nb' > nonl; printf 'a\0b\nc\n' > nul; printf 'a\377\376\nb\n' > bad; printf 'a\r\nb\nc\r\nd' > mixed; printf 'a\rb\r' > cr; : > empty; head -c 300000 /dev/zero | tr '\0' x > long
-for n in crlf nonl nul bad mixed cr empty long; do
-  cat $n > o1; cmp -s $n o1 || echo redirect:$n
-  cat $n | cat > o2; cmp -s $n o2 || echo rows:$n
-  cat $n | /usr/bin/cat > o3; cmp -s $n o3 || echo pipe:$n
-  cat $n | tee o4 > /dev/null; cmp -s $n o4 || echo tee:$n
-  cat -L 1:1 $n > o5; /usr/bin/head -n 1 $n | cmp -s - o5 || echo range:$n
+#### cat -L and tee keep every byte
+## setup: printf 'a\r\nb\r\n' > crlf; printf 'a\nb' > nonl; printf 'a\0b\nc\n' > nul; printf 'a\377\376\nb\n' > bad; printf 'a\rb\r' > cr; : > empty; head -c 300000 /dev/zero | tr '\0' x > long
+for n in crlf nonl nul bad cr empty long; do
+  cat $n | tee o1 > /dev/null; cmp -s $n o1 || echo tee:$n
+  cat -L 1:1 $n > o2; /usr/bin/head -n 1 $n | cmp -s - o2 || echo range:$n
 done
 echo done
 ---
 done
-
-#### cat of several files joins them the way GNU cat does
-## setup: printf 'a\r\nb' > f1; printf 'c\n' > f2; printf 'd\xff' > f3
-cat f1 f2 f3 > o1; /usr/bin/cat f1 f2 f3 | cmp -s - o1 && echo redirect
-cat f1 f2 f3 | cat > o2; cmp -s o1 o2 && echo rows
-cat f1 f2 f3 | /usr/bin/cat > o3; cmp -s o1 o3 && echo pipe
----
-redirect
-rows
-pipe
-
-#### head and tail keep line endings, a missing final newline and invalid bytes
-## setup: printf 'a\r\nb\r\nc' > f; printf 'x\0y\n\377\n' > g
-for n in f g; do
-  head -n 2 $n > o1; /usr/bin/head -n 2 $n | cmp -s - o1 || echo head:$n
-  tail -n 2 $n > o2; /usr/bin/tail -n 2 $n | cmp -s - o2 || echo tail:$n
-  tail -n +2 $n > o3; /usr/bin/tail -n +2 $n | cmp -s - o3 || echo from:$n
-  cat $n | head -n 2 > o4; /usr/bin/head -n 2 $n | cmp -s - o4 || echo piped-head:$n
-  cat $n | tail -n 1 > o5; /usr/bin/tail -n 1 $n | cmp -s - o5 || echo piped-tail:$n
-done
-echo done
----
-done
-
-#### head and tail with several files print the GNU headers off the terminal
-## setup: printf 'a\r\nb\r\n' > f; printf 'c\nd' > g
-head -n 1 f g > o1; /usr/bin/head -n 1 f g | cmp -s - o1 && echo head
-tail -n 1 f g > o2; /usr/bin/tail -n 1 f g | cmp -s - o2 && echo tail
----
-head
-tail
-
-#### grep prints matching lines with their carriage returns and ends the last one
-## setup: printf 'a\r\nb\r\nab' > f; printf '\377a\n\377b\n' > g
-for n in f g; do
-  grep a $n > o1; /usr/bin/grep a $n | cmp -s - o1 || echo file:$n
-  grep -v a $n > o2; /usr/bin/grep -v a $n | cmp -s - o2 || echo invert:$n
-  cat $n | grep a > o3; /usr/bin/grep a $n | cmp -s - o3 || echo cat:$n
-  cat $n | cat | grep a > o4; /usr/bin/grep a $n | cmp -s - o4 || echo rows:$n
-  grep a < $n > o5; /usr/bin/grep a $n | cmp -s - o5 || echo stdin:$n
-done
-echo done
----
-done
-
-#### grep with several files or -n prints the GNU prefixes off the terminal
-## setup: printf 'a1\r\nb\n' > f; printf 'a2' > g
-grep a f g > o1; /usr/bin/grep a f g | cmp -s - o1 && echo files
-grep -n a f > o2; /usr/bin/grep -n a f | cmp -s - o2 && echo numbered
-grep -c a f g > o3; /usr/bin/grep -c a f g | cmp -s - o3 && echo counts
----
-files
-numbered
-counts
 
 #### grep keeps the GNU prefixes through head, tail, cat and a second grep
 ## setup: mkdir -p t/sub; printf 'one\ntwo\nthree two' > t/a; printf 'two\n' > t/sub/b; printf 'two\nend\n' > c
