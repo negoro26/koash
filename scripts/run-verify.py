@@ -10,8 +10,8 @@ from harness_proc import scrubbed_environ
 
 koa = sys.argv[1]
 here = pathlib.Path(__file__).resolve().parent
-named = [here / name for name in sys.argv[2:]]
-scripts = named or sorted(here.glob("verify-*.py"))
+index, count = map(int, sys.argv[2].split("/")) if len(sys.argv) > 2 else (1, 1)
+scripts = sorted(here.glob("verify-*.py"))[index - 1 :: count]
 
 
 def run_one(script):

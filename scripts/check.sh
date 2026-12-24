@@ -52,10 +52,10 @@ tests() {
 
 koa_with() {
   cargo build --locked --bin koa
-  python3 "$1" "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa"
+  python3 "$1" "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa" "${@:2}"
 }
 
-binary() { koa_with scripts/run-verify.py; }
+binary() { koa_with scripts/run-verify.py "$@"; }
 fuzz() { koa_with scripts/fuzz-gate.py; }
 
 platform() {
@@ -92,7 +92,7 @@ all() {
 case "${1:-all}" in
   all | lint | tests | binary | fuzz | platform) "${@:-all}" ;;
   *)
-    echo "usage: $0 [lint | tests [N/M] | binary | fuzz | platform]" >&2
+    echo "usage: $0 [lint | tests [N/M] | binary [N/M] | fuzz | platform]" >&2
     exit 2
     ;;
 esac
