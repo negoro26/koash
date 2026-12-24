@@ -54,12 +54,12 @@ impl KillSwitch {
     }
 }
 
-pub fn wait_group(pgid: Pid, block: bool) -> nix::Result<Option<WaitStatus>> {
+pub fn wait_child(pid: Pid, block: bool) -> nix::Result<Option<WaitStatus>> {
     let mut flags = WaitPidFlag::WUNTRACED;
     if !block {
         flags |= WaitPidFlag::WNOHANG;
     }
-    match waitpid(Pid::from_raw(-pgid.as_raw()), Some(flags))? {
+    match waitpid(pid, Some(flags))? {
         WaitStatus::StillAlive => Ok(None),
         status => Ok(Some(status)),
     }
