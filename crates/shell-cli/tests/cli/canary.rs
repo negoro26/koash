@@ -10,6 +10,7 @@ use crate::common::{RpcClient, Scratch, Test};
 
 const MASK: &str = "[REDACTED]";
 const WORKERS: usize = 4;
+const UNREFERENCED_SPILL: &str = "unreferenced spill";
 const MIN_FRAGMENT: usize = 6;
 
 enum Origin {
@@ -1310,11 +1311,11 @@ fn evaluate(
             && CANARIES
                 .iter()
                 .find(|c| c.name == canary)
-                .is_some_and(|c| selected(c, "unreferenced spill"))
+                .is_some_and(|c| selected(c, UNREFERENCED_SPILL))
         {
             outcome.findings.push(Finding {
                 canary,
-                label: "unreferenced spill".to_string(),
+                label: UNREFERENCED_SPILL.to_string(),
                 command: path.clone(),
                 variant: 0,
                 detail,
@@ -1387,23 +1388,46 @@ fn assert_open_is_closed(open: &Open) -> Test {
     Ok(())
 }
 
-#[test]
-fn no_output_channel_carries_a_secret_of_a_tainted_session() -> Test {
+fn no_output_channel_carries_a_secret(part: u32) -> Test {
+    let in_part = |label: &str| {
+        label == UNREFERENCED_SPILL || label.bytes().map(u32::from).sum::<u32>() % PARTS == part
+    };
     let outcome = evaluate(
-        |canary, label| !OPEN.iter().any(|open| open.covers(canary, label)),
+        |canary, label| in_part(label) && !OPEN.iter().any(|open| open.covers(canary, label)),
         false,
     )?;
     assert_no_leaks(&outcome);
     let silent: Vec<&str> = DRIVERS
         .iter()
         .map(|(name, _)| *name)
-        .filter(|name| !outcome.masked.contains(*name))
+        .filter(|name| in_part(name) && !outcome.masked.contains(*name))
         .collect();
     assert!(
         silent.is_empty(),
         "drivers that never made the builtin print a canary (move to CANNOT_PRINT with a reason or fix the driver): {silent:?}"
     );
     Ok(())
+}
+
+macro_rules! parts_of_the_leak_sweep {
+    ($($name:ident: $part:literal,)*) => {
+        const PARTS: u32 = [$($part),*].len() as u32;
+        $(
+            #[test]
+            fn $name() -> Test {
+                no_output_channel_carries_a_secret($part)
+            }
+        )*
+    };
+}
+
+parts_of_the_leak_sweep! {
+    no_output_channel_carries_a_secret_part_1: 0,
+    no_output_channel_carries_a_secret_part_2: 1,
+    no_output_channel_carries_a_secret_part_3: 2,
+    no_output_channel_carries_a_secret_part_4: 3,
+    no_output_channel_carries_a_secret_part_5: 4,
+    no_output_channel_carries_a_secret_part_6: 5,
 }
 
 #[test]

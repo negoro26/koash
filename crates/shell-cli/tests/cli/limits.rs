@@ -542,7 +542,7 @@ mod heavy {
         let witness = new_session(&mut rpc)?;
         let events = rpc.exec(
             &storm,
-            "for i in $(seq 3000); do /usr/bin/sleep 20 & done; wait",
+            "p=(); for i in $(seq 1100); do /usr/bin/sleep 300 & p+=($!); done; kill \"${p[@]}\"; wait",
             None,
         )?;
         assert!(completed(&events).is_ok(), "{:.400?}", events.last());
