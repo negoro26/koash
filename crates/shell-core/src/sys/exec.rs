@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::io::ErrorKind;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,12 @@ use std::sync::LazyLock;
 use crate::value::{Code, Status, StructuredDiagnostic};
 use nix::errno::Errno;
 use nix::libc;
+use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 
-use crate::state::kill::wait_group;
+use crate::state::kill::wait_child;
 use crate::state::session::{Job, JobState, Session};
 
 #[derive(Debug, Clone, Copy)]
@@ -444,34 +445,56 @@ fn finished(status: WaitStatus) -> Option<(Pid, Status)> {
     }
 }
 
-/// Waits on `pgid` only, never a bare `waitpid(-1)`, so unrelated children are not reaped.
-pub fn wait_foreground(pgid: Pid, pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
+fn end_of(pid: Pid) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0) };
+    let fd = RawFd::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Waits on each pid, never on the group or on `-1`: a program may leave the group, and unrelated children are not reaped.
+pub fn wait_foreground(pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
     let mut alive = pids.to_vec();
     let mut outcome = ForegroundOutcome {
         watched: None,
         exits: Vec::with_capacity(pids.len()),
         stopped: None,
     };
+    let mut ends: Vec<(Pid, OwnedFd)> = Vec::new();
+    if pids.len() > 1 {
+        ends.extend(pids.iter().filter_map(|&pid| Some((pid, end_of(pid)?))));
+    }
     while !alive.is_empty() {
-        match wait_group(pgid, true) {
-            Ok(Some(WaitStatus::Stopped(_, sig))) => {
-                outcome.stopped = Some(Stopped {
-                    signal: sig as i32,
-                    alive,
-                });
-                break;
-            }
-            Ok(Some(status)) => {
-                if let Some((pid, code)) = finished(status) {
-                    alive.retain(|&p| p != pid);
-                    outcome.exits.push((pid, code));
-                    if Some(pid) == watch {
-                        outcome.watched = Some(code);
+        let block = alive.len() == 1;
+        let before = alive.len();
+        for pid in alive.clone() {
+            match wait_child(pid, block) {
+                Ok(Some(WaitStatus::Stopped(_, sig))) => {
+                    outcome.stopped = Some(Stopped {
+                        signal: sig as i32,
+                        alive,
+                    });
+                    return outcome;
+                }
+                Ok(Some(status)) => {
+                    if let Some((_, code)) = finished(status) {
+                        alive.retain(|&p| p != pid);
+                        outcome.exits.push((pid, code));
+                        if Some(pid) == watch {
+                            outcome.watched = Some(code);
+                        }
                     }
                 }
+                Ok(None) | Err(Errno::EINTR) => {}
+                Err(_) => alive.retain(|&p| p != pid),
             }
-            Ok(None) | Err(Errno::EINTR) => {}
-            Err(_) => break,
+        }
+        if !block && alive.len() == before {
+            let mut fds: Vec<PollFd> = ends
+                .iter()
+                .filter(|(pid, _)| alive.contains(pid))
+                .map(|(_, end)| PollFd::new(end.as_fd(), PollFlags::POLLIN))
+                .collect();
+            let _ = poll(&mut fds, STOP_CHECK);
         }
     }
     outcome
@@ -486,31 +509,33 @@ pub fn resume_group(pgid: Pid) {
     let _ = killpg(pgid, Signal::SIGCONT);
 }
 
+const STOP_CHECK: u16 = 50;
 const FINISHED_JOBS_KEPT: usize = 4096;
 
 fn poll_job(job: &mut Job) -> Option<Status> {
-    loop {
-        let (pid, code) = match wait_group(job.pgid, false) {
-            Ok(Some(status)) => match finished(status) {
-                Some(done) => done,
-                None => {
-                    if matches!(status, WaitStatus::Stopped(..)) {
-                        job.state = JobState::Stopped;
+    for pid in job.pids.clone() {
+        loop {
+            match wait_child(pid, false) {
+                Ok(Some(WaitStatus::Stopped(..))) => job.state = JobState::Stopped,
+                Ok(Some(status)) => {
+                    if let Some((pid, code)) = finished(status)
+                        && let Some(code) = job.exited(pid, code)
+                    {
+                        return Some(code);
                     }
-                    continue;
                 }
-            },
-            Ok(None) => return None,
-            Err(Errno::EINTR) => continue,
-            Err(_) => {
-                job.pids.clear();
-                return Some(job.last.status().unwrap_or(Status::OK));
+                Err(Errno::EINTR) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    job.pids.retain(|&p| p != pid);
+                    break;
+                }
             }
-        };
-        if let Some(code) = job.exited(pid, code) {
-            return Some(code);
         }
     }
+    job.pids
+        .is_empty()
+        .then(|| job.last.status().unwrap_or(Status::OK))
 }
 
 pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {

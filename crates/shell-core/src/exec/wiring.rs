@@ -378,7 +378,7 @@ pub fn finish_foreground(
     summary: &str,
     existing_job: Option<usize>,
 ) -> Finished {
-    let outcome = wait_foreground(pgid, pids, watch);
+    let outcome = wait_foreground(pids, watch);
     session.restore_terminal();
     let prior = existing_job
         .and_then(|id| session.jobs.iter().find(|j| j.id == id))
