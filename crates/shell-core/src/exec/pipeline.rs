@@ -82,7 +82,7 @@ impl<'a> Ctx<'a> {
 
 pub(crate) enum Inline<'a> {
     Builtin(&'static dyn Builtin),
-    Function(Function),
+    Function(Arc<Function>),
     Compound(&'a Compound),
     Define(&'a FunctionDef),
 }

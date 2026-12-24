@@ -23,7 +23,7 @@ fn run_caller(session: &mut Session, args: &[String]) -> Run {
     };
     let site = session.vars.call_line(depth.unwrap_or(0));
     let line = match (site, depth) {
-        (site, None) => {
+        (site, None) if site.is_some() || session.vars.file().is_some() => {
             let (line, file) = site.unwrap_or((0, None));
             format!("{line} {}\n", file.unwrap_or("NULL"))
         }

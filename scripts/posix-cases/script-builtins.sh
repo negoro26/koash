@@ -23,6 +23,10 @@ g() {
 }
 g; caller; echo $?; caller 0; echo $?; caller x 2>/dev/null; echo $?
 
+#### caller outside functions without a script file
+## stdin
+f() { caller; caller 0; echo $?; }; f; caller; echo $?; (caller); echo $?; eval caller; echo $?
+
 #### caller walks through a script file
 cat > s.sh <<'S'
 trace() { local i=0; while caller $i > out; do sed 's,/.*/,,' out; ((i++)); done; }

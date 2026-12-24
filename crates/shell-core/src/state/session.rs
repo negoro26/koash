@@ -117,6 +117,8 @@ pub struct Function {
 const IMPORT_PREFIX: &str = "BASH_FUNC_";
 const IMPORT_SUFFIX: &str = "%%";
 
+pub type Functions = BTreeMap<FunctionName, Arc<Function>>;
+
 impl Function {
     pub fn text(&self) -> Cow<'_, str> {
         self.text_from(self.def.span.start)
@@ -278,7 +280,7 @@ pub struct Session {
     pub vars: Vars,
     pub fds: Fds,
     pub(crate) procsubst: Vec<u32>,
-    pub functions: Arc<BTreeMap<FunctionName, Function>>,
+    pub functions: Arc<Functions>,
     pub traps: Traps,
     pub ignored_on_entry: HashSet<String>,
     pub last_status: Status,
@@ -622,13 +624,13 @@ impl Session {
                 .functions
                 .get(name.as_str())
                 .is_some_and(|old| old.exported);
-        Arc::make_mut(&mut self.functions).insert(name, function);
+        Arc::make_mut(&mut self.functions).insert(name, Arc::new(function));
     }
 
     pub fn export_function(&mut self, name: &str, on: bool) -> bool {
         match Arc::make_mut(&mut self.functions).get_mut(name) {
             Some(function) => {
-                function.exported = on;
+                Arc::make_mut(function).exported = on;
                 true
             }
             None => false,
@@ -660,7 +662,7 @@ impl Session {
             };
             match Function::import(name, value) {
                 Some(function) => {
-                    functions.insert(function.def.name.clone(), function);
+                    functions.insert(function.def.name.clone(), Arc::new(function));
                     false
                 }
                 None => {
@@ -688,7 +690,7 @@ impl Session {
         self.shell
     }
 
-    pub fn function(&self, name: &str) -> Option<&Function> {
+    pub fn function(&self, name: &str) -> Option<&Arc<Function>> {
         if self.functions.is_empty() {
             return None;
         }

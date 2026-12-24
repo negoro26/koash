@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 use serde::{Deserialize, Serialize};
-use shell_syntax::ast::{Command, FunctionName};
+use shell_syntax::ast::Command;
 
 use crate::policy::confine::Ceiling;
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::io::Fds;
 use crate::state::options::Options;
-use crate::state::session::{Flow, Function, Session};
+use crate::state::session::{Flow, Function, Functions, Session};
 use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
 use crate::state::vars::{FrameKind, Vars, VarsSnapshot};
 use crate::stored_path;
@@ -22,7 +22,7 @@ mod function_text {
     const EXPORT: &str = "export -f ";
 
     pub fn serialize<S: Serializer>(
-        functions: &Arc<BTreeMap<FunctionName, Function>>,
+        functions: &Arc<Functions>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let mut text = String::new();
@@ -38,17 +38,16 @@ mod function_text {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Arc<BTreeMap<FunctionName, Function>>, D::Error> {
+    ) -> Result<Arc<Functions>, D::Error> {
         let program =
             shell_syntax::parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)?;
         let source: Arc<str> = Arc::from(program.source.as_str());
-        let mut functions = BTreeMap::new();
+        let mut functions = Functions::new();
         for item in program.items {
             if let Some(name) = item.pipeline.span.slice(&source).strip_prefix(EXPORT)
                 && let Some(function) = functions.get_mut(name)
             {
-                let function: &mut Function = function;
-                function.exported = true;
+                Arc::make_mut(function).exported = true;
             }
             for command in item.pipeline.commands {
                 if let Command::Function(def) = command {
@@ -58,7 +57,7 @@ mod function_text {
                         file: None,
                         exported: false,
                     };
-                    functions.insert(function.def.name.clone(), function);
+                    functions.insert(function.def.name.clone(), Arc::new(function));
                 }
             }
         }
@@ -110,7 +109,7 @@ pub(crate) struct SessionState {
     #[serde(with = "limit_keys")]
     soft_limits: BTreeMap<i32, u64>,
     #[serde(with = "function_text")]
-    functions: Arc<BTreeMap<FunctionName, Function>>,
+    functions: Arc<Functions>,
     ignored_on_entry: HashSet<String>,
     announced: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
