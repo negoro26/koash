@@ -970,7 +970,12 @@ fn starts_directly(session: &Session, ctx: &Ctx<'_>, command: &Command) -> bool 
         Some([WordPart::Literal { text, .. }]) => text,
         _ => return false,
     };
-    simple.assignments.is_empty()
+    let quiet = |a: &Assignment| {
+        a.index.is_none()
+            && !a.append
+            && matches!(&a.value, AssignValue::Scalar(word) if expands_quietly(word))
+    };
+    simple.assignments.iter().all(quiet)
         && ctx.registry.lookup(name).is_none()
         && session.function(name).is_none()
         && simple.words.iter().all(expands_quietly)

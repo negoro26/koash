@@ -74,3 +74,6 @@ jobs; kill $(jobs -p)
 #### a job started in a subshell leaves $! alone
 sleep 5 & p=$!
 x=$(sleep .1 > /dev/null & echo hi); echo $(($! == p)); (sleep .1 &); echo $(($! == p)); true | { sleep .1 & }; echo $(($! == p)); kill $!
+
+#### a signal reaches a command that has assignments in front of it
+A=1 B="x y" sleep 5 & kill $!; wait $!; echo $?; x="a b"; A=$x env > out & wait $!; grep ^A= out
