@@ -587,7 +587,8 @@ pub(crate) fn run_pipeline(
         session.kill.untrack(pgid);
     }
     session.finish_tx();
-    if stages.as_slice().iter().any(|s| s.then_exit) {
+    let survives = end.unstarted && (session.options.execfail || session.interactive());
+    if stages.as_slice().iter().any(|s| s.then_exit) && !survives {
         session.request_exit(end.status);
     }
     Outcome {
@@ -838,19 +839,20 @@ fn build_simple<'a>(
     };
     let bypass = peel_command(&mut argv);
     let replaces = argv.first().is_some_and(|name| name == "exec");
-    if replaces && argv.len() > 1 {
+    let bare_exec = replaces && argv.len() == 1;
+    if replaces && !bare_exec {
         argv.remove(0);
     }
     let kind = if argv.is_empty() {
         Kind::Assign(word_status)
-    } else if replaces && argv.len() == 1 {
+    } else if bare_exec {
         Kind::ExecRedirs
     } else {
         let name = argv[0].as_str();
         let function = (!replaces && !bypass)
             .then(|| session.function(name).cloned())
             .flatten();
-        let builtin = if function.is_some() {
+        let builtin = if replaces || function.is_some() {
             None
         } else {
             ctx.registry.lookup(name)
@@ -1006,6 +1008,7 @@ struct StagesEnd {
     tracked: Option<Pid>,
     fatal: bool,
     aborted: bool,
+    unstarted: bool,
 }
 
 fn redirects_stdin(redirs: &[Redirection]) -> bool {
@@ -1165,6 +1168,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
     let mut inherited = Status::OK;
     let mut fatal = false;
     let mut aborted = false;
+    let mut unstarted = false;
     let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: Status| {
         *link = Link::Value(Value::Empty);
         exits.push(Exit::Done(status));
@@ -1385,6 +1389,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         };
                     }
                     Err(SpawnError { status, diag }) => {
+                        unstarted = true;
                         Sink::from_fds(&fds, plan.ctx.terminal).diag(&diag);
                         settle(&mut exits, &mut link, status);
                         if let Some(reader) = next_pipe {
@@ -1417,6 +1422,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             tracked,
             fatal,
             aborted,
+            unstarted,
         };
     };
     if plan.background {
@@ -1437,6 +1443,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             tracked,
             fatal,
             aborted,
+            unstarted,
         };
     }
     let summary = stages
@@ -1477,6 +1484,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         tracked,
         fatal,
         aborted,
+        unstarted,
     }
 }
 

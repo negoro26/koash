@@ -43,6 +43,7 @@ live_options! {
     PatsubReplacement => patsub_replacement,
     XpgEcho => xpg_echo,
     ShiftVerbose => shift_verbose,
+    Execfail => execfail,
     InheritErrexit => inherit_errexit,
     CdableVars => cdable_vars,
     Extglob => extglob,
@@ -140,7 +141,7 @@ static TABLE: [OptionDef; 86] = [
     shopt("direxpand", OFF),
     shopt("dirspell", OFF),
     shopt("dotglob", Effect::Live(Opt::Dotglob)),
-    shopt("execfail", OFF),
+    shopt("execfail", Effect::Live(Opt::Execfail)),
     shopt("expand_aliases", ON),
     shopt("extdebug", OFF),
     shopt("extglob", Effect::Live(Opt::Extglob)),
@@ -245,6 +246,7 @@ pub struct Options {
     pub xpg_echo: bool,
     #[serde(default)]
     pub shift_verbose: bool,
+    pub execfail: bool,
     #[serde(default)]
     pub inherit_errexit: bool,
     #[serde(default)]
@@ -278,6 +280,7 @@ impl Default for Options {
             patsub_replacement: true,
             xpg_echo: false,
             shift_verbose: false,
+            execfail: false,
             inherit_errexit: false,
             cdable_vars: false,
             extglob: false,
