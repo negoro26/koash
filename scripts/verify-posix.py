@@ -11,6 +11,7 @@ from harness_proc import case_dir, parallel
 
 CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posix-cases")
 TIMEOUT = 5
+BASH = os.environ.get("REFERENCE_BASH", "bash")
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"}
 if "LLVM_PROFILE_FILE" in os.environ:
     ENV["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
@@ -67,7 +68,7 @@ def run_case(argv, body, stdin):
 
 def run_both(job):
     koa, _, _, _, stdin, body = job
-    return run_case(["bash", "-O", "expand_aliases"], body, stdin), run_case([koa], body, stdin)
+    return run_case([BASH, "-O", "expand_aliases"], body, stdin), run_case([koa], body, stdin)
 
 
 def differences(want, got):
