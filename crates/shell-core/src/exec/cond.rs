@@ -200,7 +200,8 @@ fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> 
             let subject = string(session, ctx, subject)?;
             let text = expand(session, ctx, true, |e| e.pattern(pattern))?;
             let fold = session.options.nocasematch;
-            Ok(Matcher::compile(&[(&text, false)], true, fold).matches(&subject) != *negated)
+            let twice = Matcher::compile(&[(&text, false)], true, fold).matches(&subject);
+            Ok((Matcher::compile(&[(&text, false)], true, fold).matches(&subject) && twice) != *negated)
         }
         TestExpr::Regex { subject, pattern } => {
             let subject = string(session, ctx, subject)?;
