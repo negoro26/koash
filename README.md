@@ -74,6 +74,7 @@ These differences are deliberate:
 | `DEBUG` trap | Accepted, never runs. | Runs. |
 | `set` and `shopt` options | `errexit`, `nounset`, `noclobber`, `noglob` and `pipefail` take effect, and so do the `shopt` options `nullglob`, `dotglob`, `globstar`, `failglob`, `nocaseglob`, `nocasematch`, `patsub_replacement`, `xpg_echo`, `shift_verbose`, `inherit_errexit`, `cdable_vars` and `extglob`. `shopt -p`, `-q` and `-o` work. Any other `shopt` option, such as `lastpipe`, `compat44` or `histappend`, can only stay in its starting state: turning it the other way prints `E_UNSUPPORTED` and returns 1. `expand_aliases` starts on, because aliases always expand. `set -x` and `set -a` print a warning and are ignored. | All implemented. |
 | `globstar` | On by default, as in zsh. | Off by default. |
+| Recursion without end | Stops with `E_NESTING`: functions at 2000 calls; `eval`, `source`, traps and expansions at a shared limit that a plain `eval` reaches after about 24000 levels. | Often crashes. |
 | Brace expansion over 1048576 words | Fails with `E_EXPANSION`. | Leaves the word literal. |
 | `printf %(...)T` | Implemented with the C library's `strftime`. A session `TZ` that differs from the `TZ` koa started with fails with `E_UNSUPPORTED` instead of printing the wrong time. | Follows `TZ` assignments. |
 

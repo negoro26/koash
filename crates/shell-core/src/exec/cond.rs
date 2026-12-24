@@ -12,7 +12,8 @@ use shell_syntax::ast::{BinaryTest, Name, TestExpr, UnaryTest, Word};
 
 use super::arith::plain;
 use super::diagnostics::diag;
-use super::pipeline::{Ctx, Outcome, Run, expand, report};
+use super::expand::nested;
+use super::pipeline::{Ctx, Outcome, Run, expand, failure, report};
 
 pub fn regex_error(written: &str, message: &str) -> String {
     let reason = message
@@ -136,10 +137,33 @@ fn regex_match(
 }
 
 pub(crate) fn eval(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> {
+    session
+        .enter(1)
+        .map_err(|diag| failure(session, ctx, &nested(diag), true))?;
+    let value = evaluate(session, ctx, expr);
+    session.leave(1);
+    value
+}
+
+fn evaluate(session: &mut Session, ctx: &Ctx<'_>, expr: &TestExpr) -> Run<bool> {
     match expr {
         TestExpr::Not(inner) => eval(session, ctx, inner).map(|v| !v),
-        TestExpr::And(left, right) => Ok(eval(session, ctx, left)? && eval(session, ctx, right)?),
-        TestExpr::Or(left, right) => Ok(eval(session, ctx, left)? || eval(session, ctx, right)?),
+        TestExpr::And(terms) => {
+            for term in terms {
+                if !eval(session, ctx, term)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        TestExpr::Or(terms) => {
+            for term in terms {
+                if eval(session, ctx, term)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         TestExpr::NonEmpty(word) => Ok(!string(session, ctx, word)?.is_empty()),
         TestExpr::Unary(op, word) => {
             let operand = string(session, ctx, word)?;

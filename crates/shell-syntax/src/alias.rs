@@ -1,9 +1,12 @@
 use std::borrow::Cow;
 
 use crate::ast::{Name, WordPart};
-use crate::lexer::TokenKind;
+use crate::code::Code;
+use crate::lexer::{PResult, SyntaxError, TokenKind};
 use crate::parser::Parser;
 use crate::reserved;
+
+const MAX_CHAIN: usize = 1000;
 
 struct Expander<L> {
     lookup: L,
@@ -17,17 +20,20 @@ enum CaseState {
     Body,
 }
 
-pub fn expand_aliases<'a>(src: &'a str, lookup: impl Fn(&str) -> Option<String>) -> Cow<'a, str> {
+pub fn expand_aliases<'a>(
+    src: &'a str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Cow<'a, str>, SyntaxError> {
     let mut expander = Expander {
         lookup,
         active: Vec::new(),
     };
-    let (text, _) = expander.scan(src);
-    if text == src {
+    let (text, _) = expander.scan(src).map_err(|e| *e)?;
+    Ok(if text == src {
         Cow::Borrowed(src)
     } else {
         Cow::Owned(text)
-    }
+    })
 }
 
 fn assignment_shaped(text: &str) -> bool {
@@ -36,7 +42,7 @@ fn assignment_shaped(text: &str) -> bool {
 }
 
 impl<L: Fn(&str) -> Option<String>> Expander<L> {
-    fn scan(&mut self, src: &str) -> (String, bool) {
+    fn scan(&mut self, src: &str) -> PResult<(String, bool)> {
         let mut parser = Parser::new(src);
         let mut text = String::with_capacity(src.len());
         let mut copied = 0;
@@ -121,9 +127,18 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
                         eligible = false;
                         continue;
                     };
+                    if self.active.len() >= MAX_CHAIN {
+                        return Err(parser.err(
+                            false,
+                            Code::Nesting,
+                            "aliases are nested too deeply",
+                            (token.start, token.end),
+                            "",
+                        ));
+                    }
                     text.push_str(&src[copied..span.start]);
                     self.active.push(name.to_string());
-                    let (inner, next_eligible) = self.scan(&value);
+                    let (inner, next_eligible) = self.scan(&value)?;
                     self.active.pop();
                     eligible = next_eligible || inner.ends_with([' ', '\t']);
                     text.push_str(&inner);
@@ -132,6 +147,6 @@ impl<L: Fn(&str) -> Option<String>> Expander<L> {
             }
         }
         text.push_str(&src[copied..]);
-        (text, eligible)
+        Ok((text, eligible))
     }
 }

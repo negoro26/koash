@@ -432,7 +432,7 @@ pub enum Arith {
     Expand(Word),
     Source(Vec<ArithPiece>),
     Unary(UnaryOp, Box<Arith>),
-    Binary(BinaryOp, Box<Arith>, Box<Arith>),
+    Binary(Box<Arith>, Vec<(BinaryOp, Arith)>),
     Assign {
         op: Option<BinaryOp>,
         target: Box<Arith>,
@@ -443,7 +443,7 @@ pub enum Arith {
         prefix: bool,
         target: Box<Arith>,
     },
-    Ternary(Box<Arith>, Box<Arith>, Box<Arith>),
+    Ternary(Vec<(Arith, Arith)>, Box<Arith>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,8 +493,20 @@ pub enum TestExpr {
     },
     NonEmpty(Word),
     Not(Box<TestExpr>),
-    And(Box<TestExpr>, Box<TestExpr>),
-    Or(Box<TestExpr>, Box<TestExpr>),
+    And(Vec<TestExpr>),
+    Or(Vec<TestExpr>),
+}
+
+impl Arith {
+    pub(crate) fn then(self, op: BinaryOp, operand: Arith) -> Arith {
+        match self {
+            Arith::Binary(first, mut rest) => {
+                rest.push((op, operand));
+                Arith::Binary(first, rest)
+            }
+            first => Arith::Binary(Box::new(first), vec![(op, operand)]),
+        }
+    }
 }
 
 macro_rules! test_ops {

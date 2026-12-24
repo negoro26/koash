@@ -118,10 +118,7 @@ fn test<'a>(expr: &'a TestExpr, visit: Visit<'_, 'a>) -> ControlFlow<String> {
             word(b, visit)
         }
         TestExpr::Not(inner) => test(inner, visit),
-        TestExpr::And(a, b) | TestExpr::Or(a, b) => {
-            test(a, visit)?;
-            test(b, visit)
-        }
+        TestExpr::And(terms) | TestExpr::Or(terms) => terms.iter().try_for_each(|t| test(t, visit)),
     }
 }
 
@@ -205,19 +202,22 @@ fn arith<'a>(expr: &'a Arith, visit: Visit<'_, 'a>) -> ControlFlow<String> {
         Arith::CommandSubst(body) => walk_items(body, visit),
         Arith::Expand(w) => word(w, visit),
         Arith::Unary(_, a) => arith(a, visit),
-        Arith::Binary(_, a, b) => {
-            arith(a, visit)?;
-            arith(b, visit)
+        Arith::Binary(first, rest) => {
+            arith(first, visit)?;
+            rest.iter()
+                .try_for_each(|(_, operand)| arith(operand, visit))
         }
         Arith::Assign { target, value, .. } => {
             arith(target, visit)?;
             arith(value, visit)
         }
         Arith::Step { target, .. } => arith(target, visit),
-        Arith::Ternary(a, b, c) => {
-            arith(a, visit)?;
-            arith(b, visit)?;
-            arith(c, visit)
+        Arith::Ternary(arms, other) => {
+            for (cond, yes) in arms {
+                arith(cond, visit)?;
+                arith(yes, visit)?;
+            }
+            arith(other, visit)
         }
     }
 }

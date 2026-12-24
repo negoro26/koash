@@ -51,26 +51,31 @@ fn is_lvalue(expr: &Arith) -> bool {
 
 fn chain(done: Arith, rest: Option<Arith>) -> Arith {
     match rest {
-        Some(rest) => Arith::Binary(BinaryOp::Comma, Box::new(done), Box::new(rest)),
+        Some(rest) => done.then(BinaryOp::Comma, rest),
         None => done,
     }
 }
 
 pub fn completed_operands(expr: Arith) -> Option<Arith> {
     match expr {
-        Arith::Binary(op @ (BinaryOp::And | BinaryOp::Or), done, last) => {
-            Some(completed_operands(*last).map_or(*done.clone(), |last| {
-                Arith::Binary(op, done, Box::new(last))
-            }))
+        Arith::Binary(first, mut rest) => {
+            let (op, last) = rest.pop()?;
+            let done = if rest.is_empty() {
+                *first
+            } else {
+                Arith::Binary(first, rest)
+            };
+            Some(match (op, completed_operands(last)) {
+                (BinaryOp::And | BinaryOp::Or, Some(last)) => done.then(op, last),
+                (_, last) => chain(done, last),
+            })
         }
-        Arith::Binary(_, done, last) => Some(chain(*done, completed_operands(*last))),
         Arith::Assign { op, target, value } => match (op, completed_operands(*value)) {
             (Some(_), value) => Some(chain(*target, value)),
             (None, value) => value,
         },
-        Arith::Ternary(cond, yes, no) => Some(Arith::Ternary(
-            cond,
-            yes,
+        Arith::Ternary(arms, no) => Some(Arith::Ternary(
+            arms,
             Box::new(completed_operands(*no).unwrap_or(Arith::Number(0))),
         )),
         Arith::Unary(_, operand) => completed_operands(*operand),
@@ -306,7 +311,7 @@ impl<'a> Parser<'a> {
                 let rhs = p
                     .arith_assign()
                     .effects(|rest| Some(chain(lhs.clone(), rest)))?;
-                lhs = Arith::Binary(BinaryOp::Comma, Box::new(lhs), Box::new(rhs));
+                lhs = lhs.then(BinaryOp::Comma, rhs);
             }
         })
     }
@@ -349,32 +354,41 @@ impl<'a> Parser<'a> {
     }
 
     fn arith_ternary(&mut self) -> PResult<Arith> {
-        let cond = self.arith_bin(1)?;
-        self.blanks(Skip::Newlines);
-        if !self.eat(b"?") {
-            return Ok(cond);
-        }
-        let branch = |cond: &Arith, yes: Option<Arith>, no: Option<Arith>| {
-            Arith::Ternary(
-                Box::new(cond.clone()),
-                Box::new(yes.unwrap_or(Arith::Number(0))),
-                Box::new(no.unwrap_or(Arith::Number(0))),
-            )
+        let choice = |arms: &[(Arith, Arith)], other: Option<Arith>| {
+            let other = other.unwrap_or(Arith::Number(0));
+            Arith::Ternary(arms.to_vec(), Box::new(other))
         };
-        let yes = self
-            .arith_expr()
-            .effects(|rest| Some(branch(&cond, rest, None)))?;
-        self.blanks(Skip::Newlines);
-        if !self.eat(b":") {
-            return Err(with_effects(
-                self.arith_error("expected `:` in the conditional expression"),
-                branch(&cond, Some(yes), None),
-            ));
+        let mut arms = Vec::new();
+        loop {
+            let cond = self.arith_bin(1).effects(|rest| {
+                if arms.is_empty() {
+                    rest
+                } else {
+                    Some(choice(&arms, rest))
+                }
+            })?;
+            self.blanks(Skip::Newlines);
+            if !self.eat(b"?") {
+                return Ok(if arms.is_empty() {
+                    cond
+                } else {
+                    Arith::Ternary(arms, Box::new(cond))
+                });
+            }
+            let yes = self.arith_expr().effects(|rest| {
+                let mut arms = arms.clone();
+                arms.push((cond.clone(), rest.unwrap_or(Arith::Number(0))));
+                Some(choice(&arms, None))
+            })?;
+            arms.push((cond, yes));
+            self.blanks(Skip::Newlines);
+            if !self.eat(b":") {
+                return Err(with_effects(
+                    self.arith_error("expected `:` in the conditional expression"),
+                    choice(&arms, None),
+                ));
+            }
         }
-        let no = self
-            .arith_ternary()
-            .effects(|rest| Some(branch(&cond, Some(yes.clone()), rest)))?;
-        Ok(Arith::Ternary(Box::new(cond), Box::new(yes), Box::new(no)))
     }
 
     fn binop(&self) -> Option<(BinaryOp, u8, usize)> {
@@ -402,12 +416,12 @@ impl<'a> Parser<'a> {
                 Some(match rest {
                     None => lhs.clone(),
                     Some(rest) if matches!(op, BinaryOp::And | BinaryOp::Or) => {
-                        Arith::Binary(op, Box::new(lhs.clone()), Box::new(rest))
+                        lhs.clone().then(op, rest)
                     }
                     Some(rest) => chain(lhs.clone(), Some(rest)),
                 })
             })?;
-            lhs = Arith::Binary(op, Box::new(lhs), Box::new(rhs));
+            lhs = lhs.then(op, rhs);
         }
     }
 

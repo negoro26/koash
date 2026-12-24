@@ -8,6 +8,8 @@ use super::diagnostics::diag;
 use super::expand::{ExpandError, Expanded, Expander, Failure, unbound};
 
 const MAX_DEPTH: u32 = 64;
+const TEXT_COST: u32 = 3;
+const OPERAND_COST: u32 = 2;
 
 pub fn parse_int(text: &str) -> Option<i64> {
     match parse_expanded_arith(text.trim()).ok()? {
@@ -106,6 +108,13 @@ impl Expander<'_> {
         match expr {
             Arith::Number(n) => Ok(*n),
             Arith::Var(name) => self.variable(name),
+            _ => self.deeper(OPERAND_COST, |e| e.compute(expr, root)),
+        }
+    }
+
+    fn compute(&mut self, expr: &Arith, root: bool) -> Expanded<i64> {
+        match expr {
+            Arith::Number(_) | Arith::Var(_) => self.operand(expr, root),
             Arith::Element { name, index } => {
                 let key = self.arith_key(name, index);
                 let Some(key) = self.readable(key)? else {
@@ -139,24 +148,26 @@ impl Expander<'_> {
                     UnaryOp::BitNot => !v,
                 })
             }
-            Arith::Binary(BinaryOp::And, a, b) => Ok(i64::from(
-                self.operand(a, false)? != 0 && self.operand(b, false)? != 0,
-            )),
-            Arith::Binary(BinaryOp::Or, a, b) => Ok(i64::from(
-                self.operand(a, false)? != 0 || self.operand(b, false)? != 0,
-            )),
-            Arith::Binary(op, a, b) => {
-                let a = self.operand(a, false)?;
-                let b = self.operand(b, false)?;
-                binary(*op, a, b)
+            Arith::Binary(first, rest) => {
+                let mut value = self.operand(first, false)?;
+                for (op, operand) in rest {
+                    value = match op {
+                        BinaryOp::And => {
+                            i64::from(value != 0 && self.operand(operand, false)? != 0)
+                        }
+                        BinaryOp::Or => i64::from(value != 0 || self.operand(operand, false)? != 0),
+                        op => binary(*op, value, self.operand(operand, false)?)?,
+                    };
+                }
+                Ok(value)
             }
-            Arith::Ternary(cond, yes, no) => {
-                let branch = if self.operand(cond, false)? != 0 {
-                    yes
-                } else {
-                    no
-                };
-                self.operand(branch, false)
+            Arith::Ternary(arms, other) => {
+                for (cond, yes) in arms {
+                    if self.operand(cond, false)? != 0 {
+                        return self.operand(yes, false);
+                    }
+                }
+                self.operand(other, false)
             }
             Arith::Assign {
                 op: None,
@@ -311,15 +322,15 @@ impl Expander<'_> {
             return Err(fail(format!("{text}: expression recursion level exceeded")));
         }
         self.depth += 1;
-        let result = match parse_expanded_arith(text) {
-            Ok(expr) => self.arith(&expr),
-            Err(err) => self.run_effects(err.effects.as_deref()).and_then(|()| {
+        let result = self.deeper(TEXT_COST, |e| match parse_expanded_arith(text) {
+            Ok(expr) => e.arith(&expr),
+            Err(err) => e.run_effects(err.effects.as_deref()).and_then(|()| {
                 Err(ExpandError {
                     diag: StructuredDiagnostic::new(err.code, err.message, None, err.hint),
                     failure: Failure::Line,
                 })
             }),
-        };
+        });
         self.depth -= 1;
         result
     }
