@@ -83,7 +83,7 @@ printf '%Q\n' 'a b' '' x "it's" $'t\tb'; printf '%.3Q|%8Q|%-8Q|\n' 'a b c' 'a b'
 #### functions in pipelines and background commands with set -E and set -T
 set -ET; trap 'echo "E [$BASH_COMMAND]"' ERR; f() { false; echo in; return 2; }
 f | cat; f & wait $!; echo $?
-trap - ERR; trap 'echo "D [$BASH_COMMAND]"' DEBUG; g() { :; }; g & wait; true | cat
+trap - ERR; trap 'echo "D [$BASH_COMMAND]"' DEBUG; g() { :; }; g >o & wait; cat o; true | cat
 
 #### ERR in a sourced file and in eval
 printf 'false\necho s\n' > s.sh; trap 'echo "E $LINENO [$BASH_COMMAND]"' ERR

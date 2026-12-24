@@ -72,6 +72,26 @@ platform() {
   rm "$image"
 }
 
+speed() {
+  local main=~/.cache/koa-speed/koa new tree
+  export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+  command -v valgrind >/dev/null || sudo apt-get install -qq -y --no-install-recommends valgrind >/dev/null
+  cargo build --locked --release --bin koa
+  new=$(realpath "${CARGO_TARGET_DIR:-target}")/release/koa
+  mkdir -p "${main%/*}"
+  if [[ ${GITHUB_REF:-} == refs/heads/main ]]; then
+    cp "$new" "$main"
+  elif [[ ! -e $main ]]; then
+    git fetch -q origin main
+    tree=$(mktemp -d)
+    git archive FETCH_HEAD | tar -x -C "$tree"
+    (cd "$tree" && cargo build --locked --release --bin koa --target-dir "$tree/target")
+    cp "$tree/target/release/koa" "$main"
+    rm -r "$tree"
+  fi
+  python3 scripts/instructions.py "$main" "$new"
+}
+
 all() {
   local logs failed=0 pids=() name
   logs=$(mktemp -d)
@@ -90,9 +110,9 @@ all() {
 }
 
 case "${1:-all}" in
-  all | lint | tests | binary | fuzz | platform) "${@:-all}" ;;
+  all | lint | tests | binary | fuzz | platform | speed) "${@:-all}" ;;
   *)
-    echo "usage: $0 [lint | tests [N/M] | binary [N/M] | fuzz | platform]" >&2
+    echo "usage: $0 [lint | tests [N/M] | binary [N/M] | fuzz | platform | speed]" >&2
     exit 2
     ;;
 esac
