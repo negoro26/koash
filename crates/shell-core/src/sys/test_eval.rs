@@ -17,6 +17,7 @@ pub enum TestError {
 pub struct TestContext<'a> {
     pub cwd: &'a Path,
     pub var_is_set: &'a dyn Fn(&str) -> bool,
+    pub is_reference: &'a dyn Fn(&str) -> bool,
     pub option_is_set: &'a dyn Fn(&str) -> bool,
 }
 
@@ -84,6 +85,7 @@ pub fn unary(op: UnaryTest, operand: &str, ctx: &TestContext) -> bool {
         UnaryTest::Empty => operand.is_empty(),
         UnaryTest::NotEmpty => !operand.is_empty(),
         UnaryTest::OptionSet => (ctx.option_is_set)(operand),
+        UnaryTest::Reference => (ctx.is_reference)(operand),
         UnaryTest::VarSet => (ctx.var_is_set)(operand),
     }
 }

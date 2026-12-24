@@ -77,6 +77,8 @@ impl VarValue {
     }
 }
 
+const MAX_REFERENCES: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Variable {
     pub value: VarValue,
@@ -85,6 +87,8 @@ pub struct Variable {
     pub integer: bool,
     #[serde(default)]
     pub case: CaseAttr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refers: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getopts: Option<GetoptsCursor>,
 }
@@ -124,6 +128,7 @@ pub enum VarError {
     Readonly(String),
     NotInFunction,
     WrongArrayKind(String),
+    BadReference(String),
 }
 
 impl fmt::Display for VarError {
@@ -131,6 +136,12 @@ impl fmt::Display for VarError {
         match self {
             Self::Readonly(name) => write!(f, "{name}: readonly variable"),
             Self::NotInFunction => f.write_str("can only be used in a function"),
+            Self::BadReference(name) => {
+                write!(
+                    f,
+                    "`{name}': a reference needs the name of another variable"
+                )
+            }
             Self::WrongArrayKind(name) => write!(f, "{name}: not an array of that kind"),
         }
     }
@@ -378,6 +389,7 @@ pub struct Vars {
     last_background: Option<i32>,
     env: EnvView,
     dynamic: Dynamic,
+    has_refs: bool,
 }
 
 impl Clone for Vars {
@@ -393,6 +405,7 @@ impl Clone for Vars {
             last_background: self.last_background,
             env: self.env.clone(),
             dynamic: self.dynamic.clone(),
+            has_refs: self.has_refs,
         };
         *LazyCell::force_mut(&mut vars.store) = Store::clone(&self.store);
         vars
@@ -424,6 +437,7 @@ impl Vars {
             last_background: None,
             env: EnvView::Stale,
             dynamic: Dynamic::default(),
+            has_refs: false,
         }
     }
 
@@ -446,7 +460,73 @@ impl Vars {
         &mut LazyCell::force_mut(&mut self.store).table
     }
 
+    pub fn has_refs(&self) -> bool {
+        self.has_refs
+    }
+
+    pub fn reference(&self, name: &str) -> Option<&str> {
+        if !self.has_refs {
+            return None;
+        }
+        self.store.table.get(name)?.refers.as_deref()
+    }
+
+    pub fn declared(&self, name: &str) -> Option<&Variable> {
+        match self.reference(name) {
+            Some(_) => self.store.table.get(name),
+            None => self.get(name),
+        }
+    }
+
+    fn follow(&self, name: &Name) -> Option<Name> {
+        let mut target = self.reference(name.as_str())?;
+        for _ in 0..MAX_REFERENCES {
+            match self.reference(target) {
+                Some(next) => target = next,
+                None => return Name::parse(target),
+            }
+        }
+        None
+    }
+
+    pub fn refer(&mut self, name: &Name, target: &str) -> Result<(), VarError> {
+        if !target.is_empty() && (Name::parse(target).is_none() || target == name.as_str()) {
+            return Err(VarError::BadReference(target.to_string()));
+        }
+        self.journal_isolated(name.as_str());
+        let old = self.store.table.get(name.as_str());
+        if old.is_some_and(|v| v.readonly) {
+            return Err(VarError::Readonly(name.to_string()));
+        }
+        self.touch_env(old.is_some_and(|v| v.exported));
+        self.has_refs = true;
+        let var = Variable {
+            refers: Some(target.to_string()),
+            ..Variable::default()
+        };
+        self.table_mut().insert(name.as_str().into(), var);
+        Ok(())
+    }
+
+    pub fn drop_reference(&mut self, name: &Name, keep_text: bool) {
+        let Some(target) = self.reference(name.as_str()).map(str::to_string) else {
+            return;
+        };
+        self.journal_isolated(name.as_str());
+        self.drop_var(name.as_str());
+        if keep_text {
+            let _ = self.set_scalar(name, target);
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&Variable> {
+        let mut name = name;
+        for _ in 0..MAX_REFERENCES {
+            match self.reference(name) {
+                Some(target) => name = target,
+                None => break,
+            }
+        }
         if name == "PIPESTATUS" {
             if let Some(code) = self.pipestatus_single {
                 return Some(self.pipestatus.get_or_init(|| Variable {
@@ -636,6 +716,8 @@ impl Vars {
     }
 
     fn slot(&mut self, name: &str) -> &mut Variable {
+        let target = Name::parse(name).and_then(|name| self.follow(&name));
+        let name = target.as_ref().map_or(name, Name::as_str);
         self.journal_isolated(name);
         self.touch_env(self.store.table.get(name).is_some_and(|v| v.exported));
         self.table_mut().entry(name.into()).or_default()
@@ -646,6 +728,8 @@ impl Vars {
         name: &Name,
         f: impl FnOnce(&mut Variable) -> Result<R, VarError>,
     ) -> Result<R, VarError> {
+        let target = self.follow(name);
+        let name = target.as_ref().unwrap_or(name);
         let key = name.as_str();
         if Computed::of(key).is_some_and(Computed::readonly) {
             return Err(VarError::Readonly(name.to_string()));
@@ -709,6 +793,7 @@ impl Vars {
             }
         }
         if self.frames.is_empty()
+            && !self.has_refs
             && let Some(var) = LazyCell::get_mut(&mut self.store).and_then(|s| s.table.get_mut(key))
             && !var.readonly
             && !var.exported
@@ -723,6 +808,9 @@ impl Vars {
     }
 
     pub fn set_scalar(&mut self, name: &Name, value: String) -> Result<(), VarError> {
+        if self.reference(name.as_str()) == Some("") {
+            return self.refer(name, &value);
+        }
         if let Some(computed) = Computed::of(name.as_str())
             && self.dynamic.assign(computed, &value)
         {
@@ -822,6 +910,8 @@ impl Vars {
     }
 
     pub fn unset(&mut self, name: &Name) -> Result<(), VarError> {
+        let target = self.follow(name);
+        let name = target.as_ref().unwrap_or(name);
         if self.get(name.as_str()).is_some_and(|v| v.readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
@@ -954,7 +1044,7 @@ impl Vars {
                 .store
                 .table
                 .iter()
-                .filter(|(_, v)| v.value.is_set() || v.exported || v.readonly)
+                .filter(|(_, v)| v.value.is_set() || v.exported || v.readonly || v.refers.is_some())
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
             positional: self.positional.to_vec(),
@@ -971,6 +1061,7 @@ impl Vars {
             .filter(|(k, _)| is_name(k))
             .map(|(k, v)| (k.into_boxed_str(), v))
             .collect();
+        vars.has_refs = vars.store.table.values().any(|v| v.refers.is_some());
         vars.positional = snapshot.positional.into();
         vars.script_name = snapshot.script_name;
         vars.last_background = snapshot.last_background;

@@ -32,6 +32,7 @@ fn unset_alone(
         match flag.as_str() {
             "-f" => only = Some(Kind::Function),
             "-v" => only = Some(Kind::Variable),
+            "-n" => only = Some(Kind::Reference),
             "--" => {
                 rest = after;
                 break;
@@ -55,6 +56,7 @@ fn unset_alone(
 enum Kind {
     Function,
     Variable,
+    Reference,
 }
 
 fn unset_one(
@@ -77,6 +79,10 @@ fn unset_one(
         None => (arg, None),
     };
     let name = Name::parse(base).ok_or_else(|| format!("`{arg}': not a valid identifier"))?;
+    if only == Some(Kind::Reference) && session.vars.reference(base).is_some() {
+        session.vars.drop_reference(&name, false);
+        return Ok(());
+    }
     let result = match index {
         None => session.vars.unset(&name),
         Some(index) => match session.vars.get(base).map(|v| &v.value) {

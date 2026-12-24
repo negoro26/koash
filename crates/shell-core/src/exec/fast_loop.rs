@@ -571,6 +571,7 @@ fn can_fast_loop(session: &Session) -> bool {
     session.traps.values().all(String::is_empty)
         && !session.options.errexit
         && !session.vars.has_isolated_frame()
+        && !session.vars.has_refs()
 }
 
 fn line_at(source: &str, offset: usize) -> u32 {

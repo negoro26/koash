@@ -282,7 +282,12 @@ fn run_for_strs<'a>(
 }
 
 pub(super) fn assign_loop_var(s: &mut Session, var: &Name, item: &str, ctx: &Ctx<'_>) -> Run<()> {
-    s.vars.set_scalar_str(var, item).map_err(|err| {
+    let assigned = if s.vars.reference(var.as_str()).is_some() {
+        s.vars.refer(var, item)
+    } else {
+        s.vars.set_scalar_str(var, item)
+    };
+    assigned.map_err(|err| {
         let diag = StructuredDiagnostic::new(Code::Assign, err.to_string(), None, None);
         report(s, ctx, &diag);
         finished(s, Status::FAILURE)
