@@ -13,14 +13,11 @@ def tree_snapshot(root):
         dirs.sort()
         files.sort()
         rel_d = os.path.relpath(d, root)
-        if rel_d.startswith(".koa"):
-            continue
         for f in files:
             p = os.path.join(d, f)
             snap.append((os.path.relpath(p, root), open(p, "rb").read()))
         for sub in dirs:
-            if sub != ".koa":
-                snap.append((os.path.relpath(os.path.join(d, sub), root) + "/", None))
+            snap.append((os.path.relpath(os.path.join(d, sub), root) + "/", None))
     return sorted(snap)
 
 

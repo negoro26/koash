@@ -74,16 +74,10 @@ fn dash_c_children_stay_in_the_shells_process_group() -> Test {
     Ok(())
 }
 
-fn undo_stores(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join(".koa/undo")).map_or(0, Iterator::count)
-}
-
 #[test]
-fn undo_snapshots_vanish_with_the_process_and_the_next_koa_sweeps_a_killed_ones() -> Test {
+fn a_running_and_a_killed_koa_leave_only_the_users_files() -> Test {
     let dir = Scratch::new("undo-store")?;
     std::fs::write(dir.join("f"), "original\n")?;
-    koa(&dir, "echo changed > f")?;
-    assert_eq!(undo_stores(&dir), 0);
     let mut doomed = hermetic(KOA, &dir)
         .args(["-c", "echo killed > f; sleep 5"])
         .stdout(Stdio::null())
@@ -97,15 +91,28 @@ fn undo_snapshots_vanish_with_the_process_and_the_next_koa_sweeps_a_killed_ones(
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(names(&dir)?, ["f"], "while koa runs");
     doomed.kill()?;
     doomed.wait()?;
-    assert_ne!(undo_stores(&dir), 0, "a killed koa leaves its store behind");
-    koa(&dir, "true")?;
-    assert_eq!(
-        undo_stores(&dir),
-        0,
-        "the next koa must sweep the stale store"
-    );
+    assert_eq!(names(&dir)?, ["f"], "after koa was killed");
+    Ok(())
+}
+
+fn names(dir: &Path) -> Result<Vec<String>, std::io::Error> {
+    std::fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+#[test]
+fn undo_works_under_an_inherited_file_size_limit() -> Test {
+    let dir = Scratch::new("undo-fsize")?;
+    let script = "for i in 1 2 3 4; do printf '%03000d' $i > f$i; done; rm f1 f2 f3 f4; undo; cat --raw f1 f2 f3 f4 | wc -c";
+    let out = hermetic("sh", &dir)
+        .args(["-c", "ulimit -f 8; exec \"$KOA\" -c \"$1\"", "sh", script])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().last(), Some("12000"), "{out:?}");
     Ok(())
 }
 
@@ -130,18 +137,17 @@ fn a_file_over_the_copy_budget_is_undoable_exactly_when_the_filesystem_can_refli
     let sum = hermetic("sh", &dir)
         .args([
             "-c",
-            "head -c 83886080 /dev/urandom > big; sha256sum big > sum",
+            "head -c 83886083 /dev/urandom > big; head -c 70000001 /dev/urandom > big2; echo small > s; sha256sum big big2 s > sum",
         ])
         .status()?;
     assert!(sum.success());
     let out = koa(
         &dir,
-        "echo earlier > f; rm big; undo; echo st=$?; cat --raw f; /usr/bin/sha256sum -c sum",
+        "echo earlier > f; rm s big big2; undo; echo st=$?; cat --raw f; /usr/bin/sha256sum -c sum",
     )?;
     if can_reflink {
-        assert_eq!(
-            out.stdout.lines().last(),
-            Some("big: OK"),
+        assert!(
+            out.stdout.ends_with("big: OK\nbig2: OK\ns: OK\n"),
             "{} {}",
             out.stdout,
             out.stderr

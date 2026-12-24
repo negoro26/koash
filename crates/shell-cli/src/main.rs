@@ -95,9 +95,6 @@ fn main() -> ExitCode {
         }
         Invocation::Rpc => serve(shell_rpc::serve_stdio()),
         Invocation::Sweep => {
-            if let Ok(cwd) = std::env::current_dir() {
-                let _ = shell_core::sweep_orphans(&cwd);
-            }
             let _ = shell_core::state::spill::sweep_stale(std::time::Duration::from_secs(3600));
             ExitCode::SUCCESS
         }

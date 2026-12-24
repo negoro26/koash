@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -368,15 +369,77 @@ fn a_request_running_when_its_session_closes_is_answered() -> Test {
 }
 
 #[test]
-fn closing_a_session_removes_its_undo_store() -> Test {
-    let dir = Scratch::new("rpc-close-undo")?;
-    let (mut rpc, sid) = RpcClient::session(&dir)?;
-    rpc.exec(&sid, "echo a > f; rm f", None)?;
-    let undo = dir.join(".koa").join("undo");
-    let stores = || std::fs::read_dir(&undo).map_or(0, Iterator::count);
-    assert!(stores() > 0, "the exec left no undo store to clean");
-    closed(&mut rpc, &sid)?;
-    eventually("the undo store outlived its session", || stores() == 0)
+fn undo_in_a_session_adds_nothing_to_the_directory_confined_or_not() -> Test {
+    let dir = Scratch::new("rpc-undo")?;
+    let mut rpc = RpcClient::start(&dir)?;
+    for params in [json!({}), json!({"policy": {"writable_paths": [&*dir]}})] {
+        let created = rpc.request("session.create", params)?;
+        let sid = created[0]["result"]["session_id"]
+            .as_str()
+            .ok_or("no session")?
+            .to_owned();
+        let command = "mkdir d; echo a > d/f; echo b > d/f; undo > /dev/null; cat --raw d/f; /usr/bin/find .; rm d/f; rmdir d && ls -A";
+        let events = rpc.exec(&sid, command, None)?;
+        assert_eq!(
+            stream(&events, "stdout"),
+            "a\n.\n./d\n./d/f\n",
+            "{events:?}"
+        );
+        let events = rpc.exec(&sid, "undo > /dev/null; cat --raw d/f; rm -r d", None)?;
+        assert_eq!(stream(&events, "stdout"), "a\n", "{events:?}");
+        assert_eq!(std::fs::read_dir(&*dir)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_confined_session_undoes_its_changes_and_still_writes_nowhere_else() -> Test {
+    let dir = Scratch::new("rpc-undo-confined")?;
+    let (work, locked) = (dir.join("work"), dir.join("work/closed"));
+    std::fs::create_dir_all(&locked)?;
+    std::fs::write(work.join("f"), "one\n")?;
+    std::fs::write(locked.join("f"), "two\n")?;
+    std::fs::write(dir.join("outside"), "mine\n")?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))?;
+    let mut rpc = RpcClient::start(&dir)?;
+    let created = rpc.request(
+        "session.create",
+        json!({"policy": {"writable_paths": [work]}}),
+    )?;
+    let sid = created[0]["result"]["session_id"]
+        .as_str()
+        .ok_or("no session")?
+        .to_owned();
+    for file in ["work/f", "work/closed/f"] {
+        let command = format!(
+            "cat --raw {file}; echo new > {file}; cat --raw {file}; undo > /dev/null; cat --raw {file}"
+        );
+        let events = rpc.exec(&sid, &command, None)?;
+        let before = std::fs::read_to_string(dir.join(file))?;
+        assert_eq!(
+            stream(&events, "stdout"),
+            format!("{before}new\n{before}"),
+            "{events:?}"
+        );
+    }
+    for command in [
+        "echo new > outside",
+        "rm outside",
+        "echo new > fresh",
+        "/usr/bin/cp work/f outside",
+        "/usr/bin/touch fresh",
+        "/usr/bin/mkdir .koa",
+    ] {
+        let _ = rpc.exec(&sid, command, None)?;
+        assert_eq!(
+            std::fs::read_to_string(dir.join("outside"))?,
+            "mine\n",
+            "{command}"
+        );
+        assert_eq!(std::fs::read_dir(&*dir)?.count(), 2, "{command}");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
 }
 
 #[test]

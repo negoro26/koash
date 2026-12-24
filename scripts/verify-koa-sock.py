@@ -17,7 +17,7 @@ def run_koa(cmd, cwd, extra_env=None):
 def dir_fingerprint(root):
     items = []
     for base, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d != ".koa")
+        dirs.sort()
         files.sort()
         rel_base = os.path.relpath(base, root)
         for d in dirs:

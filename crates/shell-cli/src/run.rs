@@ -172,20 +172,13 @@ pub fn execute(run: Run) -> ExitCode {
         session.options.command = true;
     }
     session.vars.set_last_arg(&invoked_path(&session));
-    match run.state_fd {
-        Some(fd) => {
-            debug_assert_eq!(fd, STATE_FD);
-            let adopted = load_state(fd)
-                .and_then(|snapshot| session.adopt_handoff(snapshot).map_err(|d| d.to_string()));
-            if let Err(message) = adopted {
-                eprintln!("koa: {message}");
-                return ExitCode::from(1);
-            }
-        }
-        None => {
-            if let Ok(cwd) = std::env::current_dir() {
-                shell_core::sweep_orphans(&cwd);
-            }
+    if let Some(fd) = run.state_fd {
+        debug_assert_eq!(fd, STATE_FD);
+        let adopted = load_state(fd)
+            .and_then(|snapshot| session.adopt_handoff(snapshot).map_err(|d| d.to_string()));
+        if let Err(message) = adopted {
+            eprintln!("koa: {message}");
+            return ExitCode::from(1);
         }
     }
     if let Some(name) = run.name {

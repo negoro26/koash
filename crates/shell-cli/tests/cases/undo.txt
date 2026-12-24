@@ -135,21 +135,45 @@ rm big; undo > /dev/null; /usr/bin/sha256sum -c sum
 ---
 big: OK
 
-#### undo snapshots exist while the session runs
+#### undo leaves no file of its own beside the changed ones
 ## setup: echo original > f
-echo changed > f; ls .koa/undo | count | select count | to compact
+echo changed > f; echo again > f; undo > /dev/null; redo > /dev/null; undo > /dev/null; ls -A; find . | wc -l; cat --raw f
 ---
-@schema:count
-1
+f
+2
+changed
 
-#### evicting a ledger entry deletes its snapshot
+#### undo reaches back exactly 50 entries
 ## setup: echo original > f
 eval "$(printf 'echo %s > f\n' $(seq 1 60))"
-find .koa/undo -type f | where path =~ snap- | count | to compact; undo > /dev/null; cat --raw f
+for i in $(seq 1 50); do undo > /dev/null; done; cat --raw f; undo; cat --raw f
 ---
-@schema:count
-50
-59
+10
+10
+
+#### undo of a tree brings back files of every size
+## setup: mkdir d; : > d/empty; printf x > d/one; /usr/bin/head -c 4096 /dev/urandom > d/page; /usr/bin/head -c 70001 /dev/urandom > d/odd; /usr/bin/sha256sum d/* > sum
+rm -r d; [ -e d ] || echo gone; undo > /dev/null; /usr/bin/sha256sum -c sum
+---
+gone
+d/empty: OK
+d/odd: OK
+d/one: OK
+d/page: OK
+
+#### undo works for a writable file in a directory that takes no new files
+## setup: mkdir -p d run; echo original > d/f; chmod 555 d
+XDG_RUNTIME_DIR=$PWD/run $KOA -c 'echo changed > d/f; ls -A d; undo > /dev/null; cat --raw d/f'; find run -type f; chmod 755 d
+---
+f
+original
+
+#### undo refuses to keep copies behind a planted link
+## setup: mkdir -p d run elsewhere; echo original > d/f; chmod 555 d; ln -s ../elsewhere run/koa
+XDG_RUNTIME_DIR=$PWD/run $KOA -c 'echo changed > d/f; undo 2> /dev/null; echo st=$?; cat --raw d/f'; ls -A elsewhere; chmod 755 d
+---
+st=1
+changed
 
 #### a loop is one transaction
 ## setup: echo original > f
@@ -176,12 +200,17 @@ st=0
 original
 st2=0
 
-#### the startup sweep never follows a symlinked undo dir
+#### a .koa folder of the user is left alone
 ## setup: mkdir -p victim/old_work .koa; echo 'user data' > victim/old_work/keep.txt; touch -d '2 hours ago' victim/old_work; ln -s ../victim .koa/undo
-echo hi; cat --raw victim/old_work/keep.txt
+echo a > f; echo b > f; undo > /dev/null; cat --raw f victim/old_work/keep.txt; ls -A .koa victim
 ---
-hi
+a
 user data
+.koa:
+undo
+
+victim:
+old_work
 
 #### undo snapshots are invisible to git
 ## setup: git init -q || exit 77; echo secret > f

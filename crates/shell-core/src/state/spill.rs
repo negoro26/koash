@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -37,6 +38,25 @@ pub fn pin_worker_dir() -> io::Result<PathBuf> {
     Ok(stored.clone())
 }
 
+pub(crate) fn unnamed_file() -> io::Result<File> {
+    let (_, handle) = dir()?;
+    handle.unnamed_file().or_else(|_| {
+        let name = unique_name("undo");
+        let file = handle.create_private_file(&name)?;
+        handle.remove_file(&name)?;
+        Ok(file)
+    })
+}
+
+fn unique_name(kind: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{kind}-{}-{nanos}-{seq}", std::process::id())
+}
+
 fn dir() -> io::Result<(PathBuf, DirFd)> {
     if let Some((path, _)) = PINNED.get() {
         return Ok((path.clone(), DirFd::open(path)?));
@@ -47,13 +67,8 @@ fn dir() -> io::Result<(PathBuf, DirFd)> {
 }
 
 pub fn write(bytes: &[u8], ext: &str) -> io::Result<PathBuf> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let (dir, handle) = dir()?;
-    let name = format!("spill-{}-{nanos}-{seq}.{ext}", std::process::id());
+    let name = format!("{}.{ext}", unique_name("spill"));
     let mut file = handle.create_private_file(&name)?;
     let head = &bytes[..bytes.len().min(MAX_BYTES)];
     file.write_all(head)?;

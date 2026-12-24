@@ -24,6 +24,6 @@ pub use sys::exec::{
     group_stopped, reap_background_jobs, reap_background_jobs_silent, replace_process,
     resume_group, spawn_external, wait_foreground,
 };
-pub use sys::fs_util::{open_private_append, open_private_read, receive_with_fd, sweep_orphans};
+pub use sys::fs_util::{open_private_append, open_private_read, receive_with_fd};
 pub use sys::job_signals::{forward_to_jobs, queue_signal, take_pending_signals};
 pub use sys::pathname::{Kind, Sym};

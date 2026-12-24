@@ -29,4 +29,4 @@ Before a builtin changes a file, koa saves the old one in the ledger of its sess
 - When `undo` refuses, the error names the file and offers `undo --force` and `rollback ID`; both overwrite the program's change.
 - A change over 64 MiB or 10,000 paths makes the entry opaque. The ledger holds 50 entries.
 - `undo` prints `restored_files` and `tx_id` as a text row; `tx-log | to json` has a `redo` column, and only a `redo` and a `files` cell when every entry is undone.
-- Snapshots live in `.koa/undo/` in the directory koa started in.
+- Snapshots live in files without a name on the filesystem of the changed file, so `ls -A` and `find` never show them and nothing is left when koa is killed.

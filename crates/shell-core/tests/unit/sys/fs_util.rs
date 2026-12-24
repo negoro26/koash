@@ -3,6 +3,7 @@
     reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
 )]
 use super::*;
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
@@ -112,24 +113,6 @@ fn a_private_append_never_follows_a_link_and_tightens_an_old_file() {
 }
 
 #[test]
-fn a_restored_file_ends_with_exactly_its_original_bits_and_never_a_wider_umask_default() {
-    let dir = scratch("restore");
-    let src = dir.join("src");
-    std::fs::write(&src, "data").unwrap();
-    let dst = dir.join("dst");
-    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
-    let mut to = crate::policy::confine::Gate::Open
-        .at(&dst)
-        .unwrap()
-        .open(flags, 0o600)
-        .unwrap();
-    restore_file(File::open(&src).unwrap(), &mut to).unwrap();
-    assert_eq!(std::fs::read_to_string(&dst).unwrap(), "data");
-    assert_eq!(mode(&dst), 0o600);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn a_planted_fifo_is_refused_instead_of_hanging_the_open() {
     let dir = scratch("fifo");
     let fifo = dir.join("history");
@@ -154,7 +137,7 @@ fn a_sweep_never_takes_a_directory_whose_owner_is_acquiring_its_lease() {
         for _ in 0..4 {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    base.sweep_unleased();
+                    base.sweep_unleased_matching(|_| true);
                 }
             });
         }

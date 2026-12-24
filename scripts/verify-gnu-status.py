@@ -370,8 +370,6 @@ def snapshot(root):
         for name in dirs + files:
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root)
-            if rel.startswith(".koa") or name == ".koa":
-                continue
             if os.path.islink(path):
                 out[rel] = ("link", os.readlink(path))
             elif os.path.isdir(path):
