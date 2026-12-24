@@ -50,10 +50,13 @@ tests() {
   cargo nextest run --workspace --locked ${1:+--partition "slice:$1"}
 }
 
-binary() {
+koa_with() {
   cargo build --locked --bin koa
-  python3 scripts/run-verify.py "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa"
+  python3 "$1" "$(realpath "${CARGO_TARGET_DIR:-target}")/debug/koa"
 }
+
+binary() { koa_with scripts/run-verify.py; }
+fuzz() { koa_with scripts/fuzz-gate.py; }
 
 platform() {
   local volume image=/tmp/koa-btrfs.img
@@ -72,7 +75,7 @@ platform() {
 all() {
   local logs failed=0 pids=() name
   logs=$(mktemp -d)
-  for name in lint tests binary; do
+  for name in lint tests binary fuzz; do
     "$0" "$name" >"$logs/$name" 2>&1 &
     pids+=("$name:$!")
   done
@@ -82,14 +85,14 @@ all() {
     cat "$logs/${name%:*}"
   done
   rm -r "$logs"
-  ((failed)) || echo "lint, tests and binary checks passed"
+  ((failed)) || echo "lint, tests, binary checks and fuzz gate passed"
   return "$failed"
 }
 
 case "${1:-all}" in
-  all | lint | tests | binary | platform) "${@:-all}" ;;
+  all | lint | tests | binary | fuzz | platform) "${@:-all}" ;;
   *)
-    echo "usage: $0 [lint | tests [N/M] | binary | platform]" >&2
+    echo "usage: $0 [lint | tests [N/M] | binary | fuzz | platform]" >&2
     exit 2
     ;;
 esac

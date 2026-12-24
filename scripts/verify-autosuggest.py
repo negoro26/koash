@@ -13,15 +13,7 @@ RED = "\x1b[31m"
 
 def run_pty(steps):
     home = tempfile.mkdtemp()
-    pid, fd = spawn([koa, "--norc"], home, {"TERM": "xterm", "HISTFILE": "/dev/null"})
-    buf = pump(fd, quiet=0.8, limit=0.8)
-    for data, wait in steps:
-        os.write(fd, data)
-        buf = pump(fd, buf, quiet=wait, limit=wait)
-    os.write(fd, b"exit\r")
-    buf = pump(fd, buf, quiet=0.8, limit=0.8)
-    reap(pid)
-    os.close(fd)
+    buf = converse(home, steps, {"TERM": "xterm", "HISTFILE": "/dev/null"}, [koa, "--norc"])
     files = {}
     for name in os.listdir(home):
         path = os.path.join(home, name)
@@ -67,44 +59,44 @@ def hides(text):
 
 
 HISTORY = [
-    (b"echo hello_fish > m1\r", 0.5),
-    (b"rm m1\r", 0.4),
-    (b"echo hello_", 0.3),
+    b"echo hello_fish > m1\r",
+    b"rm m1\r",
+    b"echo hello_",
 ]
 
-case("Right accepts the whole suggestion", [*HISTORY, (RIGHT + b"\r", 0.5)],
+case("Right accepts the whole suggestion", [*HISTORY, RIGHT + b"\r"],
      both(wrote("m1", b"hello_fish\n"), shows(f"{GHOST}fish > m1\x1b[0m")))
-case("End accepts the whole suggestion", [*HISTORY, (END + b"\r", 0.5)], wrote("m1", b"hello_fish\n"))
-case("Ctrl-E accepts the whole suggestion", [*HISTORY, (CTRL_E + b"\r", 0.5)], wrote("m1", b"hello_fish\n"))
-case("Enter does not run unaccepted ghost text", [*HISTORY, (b"\r", 0.5)], absent("m1"))
+case("End accepts the whole suggestion", [*HISTORY, END + b"\r"], wrote("m1", b"hello_fish\n"))
+case("Ctrl-E accepts the whole suggestion", [*HISTORY, CTRL_E + b"\r"], wrote("m1", b"hello_fish\n"))
+case("Enter does not run unaccepted ghost text", [*HISTORY, b"\r"], absent("m1"))
 case("Alt-F accepts one word",
-     [(b"echo alpha beta > m3\r", 0.5), (b"rm m3\r", 0.4), (b"echo al", 0.3), (ALT_F + b" > m3\r", 0.5)],
+     [b"echo alpha beta > m3\r", b"rm m3\r", b"echo al", ALT_F + b" > m3\r"],
      wrote("m3", b"alpha\n"))
 case("the most recent matching line is suggested",
-     [(b"echo pick_a > m4\r", 0.5), (b"echo pick_b > m4\r", 0.5), (b"rm m4\r", 0.4), (b"echo pick_", 0.3),
-      (RIGHT + b"\r", 0.5)],
+     [b"echo pick_a > m4\r", b"echo pick_b > m4\r", b"rm m4\r", b"echo pick_",
+      RIGHT + b"\r"],
      wrote("m4", b"pick_b\n"))
 case("an empty line has no suggestion",
-     [(b"echo hello_empty > m5\r", 0.5), (b"\r", 0.4)], hides(f"{GHOST}echo hello_empty"))
+     [b"echo hello_empty > m5\r", b"\r"], hides(f"{GHOST}echo hello_empty"))
 
 case("an undefined name is red",
-     [(b"kzqalias", 0.3)], both(shows(f"{RED}kzqalias"), hides(f"{GREEN}kzqalias")))
+     [b"kzqalias"], both(shows(f"{RED}kzqalias"), hides(f"{GREEN}kzqalias")))
 case("an alias is green",
-     [(b"alias kzqalias='echo ran'\r", 0.5), (b"kzqalias > m6\r", 0.5)],
+     [b"alias kzqalias='echo ran'\r", b"kzqalias > m6\r"],
      both(shows(f"{GREEN}kzqalias"), wrote("m6", b"ran\n")))
 case("Tab completes an alias name",
-     [(b"alias zzalias='echo tab_ran > m7'\r", 0.5), (b"zzal" + TAB + b"\r", 0.5)], wrote("m7", b"tab_ran\n"))
-case("Tab does not invent an alias name", [(b"zzal" + TAB, 0.4)], hides("zzalias"))
+     [b"alias zzalias='echo tab_ran > m7'\r", b"zzal" + TAB + b"\r"], wrote("m7", b"tab_ran\n"))
+case("Tab does not invent an alias name", [b"zzal" + TAB], hides("zzalias"))
 
-SEED = (b"echo x > seed_col\r", 0.5)
-case("Tab completes a column after select", [SEED, (b"ls | select na" + TAB + b" > m8\r", 0.6)],
+SEED = b"echo x > seed_col\r"
+case("Tab completes a column after select", [SEED, b"ls | select na" + TAB + b" > m8\r"],
      lambda files, raw: None if b"seed_col" in files.get("m8", b"") else f"m8={files.get('m8')!r}")
 case("Tab completes a column after sort-by",
-     [(b"echo x > aaa_col\r", 0.5), (b"echo x > zzz_col\r", 0.5),
-      (b"ls | sort-by --desc na" + TAB + b" | select name > m9\r", 0.6)],
+     [b"echo x > aaa_col\r", b"echo x > zzz_col\r",
+      b"ls | sort-by --desc na" + TAB + b" | select name > m9\r"],
      wrote("m9", b"zzz_col\naaa_col\n"))
 case("Tab completes a column after where",
-     [SEED, (b"ls | where na" + TAB + b" == seed_col | select name > m10\r", 0.6)],
+     [SEED, b"ls | where na" + TAB + b" == seed_col | select name > m10\r"],
      lambda files, raw: None if b"seed_col" in files.get("m10", b"") else f"m10={files.get('m10')!r}")
 
 finish("checked 14 interactive suggestion, alias and column completion cases in a pty")

@@ -342,7 +342,7 @@ Known gap, called I1: below ABI 6 a confined command can kill its own supervisor
 
 ## Development
 
-`scripts/check.sh` runs what CI runs, in parallel. `check.sh lint`, `tests [N/M]`, `binary` and `platform` run one part; CI runs each on its own machine. `platform` needs root to mount a btrfs volume and is left out of a plain `check.sh`.
+`scripts/check.sh` runs what CI runs, in parallel. `check.sh lint`, `tests [N/M]`, `binary`, `fuzz` and `platform` run one part; CI runs each on its own machine. `platform` needs root to mount a btrfs volume and is left out of a plain `check.sh`.
 
 | Step | What it runs |
 | --- | --- |

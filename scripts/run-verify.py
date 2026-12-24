@@ -11,7 +11,7 @@ from harness_proc import scrubbed_environ
 koa = sys.argv[1]
 here = pathlib.Path(__file__).resolve().parent
 named = [here / name for name in sys.argv[2:]]
-scripts = named or [here / "fuzz-gate.py", *sorted(here.glob("verify-*.py"))]
+scripts = named or sorted(here.glob("verify-*.py"))
 
 
 def run_one(script):

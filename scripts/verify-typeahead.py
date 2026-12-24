@@ -11,10 +11,17 @@ cases = [
         "firstX",
     ),
 ]
-for label, steps, want in cases:
+
+
+def created(case):
+    _, steps, _ = case
     home = fixture()
     repl(home, steps)
     files = sorted(os.listdir(home))
-    expect(want in files, f"{label}: {want!r} was not created, files: {files}")
     dispose(home)
+    return files
+
+
+for (label, _, want), files in zip(cases, parallel(created, cases, len(cases))):
+    expect(want in files, f"{label}: {want!r} was not created, files: {files}")
 finish("checked {checked} typed-ahead cases")

@@ -79,10 +79,16 @@ cases.append(("normal exit", normal_exit, f"/bin/sleep {t} & /bin/sleep 0.{f.rep
 t, f = tag(), tag()
 cases.append(("SIGHUP under nohup", nohup_hangup, f"/bin/sleep {t} & /bin/sleep {f}", t, f, True))
 
-for label, run, line, t, f, keep in cases:
+
+def left_running(case):
+    _, run, line, t, f, _ = case
     run(line)
     left = running(t)
     running(f)
+    return left
+
+
+for (label, _, line, _, _, keep), left in zip(cases, parallel(left_running, cases, len(cases))):
     if bool(left) != keep:
         want = "keep running, as bash -c" if keep else "be ended, as bash does"
         bad.append(f"{label}: {line!r}: the background job must {want}, left running: {left}")

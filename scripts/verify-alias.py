@@ -20,7 +20,7 @@ for name, text in RC_FILES.items():
     with open(rc, "w") as fh:
         fh.write(text)
     want = subprocess.run(["bash", "-O", "expand_aliases", "-c", f"source {rc}"], cwd=root, capture_output=True, text=True).stdout.split("\n")[:-1]
-    shown = repl(root, [], {"KOA_RC": rc, "TERM": "dumb"}, settle=1.5).split("koa>")[0].strip().splitlines()
+    shown = clean(converse(root, [], {"KOA_RC": rc, "TERM": "dumb"})).split("koa>")[0].strip().splitlines()
     got = [line for line in shown if line.strip() != os.path.basename(root) and not line.startswith("koa: ")]
     expect(got == want, f"rc file, {name}: bash {want!r}, koa {got!r}")
     dispose(root)

@@ -13,14 +13,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [lint, tests 1/3, tests 2/3, tests 3/3, binary, platform]
+        step: [lint, tests 1/3, tests 2/3, tests 3/3, binary, fuzz, platform]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-deny,cargo-machete,cargo-nextest,taplo-cli,typos-cli" }
       - uses: Swatinem/rust-cache@v2
-        with: { shared-key: "${{ startsWith(matrix.step, 'tests') && 'tests' || matrix.step }}", save-if: "${{ github.ref == 'refs/heads/main' }}" }
+        with: { shared-key: "${{ contains('lint platform', matrix.step) && matrix.step || 'debug' }}", save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - name: Make the GNU coreutils the default ones
         run: for tool in /usr/bin/gnu*; do sudo ln -sf "$tool" "/usr/bin/${tool#/usr/bin/gnu}"; done
       - run: scripts/check.sh ${{ matrix.step }}

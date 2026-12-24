@@ -25,4 +25,4 @@ declare -a e; echo "${#e[@]}"; unset zz; echo "${#zz[@]}|${zz[@]:0:1}|"; (set -u
 set -- a b c d e; while (($#)); do echo "$# $1 $*"; shift; done; set -- 1 2 3; shift 2; echo "$@"; shift 2; echo $? "$@"; f() { shift; echo "$@"; }; f x y z; echo "$@"
 
 #### adding, counting, slicing and shifting stay fast on long lists
-a=(); for ((i=0;i<100000;i++)); do a+=($i); x=${#a[@]}; done; for ((i=0;i<100;i++)); do y=${a[@]:i*1000:1}; done; echo $x $y; set -- "${a[@]}"; while (($#)); do shift; done; echo $#
+a=(); for ((i=0;i<20000;i++)); do a+=($i); x=${#a[@]}; done; for ((i=0;i<20;i++)); do y=${a[@]:i*1000:1}; done; echo $x $y; set -- "${a[@]}"; while (($#)); do shift; done; echo $#

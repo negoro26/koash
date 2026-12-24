@@ -83,6 +83,34 @@ def repl(cwd, steps, env_extra=None, settle=1.0):
     return clean(out)
 
 
+def converse(cwd, inputs, env_extra=None, argv=None):
+    """Types each input and waits for koa's answer: the next prompt after a line, a redraw after keys."""
+    pid, fd = spawn(argv or [koa], cwd, env_extra)
+
+    def wait(until):
+        nonlocal out
+        out = pump(fd, out, until=until, limit=20)
+        if not until(out):
+            reap(pid)
+            sys.exit(f"koa did not answer within 20 s; the last output was {out[-200:]!r}")
+
+    out = b""
+    wait(lambda seen: b"> " in seen)
+    for data in [*inputs, b"\x15"]:
+        sent = len(out)
+        os.write(fd, data)
+        if data[-1:] in b"\r\x03\x04":
+            wait(lambda seen: b"\n" in seen[sent:] and b"> " in seen[seen.rfind(b"\n"):])
+        else:
+            wait(lambda seen: len(seen) > sent)
+            out = pump(fd, out, quiet=0.1)
+    os.write(fd, b"exit\r")
+    out = pump(fd, out, limit=20)
+    reap(pid)
+    os.close(fd)
+    return out
+
+
 def fixture(files=(), dirs=()):
     root = os.path.realpath(tempfile.mkdtemp())
     for name in dirs:

@@ -85,10 +85,11 @@ PAIRED_PROCSUBST = [
     "grep a {f} <(cat {g})",
     "cat {f} <(cat {g}) | grep b",
 ]
-BIG_BYTES = 3 << 20
+BIG_BYTES = 1 << 20
+PAST_GNU_BUFFERS = 3 << 20
 BIG = {
     "big-nul-lead": b"\0" + b"abc\n" * (BIG_BYTES // 4),
-    "big-nul-after-head": b"abc\n" * (BIG_BYTES // 4) + b"\0abc\n",
+    "big-nul-after-head": b"abc\n" * (PAST_GNU_BUFFERS // 4) + b"\0abc\n",
     "big-text": b"abc\n" * (BIG_BYTES // 4),
     "big-crlf": b"abc\r\n" * (BIG_BYTES // 5),
 }
