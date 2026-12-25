@@ -181,8 +181,21 @@ fn missing_interpreter(program: &Path) -> Option<String> {
     Some(name.replace('\r', "^M"))
 }
 
+fn is_plain_script(program: &Path) -> bool {
+    if !is_executable(program) {
+        return false;
+    }
+    let mut head = [0; 80];
+    let Ok(read) = std::fs::File::open(program).and_then(|mut file| file.read(&mut head)) else {
+        return false;
+    };
+    let head = &head[..read];
+    let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+    !head.starts_with(b"#!") && !head.starts_with(b"\x7fELF") && !line.contains(&0)
+}
+
 fn start_error(cwd: &Path, program: &str, found: &OsStr, e: &std::io::Error) -> SpawnError {
-    let absent = e.kind() == ErrorKind::NotFound;
+    let absent = e.kind() == ErrorKind::NotFound && found.as_encoded_bytes().contains(&b'/');
     match absent
         .then(|| missing_interpreter(&cwd.join(found)))
         .flatten()
@@ -395,11 +408,22 @@ fn prepare(
         path.or_else(|| session.vars.get_scalar("PATH"))
             .and_then(|path| find_in_path(path, &session.cwd, program))
     };
-    let mut command = Command::new(resolved.as_deref().unwrap_or(Path::new(program)));
-    if let Some(options) = spec.exec_options {
-        command.arg0(options.arg0(program));
-    } else if resolved.is_some() {
-        command.arg0(program);
+    let found = resolved.as_deref().unwrap_or(Path::new(program));
+    let own_script =
+        (resolved.is_some() || program.contains('/')) && is_plain_script(&session.cwd.join(found));
+    let mut command = if own_script {
+        let koa = std::env::current_exe().map_err(|e| spawn_error(program, &e))?;
+        let mut command = Command::new(koa);
+        command.arg(found);
+        command
+    } else {
+        Command::new(found)
+    };
+    match spec.exec_options {
+        _ if own_script => {}
+        Some(options) => drop(command.arg0(options.arg0(program))),
+        None if resolved.is_some() => drop(command.arg0(program)),
+        None => {}
     }
     command
         .args(args)
@@ -414,8 +438,7 @@ fn prepare(
     }
     command.envs(session.exported_functions());
     command.envs(spec.env.iter().map(|(k, v)| (k, v)));
-    let program_path = command.get_program().to_owned();
-    command.env("_", program_path);
+    command.env("_", found);
     if session.sandbox().restricted() {
         command.env_remove("KOA_SOCK");
     }
