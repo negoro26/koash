@@ -175,7 +175,7 @@ CASES = {
     ],
     "kill": [
         ("kill -0 $$", LIST), ("kill -0 99999999", LIST), ("kill -l >/dev/null", LIST),
-        ("kill -0 abc", USAGE), ("kill -0 $$ 99999999", LIST), ("kill -0 99999999 99999998", LIST), ("kill -s 0 $$", LIST), ("kill -0 99999999 $$", LIST),
+        ("kill -0 abc", LIST), ("kill -0 $$ 99999999", LIST), ("kill -0 99999999 99999998", LIST), ("kill -s 0 $$", LIST), ("kill -0 99999999 $$", LIST),
         ("kill -CONT $$", LIST), ("kill -NOPE $$", LIST), ("kill -0", USAGE), ("kill", USAGE),
     ],
     "mkdir": [

@@ -421,15 +421,19 @@ pub(crate) fn report(session: &Session, ctx: &Ctx<'_>, diag: &StructuredDiagnost
 
 pub fn failure(session: &mut Session, ctx: &Ctx<'_>, err: &ExpandError, single: bool) -> Outcome {
     let sink = Sink::from_fds(&session.fds, ctx.terminal);
+    let ending = if session.options.errexit {
+        Status::FAILURE
+    } else {
+        session.options.unbound_status
+    };
     let (status, fatal) = match &err.failure {
         Failure::Unbound(name) => {
             sink.stderr_line(&format!("koa: {name}: unbound variable"));
-            let status = if single && !session.options.errexit {
-                session.options.unbound_status
-            } else {
-                Status::FAILURE
-            };
-            (status, single)
+            (ending, single)
+        }
+        Failure::Fatal => {
+            sink.diag(&err.diag);
+            (ending, single)
         }
         Failure::Abort => {
             sink.diag(&err.diag);
@@ -505,7 +509,10 @@ pub(crate) fn run_pipeline(
         let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
         let mut commands = pipeline.commands.iter();
         session.announced = commands.all(|command| matches!(command, Command::Simple(_)));
-        let stage = detach::stage(session, ctx, text);
+        let stage = match pipeline.commands.as_slice() {
+            [Command::Compound(_)] => detach::subshell(session, ctx, text),
+            _ => detach::stage(session, ctx, text),
+        };
         session.announced = false;
         stage
     };
@@ -752,12 +759,23 @@ fn array_assignment(word: &Word) -> Option<Assignment> {
     })
 }
 
-fn apply_arrays(session: &mut Session, ctx: &Ctx<'_>, stage: &Stage<'_>) {
-    let mut expander = Expander::new(session, ctx);
-    for assignment in &stage.arrays {
-        if let Err(err) = expander.assign(assignment) {
-            failure(session, ctx, &err, false);
+fn apply_arrays(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    stage: &Stage<'_>,
+    locked: &[bool],
+    single: bool,
+) {
+    for (assignment, locked) in stage.arrays.iter().zip(locked) {
+        let sealed = !locked && session.vars.lift_readonly(&assignment.name);
+        if let Err(err) = Expander::new(session, ctx).assign(assignment) {
+            let out = failure(session, ctx, &err, single);
+            session.report_status(out.status);
+            session.request_flow(out.flow);
             return;
+        }
+        if sealed {
+            session.vars.set_readonly(&assignment.name);
         }
     }
 }
@@ -937,7 +955,7 @@ fn build_stage<'a>(
         }
         Command::Compound(c) => {
             let text = detach::source_text(ctx, c.span, std::slice::from_ref(command));
-            detach::stage(session, ctx, text).map_err(Into::into)
+            detach::subshell(session, ctx, text).map_err(Into::into)
         }
         Command::Function(def) if alone => {
             Ok(Stage::new(Kind::Inline(Inline::Define(def)), Vec::new()))
@@ -1113,25 +1131,22 @@ fn run_native(
     value: Value,
     fds: &Fds,
     ctx: &Ctx<'_>,
+    single: bool,
 ) -> Result<Value, StructuredDiagnostic> {
     let saved = begin_temporary(session, &stage.env);
-    let before = stage
-        .argv
-        .first()
-        .is_some_and(|n| matches!(n.as_str(), "readonly" | "export"));
-    if before {
-        apply_arrays(session, ctx, stage);
-    }
+    let locked: Vec<bool> = stage
+        .arrays
+        .iter()
+        .map(|assignment| session.vars.is_readonly(&assignment.name))
+        .collect();
     let outer = std::mem::replace(&mut session.fds, fds.clone());
     let args = &stage.argv[1..];
     let result = match &stage.fused {
         Some(fused) => fused.run(session, args, value),
         None => builtin.run(session, args, value),
     };
+    apply_arrays(session, ctx, stage, &locked, single);
     session.fds = outer;
-    if !before {
-        apply_arrays(session, ctx, stage);
-    }
     end_temporary(session, saved);
     result
 }
@@ -1314,7 +1329,7 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 let result = builtin_input(*builtin, stage, input, &mut fds, &ambient, watch, plan)
                     .and_then(|value| {
                         isolated(session, !single, Ok(Value::Empty), |session| {
-                            run_native(session, *builtin, stage, value, &fds, plan.ctx)
+                            run_native(session, *builtin, stage, value, &fds, plan.ctx, single)
                         })
                     });
                 let reports = session.take_reports();

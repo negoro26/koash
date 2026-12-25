@@ -92,9 +92,15 @@ pub struct Variable {
     pub refers: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getopts: Option<GetoptsCursor>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unassigned: bool,
 }
 
 impl Variable {
+    pub fn is_set(&self) -> bool {
+        self.value.is_set() && !self.unassigned
+    }
+
     pub fn attributes(&self) -> String {
         let kind = match self.value {
             VarValue::Indexed(_) => "a",
@@ -538,7 +544,7 @@ impl Vars {
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        let set = self.store.table.iter().filter(|(_, v)| v.value.is_set());
+        let set = self.store.table.iter().filter(|(_, v)| v.is_set());
         set.map(|(name, _)| &**name)
     }
 
@@ -725,7 +731,7 @@ impl Vars {
     }
 
     pub fn is_set(&self, name: &str) -> bool {
-        self.get(name).is_some_and(|v| v.value.is_set())
+        self.get(name).is_some_and(Variable::is_set)
     }
 
     pub fn ifs(&self) -> &str {
@@ -878,6 +884,7 @@ impl Vars {
                 return Err(VarError::Readonly(name.to_string()));
             }
             let exported = var.exported;
+            var.unassigned = false;
             let result = f(var);
             (result, exported || var.exported)
         } else {
@@ -907,6 +914,14 @@ impl Vars {
     pub fn assign(&mut self, name: &Name, value: VarValue) -> Result<(), VarError> {
         self.modify(name, |var| {
             var.value = value;
+            Ok(())
+        })
+    }
+
+    pub fn declare_array(&mut self, name: &Name, empty: VarValue) -> Result<(), VarError> {
+        self.modify(name, |var| {
+            var.value = empty;
+            var.unassigned = true;
             Ok(())
         })
     }
@@ -1092,6 +1107,14 @@ impl Vars {
 
     pub fn set_readonly(&mut self, name: &Name) {
         self.slot(name.as_str()).readonly = true;
+    }
+
+    pub(crate) fn lift_readonly(&mut self, name: &Name) -> bool {
+        self.is_readonly(name) && std::mem::take(&mut self.slot(name.as_str()).readonly)
+    }
+
+    pub(crate) fn is_readonly(&self, name: &Name) -> bool {
+        self.get(name.as_str()).is_some_and(|var| var.readonly)
     }
 
     pub fn set_integer(&mut self, name: &Name, on: bool) {

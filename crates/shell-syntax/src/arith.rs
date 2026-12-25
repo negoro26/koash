@@ -192,8 +192,13 @@ impl<'a> Parser<'a> {
             .map(|end| end - 1)
             .filter(|&at| self.has_quoting(start, at));
         let Some(close) = quoting else {
+            self.misread_number = false;
             let expr = self.arith_or_zero()?;
+            let end = self.pos;
             self.arith_close(what)?;
+            if self.misread_number {
+                return self.arith_pieces(start, end);
+            }
             return Ok(expr);
         };
         let source = self.arith_pieces(start, close)?;
@@ -263,9 +268,10 @@ impl<'a> Parser<'a> {
         parse: impl FnOnce(&mut Self) -> PResult<Arith>,
     ) -> PResult<Arith> {
         let start = self.pos;
+        self.misread_number = false;
         let expr = parse(self)?;
         let end = self.pos;
-        if self.has_quoting(start, end) {
+        if self.misread_number || self.has_quoting(start, end) {
             return self.arith_pieces(start, end);
         }
         Ok(expr)
@@ -534,10 +540,17 @@ impl<'a> Parser<'a> {
                 if self.byte() == Some(b'$') && !self.expanded {
                     return self.glued_operand(start);
                 }
-                number_value(token).map(Arith::Number).ok_or_else(|| {
-                    self.pos = start;
-                    self.arith_error("invalid number")
-                })
+                match number_value(token) {
+                    Some(number) => Ok(Arith::Number(number)),
+                    None if self.expanded => {
+                        self.pos = start;
+                        Err(self.arith_error("invalid number"))
+                    }
+                    None => {
+                        self.misread_number = true;
+                        Ok(Arith::Number(0))
+                    }
+                }
             }
             _ => {
                 let Some(name) = self.name() else {
@@ -579,7 +592,7 @@ impl<'a> Parser<'a> {
     fn whole_arith(mut self) -> Option<Arith> {
         let expr = self.arith_expr().ok()?;
         self.blanks(Skip::Newlines);
-        self.byte().is_none().then_some(expr)
+        (self.byte().is_none() && !self.misread_number).then_some(expr)
     }
 
     fn arith_part(&mut self) -> PResult<Arith> {

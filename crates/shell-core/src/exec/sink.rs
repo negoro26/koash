@@ -1,7 +1,11 @@
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, RawFd};
 use std::sync::mpsc::Sender;
 
+use nix::sys::stat::fstat;
+use nix::unistd::{Whence, lseek};
+
+use crate::state::io::write_offset;
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
 use crate::{Chunk, Endpoint, Fds, Stream, WriteFaults};
 
@@ -135,6 +139,23 @@ impl StreamOut {
             }),
             _ => None,
         }
+    }
+
+    pub fn feeds_on(&mut self, input: RawFd) -> bool {
+        let Some(output) = self.endpoint.raw() else {
+            return false;
+        };
+        let (Ok(from), Ok(to)) = (fstat(input), fstat(output)) else {
+            return false;
+        };
+        if (from.st_dev, from.st_ino) != (to.st_dev, to.st_ino) {
+            return false;
+        }
+        let Ok(at) = lseek(input, 0, Whence::SeekCur) else {
+            return false;
+        };
+        let _ = self.flush_buf();
+        fstat(output).is_ok_and(|to| at < write_offset(output, to.st_size))
     }
 
     pub fn flush_buf(&mut self) -> io::Result<()> {
