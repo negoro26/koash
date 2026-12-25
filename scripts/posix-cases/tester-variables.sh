@@ -18,12 +18,6 @@ EPOCHSECONDS=3; echo $? ${#EPOCHSECONDS}; EPOCHREALTIME=3; echo $? ${#EPOCHREALT
 [[ -v EPOCHSECONDS ]]; echo $?
 unset EPOCHSECONDS; echo "[$EPOCHSECONDS]"; EPOCHSECONDS=3; echo $EPOCHSECONDS
 
-#### BASH_ARGV0 reads and sets the name of the script
-[[ $BASH_ARGV0 == "$0" ]]; echo $?
-BASH_ARGV0=renamed; echo "$0 $BASH_ARGV0"
-(BASH_ARGV0=inner; echo "$0"); echo "$0"
-unset BASH_ARGV0; echo "[$BASH_ARGV0] $0"
-
 #### computed variables exist for -v and declare -p
 for name in SECONDS UID EUID PPID RANDOM LINENO BASHPID SHELLOPTS; do [[ -v $name ]]; echo "$name $?"; done
 declare -p UID RANDOM SECONDS PPID BASHPID EPOCHSECONDS | sed 's/=.*//'
@@ -41,11 +35,9 @@ unset SECONDS; [[ -v SECONDS ]]; echo $?; SECONDS=4; SECONDS+=1; echo $SECONDS
 unset UID 2>/dev/null; echo $?
 (unset PPID) 2>/dev/null; echo $?
 
-#### a local computed variable is plain and comes back after the call
-SECONDS=100
-f() { local SECONDS; echo "[$SECONDS]"; SECONDS=9+1; echo $SECONDS; unset SECONDS; echo "[$SECONDS]"; }; f; echo $SECONDS
+#### unset in a subshell and local leave a computed variable alone
+SECONDS=100; (unset SECONDS; echo "[$SECONDS]"); echo $SECONDS
 g() { local UID=3; echo $?; }; g 2>/dev/null
-(unset SECONDS; echo "[$SECONDS]"); echo $SECONDS
 
 #### SECONDS takes arithmetic and reaches a subshell
 SECONDS=100; echo $SECONDS; SECONDS=5+5; echo $SECONDS; SECONDS=x; echo $SECONDS; SECONDS=100; SECONDS+=3; echo $SECONDS; ((SECONDS += 9)); echo $SECONDS

@@ -12,7 +12,7 @@ use crate::state::io::Fds;
 use crate::state::options::Options;
 use crate::state::session::{Flow, Function, Functions, JobNote, Session};
 use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
-use crate::state::vars::{FrameKind, Identity, Vars, VarsSnapshot};
+use crate::state::vars::{Computable, FrameKind, Identity, Vars, VarsSnapshot};
 use crate::stored_path;
 
 mod function_text {
@@ -188,6 +188,7 @@ struct Saved {
     jobs_from: usize,
     last_background: Option<i32>,
     command: Span,
+    computable: Computable,
 }
 
 impl Session {
@@ -267,6 +268,7 @@ impl Session {
             jobs_from: self.jobs_from,
             last_background: self.vars.last_background(),
             command: self.command,
+            computable: self.vars.enter_subshell(),
         };
         self.options.unbound_status = Status::FAILURE;
         self.shells += 1;
@@ -290,6 +292,7 @@ impl Session {
         self.jobs_from = saved.jobs_from;
         self.vars.set_last_background(saved.last_background);
         self.command = saved.command;
+        self.vars.leave_subshell(saved.computable);
         self.flow = Flow::Next;
         self.last_status = status;
     }

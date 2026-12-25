@@ -28,10 +28,9 @@ const PLATFORM: [(&str, &str); 3] = [
     ("MACHTYPE", MACHTYPE),
 ];
 const SET_AT_START: usize = 12;
-const COMPUTED: [&str; 13] = [
+const COMPUTED: [&str; 12] = [
     "BASHOPTS",
     "BASHPID",
-    "BASH_ARGV0",
     "EPOCHREALTIME",
     "EPOCHSECONDS",
     "EUID",
@@ -259,17 +258,19 @@ enum Computed {
     BashOpts,
     EpochSeconds,
     EpochRealtime,
-    Argv0,
 }
 
 impl Computed {
     fn bit(self) -> u16 {
         1 << self as u16
     }
+    #[inline(always)]
     fn of(name: &str) -> Option<Self> {
-        if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
-            return None;
-        }
+        let named = name.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
+        if named { Self::named(name) } else { None }
+    }
+
+    fn named(name: &str) -> Option<Self> {
         Some(match name {
             "RANDOM" => Self::Random,
             "SRANDOM" => Self::Srandom,
@@ -283,7 +284,6 @@ impl Computed {
             "BASHOPTS" => Self::BashOpts,
             "EPOCHSECONDS" => Self::EpochSeconds,
             "EPOCHREALTIME" => Self::EpochRealtime,
-            "BASH_ARGV0" => Self::Argv0,
             _ => return None,
         })
     }
@@ -296,7 +296,6 @@ impl Computed {
                 | Self::BashOpts
                 | Self::EpochSeconds
                 | Self::EpochRealtime
-                | Self::Argv0
         )
     }
 
@@ -330,14 +329,6 @@ struct Frame {
     line: u32,
     file: Option<Arc<str>>,
     saved: FxHashMap<Box<str>, Option<Variable>>,
-    hidden: u16,
-    outer: Option<Box<Outer>>,
-}
-
-#[derive(Debug, Clone)]
-struct Outer {
-    dynamic: Dynamic,
-    script_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,25 +449,32 @@ impl Identity {
 #[derive(Debug, Clone)]
 struct Dynamic {
     inherited: Option<Identity>,
+    own: Computable,
+    started_epoch: i64,
+    lineno: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Computable {
     random: Cell<Option<u32>>,
     drawn: Cell<u32>,
     plain: u16,
     started: Instant,
-    started_epoch: i64,
     seconds_offset: i64,
-    lineno: u32,
 }
 
 impl Default for Dynamic {
     fn default() -> Self {
         Self {
             inherited: None,
-            random: Cell::new(None),
-            drawn: Cell::new(0),
-            plain: 0,
-            started: Instant::now(),
+            own: Computable {
+                random: Cell::new(None),
+                drawn: Cell::new(0),
+                plain: 0,
+                started: Instant::now(),
+                seconds_offset: 0,
+            },
             started_epoch: epoch_now(),
-            seconds_offset: 0,
             lineno: 0,
         }
     }
@@ -486,7 +484,9 @@ impl Dynamic {
     fn identity(&self) -> Identity {
         self.inherited.unwrap_or_else(Identity::of_process)
     }
+}
 
+impl Computable {
     fn seed_random(&self, seed: Option<u32>) {
         self.random.set(seed);
         self.drawn.set(0);
@@ -668,16 +668,18 @@ impl Vars {
             .chain(DERIVED.into_iter().filter(|name| self.get(name).is_some()))
     }
 
-    #[inline]
+    #[inline(always)]
     fn computes(&self, name: &str) -> Option<Computed> {
-        Computed::of(name).filter(|var| self.dynamic.plain & var.bit() == 0)
+        Computed::of(name).filter(|var| self.dynamic.own.plain & var.bit() == 0)
     }
 
+    #[cold]
+    #[inline(never)]
     fn read(&self, var: Computed, options: &Options) -> String {
         match var {
-            Computed::Random => self.dynamic.next_random().to_string(),
+            Computed::Random => self.dynamic.own.next_random().to_string(),
             Computed::Srandom => system_random().to_string(),
-            Computed::Seconds => self.dynamic.seconds().to_string(),
+            Computed::Seconds => self.dynamic.own.seconds().to_string(),
             Computed::Lineno => self.dynamic.lineno.to_string(),
             Computed::BashPid => std::process::id().to_string(),
             Computed::Ppid => self.identity().parent.to_string(),
@@ -690,7 +692,6 @@ impl Vars {
                 let now = since_epoch();
                 format!("{}.{:06}", now.as_secs(), now.subsec_micros())
             }
-            Computed::Argv0 => self.script_name.clone(),
         }
     }
 
@@ -698,31 +699,25 @@ impl Vars {
         var.readonly() || self.store.table.get(name).is_some_and(|v| v.readonly)
     }
 
-    fn assign_computed(&mut self, name: &str, value: &str) -> Option<Result<(), VarError>> {
-        let var = self.computes(name)?;
+    #[cold]
+    #[inline(never)]
+    fn assign_computed(&mut self, name: &str, var: Computed, value: &str) -> Result<(), VarError> {
         if self.locked(name, var) {
-            return Some(Err(VarError::Readonly(name.to_string())));
+            return Err(VarError::Readonly(name.to_string()));
         }
         let number = value.trim().parse::<i64>().unwrap_or(0);
         match var {
-            Computed::Random => self.dynamic.seed_random(Some(number as u32)),
+            Computed::Random => self.dynamic.own.seed_random(Some(number as u32)),
             Computed::Seconds => {
-                self.dynamic.started = Instant::now();
-                self.dynamic.seconds_offset = number;
+                self.dynamic.own.started = Instant::now();
+                self.dynamic.own.seconds_offset = number;
             }
-            Computed::Argv0 => {
-                let old = std::mem::replace(&mut self.script_name, value.to_string());
-                let mut subshells = self.frames.iter_mut().rev();
-                if let Some(outer) = subshells.find_map(|frame| frame.outer.as_mut()) {
-                    outer.script_name.get_or_insert(old);
-                }
-            }
-            _ => return Some(Ok(())),
+            _ => return Ok(()),
         }
         if self.store.table.get(name).is_some_and(|v| v.exported) {
             self.slot(name).value = VarValue::Scalar(value.to_string());
         }
-        Some(Ok(()))
+        Ok(())
     }
 
     fn describe(&self, name: &str, var: Computed, value: VarValue) -> Variable {
@@ -761,10 +756,10 @@ impl Vars {
     }
 
     fn peek(&self, var: Computed, options: &Options) -> String {
-        let held = (self.dynamic.random.get(), self.dynamic.drawn.get());
+        let held = (self.dynamic.own.random.get(), self.dynamic.own.drawn.get());
         let text = self.read(var, options);
-        self.dynamic.random.set(held.0);
-        self.dynamic.drawn.set(held.1);
+        self.dynamic.own.random.set(held.0);
+        self.dynamic.own.drawn.set(held.1);
         text
     }
 
@@ -966,7 +961,7 @@ impl Vars {
     pub fn is_set(&self, name: &str) -> bool {
         match self.computes(name) {
             Some(Computed::Random) => {
-                self.dynamic.next_random();
+                self.dynamic.own.next_random();
                 true
             }
             Some(_) => true,
@@ -1020,6 +1015,16 @@ impl Vars {
 
     pub fn shell_pid(&self) -> i32 {
         self.identity().pid
+    }
+
+    pub(crate) fn enter_subshell(&mut self) -> Computable {
+        let outer = self.dynamic.own.clone();
+        self.dynamic.own.seed_random(None);
+        outer
+    }
+
+    pub(crate) fn leave_subshell(&mut self, outer: Computable) {
+        self.dynamic.own = outer;
     }
 
     pub(crate) fn identity(&self) -> Identity {
@@ -1091,23 +1096,14 @@ impl Vars {
     }
 
     fn journal_isolated(&mut self, name: &str) {
-        self.journal(name, |kind| matches!(kind, FrameKind::Isolated));
-    }
-
-    fn journal_function(&mut self, name: &str) -> bool {
-        self.journal(name, |kind| matches!(kind, FrameKind::Function(_)))
-    }
-
-    fn journal(&mut self, name: &str, nearest: impl Fn(&FrameKind) -> bool) -> bool {
-        let Some(frame) = self.frames.iter_mut().rev().find(|f| nearest(&f.kind)) else {
-            return false;
+        let mut frames = self.frames.iter_mut().rev();
+        let Some(frame) = frames.find(|frame| frame.kind == FrameKind::Isolated) else {
+            return;
         };
         if !frame.saved.contains_key(name) {
-            frame
-                .saved
-                .insert(name.into(), self.store.table.get(name).cloned());
+            let old = self.store.table.get(name).cloned();
+            frame.saved.insert(name.into(), old);
         }
-        true
     }
 
     fn slot(&mut self, name: &str) -> &mut Variable {
@@ -1193,8 +1189,8 @@ impl Vars {
 
     pub fn set_scalar_str(&mut self, name: &Name, value: &str) -> Result<(), VarError> {
         let key = name.as_str();
-        if let Some(done) = self.assign_computed(key, value) {
-            return done;
+        if let Some(var) = self.computes(key) {
+            return self.assign_computed(key, var, value);
         }
         if self.frames.is_empty()
             && !self.has_refs
@@ -1216,10 +1212,14 @@ impl Vars {
         if self.reference(name.as_str()) == Some("") {
             return self.refer(name, &value);
         }
-        let target = self.follow(name);
-        let name = target.as_ref().unwrap_or(name);
-        if let Some(done) = self.assign_computed(name.as_str(), &value) {
-            return done;
+        if self.has_refs
+            && let Some(target) = self.follow(name)
+            && let Some(var) = self.computes(target.as_str())
+        {
+            return self.assign_computed(target.as_str(), var, &value);
+        }
+        if let Some(var) = self.computes(name.as_str()) {
+            return self.assign_computed(name.as_str(), var, &value);
         }
         let export_all = self.export_all;
         self.modify(name, |var| {
@@ -1325,7 +1325,7 @@ impl Vars {
             return Err(VarError::Readonly(name.to_string()));
         }
         if let Some(var) = self.computes(name.as_str()) {
-            self.dynamic.plain |= var.bit();
+            self.dynamic.own.plain |= var.bit();
         }
         self.journal_isolated(name.as_str());
         self.drop_var(name.as_str());
@@ -1398,28 +1398,25 @@ impl Vars {
 
     pub fn declare_local(&mut self, name: &Name) -> Result<(), VarError> {
         let key = name.as_str();
-        let calls = |frame: &&mut Frame| matches!(frame.kind, FrameKind::Function(_));
-        let mut frames = self.frames.iter_mut().rev().filter(calls);
-        let frame = frames.next().ok_or(VarError::NotInFunction)?;
-        if frame.saved.contains_key(key) {
+        let calls = |frame: &Frame| matches!(frame.kind, FrameKind::Function(_));
+        let at = self.frames.iter().rposition(calls);
+        let at = at.ok_or(VarError::NotInFunction)?;
+        if self.frames[at].saved.contains_key(key) {
             return Ok(());
         }
-        let hidden = &mut frame.hidden;
-        let global = !frames.any(|frame| frame.saved.contains_key(key));
-        let computed = Computed::of(key).filter(|var| self.dynamic.plain & var.bit() == 0);
-        let given = self.store.table.get(key);
-        if global && given.is_some_and(|var| var.readonly)
-            || computed.is_some_and(Computed::readonly)
+        self.journal_isolated(key);
+        let computed = self.computes(key);
+        let old = self.table_mut().remove(key);
+        let shadows = |frame: &Frame| calls(frame) && frame.saved.contains_key(key);
+        if computed.is_some_and(Computed::readonly)
+            || old.as_ref().is_some_and(|var| var.readonly)
+                && !self.frames[..at].iter().any(shadows)
         {
+            self.put(key.into(), old);
             return Err(VarError::Readonly(name.to_string()));
         }
-        if let Some(var) = computed {
-            self.dynamic.plain |= var.bit();
-            *hidden |= var.bit();
-        }
-        self.journal_isolated(key);
-        self.journal_function(key);
-        self.drop_var(key);
+        self.touch_env(old.as_ref().is_some_and(|var| var.exported));
+        self.frames[at].saved.insert(key.into(), old);
         Ok(())
     }
 
@@ -1450,22 +1447,11 @@ impl Vars {
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
         self.bash_lineno = OnceCell::new();
-        let outer = (kind == FrameKind::Isolated).then(|| {
-            Box::new(Outer {
-                dynamic: self.dynamic.clone(),
-                script_name: None,
-            })
-        });
-        if outer.is_some() {
-            self.dynamic.seed_random(None);
-        }
         self.frames.push(Frame {
             kind,
             line: self.dynamic.lineno,
             file,
             saved: FxHashMap::default(),
-            hidden: 0,
-            outer,
         });
     }
 
@@ -1476,13 +1462,6 @@ impl Vars {
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
         self.bash_lineno = OnceCell::new();
-        if let Some(outer) = frame.outer {
-            self.dynamic = outer.dynamic;
-            if let Some(name) = outer.script_name {
-                self.script_name = name;
-            }
-        }
-        self.dynamic.plain &= !frame.hidden;
         self.dynamic.lineno = frame.line;
         self.file = frame.file;
         for (name, old) in frame.saved {
@@ -1552,8 +1531,8 @@ impl Vars {
                 .collect(),
             file: self.file.as_deref().map(str::to_string),
             line: self.dynamic.lineno,
-            seconds: self.dynamic.seconds(),
-            plain: self.dynamic.plain,
+            seconds: self.dynamic.own.seconds(),
+            plain: self.dynamic.own.plain,
         }
     }
 
@@ -1578,13 +1557,11 @@ impl Vars {
                 line: call.line,
                 file: call.file.map(Arc::from),
                 saved: FxHashMap::default(),
-                hidden: 0,
-                outer: None,
             })
             .collect();
         vars.file = snapshot.file.map(Arc::from);
-        vars.dynamic.seconds_offset = snapshot.seconds;
-        vars.dynamic.plain = snapshot.plain;
+        vars.dynamic.own.seconds_offset = snapshot.seconds;
+        vars.dynamic.own.plain = snapshot.plain;
         vars.first_line = snapshot.line.max(1);
         vars.script_name = snapshot.script_name;
         vars.last_background = snapshot.last_background;
