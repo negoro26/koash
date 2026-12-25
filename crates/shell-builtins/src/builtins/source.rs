@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
 use shell_core::value::Status;
-use shell_core::{Flow, Session};
+use shell_core::{Endpoint, Flow, Session};
 
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
 use shell_core::exec::diagnostics::syntax_error_line;
-use shell_core::exec::pipeline::run_parsed;
+use shell_core::exec::pipeline::{read_endpoint, run_parsed};
 use shell_core::exec::sink::Sink;
 use shell_core::exec::traps;
 
@@ -48,6 +48,13 @@ fn locate(session: &Session, file: &str) -> PathBuf {
     session.cwd.join(file)
 }
 
+fn descriptor(file: &str) -> Option<u32> {
+    match file {
+        "/dev/stdin" => Some(0),
+        _ => file.strip_prefix("/dev/fd/")?.parse().ok(),
+    }
+}
+
 fn source_file(
     session: &mut Session,
     file: &str,
@@ -56,7 +63,12 @@ fn source_file(
     registry: &'static dyn Registry,
 ) -> Status {
     let path = locate(session, file);
-    let bytes = match std::fs::read(&path) {
+    let held = descriptor(file).and_then(|fd| session.fds.get(fd));
+    let read = match held {
+        Some(endpoint) if !matches!(endpoint, Endpoint::Closed) => read_endpoint(endpoint, None),
+        _ => std::fs::read(&path),
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(e) => {
             sink.stderr_line(&format!("koa: {file}: {}", super::fs_ops::describe(&e)));

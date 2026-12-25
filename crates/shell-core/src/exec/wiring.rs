@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
 
+use crate::sys::job_signals::{UntilEnding, armed_to_end, set_foreground};
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
 use crate::{
     ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Last, Session, SpawnError, Stream,
@@ -38,7 +39,26 @@ pub(crate) struct Launched {
     pub pgid: Option<Pid>,
     pub pids: Vec<Pid>,
     pub last_pid: Option<Pid>,
-    pub tracked: Option<Pid>,
+    pub tracked: Option<Tracked>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Tracked {
+    pgid: Pid,
+    outer: i32,
+}
+
+impl Tracked {
+    fn begin(session: &Session, pgid: Pid) -> Self {
+        session.kill.track(pgid);
+        let outer = set_foreground(pgid.as_raw());
+        Self { pgid, outer }
+    }
+
+    pub(crate) fn end(self, session: &Session) {
+        set_foreground(self.outer);
+        session.kill.untrack(self.pgid);
+    }
 }
 
 fn io_error(code: Code, what: &str, e: &io::Error) -> SpawnError {
@@ -84,7 +104,7 @@ fn feed<'scope, 'env>(
         return Ok(Some(reader));
     }
     spawn(scope, move || {
-        let mut writer = File::from(writer);
+        let mut writer = UntilEnding(File::from(writer));
         let _ = writer.write_all(&bytes);
     })?;
     Ok(Some(reader))
@@ -97,9 +117,15 @@ pub(crate) fn copy_files<'scope>(
     files: Vec<File>,
 ) -> io::Result<(OwnedFd, Copying<'scope>)> {
     let (reader, mut writer) = io::pipe()?;
+    let watched = armed_to_end();
     let copying = std::thread::Builder::new().spawn_scoped(plan.scope, move || {
         for mut file in files {
-            match io::copy(&mut file, &mut writer) {
+            let copied = if watched {
+                io::copy(&mut UntilEnding(file), &mut UntilEnding(&mut writer))
+            } else {
+                io::copy(&mut file, &mut writer)
+            };
+            match copied {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
                 Err(e) => return Err(e),
@@ -136,7 +162,7 @@ pub(crate) fn read_pipe_watching(
 ) -> io::Result<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().spawn_scoped(plan.scope, move || {
-        let _ = tx.send(read_bounded(File::from(fd), bound));
+        let _ = tx.send(read_fd(File::from(fd), bound));
     })?;
     loop {
         match rx.recv_timeout(STOP_POLL) {
@@ -156,7 +182,7 @@ pub(crate) fn read_pipe_watching(
 }
 
 fn drain_loop(endpoint: Endpoint, fd: OwnedFd) {
-    let mut reader = File::from(fd);
+    let mut reader = UntilEnding(File::from(fd));
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match reader.read(&mut buf) {
@@ -170,7 +196,15 @@ fn drain_loop(endpoint: Endpoint, fd: OwnedFd) {
     }
 }
 
-pub(crate) fn read_bounded(mut reader: impl Read, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
+pub(crate) fn read_fd(reader: impl Read + AsFd, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
+    if armed_to_end() {
+        read_bounded(UntilEnding(reader), bound)
+    } else {
+        read_bounded(reader, bound)
+    }
+}
+
+fn read_bounded(mut reader: impl Read, bound: Option<ReadBound>) -> io::Result<Vec<u8>> {
     match bound {
         Some(bound) => bound.read(reader),
         None => {
@@ -237,7 +271,10 @@ pub(crate) fn spawn_procsubst(
         .and_then(|rest| rest.strip_suffix(')'))
         .ok_or_else(|| fail("process substitution", &"malformed body"))?;
     let argv = detach::argv(ctx, body.to_string())?;
-    let state = session.trace_deeper(|s| detach::state_file(&s.handoff_with_jobs()))?;
+    session.vars.shift_level(1);
+    let state = session.trace_deeper(|s| detach::state_file(&s.handoff_with_jobs()));
+    session.vars.shift_level(-1);
+    let state = state?;
     let (reader, writer) = pipe().map_err(|e| fail("pipe", &e.diag.message))?;
     let mut shared = Vec::new();
     let mut stdio = |fds: &Fds, num: u32| -> Result<Stdio, StructuredDiagnostic> {
@@ -379,8 +416,9 @@ pub(crate) fn launch_external(
     launched.pids.push(pid);
     launched.last_pid = Some(pid);
     if grouped && !background {
-        session.kill.track(pgid);
-        launched.tracked = Some(pgid);
+        launched
+            .tracked
+            .get_or_insert_with(|| Tracked::begin(session, pgid));
     }
     Ok(())
 }
@@ -399,11 +437,17 @@ pub fn finish_foreground(
     summary: &str,
     existing_job: Option<usize>,
 ) -> Finished {
-    let outcome = wait_foreground(pids, watch);
+    let outcome = wait_foreground(pids, watch, pgid != session.shell_pgid);
     session.restore_terminal();
     let prior = existing_job
         .and_then(|id| session.jobs.iter().find(|j| j.id == id))
         .and_then(|job| job.last.status());
+    if outcome.ended {
+        return Finished {
+            status: session.last_status,
+            exits: Vec::new(),
+        };
+    }
     let last_status = outcome.watched.or(prior);
     let Some(stopped) = outcome.stopped else {
         if let Some(id) = existing_job {

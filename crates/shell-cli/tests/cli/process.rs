@@ -4,10 +4,13 @@
 )]
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 
 use crate::common::{KOA, Run, Scratch, Test, hermetic, koa, koa_cmd};
 
@@ -70,6 +73,45 @@ fn dash_c_children_stay_in_the_shells_process_group() -> Test {
             pid.to_string(),
             "{command}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_signal_runs_the_exit_trap_and_leaves_no_job_behind() -> Test {
+    let hold = "sh -c 'echo $$ > $0.new; mv $0.new $0; exec sleep 30'";
+    let scripts = [
+        format!("trap 'echo trap' EXIT; {hold} pid & wait"),
+        format!("trap 'echo trap' EXIT; x=$({hold} pid)"),
+        format!("x=$({hold} pid)"),
+        format!("(trap 'echo job' EXIT; {hold} pid) & wait"),
+    ];
+    for script in scripts {
+        let dir = Scratch::new("trap-term")?;
+        let koa = hermetic(KOA, &dir)
+            .args(["-c", &script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let start = Instant::now();
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+                break pid;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{script}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let group = Pid::from_raw(i32::try_from(koa.id())?);
+        killpg(group, Signal::SIGTERM)?;
+        let out = koa.wait_with_output()?;
+        assert_eq!(out.status.signal(), Some(15), "{script}");
+        let trapped = script.starts_with("trap");
+        assert_eq!(out.stdout == b"trap\n", trapped, "{script}");
+        let left = Path::new("/proc").join(pid.trim());
+        while std::fs::read(left.join("cmdline")).is_ok_and(|line| !line.is_empty()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{script}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(())
 }

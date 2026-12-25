@@ -9,9 +9,8 @@ use super::sink::{Base, Sink, Terminal};
 use super::spell;
 
 use crate::state::traps::signal_name;
-pub use crate::state::traps::{CHLD, DEBUG, ERR, RETURN};
-
-pub const EXIT: &str = "EXIT";
+pub use crate::state::traps::{CHLD, DEBUG, ERR, EXIT, RETURN};
+use crate::sys::job_signals::{is_ending, stand_down, take_ending};
 
 fn run(
     session: &mut Session,
@@ -194,7 +193,7 @@ pub(crate) fn fire_pending(
         };
         let name = signal_name(sig);
         let Some(text) = session.traps.get(name).cloned() else {
-            if session.shell() != 0 {
+            if session.shell() != 0 || is_ending(sig) {
                 crate::queue_signal(sig as i32);
             }
             continue;
@@ -233,13 +232,26 @@ pub(crate) fn run_exit_trap(
     };
     session.clear_exit();
     session.last_status = status;
+    let ended = if session.shell() == 0 {
+        stand_down()
+    } else {
+        take_ending()
+    };
     run(session, EXIT, &text, 1, terminal, registry);
+    if let Some(sig) = ended {
+        if session.shell() == 0 {
+            session.ended_by = Some(sig);
+        } else {
+            crate::queue_signal(sig as i32);
+        }
+    }
     session.exit_requested().unwrap_or(status)
 }
 
 pub fn finish(session: &mut Session, sink: &Base, registry: &'static dyn Registry) -> Status {
     session.fds.install_base(sink.endpoints());
     let status = run_exit_trap(session, sink.terminal(), registry);
+    session.ended_by = session.ended_by.or_else(stand_down);
     session.fds.retire_run();
     status
 }

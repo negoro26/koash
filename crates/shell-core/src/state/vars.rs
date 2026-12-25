@@ -223,6 +223,7 @@ enum Computed {
     Seconds,
     Lineno,
     BashPid,
+    Subshell,
     Ppid,
     Uid,
     Euid,
@@ -241,6 +242,7 @@ impl Computed {
             "SECONDS" => Self::Seconds,
             "LINENO" => Self::Lineno,
             "BASHPID" => Self::BashPid,
+            "BASH_SUBSHELL" => Self::Subshell,
             "PPID" => Self::Ppid,
             "UID" => Self::Uid,
             "EUID" => Self::Euid,
@@ -368,6 +370,8 @@ pub fn epoch_now() -> i64 {
 pub(crate) struct Identity {
     pid: i32,
     parent: i32,
+    #[serde(default)]
+    level: i32,
 }
 
 impl Identity {
@@ -375,6 +379,7 @@ impl Identity {
         Self {
             pid: nix::unistd::getpid().as_raw(),
             parent: nix::unistd::getppid().as_raw(),
+            level: 0,
         }
     }
 }
@@ -382,6 +387,7 @@ impl Identity {
 #[derive(Debug, Clone)]
 struct Dynamic {
     inherited: Option<Identity>,
+    level: i32,
     random: Cell<Option<u64>>,
     started: Instant,
     started_epoch: i64,
@@ -393,6 +399,7 @@ impl Default for Dynamic {
     fn default() -> Self {
         Self {
             inherited: None,
+            level: 0,
             random: Cell::new(None),
             started: Instant::now(),
             started_epoch: epoch_now(),
@@ -404,7 +411,10 @@ impl Default for Dynamic {
 
 impl Dynamic {
     fn identity(&self) -> Identity {
-        self.inherited.unwrap_or_else(Identity::of_process)
+        Identity {
+            level: self.level,
+            ..self.inherited.unwrap_or_else(Identity::of_process)
+        }
     }
 
     fn next_random(&self) -> u64 {
@@ -425,6 +435,7 @@ impl Dynamic {
         let number = text.trim().parse::<i64>().unwrap_or(0);
         match var {
             Computed::Random => self.random.set(Some(number as u64)),
+            Computed::Subshell => self.level = number as i32,
             Computed::Seconds => {
                 self.started = Instant::now();
                 self.seconds_offset = number;
@@ -442,6 +453,7 @@ impl Dynamic {
                 (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
             }
             Computed::Lineno => self.lineno.to_string(),
+            Computed::Subshell => self.level.to_string(),
             Computed::BashPid => std::process::id().to_string(),
             Computed::Ppid => self.identity().parent.to_string(),
             Computed::Uid => nix::unistd::getuid().to_string(),
@@ -847,6 +859,19 @@ impl Vars {
 
     pub(crate) fn set_identity(&mut self, identity: Identity) {
         self.dynamic.inherited = Some(identity);
+        self.dynamic.level = identity.level;
+    }
+
+    pub(crate) fn level(&self) -> i32 {
+        self.dynamic.level
+    }
+
+    pub(crate) fn set_level(&mut self, level: i32) {
+        self.dynamic.level = level;
+    }
+
+    pub(crate) fn shift_level(&mut self, by: i32) {
+        self.dynamic.level = self.dynamic.level.wrapping_add(by);
     }
 
     pub fn last_background(&self) -> Option<i32> {

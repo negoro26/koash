@@ -1,4 +1,4 @@
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -338,3 +338,8 @@ pub fn decimal(n: i64, buf: &mut [u8; 20]) -> &str {
 #[cfg(test)]
 #[path = "../../tests/unit/state/io.rs"]
 mod decimal_tests;
+
+pub fn own_stdin() -> std::io::Result<std::fs::File> {
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    Ok(fd.into())
+}

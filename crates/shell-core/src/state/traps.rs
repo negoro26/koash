@@ -4,12 +4,23 @@ use std::ops::Deref;
 use nix::sys::signal::Signal;
 
 use crate::Session;
-use crate::sys::job_signals::{Disposition, armed_signals, dispose, pending_signals};
+use crate::sys::job_signals::{
+    Disposition, armed_signals, die_of, dispose, disposition, ends_script, pending_signals,
+    take_ending,
+};
 
 pub const CHLD: &str = "CHLD";
 pub const DEBUG: &str = "DEBUG";
 pub const ERR: &str = "ERR";
 pub const RETURN: &str = "RETURN";
+pub const EXIT: &str = "EXIT";
+
+const ENDINGS: [Signal; 4] = [
+    Signal::SIGALRM,
+    Signal::SIGHUP,
+    Signal::SIGINT,
+    Signal::SIGTERM,
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct Traps {
@@ -75,6 +86,9 @@ impl Session {
         if let Some(sig) = catchable(name) {
             self.arm(sig);
         }
+        if name == EXIT {
+            ENDINGS.into_iter().for_each(|sig| self.arm(sig));
+        }
     }
 
     fn arm(&self, sig: Signal) {
@@ -84,8 +98,35 @@ impl Session {
         match self.traps.get(signal_name(sig)) {
             Some(action) if action.is_empty() => dispose(sig, Disposition::Ignored),
             Some(_) => dispose(sig, Disposition::Queued),
-            None if self.shell == 0 => dispose(sig, Disposition::Original),
+            None if self.ends_with_trap(sig) => dispose(
+                sig,
+                if sig == Signal::SIGALRM {
+                    Disposition::Late
+                } else {
+                    Disposition::Ending
+                },
+            ),
+            None if self.shell == 0 => self.release(sig),
             None => {}
+        }
+    }
+
+    fn ends_with_trap(&self, sig: Signal) -> bool {
+        ends_script(sig)
+            && self
+                .traps
+                .get(EXIT)
+                .is_some_and(|action| !action.is_empty())
+            && (self.shell == 0 || disposition(sig) == Disposition::Original)
+    }
+
+    fn release(&self, sig: Signal) {
+        let ended = (disposition(sig) == Disposition::Ending)
+            .then(take_ending)
+            .flatten();
+        dispose(sig, Disposition::Original);
+        if let Some(ended) = ended {
+            die_of(ended);
         }
     }
 

@@ -28,6 +28,7 @@ fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
             name.to_string(),
             format!("{name} is a function\n{}", definition(name, function)),
         ),
+        Resolved::Keyword => (name.to_string(), format!("{name} is a shell keyword")),
         Resolved::Builtin => (name.to_string(), format!("{name} is a shell builtin")),
         Resolved::External(path) => {
             let path = path.to_string_lossy().into_owned();

@@ -93,7 +93,11 @@ fn interruption(session: &Session) -> Option<Status> {
     if INTERRUPTED.swap(false, Ordering::SeqCst) {
         return Some(Status::INTERRUPTED);
     }
-    session.trapped_signal().map(Status::signaled)
+    match shell_core::ending_signal() {
+        Some(Signal::SIGINT) => Some(Status::INTERRUPTED),
+        Some(_) => Some(session.last_status),
+        None => session.trapped_signal().map(Status::signaled),
+    }
 }
 
 #[derive(Clone, Copy)]

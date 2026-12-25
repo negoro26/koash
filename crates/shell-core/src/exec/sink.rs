@@ -5,7 +5,8 @@ use std::sync::mpsc::Sender;
 use nix::sys::stat::fstat;
 use nix::unistd::{Whence, lseek};
 
-use crate::state::io::write_offset;
+use crate::state::io::{own_stdin, write_offset};
+use crate::sys::job_signals::until_ending;
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
 use crate::{Chunk, Endpoint, Fds, Stream, WriteFaults};
 
@@ -224,10 +225,10 @@ pub fn open_stdin_reader(fds: &Fds) -> io::Result<Option<(Box<dyn io::Read>, boo
         Some(Endpoint::File(fd)) => {
             let file = std::fs::File::from(fd.try_clone()?);
             let regular = file.metadata().is_ok_and(|m| m.is_file());
-            Ok(Some((Box::new(file), regular)))
+            Ok(Some((until_ending(file), regular)))
         }
         Some(Endpoint::Tty(Stream::In)) if !nix::unistd::isatty(0).unwrap_or(true) => {
-            Ok(Some((Box::new(io::stdin()), false)))
+            Ok(Some((until_ending(own_stdin()?), false)))
         }
         _ => Ok(None),
     }

@@ -22,9 +22,12 @@ record! {
 
 static SIGNATURE: Signature = Signature {
     name: "type",
-    description: "Describe how each command name would be interpreted (alias, function, builtin, external)",
+    description: "Describe how each command name would be interpreted (alias, keyword, function, builtin, external)",
     flags: &[
-        Flag::short_switch('t', "print only the kind: alias, function, builtin or file"),
+        Flag::short_switch(
+            't',
+            "print only the kind: alias, keyword, function, builtin or file",
+        ),
         Flag::short_switch('p', "print the path only when the name runs a file"),
         Flag::short_switch(
             'P',
@@ -32,7 +35,7 @@ static SIGNATURE: Signature = Signature {
         ),
         Flag::short_switch(
             'a',
-            "list every match: alias, function, builtin and each file on PATH",
+            "list every match: alias, keyword, function, builtin and each file on PATH",
         ),
     ],
     columns: <TypeRow<'static> as Record>::COLUMNS,
@@ -94,6 +97,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                     let text;
                     let (kind, detail) = match resolved {
                         Resolved::Alias(val) => ("alias", val),
+                        Resolved::Keyword => ("keyword", ""),
                         Resolved::Function(function) => {
                             text = definition(name, function);
                             ("function", text.as_str())
@@ -109,6 +113,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
                 (Mode::Kind, resolved) => {
                     let kind = match resolved {
                         Resolved::Alias(_) => "alias",
+                        Resolved::Keyword => "keyword",
                         Resolved::Function(_) => "function",
                         Resolved::Builtin => "builtin",
                         Resolved::External(_) => "file",
@@ -143,14 +148,21 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
 
 pub(super) enum Resolved<'a> {
     Alias(&'a str),
+    Keyword,
     Function(&'a Function),
     Builtin,
     External(PathBuf),
 }
 
+fn is_keyword(name: &str) -> bool {
+    name == "select" || shell_syntax::reserved::lookup(name).is_some()
+}
+
 pub(super) fn resolve<'a>(session: &'a Session, name: &str) -> Option<Resolved<'a>> {
     if let Some(val) = session.aliases.get(name) {
         Some(Resolved::Alias(val.as_str()))
+    } else if is_keyword(name) {
+        Some(Resolved::Keyword)
     } else if let Some(function) = session.function(name) {
         Some(Resolved::Function(function))
     } else if lookup(name).is_some() || shell_core::exec::INTERPRETER_BUILTINS.contains(&name) {
@@ -164,6 +176,9 @@ fn resolve_all<'a>(session: &'a Session, name: &str) -> Vec<Resolved<'a>> {
     let mut found = Vec::new();
     if let Some(val) = session.aliases.get(name) {
         found.push(Resolved::Alias(val.as_str()));
+    }
+    if is_keyword(name) {
+        found.push(Resolved::Keyword);
     }
     if let Some(function) = session.function(name) {
         found.push(Resolved::Function(function));
@@ -186,6 +201,7 @@ fn type_lines(batch: &RecordBatch, out: &mut Vec<u8>) {
         let detail = row.get(2).as_str().unwrap_or_default();
         let line = match kind {
             "builtin" => format!("{name} is a shell builtin"),
+            "keyword" => format!("{name} is a shell keyword"),
             "external" => format!("{name} is {detail}"),
             "alias" => format!("{name} is aliased to `{detail}'"),
             "function" => format!("{name} is a function\n{detail}"),
