@@ -3,7 +3,8 @@ use std::cell::{Cell, LazyCell, OnceCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::Arc;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
@@ -15,6 +16,18 @@ use crate::state::options::{Options, Scope};
 
 const DEFAULT_IFS: &str = " \t\n";
 const BASH_VERSION: &str = "5.3.0(1)-release";
+const BASH_VERSINFO: [&str; 6] = ["5", "3", "0", "1", "release", MACHTYPE];
+const MACHTYPE: &str = if cfg!(target_arch = "aarch64") {
+    "aarch64-unknown-linux-gnu"
+} else {
+    "x86_64-pc-linux-gnu"
+};
+static GROUPS: LazyLock<Variable> = LazyLock::new(|| {
+    let own = nix::unistd::getgid();
+    let others = nix::unistd::getgroups().unwrap_or_default();
+    let ids = std::iter::once(own).chain(others.into_iter().filter(|id| *id != own));
+    Variable::list(ids.map(|id| id.to_string()))
+});
 
 type EnvPairs = Arc<[(OsString, OsString)]>;
 type PipeStatus = (OnceCell<Variable>, Option<Status>);
@@ -200,6 +213,7 @@ enum EnvView {
 #[derive(Debug, Clone, Copy)]
 enum Computed {
     Random,
+    Srandom,
     Seconds,
     Lineno,
     BashPid,
@@ -217,6 +231,7 @@ impl Computed {
         }
         Some(match name {
             "RANDOM" => Self::Random,
+            "SRANDOM" => Self::Srandom,
             "SECONDS" => Self::Seconds,
             "LINENO" => Self::Lineno,
             "BASHPID" => Self::BashPid,
@@ -242,6 +257,15 @@ impl Computed {
             self,
             Self::Ppid | Self::Uid | Self::Euid | Self::ShellOpts | Self::BashOpts
         )
+    }
+}
+
+impl Variable {
+    fn list(items: impl Iterator<Item = String>) -> Self {
+        Self {
+            value: VarValue::Indexed((0..).zip(items).collect()),
+            ..Self::default()
+        }
     }
 }
 
@@ -319,6 +343,15 @@ impl Store {
     }
 }
 
+fn system_random() -> u32 {
+    RandomState::new().hash_one(0u8) as u32
+}
+
+static VERSINFO: LazyLock<Variable> = LazyLock::new(|| Variable {
+    readonly: true,
+    ..Variable::list(BASH_VERSINFO.into_iter().map(str::to_string))
+});
+
 pub fn epoch_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -377,6 +410,7 @@ impl Dynamic {
     fn read(&self, var: Computed, options: &Options) -> String {
         match var {
             Computed::Random => self.next_random().to_string(),
+            Computed::Srandom => system_random().to_string(),
             Computed::Seconds => {
                 (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
             }
@@ -442,6 +476,7 @@ pub struct Vars {
     pipestatus_single: Option<Status>,
     funcname: OnceCell<Variable>,
     bash_source: OnceCell<Variable>,
+    bash_lineno: OnceCell<Variable>,
     frames: Vec<Frame>,
     file: Option<Arc<str>>,
     first_line: u32,
@@ -462,6 +497,7 @@ impl Clone for Vars {
             pipestatus_single: self.pipestatus_single,
             funcname: OnceCell::new(),
             bash_source: OnceCell::new(),
+            bash_lineno: OnceCell::new(),
             frames: self.frames.clone(),
             file: self.file.clone(),
             first_line: self.first_line,
@@ -498,6 +534,7 @@ impl Vars {
             pipestatus_single: None,
             funcname: OnceCell::new(),
             bash_source: OnceCell::new(),
+            bash_lineno: OnceCell::new(),
             frames: Vec::new(),
             file: None,
             first_line: 1,
@@ -638,44 +675,45 @@ impl Vars {
 
     pub fn get(&self, name: &str) -> Option<&Variable> {
         let name = self.resolved(name);
-        if matches!(name.as_bytes().first(), Some(b'P' | b'F' | b'B'))
-            && matches!(name, "PIPESTATUS" | "FUNCNAME" | "BASH_SOURCE")
+        if matches!(name.as_bytes().first(), Some(b'P' | b'F' | b'B' | b'G'))
+            && let Some(computed) = self.computed(name)
         {
-            return self.computed(name);
+            return computed;
         }
         self.store.table.get(name)
     }
 
     #[cold]
     #[inline(never)]
-    fn computed(&self, name: &str) -> Option<&Variable> {
-        if name == "PIPESTATUS" {
-            if let Some(code) = self.pipestatus_single {
-                return Some(self.pipestatus.get_or_init(|| Variable {
-                    value: VarValue::Indexed(BTreeMap::from([(0, code.to_string())])),
-                    ..Variable::default()
-                }));
+    fn computed(&self, name: &str) -> Option<Option<&Variable>> {
+        Some(match name {
+            "PIPESTATUS" => match self.pipestatus_single {
+                Some(code) => {
+                    let list = || Variable::list(std::iter::once(code.to_string()));
+                    Some(self.pipestatus.get_or_init(list))
+                }
+                None => self.pipestatus.get().filter(|v| v.value.is_set()),
+            },
+            "FUNCNAME" => self.in_function().then(|| {
+                let names = self.calls().map(|(name, _)| name).chain(["main"]);
+                let list = || Variable::list(names.map(str::to_string));
+                self.funcname.get_or_init(list)
+            }),
+            "BASH_LINENO" => {
+                let lines = self.calls().map(|(_, frame)| frame.line).chain([0]);
+                let list = || Variable::list(lines.map(|line| line.to_string()));
+                Some(self.bash_lineno.get_or_init(list))
             }
-            return self.pipestatus.get().filter(|v| v.value.is_set());
-        }
-        if name == "FUNCNAME" {
-            return self.in_function().then(|| {
-                let names = self.calls().map(|(name, _)| name.to_string());
-                self.funcname.get_or_init(|| Variable {
-                    value: VarValue::Indexed(
-                        (0..).zip(names.chain(["main".to_string()])).collect(),
-                    ),
-                    ..Variable::default()
-                })
-            });
-        }
-        let current = self.file.as_ref()?;
-        let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
-        let files = std::iter::once(current).chain(callers);
-        Some(self.bash_source.get_or_init(|| Variable {
-            value: VarValue::Indexed((0..).zip(files.map(ToString::to_string)).collect()),
-            ..Variable::default()
-        }))
+            "BASH_SOURCE" => self.file.as_ref().map(|current| {
+                let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
+                let files = std::iter::once(current).chain(callers);
+                let list = || Variable::list(files.map(ToString::to_string));
+                self.bash_source.get_or_init(list)
+            }),
+            "BASH_VERSINFO" => Some(&*VERSINFO),
+            "GROUPS" => Some(&*GROUPS),
+            _ => return None,
+        })
     }
 
     pub fn scalar(&self, name: &str, options: &Options) -> Option<Cow<'_, str>> {
@@ -881,6 +919,9 @@ impl Vars {
             let result = f(var);
             (result, exported || var.exported)
         } else {
+            if key == "BASH_VERSINFO" {
+                return Err(VarError::Readonly(name.to_string()));
+            }
             let mut var = Variable::default();
             let result = f(&mut var);
             let exported = var.exported;
@@ -1145,6 +1186,7 @@ impl Vars {
     fn enter(&mut self, kind: FrameKind, file: Option<Arc<str>>) {
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
+        self.bash_lineno = OnceCell::new();
         self.frames.push(Frame {
             kind,
             line: self.dynamic.lineno,
@@ -1159,6 +1201,7 @@ impl Vars {
         };
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
+        self.bash_lineno = OnceCell::new();
         self.dynamic.lineno = frame.line;
         self.file = frame.file;
         for (name, old) in frame.saved {
