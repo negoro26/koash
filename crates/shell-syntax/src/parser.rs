@@ -79,6 +79,9 @@ pub struct Parser<'a> {
     pub(crate) leads: bool,
     pub(crate) expanded: bool,
     pub(crate) misread_number: bool,
+    pub(crate) in_subst: bool,
+    pub(crate) complete: bool,
+    pub(crate) cut_short: Vec<(usize, String)>,
     pub(crate) last_end: usize,
 }
 
@@ -100,6 +103,9 @@ impl<'a> Parser<'a> {
             leads: false,
             expanded: false,
             misread_number: false,
+            in_subst: false,
+            complete: false,
+            cut_short: Vec::new(),
             last_end: 0,
         }
     }
@@ -154,6 +160,7 @@ impl<'a> Parser<'a> {
             hint: (!hint.is_empty()).then(|| hint.to_string()),
             at_eof,
             effects: None,
+            delimiter: None,
         })
     }
 
@@ -295,6 +302,7 @@ impl<'a> Parser<'a> {
         };
         Ok(Program {
             items,
+            warnings: self.cut_short_warnings(),
             source: self.src.to_string(),
             span,
         })
@@ -963,6 +971,7 @@ impl<'a> Parser<'a> {
             hint: Some("assign the array first, then use the variable".to_string()),
             at_eof: false,
             effects: None,
+            delimiter: None,
         }))
     }
 

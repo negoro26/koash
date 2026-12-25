@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 use serde::{Deserialize, Serialize};
+use shell_syntax::Span;
 use shell_syntax::ast::Command;
 
 use crate::policy::confine::Ceiling;
@@ -11,7 +12,7 @@ use crate::state::io::Fds;
 use crate::state::options::Options;
 use crate::state::session::{Flow, Function, Functions, JobNote, Session};
 use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
-use crate::state::vars::{FrameKind, Identity, Vars, VarsSnapshot};
+use crate::state::vars::{Computable, FrameKind, Identity, Vars, VarsSnapshot};
 use crate::stored_path;
 
 mod function_text {
@@ -199,6 +200,8 @@ struct Saved {
     shell: u32,
     jobs_from: usize,
     last_background: Option<i32>,
+    command: Span,
+    computable: Computable,
     level: i32,
 }
 
@@ -280,6 +283,8 @@ impl Session {
             shell: self.shell,
             jobs_from: self.jobs_from,
             last_background: self.vars.last_background(),
+            command: self.command,
+            computable: self.vars.enter_subshell(),
             level: self.vars.level(),
         };
         self.options.unbound_status = Status::FAILURE;
@@ -305,6 +310,8 @@ impl Session {
         self.rearm_traps();
         self.jobs_from = saved.jobs_from;
         self.vars.set_last_background(saved.last_background);
+        self.command = saved.command;
+        self.vars.leave_subshell(saved.computable);
         self.flow = Flow::Next;
         self.last_status = status;
     }

@@ -11,13 +11,14 @@ use shell_syntax::ast::{
     ParamOp, RedirectKind, ReplaceMode, Special, Subscript, Transform, Word, WordPart,
 };
 use shell_syntax::{Span, ansi_decode, parse_prompt};
+use std::io::ErrorKind;
 
 use super::detach;
 use super::diagnostics::diag;
 use super::pipeline::{Ctx, run_apart, run_list};
 use super::quote::{Quote, assignment_rhs, pairs, quote};
 use super::transform::{change_case, decode_prompt};
-use super::traps::run_exit_trap;
+use super::traps::{current_command, run_exit_trap};
 use super::xtrace;
 use crate::sys::job_signals::ending_signal;
 
@@ -844,6 +845,7 @@ impl<'a> Expander<'a> {
         let name = self.string(&redir.target)?;
         Ok(Some(match std::fs::read(self.session.cwd.join(&name)) {
             Ok(bytes) => (Status::OK, bytes),
+            Err(e) if e.kind() == ErrorKind::IsADirectory => (Status::OK, Vec::new()),
             Err(e) => {
                 let diag = StructuredDiagnostic::new(
                     Code::Redir,
@@ -909,6 +911,7 @@ impl<'a> Expander<'a> {
                     .last_background()
                     .map_or(Val::Unset, |pid| Val::One(pid.to_string())),
                 Special::ShellName => Val::Unset,
+                Special::CurrentCommand => Val::One(current_command(session, self.ctx)),
             },
             Param::Element { name, index } => Val::Many(
                 session
@@ -926,6 +929,10 @@ impl<'a> Expander<'a> {
             (Some(VarValue::Indexed(m)), Key::Index(i)) => m.get(i).cloned(),
             (Some(VarValue::Assoc(m)), Key::Text(k)) => m.get(k).cloned(),
             (Some(VarValue::Scalar(s)), Key::Index(0)) => Some(s.clone()),
+            (None, Key::Index(0)) => {
+                let text = self.session.vars.scalar(name, &self.session.options);
+                text.map(std::borrow::Cow::into_owned)
+            }
             _ => None,
         }
     }
@@ -1036,12 +1043,10 @@ impl<'a> Expander<'a> {
                 return self.emit(Val::Many(keys, joined), quoted, out);
             }
             (ParamOp::Prefixed { joined }, Param::Named(prefix)) => {
-                let names = self.session.vars.snapshot().vars;
-                let names = names
-                    .into_iter()
-                    .filter(|(k, v)| k.starts_with(prefix.as_str()) && v.is_set())
-                    .map(|(k, _)| k)
-                    .collect();
+                let names = self.session.vars.names();
+                let names = names.filter(|name| name.starts_with(prefix.as_str()));
+                let mut names: Vec<String> = names.map(str::to_string).collect();
+                names.sort_unstable();
                 return self.emit(Val::Many(names, *joined), quoted, out);
             }
             (ParamOp::Invalid, _) => {
@@ -1572,8 +1577,7 @@ impl<'a> Expander<'a> {
     }
 
     pub fn assign_scalar(&mut self, name: &Name, text: String, append: bool) -> Expanded<()> {
-        let vars = &self.session.vars;
-        if !vars.get(name.as_str()).is_some_and(|v| v.integer) {
+        if !self.session.vars.is_integer(name.as_str()) {
             if append {
                 self.session.vars.append_scalar(name, &text)?;
             } else {
@@ -1586,8 +1590,8 @@ impl<'a> Expander<'a> {
             let existing = self
                 .session
                 .vars
-                .get_scalar(name.as_str())
-                .map(str::to_string);
+                .scalar(name.as_str(), &self.session.options)
+                .map(std::borrow::Cow::into_owned);
             n = n.wrapping_add(match existing {
                 Some(text) => self.arith_text(&text)?,
                 None => 0,

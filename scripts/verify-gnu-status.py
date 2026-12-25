@@ -160,7 +160,7 @@ CASES = {
         ("find d -name 'b*'", SORTED), ("find d -iname 'B*'", SORTED), ("find d -maxdepth 1", SORTED),
         ("find d -maxdepth 0", SORTED), ("find empty", SORTED), ("find f", SORTED), ("find f d", SORTED),
         ("find d -name sub -type d", SORTED), ("find . -bogus", LIST), ("find d -maxdepth x", USAGE),
-        ("find d -type x", USAGE), ("find locked", SORTED), ("find missing | wc -l", LIST),
+        ("find d -type x", LIST), ("find locked", SORTED), ("find missing | wc -l", LIST),
         ("find d -name zzz | wc -l", LIST), ("find d -name zzz | grep -c .", LIST), ("find -L link", LIST),
         ("find d -empty", SORTED), ("find d -delete", LIST), ("find d -name a -print", SORTED),
         ("find . -type f", SORTED), ("find . -name '.*'", SORTED), ("find ign", SORTED),

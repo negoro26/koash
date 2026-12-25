@@ -16,6 +16,7 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('P', "print the physical directory, symlinks resolved"),
     ],
     columns: <PwdRow<'static> as Record>::COLUMNS,
+    options_first: true,
     ..Signature::BASE
 };
 

@@ -20,6 +20,7 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('s', "stopped jobs only"),
     ],
     placement: Placement::Unlisted,
+    options_first: true,
     ..Signature::BASE
 };
 

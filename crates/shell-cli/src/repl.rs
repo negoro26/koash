@@ -35,9 +35,6 @@ pub fn run_interactive(force_tsp: bool, startup_file: StartupFile, flags: Flags)
         }
     };
     shell_core::forward_to_jobs(session.interactive());
-    session
-        .vars
-        .set_last_arg(&crate::run::invoked_path(&session));
     for (id, on) in flags {
         session.set_option(id, on);
     }

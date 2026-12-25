@@ -17,6 +17,8 @@ pub struct SyntaxError {
     #[serde(skip)]
     pub at_eof: bool,
     #[serde(skip)]
+    pub delimiter: Option<String>,
+    #[serde(skip)]
     pub effects: Option<Box<Arith>>,
 }
 

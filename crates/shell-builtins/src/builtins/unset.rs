@@ -4,6 +4,7 @@ use shell_core::value::Status;
 use shell_core::{Key, Session, VarError, VarValue};
 use shell_syntax::ast::Name;
 
+use super::common::letters;
 use super::let_::evaluate;
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Registry, Signature};
@@ -26,21 +27,24 @@ fn unset_alone(
     sink: &Sink,
     registry: &'static dyn Registry,
 ) -> Status {
-    let mut only = None;
-    let mut rest = args;
-    while let [flag, after @ ..] = rest {
-        match flag.as_str() {
-            "-f" => only = Some(Kind::Function),
-            "-v" => only = Some(Kind::Variable),
-            "-n" => only = Some(Kind::Reference),
-            "--" => {
-                rest = after;
-                break;
-            }
-            _ => break,
+    let (flags, rest) = match letters(args, "fnv") {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            sink.stderr_line(&format!("koa: unset: -{flag}: invalid option"));
+            sink.stderr_line("koa: unset: usage: unset [-f] [-v] [-n] [name ...]");
+            return Status::USAGE;
         }
-        rest = after;
+    };
+    if flags.contains('f') && flags.contains('v') {
+        sink.stderr_line("koa: unset: cannot simultaneously unset a function and a variable");
+        return Status::FAILURE;
     }
+    let only = match flags.as_str() {
+        "" => None,
+        flags if flags.contains('f') => Some(Kind::Function),
+        flags if flags.contains('n') => Some(Kind::Reference),
+        _ => Some(Kind::Variable),
+    };
     let ctx = Ctx::new(sink.terminal(), registry, "");
     let mut status = Status::OK;
     for arg in rest {
@@ -67,7 +71,7 @@ fn unset_one(
 ) -> Result<(), String> {
     let is_function = session.functions.contains_key(arg);
     if only == Some(Kind::Function)
-        || only.is_none() && is_function && session.vars.get(arg).is_none()
+        || only.is_none() && is_function && !session.vars.is_declared(arg)
     {
         if session
             .function(arg)
@@ -84,7 +88,12 @@ fn unset_one(
         Some((base, index)) => (base, Some(index)),
         None => (arg, None),
     };
-    let name = Name::parse(base).ok_or_else(|| format!("`{arg}': not a valid identifier"))?;
+    let Some(name) = Name::parse(base) else {
+        return match only {
+            Some(Kind::Variable) => Err(format!("`{arg}': not a valid identifier")),
+            _ => Ok(()),
+        };
+    };
     if only == Some(Kind::Reference) && session.vars.reference(base).is_some() {
         session.vars.drop_reference(&name, false);
         return Ok(());

@@ -15,6 +15,7 @@ static PUSHD_SIG: Signature = Signature {
     description: "Push current directory onto the directory stack and change to DIR",
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -23,6 +24,7 @@ static POPD_SIG: Signature = Signature {
     description: "Pop top directory from the directory stack and change to it",
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -31,6 +33,7 @@ static DIRS_SIG: Signature = Signature {
     description: "Print the directory stack on one line",
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 

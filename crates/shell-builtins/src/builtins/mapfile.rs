@@ -47,6 +47,7 @@ static SIGNATURE: Signature = Signature {
     ],
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 

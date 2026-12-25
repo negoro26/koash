@@ -706,7 +706,7 @@
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "23fc5552df4e6c38",
+   "Session::blank": "3def544bdf8d7b26",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
@@ -719,7 +719,7 @@
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "5c26cc9fb98a95d9"
+   "struct Session": "2087f57920125064"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "5d8a7a608e7244ae",
@@ -798,7 +798,7 @@
    "fn new_session": "cca3115c5f878625",
    "fn pin_ceiling": "49f05daaca1b6cc3",
    "fn take": "3fd3f5768e38ac5b",
-   "fn vet": "5b5d74a4f8153208"
+   "fn vet": "fa2d1f64c125483d"
   },
   "crates/shell-rpc/src/server/policy.rs": {
    "const DYNAMIC_COMMANDS": "cf4bf758824c62d4",

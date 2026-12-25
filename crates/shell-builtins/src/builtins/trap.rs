@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use shell_core::Session;
 use shell_core::value::Status;
 
+use super::common::letters;
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Signature, TxPolicy};
 use shell_core::exec::quote::{Quote, quote};
@@ -59,24 +60,29 @@ fn listing(session: &Session) -> String {
 }
 
 fn run_trap(session: &mut Session, args: &[String], sink: &Sink) -> Status {
-    match args {
-        [dashes, rest @ ..] if dashes == "--" => set_traps(session, rest, sink),
-        [flag, specs @ ..] if flag == "-p" => {
-            let specs = match specs {
-                [dashes, rest @ ..] if dashes == "--" => rest,
-                _ => specs,
-            };
-            print_traps(session, specs, sink)
+    let (flags, rest) = match letters(args, "lpP") {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            sink.stderr_line(&format!("koa: trap: -{flag}: invalid option"));
+            sink.stderr_line("koa: trap: usage: trap [-Plp] [[action] signal_spec ...]");
+            return Status::USAGE;
         }
-        [flag] if flag == "-l" => {
-            sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
-            Status::OK
-        }
-        _ => set_traps(session, args, sink),
+    };
+    if flags.contains('l') {
+        sink.stdout(format!("{}\n", SIGNALS.join(" ")).into_bytes());
+        return Status::OK;
     }
+    if flags.contains('P') && rest.is_empty() {
+        sink.stderr_line("koa: trap: -P requires at least one signal name");
+        return Status::USAGE;
+    }
+    if flags.contains(['p', 'P']) {
+        return print_traps(session, rest, flags.contains('P'), sink);
+    }
+    set_traps(session, rest, sink)
 }
 
-fn print_traps(session: &Session, specs: &[String], sink: &Sink) -> Status {
+fn print_traps(session: &Session, specs: &[String], bare: bool, sink: &Sink) -> Status {
     if specs.is_empty() {
         sink.stdout(listing(session).into_bytes());
         return Status::OK;
@@ -90,6 +96,10 @@ fn print_traps(session: &Session, specs: &[String], sink: &Sink) -> Status {
             continue;
         };
         if let Some(command) = session.traps.get(&name) {
+            if bare {
+                let _ = writeln!(out, "{command}");
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "trap -- {} {}",

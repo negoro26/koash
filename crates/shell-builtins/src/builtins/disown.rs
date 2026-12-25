@@ -16,6 +16,7 @@ static SIGNATURE: Signature = Signature {
     ],
     strict_options: true,
     placement: Placement::SoleStage,
+    options_first: true,
     ..Signature::BASE
 };
 

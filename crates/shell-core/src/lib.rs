@@ -19,7 +19,9 @@ pub use state::session::{
     FinishedJob, Flow, Function, Job, JobState, Last, Refusal, Reports, Session, cap_process,
     own_forks_follow_ulimit,
 };
-pub use state::vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};
+pub use state::vars::{
+    CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable, Vars,
+};
 pub use sys::exec::{
     ChildGroup, ExecOptions, ExternalSpec, SpawnError, adopt_descriptors, close_inherited,
     find_executable, find_executables, group_stopped, reap_background_jobs,

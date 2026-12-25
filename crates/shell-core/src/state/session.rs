@@ -335,6 +335,7 @@ pub struct Session {
     pub traps: Traps,
     pub ignored_on_entry: HashSet<String>,
     pub last_status: Status,
+    pub(crate) command: shell_syntax::Span,
     pub shell_pgid: Pid,
     pub(crate) terminal: Option<Terminal>,
     pub jobs: Vec<Job>,
@@ -384,6 +385,17 @@ pub struct Session {
     pub(crate) hard_limits: BTreeMap<i32, u64>,
 }
 
+fn invoked_path(session: &Session) -> PathBuf {
+    let invoked = std::env::args_os().next().unwrap_or_default();
+    let path = if invoked.as_encoded_bytes().contains(&b'/') {
+        Some(PathBuf::from(invoked))
+    } else {
+        crate::find_executable(session, &invoked.to_string_lossy())
+    };
+    path.or_else(|| std::env::current_exe().ok())
+        .unwrap_or_default()
+}
+
 impl Session {
     pub(crate) fn blank(cwd: PathBuf, vars: Vars) -> Self {
         Self {
@@ -397,6 +409,7 @@ impl Session {
             traps: Traps::default(),
             ignored_on_entry: HashSet::new(),
             last_status: Status::OK,
+            command: shell_syntax::Span::empty(0),
             shell_pgid: getpgrp(),
             terminal: None,
             jobs: Vec::new(),
@@ -495,6 +508,14 @@ impl Session {
             session.publish_pwd();
         }
         session.import_functions();
+        let invoked = invoked_path(&session);
+        session.vars.set_last_arg(&invoked.to_string_lossy());
+        let shell = if invoked.is_absolute() {
+            invoked
+        } else {
+            session.cwd.join(invoked)
+        };
+        session.vars.set_shell(shell.into_os_string());
         if session.vars.get("OPTIND").is_none()
             && let Some(name) = Name::parse("OPTIND")
         {
@@ -891,6 +912,13 @@ impl Session {
             }
             err
         })
+    }
+
+    pub fn parse_whole(
+        &self,
+        src: &str,
+    ) -> Result<shell_syntax::Program, shell_syntax::SyntaxError> {
+        shell_syntax::close_heredocs(src, |text| self.parse(text))
     }
 
     pub fn first_fallback(&mut self, command: &str) -> bool {

@@ -25,6 +25,12 @@ static SIGNATURE: Signature = Signature {
 simple!(Printf, &SIGNATURE, run_printf);
 
 fn run_printf(session: &mut Session, args: &[String]) -> Run {
+    if matches!(args, [flag] if flag == "-v") {
+        return Err(usage_error(
+            "printf: -v: option requires an argument",
+            USAGE,
+        ));
+    }
     let parsed = Args::parse_leading(&SIGNATURE, args)?;
     let target = parsed.value("v");
     let var = match target {

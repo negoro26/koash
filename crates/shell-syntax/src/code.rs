@@ -132,6 +132,7 @@ codes! {
     GetoptsWarning => "W_GETOPTS",
     GrepWarning => "W_GREP",
     PrintfWarning => "W_PRINTF",
+    ReferenceWarning => "W_REFERENCE",
     UnsupportedWarning => "W_UNSUPPORTED",
 }
 
@@ -144,6 +145,7 @@ impl Code {
             | Self::GetoptsWarning
             | Self::GrepWarning
             | Self::PrintfWarning
+            | Self::ReferenceWarning
             | Self::UnsupportedWarning => Status::OK,
             _ => Status::FAILURE,
         }

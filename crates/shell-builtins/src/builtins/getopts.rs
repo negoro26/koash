@@ -36,6 +36,10 @@ struct Ctx<'a> {
 }
 
 fn run_getopts(session: &mut Session, args: &[String]) -> Run {
+    let args = match args {
+        [dashes, rest @ ..] if dashes == "--" => rest,
+        _ => args,
+    };
     let (Some(optstring), Some(name_word)) = (args.first(), args.get(1)) else {
         return Err(usage_error(
             "getopts: optstring and name are required",

@@ -69,6 +69,24 @@ fn passed_on(session: &Session, command: &SimpleCommand, flow: Flow) -> bool {
     }
 }
 
+pub(crate) fn current_command(session: &Session, ctx: &Ctx<'_>) -> String {
+    let text = session.command.slice(ctx.source);
+    if !session.busy_traps.is_empty() || text.is_empty() {
+        let noted = session.vars.get_scalar("BASH_COMMAND");
+        return noted.unwrap_or_default().to_string();
+    }
+    let parsed = shell_syntax::parse(text);
+    let program = parsed.as_ref().ok();
+    let item = program.and_then(|program| Some((program, program.items.first()?)));
+    match item.and_then(|(program, item)| Some((program, item.pipeline.commands.first()?))) {
+        Some((program, command)) => spell::command(
+            &Ctx::new(ctx.terminal, ctx.registry, &program.source),
+            command,
+        ),
+        None => text.to_string(),
+    }
+}
+
 pub(crate) fn note_command(session: &mut Session, pipeline: &Pipeline, flow: Flow, ctx: &Ctx<'_>) {
     if !session.traps.used() || !session.busy_traps.is_empty() {
         return;
