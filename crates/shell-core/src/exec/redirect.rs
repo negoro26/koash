@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt;
 use std::sync::Arc;
 
 use crate::value::{Code, StructuredDiagnostic};
@@ -7,7 +8,7 @@ use crate::{ByteSource, Endpoint, Fds, Session};
 use nix::fcntl::OFlag;
 use shell_syntax::ast::{FdVariable, RedirectKind, Redirection};
 
-use super::expand::{ExpandError, Expander};
+use super::expand::{ExpandError, Expander, expands_quietly};
 use super::pipeline::Ctx;
 
 const FIRST_NAMED_FD: u32 = 10;
@@ -82,6 +83,19 @@ pub fn writes_file(redir: &Redirection) -> bool {
             | RedirectKind::WriteBoth
             | RedirectKind::AppendBoth
     )
+}
+
+pub(crate) fn opens_fifo(session: &mut Session, ctx: &Ctx<'_>, redirs: &[Redirection]) -> bool {
+    redirs.iter().any(|redir| {
+        (writes_file(redir) || redir.kind == RedirectKind::Read)
+            && expands_quietly(&redir.target)
+            && Expander::new(session, ctx)
+                .string(&redir.target)
+                .is_ok_and(|target| {
+                    std::fs::metadata(session.resolve_path(&target))
+                        .is_ok_and(|meta| meta.file_type().is_fifo())
+                })
+    })
 }
 
 pub(crate) fn apply(
