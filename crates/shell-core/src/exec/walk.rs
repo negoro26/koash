@@ -198,7 +198,8 @@ fn param<'a>(p: &'a ParamExpansion, visit: Visit<'_, 'a>) -> ControlFlow<String>
         | ParamOp::Keys
         | ParamOp::Prefixed { .. }
         | ParamOp::Transform(_)
-        | ParamOp::Invalid => ControlFlow::Continue(()),
+        | ParamOp::Invalid
+        | ParamOp::BadTransform => ControlFlow::Continue(()),
     }
 }
 

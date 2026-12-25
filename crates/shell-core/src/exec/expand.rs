@@ -5,7 +5,7 @@ use crate::sys::brace;
 use crate::sys::pathname::{expand as pathname_expand, has_meta};
 use crate::sys::pattern::Matcher;
 use crate::value::{Code, PATTERN_SPECIAL, REGEX_SPECIAL, Status, StructuredDiagnostic};
-use crate::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue};
+use crate::{Endpoint, Key, Kind, Session, Sym, VarError, VarValue, Variable};
 use shell_syntax::ast::{
     Arith, AssignValue, Assignment, Command, DefaultKind, ListItem, Name, Param, ParamExpansion,
     ParamOp, RedirectKind, ReplaceMode, Special, Subscript, Transform, Word, WordPart,
@@ -20,6 +20,7 @@ use super::xtrace;
 
 pub enum Failure {
     Unbound(String),
+    Fatal,
     Abort,
     Errexit,
     Line,
@@ -324,7 +325,7 @@ fn scalar_param(p: &ParamExpansion) -> bool {
     };
     scalar
         && match &p.op {
-            ParamOp::Get | ParamOp::Length | ParamOp::Invalid => true,
+            ParamOp::Get | ParamOp::Length | ParamOp::Invalid | ParamOp::BadTransform => true,
             ParamOp::Transform(how) => *how != Transform::Prompt,
             ParamOp::Case { pattern, .. } => pattern.as_ref().is_none_or(pure_word),
             ParamOp::Default { word, .. } => pure_word(word),
@@ -381,6 +382,13 @@ fn param_name(param: &Param) -> String {
         Param::Special(Special::LastBackground) => "!".to_string(),
         Param::Special(_) => String::new(),
         Param::Indirect(inner) => param_name(inner),
+    }
+}
+
+fn bad_subst(span: Span) -> ExpandError {
+    ExpandError {
+        diag: StructuredDiagnostic::new(Code::BadSubst, "bad substitution", Some(span), None),
+        failure: Failure::Errexit,
     }
 }
 
@@ -1015,21 +1023,13 @@ impl<'a> Expander<'a> {
                 let names = self.session.vars.snapshot().vars;
                 let names = names
                     .into_iter()
-                    .filter(|(k, v)| k.starts_with(prefix.as_str()) && v.value.is_set())
+                    .filter(|(k, v)| k.starts_with(prefix.as_str()) && v.is_set())
                     .map(|(k, _)| k)
                     .collect();
                 return self.emit(Val::Many(names, *joined), quoted, out);
             }
             (ParamOp::Invalid, _) => {
-                return Err(ExpandError {
-                    diag: StructuredDiagnostic::new(
-                        Code::BadSubst,
-                        "bad substitution",
-                        Some(p.span),
-                        None,
-                    ),
-                    failure: Failure::Errexit,
-                });
+                return Err(bad_subst(p.span));
             }
             (ParamOp::Keys | ParamOp::Prefixed { .. }, _) => {
                 return Err(error(Code::Param, "bad substitution"));
@@ -1042,7 +1042,10 @@ impl<'a> Expander<'a> {
                 },
             ) => {
                 let var = self.session.vars.get(name.as_str());
-                if var.is_none() && self.session.options.nounset {
+                let array = |v: &Variable| {
+                    v.is_set() && matches!(v.value, VarValue::Indexed(_) | VarValue::Assoc(_))
+                };
+                if self.session.options.nounset && !var.is_some_and(array) {
                     return Err(ExpandError {
                         failure: Failure::Errexit,
                         ..unbound(name.to_string())
@@ -1086,6 +1089,13 @@ impl<'a> Expander<'a> {
         }
         let val = match &p.op {
             ParamOp::Get | ParamOp::Keys | ParamOp::Prefixed { .. } | ParamOp::Invalid => val,
+            ParamOp::BadTransform if val.is_absent() => val,
+            ParamOp::BadTransform => {
+                return Err(ExpandError {
+                    failure: Failure::Fatal,
+                    ..bad_subst(p.span)
+                });
+            }
             ParamOp::Length => Val::One(
                 match &val {
                     Val::Unset => 0,
@@ -1133,7 +1143,7 @@ impl<'a> Expander<'a> {
                         };
                         return Err(ExpandError {
                             diag: diag(Code::Param, format!("{}: {message}", param_name(&p.param))),
-                            failure: Failure::Abort,
+                            failure: Failure::Fatal,
                         });
                     }
                     _ => val,
@@ -1296,7 +1306,7 @@ impl<'a> Expander<'a> {
             _ => return Val::Unset,
         };
         let attributes = vars.attributes(name);
-        let value = vars.get(name).map(|v| &v.value);
+        let var = vars.get(name);
         let whole = matches!(
             param,
             Param::Element {
@@ -1305,10 +1315,14 @@ impl<'a> Expander<'a> {
             }
         );
         if whole
-            && let Some(value @ (VarValue::Indexed(_) | VarValue::Assoc(_))) = value
-            && let Some(rhs) = assignment_rhs(value, Quote::Double)
+            && let Some(var) = var
+            && matches!(var.value, VarValue::Indexed(_) | VarValue::Assoc(_))
         {
-            let text = format!("{name}={rhs}");
+            let rhs = var
+                .is_set()
+                .then(|| assignment_rhs(&var.value, Quote::Double));
+            let rhs = rhs.flatten().map(|rhs| format!("={rhs}"));
+            let text = format!("{name}{}", rhs.unwrap_or_default());
             return if apart && !matches!(val, Val::Many(_, true)) {
                 Val::Many(
                     vec!["declare".to_string(), format!("-{attributes}"), text],
@@ -1441,6 +1455,15 @@ impl<'a> Expander<'a> {
 
     fn indirect(&mut self, param: &Param) -> Expanded<Option<Param>> {
         let Val::One(target) = self.lookup(param)? else {
+            if let Param::Named(name) | Param::Element { name, .. } = param
+                && !self.session.options.nounset
+                && self.session.vars.get(name.as_str()).is_none()
+            {
+                return Err(error(
+                    Code::Param,
+                    format!("{name}: invalid indirect expansion"),
+                ));
+            }
             return Ok(None);
         };
         let bad = || error(Code::Param, format!("{target}: invalid indirect expansion"));

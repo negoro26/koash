@@ -7,7 +7,7 @@ use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::stat::{SFlag, fstat};
 use nix::unistd::{Whence, lseek};
 use shell_syntax::Status;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 
 use crate::value::{RecordBatch, StructuredDiagnostic};
 
@@ -122,12 +122,30 @@ impl Endpoint {
         }
     }
 
+    pub fn raw(&self) -> Option<RawFd> {
+        match self {
+            Self::File(open) => Some(open.as_raw_fd()),
+            Self::Tty(stream) => Some(stream.fd() as RawFd),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_file(&self, fd: &Weak<OwnedFd>) -> bool {
         matches!(self, Self::File(open) if std::ptr::eq(Arc::as_ptr(open), fd.as_ptr()))
     }
 
     fn lives_only_for_one_run(&self) -> bool {
         matches!(self, Self::Rpc(_) | Self::Buffer(_))
+    }
+}
+
+pub(crate) fn write_offset(fd: RawFd, size: i64) -> i64 {
+    let appends = fcntl(fd, FcntlArg::F_GETFL)
+        .is_ok_and(|flags| OFlag::from_bits_truncate(flags).contains(OFlag::O_APPEND));
+    if appends {
+        size
+    } else {
+        lseek(fd, 0, Whence::SeekCur).unwrap_or(size)
     }
 }
 
@@ -178,13 +196,7 @@ impl WriteFaults {
             }
             _ => return usize::MAX,
         };
-        let appends = fcntl(fd, FcntlArg::F_GETFL)
-            .is_ok_and(|flags| OFlag::from_bits_truncate(flags).contains(OFlag::O_APPEND));
-        let at = if appends {
-            size
-        } else {
-            lseek(fd, 0, Whence::SeekCur).unwrap_or(size)
-        };
+        let at = write_offset(fd, size);
         usize::try_from(limit.saturating_sub(at.unsigned_abs())).unwrap_or(usize::MAX)
     }
 
@@ -235,11 +247,11 @@ impl Fds {
     }
 
     pub fn discards_output(&self) -> bool {
-        let raw = match self.get(1) {
-            Some(Endpoint::Null) => return true,
-            Some(Endpoint::File(fd)) => fd.as_raw_fd(),
-            Some(Endpoint::Tty(Stream::Out)) => 1,
-            _ => return false,
+        if matches!(self.get(1), Some(Endpoint::Null)) {
+            return true;
+        }
+        let Some(raw) = self.get(1).and_then(Endpoint::raw) else {
+            return false;
         };
         let null = nix::sys::stat::stat("/dev/null").map(|s| s.st_rdev);
         fstat(raw).is_ok_and(|out| {

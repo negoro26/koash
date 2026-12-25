@@ -90,6 +90,7 @@ pub(super) struct Remover<'a> {
     session: &'a mut Session,
     code: Code,
     verbose: bool,
+    force: bool,
     out: &'a mut Vec<u8>,
 }
 
@@ -104,11 +105,20 @@ impl<'a> Remover<'a> {
             session,
             code,
             verbose,
+            force: false,
             out,
         }
     }
 
+    pub(super) fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
     fn fail_io(&mut self, label: &str, err: &io::Error) -> bool {
+        if self.force && err.kind() == io::ErrorKind::NotADirectory {
+            return true;
+        }
         fail_io(
             self.session,
             self.code,
@@ -181,6 +191,13 @@ impl<'a> Remover<'a> {
 
 pub(super) fn child_label(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
+}
+
+pub(super) fn names_dot_or_dotdot(operand: &str) -> bool {
+    matches!(
+        operand.trim_end_matches('/').rsplit('/').next(),
+        Some("." | "..")
+    )
 }
 
 fn kind_clash(src_dir: bool, dest_dir: bool, src_label: &str, dest_label: &str) -> Option<String> {
@@ -578,6 +595,9 @@ pub(super) fn plan_transfers(
         .map(|&label| {
             let src = resolve_path(session, label);
             let (dest, dest_label) = match (into_dir, Path::new(label).file_name()) {
+                (true, _) if names_dot_or_dotdot(label) => {
+                    (target.clone(), child_label(target_label, "."))
+                }
                 (true, Some(name)) => (
                     target.join(name),
                     child_label(target_label, &name.to_string_lossy()),
@@ -645,6 +665,13 @@ pub(super) fn move_operand(
             session,
             code,
             format!("cannot move '{src_label}' to a subdirectory of itself, '{dest_label}'"),
+        );
+    }
+    if names_dot_or_dotdot(src_label) {
+        return fail(
+            session,
+            code,
+            format!("cannot move '{src_label}' to '{dest_label}': Device or resource busy"),
         );
     }
     session.record_tree(src);

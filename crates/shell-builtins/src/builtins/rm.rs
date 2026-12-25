@@ -1,10 +1,11 @@
 use std::fs;
+use std::io::ErrorKind;
 
 use shell_core::Session;
 use shell_core::value::{Code, Value};
 
 use super::common::{resolve_path, usage_error, what_if};
-use super::fs_ops::{Remover, fail, fail_io, protected_root, writable};
+use super::fs_ops::{Remover, fail, fail_io, names_dot_or_dotdot, protected_root, writable};
 use crate::builtin;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, Run, Signature};
@@ -80,7 +81,7 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     };
     let meta = match place.metadata(false) {
         Ok(meta) => meta,
-        Err(_) if opts.force => return,
+        Err(e) if opts.force && e.kind() != ErrorKind::PermissionDenied => return,
         Err(e) => {
             fail_io(session, Code::Rm, format!("cannot remove '{operand}'"), &e);
             return;
@@ -113,7 +114,9 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
     }
     if opts.recursive {
         session.record_tree(&path);
-        Remover::new(session, Code::Rm, opts.verbose, out).remove(&place, &path, operand, true);
+        Remover::new(session, Code::Rm, opts.verbose, out)
+            .force(opts.force)
+            .remove(&place, &path, operand, true);
     } else if opts.dir {
         session.record_preimage(&path);
         Remover::new(session, Code::Rm, opts.verbose, out).remove(&place, &path, operand, false);
@@ -124,13 +127,6 @@ fn remove_operand(session: &mut Session, operand: &str, opts: Opts, out: &mut Ve
             format!("cannot remove '{operand}': Is a directory"),
         );
     }
-}
-
-fn names_dot_or_dotdot(operand: &str) -> bool {
-    matches!(
-        operand.trim_end_matches('/').rsplit('/').next(),
-        Some("." | "..")
-    )
 }
 
 #[cfg(test)]

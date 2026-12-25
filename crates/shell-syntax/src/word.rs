@@ -964,7 +964,7 @@ impl<'a> Parser<'a> {
                     .and_then(Transform::parse)
                     .filter(|_| end == self.pos + 2);
                 self.pos = end;
-                how.map_or(ParamOp::Invalid, ParamOp::Transform)
+                how.map_or(ParamOp::BadTransform, ParamOp::Transform)
             }
             _ => {
                 self.pos -= 1;

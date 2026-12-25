@@ -41,12 +41,6 @@
       "28198a9a32b8"
     ]
   },
-  "82c2db5816f7": {
-    "reason": "$((v << )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
-    "seen": [
-      "ed73f5b0eea0"
-    ]
-  },
   "3b87006efd31": {
     "reason": "(( x 63 )) koa rejects the malformed arithmetic at parse time with exit 2; bash fails at run time with exit 1 after running earlier commands",
     "seen": [

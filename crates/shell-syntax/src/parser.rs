@@ -78,6 +78,7 @@ pub struct Parser<'a> {
     pub(crate) in_test: bool,
     pub(crate) leads: bool,
     pub(crate) expanded: bool,
+    pub(crate) misread_number: bool,
     pub(crate) last_end: usize,
 }
 
@@ -98,6 +99,7 @@ impl<'a> Parser<'a> {
             in_test: false,
             leads: false,
             expanded: false,
+            misread_number: false,
             last_end: 0,
         }
     }

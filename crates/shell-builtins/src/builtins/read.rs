@@ -301,6 +301,16 @@ impl Input {
         }
     }
 
+    pub(super) fn resumable(self) -> Self {
+        Self {
+            endpoint: match self.owned {
+                Some(bytes) => Endpoint::Bytes(ByteSource::new(bytes)),
+                None => self.endpoint,
+            },
+            owned: None,
+        }
+    }
+
     pub(super) fn source<'a>(&'a self, stdin: &'a std::io::Stdin) -> Source<'a> {
         match &self.owned {
             Some(bytes) => Source::Slice(bytes, 0),
