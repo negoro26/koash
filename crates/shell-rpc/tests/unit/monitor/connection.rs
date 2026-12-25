@@ -921,7 +921,11 @@ fn a_quiet_worker_between_lines_is_left_alone() {
 fn the_session_limit_refuses_create_auto_create_and_fork_by_name() {
     let monitor = Monitor::with(1024, MAX_CONTROL_REPLY, None);
     monitor.0.max_sessions.store(2, Ordering::Relaxed);
-    fake_worker(&monitor, "one", None, drop);
+    fake_worker(&monitor, "one", None, |stream| {
+        requests(stream, |id, out| {
+            writeln!(out, r#"{{"id":{id},"result":{{"served":true}}}}"#).unwrap();
+        });
+    });
     fake_worker(&monitor, "two", None, drop);
     let (mut conn, wire) = conn(&monitor);
     send(&mut conn, &create_line(1));
@@ -941,12 +945,9 @@ fn the_session_limit_refuses_create_auto_create_and_fork_by_name() {
         assert!(line.contains("KOA_MAX_SESSIONS"), "{line}");
     }
     send(&mut conn, &exec_line(4, "one"));
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        wire.lines().len(),
-        3,
-        "an existing session must still be served"
-    );
+    let lines = wire.until("an answer from the session", |l| l.len() == 4);
+    assert_eq!(id_of(&lines[3]), 4, "{lines:?}");
+    assert!(lines[3].contains("served"), "{lines:?}");
 }
 
 #[test]
