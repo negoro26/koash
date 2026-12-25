@@ -402,12 +402,17 @@ impl Store {
         let entry = store.table.entry("HOSTNAME".into());
         entry.or_insert_with(|| {
             let name = nix::unistd::gethostname().unwrap_or_default();
-            Variable::scalar(name.to_string_lossy())
+            Variable::scalar(into_text(name))
         });
         let entry = store.table.entry("OPTERR".into()).or_default();
         entry.value = VarValue::Scalar("1".into());
         store
     }
+}
+
+fn into_text(raw: OsString) -> String {
+    raw.into_string()
+        .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
 }
 
 fn system_random() -> u32 {
@@ -931,6 +936,13 @@ impl Vars {
             }
             None => None,
         }
+    }
+
+    pub(crate) fn set_shell(&mut self, path: OsString) {
+        let entry = self.table_mut().entry("BASH".into()).or_default();
+        entry.value = VarValue::Scalar(into_text(path));
+        let exported = entry.exported;
+        self.touch_env(exported);
     }
 
     pub fn set_last_arg(&mut self, arg: &str) {

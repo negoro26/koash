@@ -510,11 +510,12 @@ impl Session {
         session.import_functions();
         let invoked = invoked_path(&session);
         session.vars.set_last_arg(&invoked.to_string_lossy());
-        if let Some(name) = Name::parse("BASH") {
-            let path = session.cwd.join(invoked);
-            let path = path.to_string_lossy().into_owned();
-            let _ = session.vars.set_scalar(&name, path);
-        }
+        let shell = if invoked.is_absolute() {
+            invoked
+        } else {
+            session.cwd.join(invoked)
+        };
+        session.vars.set_shell(shell.into_os_string());
         if session.vars.get("OPTIND").is_none()
             && let Some(name) = Name::parse("OPTIND")
         {
