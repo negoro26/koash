@@ -73,6 +73,12 @@ fn unset_one(
     if only == Some(Kind::Function)
         || only.is_none() && is_function && !session.vars.is_declared(arg)
     {
+        if session
+            .function(arg)
+            .is_some_and(|function| function.readonly)
+        {
+            return Err(format!("{arg}: cannot unset: readonly function"));
+        }
         if is_function {
             Arc::make_mut(&mut session.functions).remove(arg);
         }

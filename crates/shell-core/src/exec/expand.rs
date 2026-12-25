@@ -18,8 +18,9 @@ use super::diagnostics::diag;
 use super::pipeline::{Ctx, run_apart, run_list};
 use super::quote::{Quote, assignment_rhs, pairs, quote};
 use super::transform::{change_case, decode_prompt};
-use super::traps;
+use super::traps::{current_command, run_exit_trap};
 use super::xtrace;
+use crate::sys::job_signals::ending_signal;
 
 pub enum Failure {
     Unbound(String),
@@ -28,6 +29,7 @@ pub enum Failure {
     Errexit,
     Line,
     Plain,
+    Ended,
 }
 
 pub struct ExpandError {
@@ -793,9 +795,15 @@ impl<'a> Expander<'a> {
                     } else {
                         run_list(s, body, ctx);
                     }
-                    s.last_status
+                    run_exit_trap(s, ctx.terminal, ctx.registry)
                 });
                 self.session.note_children(1);
+                if let Some(sig) = ending_signal() {
+                    return Err(ExpandError {
+                        diag: diag(Code::Signal, sig.as_str()),
+                        failure: Failure::Ended,
+                    });
+                }
                 let bytes = std::mem::take(
                     &mut *buffer
                         .lock()
@@ -903,7 +911,7 @@ impl<'a> Expander<'a> {
                     .last_background()
                     .map_or(Val::Unset, |pid| Val::One(pid.to_string())),
                 Special::ShellName => Val::Unset,
-                Special::CurrentCommand => Val::One(traps::current_command(session, self.ctx)),
+                Special::CurrentCommand => Val::One(current_command(session, self.ctx)),
             },
             Param::Element { name, index } => Val::Many(
                 session

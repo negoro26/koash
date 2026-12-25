@@ -515,6 +515,20 @@ fn a_signal_to_the_shell_pid_ends_at_most_its_own_session() -> Test {
 }
 
 #[test]
+fn an_exit_trap_does_not_keep_a_signalled_session_alive() -> Test {
+    let dir = Scratch::new("rpc-exit-trap")?;
+    let (mut rpc, doomed) = RpcClient::session(&dir)?;
+    let sent = rpc.exec(
+        &doomed,
+        "trap 'touch ran' EXIT; kill -TERM $$; touch after",
+        None,
+    )?;
+    assert_eq!(error_code(&sent), Some("E_SESSION_LOST"), "{sent:?}");
+    assert!(!dir.join("ran").exists() && !dir.join("after").exists());
+    Ok(())
+}
+
+#[test]
 fn a_server_whose_stderr_nobody_reads_still_answers_a_refused_birth() -> Test {
     let dir = Scratch::new("rpc-stderr-pipe")?;
     let mut server = KillOnDrop(

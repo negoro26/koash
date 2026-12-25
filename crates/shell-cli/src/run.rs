@@ -90,7 +90,7 @@ pub(crate) fn run_lines(
             Ok(program) => {
                 run_program(session, &program, sink, &BUILTINS);
                 chunk.clear();
-                if session.exit_requested().is_some() {
+                if session.exit_requested().is_some() || shell_core::ending_signal().is_some() {
                     return None;
                 }
             }
@@ -160,6 +160,7 @@ pub fn execute(run: Run) -> ExitCode {
         std::process::exit(1);
     });
     shell_core::forward_to_jobs(false);
+    shell_core::signals_end_script();
     session.owns_process = true;
     shell_core::own_forks_follow_ulimit();
     if matches!(run.input, Input::Command(_)) {
@@ -214,5 +215,8 @@ pub fn execute(run: Run) -> ExitCode {
         return ExitCode::from(code);
     }
     let code = finish(&mut session, &sink, &BUILTINS);
+    if let Some(sig) = session.ended_by {
+        shell_core::die_of(sig);
+    }
     ExitCode::from(code)
 }

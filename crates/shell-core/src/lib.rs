@@ -11,7 +11,7 @@ pub use policy::landlock::{
 };
 pub use policy::write_access::WriteAccess;
 pub use state::history::History;
-pub use state::io::{ByteSource, Chunk, Endpoint, Fds, Stream, WriteFaults};
+pub use state::io::{ByteSource, Chunk, Endpoint, Fds, Stream, WriteFaults, own_stdin};
 pub use state::kill::KillSwitch;
 pub use state::ledger::{Ledger, TxRecord};
 pub use state::scope::{ForkImage, SessionSnapshot};
@@ -29,7 +29,8 @@ pub use sys::exec::{
 };
 pub use sys::fs_util::{open_private_append, open_private_read, receive_with_fd};
 pub use sys::job_signals::{
-    forward_to_jobs, leave_signals_to_other_threads, queue_signal, queues_signal,
-    take_pending_signals,
+    await_input, die_of, ending_signal, forward_to_jobs, leave_signals_to_other_threads,
+    queue_signal, queues_signal, signals_end_script, take_pending_signals, until_ending,
+    was_cut_short,
 };
 pub use sys::pathname::{Kind, Sym};

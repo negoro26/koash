@@ -29,16 +29,22 @@ use super::spell;
 use super::timing;
 use super::traps;
 use super::wiring::{
-    Copying, Launched, Link, Plan, any_open_for_output, copy_files, finish_foreground,
-    launch_external, pipe, read_bounded, read_pipe_watching,
+    Copying, Launched, Link, Plan, Tracked, any_open_for_output, copy_files, finish_foreground,
+    launch_external, pipe, read_fd, read_pipe_watching,
 };
 use super::xtrace;
+use crate::state::io::own_stdin;
+use crate::sys::exec::names_no_file;
+use crate::sys::job_signals::{ending_signal, was_cut_short};
 
 pub use crate::Flow;
 
 fn base_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
+
+const MISSING_HANDLER: &str = "command_not_found_handle";
+const MAX_MISSING_HANDLERS: u32 = 8;
 
 pub const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
 
@@ -106,6 +112,7 @@ pub struct Stage<'a> {
     pub(crate) redirs: &'a [Redirection],
     pub(crate) assigns: &'a [Assignment],
     pub(crate) arrays: Vec<Assignment>,
+    pub(crate) replaces: bool,
     pub(crate) then_exit: bool,
     pub(crate) exec_options: Option<Result<ExecOptions, String>>,
     pub(crate) fused: Option<Box<dyn FusedStage>>,
@@ -121,6 +128,7 @@ impl<'a> Stage<'a> {
             redirs: &[],
             assigns: &[],
             arrays: Vec::new(),
+            replaces: false,
             then_exit: false,
             exec_options: None,
             fused: None,
@@ -316,7 +324,7 @@ pub(crate) fn killed(session: &mut Session) -> bool {
     if killed {
         session.last_status = Status::KILLED;
     }
-    killed
+    killed || ending_signal().is_some()
 }
 
 pub(crate) fn is_checked(pipeline: &Pipeline) -> bool {
@@ -462,6 +470,12 @@ pub fn failure(session: &mut Session, ctx: &Ctx<'_>, err: &ExpandError, single: 
             sink.diag(&err.diag);
             (Status::FAILURE, false)
         }
+        Failure::Ended => {
+            return Outcome {
+                status: session.last_status,
+                flow: Flow::Exit,
+            };
+        }
     };
     Outcome {
         status,
@@ -524,10 +538,16 @@ pub(crate) fn run_pipeline(
         let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
         let mut commands = pipeline.commands.iter();
         session.announced = commands.all(|command| matches!(command, Command::Simple(_)));
+        let deeper = match pipeline.commands.as_slice() {
+            [command] => 1 - opens_subshell(command),
+            _ => 1,
+        };
+        session.vars.shift_level(deeper);
         let stage = match pipeline.commands.as_slice() {
             [Command::Compound(_)] => detach::subshell(session, ctx, text),
             _ => detach::stage(session, ctx, text),
         };
+        session.vars.shift_level(-deeper);
         session.announced = false;
         stage
     };
@@ -610,8 +630,8 @@ pub(crate) fn run_pipeline(
             stages => stages.len(),
         });
     }
-    if let Some(pgid) = end.tracked {
-        session.kill.untrack(pgid);
+    if let Some(tracked) = end.tracked {
+        tracked.end(session);
     }
     session.finish_tx();
     let survives = end.unstarted && (session.options.execfail || session.interactive());
@@ -649,8 +669,8 @@ pub(crate) fn run_apart(session: &mut Session, items: &[ListItem], span: Span, c
         };
         run_stages(session, std::slice::from_ref(&stage), &plan, false)
     });
-    if let Some(pgid) = end.tracked {
-        session.kill.untrack(pgid);
+    if let Some(tracked) = end.tracked {
+        tracked.end(session);
     }
     session.last_status = end.status;
 }
@@ -693,16 +713,21 @@ fn run_inline(
         }
         Inline::Compound(c) => compound::run(session, c, ctx),
         Inline::Define(def) => {
-            session.define_function(
+            let defined = session.define_function(
                 def.name.clone(),
                 Function {
                     def: Arc::new((*def).clone()),
                     source: Arc::from(ctx.source),
                     file: session.vars.file().cloned(),
                     exported: false,
+                    readonly: false,
                 },
             );
-            Outcome::of(Status::OK)
+            if !defined {
+                Sink::from_fds(&session.fds, ctx.terminal)
+                    .stderr_line(&format!("koa: {}: readonly function", def.name));
+            }
+            Outcome::of(Status::from_success(defined))
         }
     }
 }
@@ -937,7 +962,9 @@ fn build_simple<'a>(
             }
             session.announced = true;
             session.trace_shown = traced.is_some();
+            session.vars.shift_level(1);
             let stage = detach::stage(session, ctx, argv_text(&env, &argv));
+            session.vars.shift_level(-1);
             session.announced = false;
             session.trace_shown = false;
             let mut stage = stage?;
@@ -967,6 +994,7 @@ fn build_simple<'a>(
         session.vars.set_last_arg(last);
     }
     let mut stage = Stage::new(kind, argv);
+    stage.replaces = replaces;
     stage.then_exit = replaces && alone && !bare_exec && !matches!(exec_options, Some(Err(_)));
     stage.exec_options = exec_options;
     stage.env = env;
@@ -1011,7 +1039,10 @@ fn build_stage<'a>(
             redirections,
             span,
         }) if detach::wants_process(session, ctx, *span) => {
-            let mut stage = detach::list_stage(session, ctx, items, detach::list_span(ctx, items))?;
+            session.vars.shift_level(1);
+            let stage = detach::list_stage(session, ctx, items, detach::list_span(ctx, items));
+            session.vars.shift_level(-1);
+            let mut stage = stage?;
             stage.redirs = redirections;
             Ok(stage)
         }
@@ -1020,13 +1051,23 @@ fn build_stage<'a>(
         }
         Command::Compound(c) => {
             let text = detach::source_text(ctx, c.span, std::slice::from_ref(command));
-            detach::subshell(session, ctx, text).map_err(Into::into)
+            let deeper = 1 - opens_subshell(command);
+            session.vars.shift_level(deeper);
+            let stage = detach::subshell(session, ctx, text);
+            session.vars.shift_level(-deeper);
+            stage.map_err(Into::into)
         }
         Command::Function(def) if alone => {
             Ok(Stage::new(Kind::Inline(Inline::Define(def)), Vec::new()))
         }
         Command::Function(_) => Ok(Stage::new(Kind::Assign(None), Vec::new())),
     }
+}
+
+fn opens_subshell(command: &Command) -> i32 {
+    let subshell =
+        matches!(command, Command::Compound(c) if matches!(c.kind, CompoundKind::Subshell(_)));
+    i32::from(subshell)
 }
 
 fn build_stages<'a>(
@@ -1043,6 +1084,9 @@ fn build_stages<'a>(
         .iter()
         .map(|command| {
             build_stage(session, command, ctx, alone).or_else(|err| {
+                if matches!(err.failure, Failure::Ended) {
+                    return Err(err);
+                }
                 let status = failure(session, ctx, &err, false).status;
                 Ok(Stage::new(Kind::Assign(Some(status)), Vec::new()))
             })
@@ -1089,7 +1133,7 @@ enum Exit {
 
 struct StagesEnd {
     status: Status,
-    tracked: Option<Pid>,
+    tracked: Option<Tracked>,
     fatal: bool,
     aborted: bool,
     unstarted: bool,
@@ -1119,10 +1163,10 @@ fn run_assignments(session: &mut Session, stage: &Stage, ctx: &Ctx<'_>, single: 
     }
 }
 
-fn read_endpoint(endpoint: &Endpoint, bound: Option<ReadBound>) -> std::io::Result<Vec<u8>> {
+pub fn read_endpoint(endpoint: &Endpoint, bound: Option<ReadBound>) -> std::io::Result<Vec<u8>> {
     match endpoint {
-        Endpoint::Tty(Stream::In) => read_bounded(std::io::stdin().lock(), bound),
-        Endpoint::File(fd) => read_bounded(std::fs::File::from(fd.try_clone()?), bound),
+        Endpoint::Tty(Stream::In) => read_fd(own_stdin()?, bound),
+        Endpoint::File(fd) => read_fd(std::fs::File::from(fd.try_clone()?), bound),
         Endpoint::Bytes(source) => Ok(source.take_rest()),
         _ => Ok(Vec::new()),
     }
@@ -1162,7 +1206,7 @@ fn builtin_input(
             }
             match watch {
                 Some(producers) => read_pipe_watching(plan, fd, producers, bound),
-                None => read_bounded(std::fs::File::from(fd), bound),
+                None => read_fd(std::fs::File::from(fd), bound),
             }
             .map(Value::Bytes)
             .map_err(|e| StructuredDiagnostic::from_io(Code::Pipe, &e, None))
@@ -1258,6 +1302,10 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
     for (idx, stage) in stages.iter().enumerate() {
         if session.kill.is_killed() {
             exits.resize(stages.len(), Exit::Done(Status::KILLED));
+            break;
+        }
+        if ending_signal().is_some() {
+            exits.resize(stages.len(), Exit::Done(session.last_status));
             break;
         }
         let last = idx + 1 == stages.len();
@@ -1399,13 +1447,16 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                         })
                     });
                 let reports = session.take_reports();
-                for report in &reports.diags {
-                    sink.diag(report);
+                if !was_cut_short() {
+                    for report in &reports.diags {
+                        sink.diag(report);
+                    }
                 }
                 let soft_failure = reports.status.max(carried);
                 inherited = reports.downstream;
                 let mut produced = None;
                 let status = match result {
+                    _ if was_cut_short() => session.last_status,
                     Ok(value) if piped => {
                         produced = Some(value);
                         soft_failure
@@ -1455,6 +1506,15 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
                 for path in &targets {
                     session.record_output_target(path);
                 }
+                let handler = match missing_handler(session, plan.ctx, stage) {
+                    Ok(handler) => handler,
+                    Err(diag) => {
+                        Sink::from_fds(&fds, plan.ctx.terminal).diag(&diag);
+                        settle(&mut exits, &mut link, diag.code.status());
+                        continue;
+                    }
+                };
+                let stage = handler.as_ref().unwrap_or(stage);
                 match launch_external(session, stage, &fds, plan, &mut launched) {
                     Ok(()) => {
                         for path in targets {
@@ -1570,6 +1630,34 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         aborted,
         unstarted,
     }
+}
+
+fn missing_handler<'a>(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    stage: &Stage<'a>,
+) -> Result<Option<Stage<'a>>, StructuredDiagnostic> {
+    if !matches!(stage.kind, Kind::External(_))
+        || stage.replaces
+        || session.function(MISSING_HANDLER).is_none()
+        || session.missing_handlers >= MAX_MISSING_HANDLERS
+        || session.sandbox().dry_run
+        || !names_no_file(session, stage.label(), &stage.env)
+    {
+        return Ok(None);
+    }
+    let mut argv = vec![MISSING_HANDLER.to_string()];
+    argv.extend_from_slice(&stage.argv);
+    let conditions = std::mem::take(&mut session.condition_depth);
+    session.missing_handlers += 1;
+    session.announced = true;
+    session.trace_shown = true;
+    let handler = detach::subshell(session, ctx, argv_text(&stage.env, &argv));
+    session.trace_shown = false;
+    session.announced = false;
+    session.missing_handlers -= 1;
+    session.condition_depth = conditions;
+    handler.map(Some)
 }
 
 fn isolated<T>(

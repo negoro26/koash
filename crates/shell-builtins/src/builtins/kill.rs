@@ -116,7 +116,10 @@ fn deliver(session: &Session, operand: &str, sig: Option<Signal>) -> Result<(), 
         return nix_kill(pid, sig).map_err(refused);
     }
     let jobs: Vec<&Job> = session.jobs.iter().filter(|j| !j.disowned).collect();
-    let id = find(&jobs, operand)?;
+    let id = match find(&jobs, operand) {
+        Err(_) if ended_unnoticed(session, operand) => return Ok(()),
+        found => found?,
+    };
     let job = jobs
         .iter()
         .find(|job| job.id == id)
@@ -134,6 +137,21 @@ fn deliver(session: &Session, operand: &str, sig: Option<Signal>) -> Result<(), 
         let _ = send(Some(Signal::SIGCONT));
     }
     Ok(())
+}
+
+fn ended_unnoticed(session: &Session, operand: &str) -> bool {
+    let name = operand.trim_start_matches('%');
+    let mut ended = session
+        .finished_jobs
+        .iter()
+        .filter(|job| job.shell == session.shell() && !job.waited && !job.disowned);
+    match name {
+        "" | "+" | "-" => ended.next().is_some(),
+        _ => match name.parse::<usize>() {
+            Ok(id) => ended.any(|job| job.id == id),
+            Err(_) => ended.any(|job| job.command.starts_with(name)),
+        },
+    }
 }
 
 fn parse_signal(name: &str) -> Result<Option<Signal>, StructuredDiagnostic> {

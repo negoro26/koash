@@ -98,6 +98,8 @@ impl FileSource {
         if self.at >= self.buf.len() && !self.eof {
             if let Some(deadline) = self.deadline.filter(|_| !self.regular) {
                 wait_readable(self.file.as_fd(), deadline)?;
+            } else {
+                shell_core::await_input(self.file.as_fd())?;
             }
             let cap = match (self.ahead, self.regular) {
                 (true, _) => 64 * 1024,
@@ -128,7 +130,6 @@ pub(super) enum Source<'a> {
     Slice(&'a [u8], usize),
     Buffered(&'a ByteSource),
     File(FileSource),
-    Tty(std::io::StdinLock<'a>, Option<Instant>),
     Dead,
 }
 
@@ -142,12 +143,6 @@ impl Source<'_> {
             }
             Self::Buffered(src) => Ok(src.read_byte()),
             Self::File(file) => file.next(),
-            Self::Tty(stdin, deadline) => {
-                if let Some(deadline) = *deadline {
-                    wait_readable(stdin.as_fd(), deadline)?;
-                }
-                stdin.bytes().next().transpose()
-            }
             Self::Dead => Ok(None),
         }
     }
@@ -177,7 +172,7 @@ impl Source<'_> {
         match self {
             Self::Slice(bytes, pos) => &bytes[*pos..],
             Self::File(file) => file.buf.get(file.at..).unwrap_or_default(),
-            Self::Buffered(_) | Self::Tty(..) | Self::Dead => &[],
+            Self::Buffered(_) | Self::Dead => &[],
         }
     }
 
@@ -185,15 +180,13 @@ impl Source<'_> {
         match self {
             Self::Slice(_, pos) => *pos += count,
             Self::File(file) => file.at += count,
-            Self::Buffered(_) | Self::Tty(..) | Self::Dead => {}
+            Self::Buffered(_) | Self::Dead => {}
         }
     }
 
     fn set_deadline(&mut self, at: Instant) {
-        match self {
-            Self::File(file) => file.deadline = Some(at),
-            Self::Tty(_, deadline) => *deadline = Some(at),
-            _ => {}
+        if let Self::File(file) = self {
+            file.deadline = Some(at);
         }
     }
 
@@ -202,7 +195,6 @@ impl Source<'_> {
             Self::Slice(bytes, pos) => *pos < bytes.len(),
             Self::Buffered(_) => true,
             Self::File(file) => poll_ready(file.file.as_fd()),
-            Self::Tty(stdin, _) => poll_ready(stdin.as_fd()),
             Self::Dead => false,
         }
     }
@@ -220,17 +212,17 @@ impl Source<'_> {
     }
 }
 
-fn open_source<'a>(
-    endpoint: &'a Endpoint,
-    stdin: &'a std::io::Stdin,
-) -> std::io::Result<Source<'a>> {
+fn open_source(endpoint: &Endpoint) -> std::io::Result<Source<'_>> {
     Ok(match endpoint {
         Endpoint::Bytes(src) => Source::Buffered(src),
         Endpoint::File(fd) => {
             let file = File::from(fd.try_clone()?);
             Source::File(FileSource::new(file)?)
         }
-        Endpoint::Tty(Stream::In) => Source::Tty(stdin.lock(), None),
+        Endpoint::Tty(Stream::In) => {
+            let file = shell_core::own_stdin()?;
+            Source::File(FileSource::new(file)?)
+        }
         _ => Source::Dead,
     })
 }
@@ -244,6 +236,9 @@ fn wait_readable(fd: BorrowedFd<'_>, deadline: Instant) -> std::io::Result<()> {
             PollTimeout::from(ms),
         ) {
             Ok(0) if left.is_zero() => return Err(ErrorKind::TimedOut.into()),
+            Ok(0) | Err(Errno::EINTR) if shell_core::ending_signal().is_some() => {
+                return shell_core::await_input(fd);
+            }
             Ok(0) | Err(Errno::EINTR) => {}
             Ok(_) => return Ok(()),
             Err(err) => return Err(err.into()),
@@ -312,10 +307,10 @@ impl Input {
         }
     }
 
-    pub(super) fn source<'a>(&'a self, stdin: &'a std::io::Stdin) -> Source<'a> {
+    pub(super) fn source(&self) -> Source<'_> {
         match &self.owned {
             Some(bytes) => Source::Slice(bytes, 0),
-            None => open_source(&self.endpoint, stdin).unwrap_or(Source::Dead),
+            None => open_source(&self.endpoint).unwrap_or(Source::Dead),
         }
     }
 }
@@ -597,7 +592,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let Some(input) = Input::choose(session, Code::Read, "read", args.value("fd"), input) else {
         return Ok(Value::Empty);
     };
-    let mut source = input.source(&stdin);
+    let mut source = input.source();
     if timeout.is_some_and(|limit| limit.is_zero()) {
         if !source.ready_now() {
             session.report_status(Status::FAILURE);
@@ -611,6 +606,7 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
     let scanned = scan_record(&mut source, (!exactly).then_some(delim), max_chars, raw);
     let record = match scanned {
         Ok(record) => record,
+        Err(_) if shell_core::was_cut_short() => return Ok(Value::Empty),
         Err(_) => {
             fail(session, Code::Read, "read: input error".to_string());
             return Ok(Value::Empty);

@@ -258,10 +258,12 @@ fn tail_stdin(session: &Session, unit: Unit, window: Window) -> io::Result<Value
     let whole = Opened::seekable(&file.metadata()?) && file.stream_position()? == 0;
     let mut source = match window {
         _ if whole => Opened::from_file(file)?,
-        Window::Last(n) => Opened::from_bytes(last_of_stream(file, unit, n)?),
+        Window::Last(n) => {
+            Opened::from_bytes(last_of_stream(shell_core::until_ending(file), unit, n)?)
+        }
         Window::First(_) | Window::From(_) => {
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            shell_core::until_ending(file).read_to_end(&mut bytes)?;
             Opened::from_bytes(bytes)
         }
     };

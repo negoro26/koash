@@ -186,8 +186,7 @@ struct Reading {
 
 impl Reading {
     fn batch(&mut self, input: &Input, most: usize) -> Vec<String> {
-        let stdin = std::io::stdin();
-        let mut source = input.source(&stdin);
+        let mut source = input.source();
         if self.left == usize::MAX && most == usize::MAX {
             source.read_ahead();
         }
