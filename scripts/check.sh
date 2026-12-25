@@ -48,9 +48,12 @@ lint() {
 
 tests() {
   cargo build --locked --bin koa
-  for i in $(seq 9); do
-    cargo nextest run --workspace --locked --retries 0 --no-fail-fast --partition slice:1/3 2>&1 | grep -E 'DIAG|Summary' || true
-  done
+  local bin
+  bin=$(cargo test -p shell-cli --test cli --no-run 2>&1 | sed -n 's/.*(\(.*\)).*/\1/p' | tail -1)
+  one() { for _ in $(seq 160); do "$bin" --exact rpc::session::stale_spill_leaves_are_swept_while_the_helper_is_dead 2>&1 | grep -A2 DIAG || true; done; }
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do one & done
+  wait
+  echo "HUNTED"
 }
 
 koa_with() {
