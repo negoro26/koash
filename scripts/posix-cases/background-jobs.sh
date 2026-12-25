@@ -4,9 +4,9 @@ true & old=$!; wait; /bin/cat < /nonexistent & p=$!; wait $p; echo "$?"; [ "$p" 
 
 #### a background job shares the script's process group
 g() { ps -o pgid= -p "$1" | tr -d ' '; }
-sleep 1 & [ "$(g $!)" = "$(g $$)" ] && echo shared; kill $!
-{ sleep 1; } & [ "$(g $!)" = "$(g $$)" ] && echo shared; kill $!
-set -m; sleep 1 & [ "$(g $!)" = $! ] && echo own; kill $!
+sleep 1 & [ "$(g $!)" = "$(g $$)" ] && echo shared; kill $!; wait $! 2> /dev/null
+{ sleep 1; } & [ "$(g $!)" = "$(g $$)" ] && echo shared; kill $!; wait $! 2> /dev/null
+set -m; sleep 1 & [ "$(g $!)" = $! ] && echo own; kill $!; wait $! 2> /dev/null
 
 #### setsid makes the background pid a group leader
 setsid sh -c 'sleep 5 & sleep 5' & p=$!; sleep 0.3; kill -- "-$p"; echo "$?"; wait "$p"; echo "$?"
