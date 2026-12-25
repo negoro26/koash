@@ -129,6 +129,7 @@ A builtin that shares its name with a coreutils, grep, findutils or procps progr
 | An option the builtin lacks, `head -n -N`, or any argument to `env` | Runs the system program, so the status is its own. | |
 | `cat -r`, `cat -L` | koa options. | Errors. |
 | `ls -a` on one directory | No `.` and `..` rows. | Lists `.` and `..`. |
+| `patch` without a `line:hash` tag or a koa option, as in `patch -p1 < fix.patch` | Runs the system `patch`. `undo` does not cover it. | |
 | `cp -r d d/sub` | Refuses before copying. | Copies part of the tree, then fails with the same status. |
 | `dir` | Alias of `ls`. | Coreutils `dir` is `ls -C -b`. |
 

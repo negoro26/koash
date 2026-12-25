@@ -38,10 +38,31 @@ static SIGNATURE: Signature = Signature {
     ],
     columns: <PatchRow<'static> as Record>::COLUMNS,
     input: InputMode::Lines,
+    strict_options: true,
     ..Signature::BASE
 };
 
-builtin!(Patch, &SIGNATURE, run, reads_input = reads_input);
+builtin!(
+    Patch,
+    &SIGNATURE,
+    run,
+    reads_input = reads_input,
+    unsupported_option = gnu_form
+);
+
+fn gnu_form(signature: &Signature, args: &[String]) -> Option<String> {
+    let own = |arg: &str| {
+        let long = arg.strip_prefix("--");
+        signature.flags.iter().any(|flag| long == Some(flag.long))
+    };
+    let mut operands = args.iter().filter(|arg| !own(arg));
+    let file = operands.next().filter(|arg| !arg.starts_with('-'));
+    let anchor = file.and_then(|_| operands.next());
+    if anchor.is_some_and(|text| text.contains(':')) || args.iter().any(|arg| own(arg)) {
+        return None;
+    }
+    Some(args.first().cloned().unwrap_or_default())
+}
 
 fn reads_input(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--stdin")
