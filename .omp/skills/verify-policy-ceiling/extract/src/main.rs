@@ -279,6 +279,7 @@ fn confined_run(policy: &SandboxPolicy, mode: &str, target: &str) -> Ran {
         group: ChildGroup::Shared,
         claim_terminal: false,
         koa_child: false,
+        exec_options: None,
     };
     match spawn_external(&mut session, spec) {
         Ok(mut child) => Ran::Exit(child.wait().expect("probe child").code().unwrap_or(-1)),
