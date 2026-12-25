@@ -1,6 +1,12 @@
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
+use nix::sys::signal::Signal;
+
+use crate::Session;
+use crate::sys::job_signals::{Disposition, armed_signals, dispose, pending_signals};
+
+pub const CHLD: &str = "CHLD";
 pub const DEBUG: &str = "DEBUG";
 pub const ERR: &str = "ERR";
 pub const RETURN: &str = "RETURN";
@@ -32,6 +38,108 @@ impl Traps {
 
     pub(crate) fn traces_commands(&self) -> bool {
         self.debug
+    }
+}
+
+pub(crate) fn signal_name(sig: Signal) -> &'static str {
+    sig.as_str().trim_start_matches("SIG")
+}
+
+fn catchable(name: &str) -> Option<Signal> {
+    let sig = format!("SIG{name}").parse().ok()?;
+    let left_alone = matches!(
+        sig,
+        Signal::SIGKILL
+            | Signal::SIGSTOP
+            | Signal::SIGCHLD
+            | Signal::SIGPIPE
+            | Signal::SIGSEGV
+            | Signal::SIGBUS
+            | Signal::SIGILL
+            | Signal::SIGFPE
+    );
+    (!left_alone).then_some(sig)
+}
+
+impl Session {
+    pub fn set_trap(&mut self, name: &str, action: Option<String>) {
+        if name == CHLD {
+            self.forget_ended_children();
+        }
+        match action {
+            Some(action) => self.traps.insert(name, action),
+            None => {
+                self.traps.remove(name);
+            }
+        }
+        if let Some(sig) = catchable(name) {
+            self.arm(sig);
+        }
+    }
+
+    fn arm(&self, sig: Signal) {
+        if self.interactive() {
+            return;
+        }
+        match self.traps.get(signal_name(sig)) {
+            Some(action) if action.is_empty() => dispose(sig, Disposition::Ignored),
+            Some(_) => dispose(sig, Disposition::Queued),
+            None if self.shell == 0 => dispose(sig, Disposition::Original),
+            None => {}
+        }
+    }
+
+    pub(crate) fn arm_traps(&self) {
+        for sig in self.traps.keys().filter_map(|name| catchable(name)) {
+            self.arm(sig);
+        }
+    }
+
+    pub(crate) fn rearm_traps(&self) {
+        for sig in armed_signals() {
+            self.arm(sig);
+        }
+    }
+
+    pub fn trapped_signal(&self) -> Option<i32> {
+        if !self.traps.used() {
+            return None;
+        }
+        pending_signals().find(|sig| {
+            Signal::try_from(*sig).is_ok_and(|sig| {
+                let action = self.traps.get(signal_name(sig));
+                action.is_some_and(|action| !action.is_empty())
+            })
+        })
+    }
+
+    pub fn traps_children(&self) -> bool {
+        self.traps.used()
+            && self
+                .traps
+                .get(CHLD)
+                .is_some_and(|action| !action.is_empty())
+    }
+
+    pub(crate) fn note_children(&mut self, ended: usize) {
+        if self.traps_children() && !self.busy_traps.contains(&CHLD) {
+            self.ended_children += ended;
+        }
+    }
+
+    pub(crate) fn take_ended_children(&mut self) -> usize {
+        let mut ended = std::mem::take(&mut self.ended_children);
+        for job in &mut self.finished_jobs {
+            if job.shell == self.shell {
+                ended += std::mem::take(&mut job.unsignaled);
+            }
+        }
+        ended
+    }
+
+    pub(crate) fn forget_ended_children(&mut self) {
+        crate::reap_background_jobs_silent(self);
+        self.take_ended_children();
     }
 }
 

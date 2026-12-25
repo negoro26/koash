@@ -11,7 +11,7 @@ use crate::state::io::Fds;
 use crate::state::options::Options;
 use crate::state::session::{Flow, Function, Functions, JobNote, Session};
 use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
-use crate::state::vars::{FrameKind, Vars, VarsSnapshot};
+use crate::state::vars::{FrameKind, Identity, Vars, VarsSnapshot};
 use crate::stored_path;
 
 mod function_text {
@@ -119,6 +119,10 @@ pub(crate) struct SessionState {
     #[serde(skip_serializing_if = "is_zero")]
     trace_depth: u32,
     trace_shown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    functions_name_pid: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    condition_depth: u32,
 }
 
 fn is_zero(depth: &u32) -> bool {
@@ -132,6 +136,8 @@ pub struct SessionSnapshot {
     vars: VarsSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox: Option<SandboxPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<Identity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     jobs: Vec<JobNote>,
 }
@@ -202,6 +208,8 @@ impl Session {
                 .collect(),
             trace_depth: self.trace_depth,
             trace_shown: self.trace_shown,
+            functions_name_pid: self.functions_name_pid,
+            condition_depth: self.condition_depth,
         }
     }
 
@@ -223,6 +231,8 @@ impl Session {
         self.announced = state.announced;
         self.trace_depth = state.trace_depth;
         self.trace_shown = state.trace_shown;
+        self.functions_name_pid = state.functions_name_pid;
+        self.condition_depth = state.condition_depth;
         for (name, action) in state.traced {
             self.traps.insert(&name, action);
         }
@@ -273,6 +283,7 @@ impl Session {
         self.owns_process = saved.owns_process;
         self.shell = saved.shell;
         self.shell_chain.pop();
+        self.rearm_traps();
         self.jobs_from = saved.jobs_from;
         self.vars.set_last_background(saved.last_background);
         self.flow = Flow::Next;
@@ -291,6 +302,7 @@ impl Session {
             state: self.state(),
             vars: self.vars.snapshot(),
             sandbox: None,
+            identity: None,
             jobs: Vec::new(),
         }
     }
@@ -298,6 +310,7 @@ impl Session {
     pub fn handoff(&self) -> SessionSnapshot {
         SessionSnapshot {
             sandbox: Some(self.sandbox().clone()),
+            identity: Some(self.vars.identity()),
             ..self.snapshot()
         }
     }
@@ -335,7 +348,11 @@ impl Session {
             return Err(refusal.into_diag());
         }
         self.inherit_jobs(std::mem::take(&mut snapshot.jobs));
+        let identity = snapshot.identity.take();
         self.adopt(snapshot);
+        if let Some(identity) = identity {
+            self.vars.set_identity(identity);
+        }
         Ok(())
     }
 

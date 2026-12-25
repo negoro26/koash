@@ -364,8 +364,24 @@ pub fn epoch_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Identity {
+    pid: i32,
+    parent: i32,
+}
+
+impl Identity {
+    fn of_process() -> Self {
+        Self {
+            pid: nix::unistd::getpid().as_raw(),
+            parent: nix::unistd::getppid().as_raw(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Dynamic {
+    inherited: Option<Identity>,
     random: Cell<Option<u64>>,
     started: Instant,
     started_epoch: i64,
@@ -376,6 +392,7 @@ struct Dynamic {
 impl Default for Dynamic {
     fn default() -> Self {
         Self {
+            inherited: None,
             random: Cell::new(None),
             started: Instant::now(),
             started_epoch: epoch_now(),
@@ -386,6 +403,10 @@ impl Default for Dynamic {
 }
 
 impl Dynamic {
+    fn identity(&self) -> Identity {
+        self.inherited.unwrap_or_else(Identity::of_process)
+    }
+
     fn next_random(&self) -> u64 {
         let seed = self.random.get().unwrap_or_else(|| {
             let nanos = SystemTime::now()
@@ -422,7 +443,7 @@ impl Dynamic {
             }
             Computed::Lineno => self.lineno.to_string(),
             Computed::BashPid => std::process::id().to_string(),
-            Computed::Ppid => nix::unistd::getppid().to_string(),
+            Computed::Ppid => self.identity().parent.to_string(),
             Computed::Uid => nix::unistd::getuid().to_string(),
             Computed::Euid => nix::unistd::geteuid().to_string(),
             Computed::ShellOpts => options.enabled(Scope::Set),
@@ -814,6 +835,18 @@ impl Vars {
             self.positional.shift(count);
         }
         fits
+    }
+
+    pub fn shell_pid(&self) -> i32 {
+        self.identity().pid
+    }
+
+    pub(crate) fn identity(&self) -> Identity {
+        self.dynamic.identity()
+    }
+
+    pub(crate) fn set_identity(&mut self, identity: Identity) {
+        self.dynamic.inherited = Some(identity);
     }
 
     pub fn last_background(&self) -> Option<i32> {

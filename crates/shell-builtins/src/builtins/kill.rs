@@ -104,9 +104,11 @@ fn deliver(session: &Session, operand: &str, sig: Option<Signal>) -> Result<(), 
             .map_err(|_| format!("`{operand}': not a pid or valid job spec"))?;
         if let Some(sig) = sig
             && pid == nix::unistd::getpid()
-            && session
-                .traps
-                .contains_key(sig.as_str().trim_start_matches("SIG"))
+            && sig != Signal::SIGCHLD
+            && (shell_core::queues_signal(sig)
+                || session
+                    .traps
+                    .contains_key(sig.as_str().trim_start_matches("SIG")))
         {
             shell_core::queue_signal(sig as i32);
             return Ok(());

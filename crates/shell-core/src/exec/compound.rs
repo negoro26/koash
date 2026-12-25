@@ -137,12 +137,16 @@ fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcom
     let written = || spell::without_redirections(ctx, compound).to_string();
     match &compound.kind {
         CompoundKind::Brace(items) => list(session, items, ctx),
-        CompoundKind::Subshell(items) => Outcome::of(session.scoped(|s| {
-            s.hide_outer_jobs();
-            s.fds = s.without_coprocs(&s.fds);
-            run_list(s, items, ctx);
-            traps::run_exit_trap(s, ctx.terminal, ctx.registry)
-        })),
+        CompoundKind::Subshell(items) => {
+            let status = session.scoped(|s| {
+                s.hide_outer_jobs();
+                s.fds = s.without_coprocs(&s.fds);
+                run_list(s, items, ctx);
+                traps::run_exit_trap(s, ctx.terminal, ctx.registry)
+            });
+            session.note_children(1);
+            Outcome::of(status)
+        }
         CompoundKind::If {
             branches,
             otherwise,

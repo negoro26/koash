@@ -55,6 +55,7 @@ fn on_big_stack(work: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
         .spawn(work)
         .map_err(|e| e.to_string())
         .and_then(|handle| {
+            shell_core::leave_signals_to_other_threads();
             handle
                 .join()
                 .map_err(|_| "interpreter thread failed".to_string())

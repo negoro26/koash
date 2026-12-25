@@ -286,6 +286,7 @@ fn touch_through_external(
         group: ChildGroup::Shared,
         claim_terminal: false,
         koa_child,
+        exec_options: None,
     };
     let _ = spawn_external(session, spec)?.wait();
     Ok(())

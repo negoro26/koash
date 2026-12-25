@@ -2,7 +2,7 @@ use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, Placement, Signature};
 use shell_core::exec::sink::Sink;
 use shell_core::value::Status;
-use shell_core::{Job, JobState, Session};
+use shell_core::{FinishedJob, Job, JobState, Session};
 
 use crate::alone;
 
@@ -75,11 +75,25 @@ fn run_disown(session: &mut Session, args: &[String], sink: &Sink) -> Status {
         .iter()
         .filter(|job| job.shell == shell && !job.disowned)
         .collect();
+    let ended = || {
+        let unseen = |job: &&FinishedJob| job.shell == shell && !job.waited && !job.noticed;
+        session.finished_jobs.iter().rev().filter(unseen)
+    };
+    let ended_named = |spec: &str| {
+        let number = |text: &str| text.parse::<usize>().ok();
+        ended()
+            .find(|job| match spec.strip_prefix('%') {
+                Some(name) => number(name) == Some(job.id),
+                None => number(spec) == usize::try_from(job.pid.as_raw()).ok(),
+            })
+            .map(|job| job.id)
+    };
+    let everything = args.has("a") || args.has("r");
     let mut status = Status::OK;
     let mut chosen = Vec::new();
     if !args.operands.is_empty() {
         for spec in &args.operands {
-            match find(&jobs, spec) {
+            match find(&jobs, spec).or_else(|message| ended_named(spec).ok_or(message)) {
                 Ok(id) => chosen.push(id),
                 Err(message) => {
                     sink.stderr_line(&format!("koa: disown: {message}"));
@@ -87,21 +101,28 @@ fn run_disown(session: &mut Session, args: &[String], sink: &Sink) -> Status {
                 }
             }
         }
-    } else if args.has("a") || args.has("r") {
+    } else if everything {
         let wanted = |job: &&&Job| !args.has("r") || job.state == JobState::Running;
         chosen.extend(jobs.iter().filter(wanted).map(|job| job.id));
+        if !args.has("r") {
+            chosen.extend(ended().map(|job| job.id));
+        }
     } else {
-        match find(&jobs, "%+") {
-            Ok(id) => chosen.push(id),
-            Err(_) => {
+        let live = latest_first(&jobs).next();
+        let stopped = jobs.iter().any(|job| job.state == JobState::Stopped);
+        let ended = ended().map(|job| job.id).max().filter(|_| !stopped);
+        match live.max(ended) {
+            Some(id) => chosen.push(id),
+            None => {
                 sink.stderr_line("koa: disown: current: no such job");
                 status = Status::FAILURE;
             }
         }
     }
     if !args.has("h") {
-        for job in &mut session.jobs {
-            job.disowned |= chosen.contains(&job.id);
+        let keep_pid = !args.operands.is_empty() || !everything;
+        for id in chosen {
+            session.disown_job(id, keep_pid);
         }
     }
     status
