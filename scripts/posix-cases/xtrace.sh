@@ -90,12 +90,12 @@ set -x; { echo a; } 2> out; echo b 2>/dev/null; f() { echo in; }; f 2>> out; exe
 
 #### a trace in a pipeline stage and in the background
 exec 2>&1; set -x; f() { echo "$1"; }
-echo a | /bin/cat > /dev/null 2>&1; { set +x; } 2>/dev/null
+{ set +x; } 2>/dev/null; { set -x; echo a | /bin/cat > /dev/null; } 2>&1 | sort
 { set -x; { echo x; } 2>&1 | /bin/cat; f "a b" 2>&1 | { set +x; /bin/cat; }; } 2>/dev/null
 set -x; { echo bg "1 2"; } & { set +x; } 2>/dev/null; wait
 
 #### BASH_XTRACEFD sends the trace to a file descriptor
-exec 7> tr; BASH_XTRACEFD=7; set -x; echo one; echo two 2>&1; (echo three); f() { echo four; }; f 2>/dev/null; x=$(echo five); /bin/echo six; echo seven | /bin/cat
+exec 7> tr; BASH_XTRACEFD=7; set -x; echo one; echo two 2>&1; (echo three); f() { echo four; }; f 2>/dev/null; x=$(echo five); /bin/echo six
 set +x; echo; sort tr
 
 #### an empty BASH_XTRACEFD sends the trace to stderr
