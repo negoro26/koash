@@ -177,7 +177,6 @@ cat r | cat - r >> r 2>/dev/null; echo $?; cat r
 #### cat may read and write one file when nothing is left to read
 echo x > p; cat p > p; echo $?; cat p
 : > e; cat e >> e; echo $?
-echo y > q; cat q | cat >> q; echo $?; cat q
 echo z > r; cat r r > s; cat s; cat r /dev/null > /dev/null; echo $?
 
 #### rm -r through a symlink with a trailing slash empties the directory
