@@ -13,6 +13,7 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('p', "print in a form that can be reused as input"),
     ],
     tx: TxPolicy::Skip,
+    options_first: true,
     ..Signature::BASE
 };
 

@@ -1,5 +1,5 @@
-use std::ffi::CString;
-use std::io::ErrorKind;
+use std::ffi::{CString, OsStr};
+use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -165,6 +165,36 @@ fn failure(status: Status, code: Code, message: String) -> SpawnError {
     SpawnError {
         status,
         diag: StructuredDiagnostic::new(code, message, None, None),
+    }
+}
+
+fn missing_interpreter(program: &Path) -> Option<String> {
+    let mut head = [0; 256];
+    let read = std::fs::File::open(program).ok()?.read(&mut head).ok()?;
+    let line = head[..read].split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(line.strip_prefix(b"#!")?);
+    let name = line
+        .trim_start_matches([' ', '\t'])
+        .split([' ', '\t'])
+        .next()?;
+    Some(name.replace('\r', "^M"))
+}
+
+fn start_error(cwd: &Path, program: &str, found: &OsStr, e: &std::io::Error) -> SpawnError {
+    let absent = e.kind() == ErrorKind::NotFound;
+    match absent
+        .then(|| missing_interpreter(&cwd.join(found)))
+        .flatten()
+    {
+        Some(interpreter) => failure(
+            Status::NOT_EXECUTABLE,
+            Code::NotExecutable,
+            format!(
+                "{}: {interpreter}: bad interpreter: No such file or directory",
+                found.to_string_lossy()
+            ),
+        ),
+        None => spawn_error(program, e),
     }
 }
 
@@ -426,7 +456,7 @@ pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child
         if claim_terminal {
             session.restore_terminal();
         }
-        spawn_error(&argv[0], &e)
+        start_error(&session.cwd, &argv[0], command.get_program(), &e)
     })?;
     if claim_terminal {
         // The child does the same before exec; whichever runs first wins, so neither can lose the race.
@@ -438,7 +468,10 @@ pub fn spawn_external(session: &mut Session, spec: ExternalSpec) -> Result<Child
 pub fn replace_process(session: &mut Session, spec: ExternalSpec) -> SpawnError {
     let argv = spec.argv;
     match prepare(session, spec) {
-        Ok((mut command, _)) => spawn_error(&argv[0], &command.exec()),
+        Ok((mut command, _)) => {
+            let err = command.exec();
+            start_error(&session.cwd, &argv[0], command.get_program(), &err)
+        }
         Err(err) => err,
     }
 }

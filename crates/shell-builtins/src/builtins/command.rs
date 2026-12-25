@@ -1,6 +1,7 @@
 use shell_core::Session;
 use shell_core::value::Status;
 
+use super::common::letters;
 use super::declare::definition;
 use super::type_::{Resolved, resolve};
 use crate::alone;
@@ -38,36 +39,25 @@ fn describe(session: &Session, name: &str, verbose: bool) -> Option<String> {
 }
 
 fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> Status {
-    let mut verbose = false;
-    let mut describing = false;
-    let mut rest = args;
-    while let Some((flag, tail)) = rest.split_first() {
-        match flag.as_str() {
-            "-v" => describing = true,
-            "-V" => {
-                describing = true;
-                verbose = true;
-            }
-            "-p" => {}
-            "--" => {
-                rest = tail;
-                break;
-            }
-            _ => break,
+    let (flags, rest) = match letters(args, "pvV") {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            sink.stderr_line(&format!("koa: command: -{flag}: invalid option"));
+            sink.stderr_line(
+                "koa: command: usage: command [-p] name [arg ...] | command -v|-V name ...",
+            );
+            return Status::USAGE;
         }
-        rest = tail;
-    }
-    if !describing {
-        sink.stderr_line(
-            "koa: command: usage: command [-p] name [arg ...] | command -v|-V name ...",
-        );
-        return Status::USAGE;
-    }
-    let mut status = Status::OK;
+    };
+    let verbose = flags
+        .rfind(['v', 'V'])
+        .is_some_and(|at| flags[at..].starts_with('V'));
+    let mut found = rest.is_empty();
     let mut out = String::new();
     for name in rest {
         match describe(session, name, verbose) {
             Some(line) => {
+                found = true;
                 out.push_str(&line);
                 out.push('\n');
             }
@@ -75,10 +65,9 @@ fn run_command(session: &mut Session, args: &[String], sink: &Sink) -> Status {
                 if verbose {
                     sink.stderr_line(&format!("koa: command: {name}: not found"));
                 }
-                status = Status::FAILURE;
             }
         }
     }
     sink.stdout(out.into_bytes());
-    status
+    Status::from_success(found)
 }

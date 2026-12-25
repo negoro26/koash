@@ -70,6 +70,15 @@ fn special_param(b: u8) -> Option<Param> {
     Some(Param::Special(SPECIAL_KINDS[at]))
 }
 
+fn plain_param(param: Param) -> Param {
+    match param {
+        Param::Named(name) if name.as_str() == "BASH_COMMAND" => {
+            Param::Special(Special::CurrentCommand)
+        }
+        param => param,
+    }
+}
+
 const ANSI_NAMES: &[u8] = b"ntabeEfrv\\'\"?";
 const ANSI_BYTES: [u8; 13] = [10, 9, 7, 8, 27, 27, 12, 13, 11, 92, 39, 34, 63];
 
@@ -616,7 +625,10 @@ impl<'a> Parser<'a> {
             }
             _ if b == b'_' || b.is_ascii_alphabetic() => {
                 let name = self.name();
-                name.map_or_else(|| literal(self), |name| param(self, Param::Named(name)))
+                name.map_or_else(
+                    || literal(self),
+                    |name| param(self, plain_param(Param::Named(name))),
+                )
             }
             _ => match special_param(b) {
                 Some(special) => {
@@ -630,7 +642,9 @@ impl<'a> Parser<'a> {
 
     fn comsub_body(&mut self, start: usize) -> PResult<Vec<ListItem>> {
         self.nested(|p| {
+            let outer = std::mem::replace(&mut p.in_subst, true);
             let items = p.parse_items(&[")"])?;
+            p.in_subst = outer;
             if p.look()? == Op::RParen {
                 p.bump();
                 return Ok(items);
@@ -695,7 +709,9 @@ impl<'a> Parser<'a> {
         map.push(self.coords.at(self.pos));
         self.pos += 1;
         let mut child = self.child(&text, Coords::Map(map));
+        child.complete = true;
         let body = child.parse_items(NO_STOP)?;
+        self.cut_short.append(&mut child.cut_short);
         Ok(WordPart::CommandSubst {
             body,
             span: self.sp(start, self.pos),
@@ -764,6 +780,9 @@ impl<'a> Parser<'a> {
         };
         self.pos += usize::from(prefix.is_some());
         let mut param = self.brace_param(start)?;
+        if prefix != Some(b'!') {
+            param = plain_param(param);
+        }
         let op = match prefix {
             Some(b'#') => {
                 self.expect_close_brace(start)?;

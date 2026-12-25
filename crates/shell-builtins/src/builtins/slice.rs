@@ -193,7 +193,7 @@ pub(super) fn run(
     }
 
     let named = args.operands.len() > 1;
-    let headers = args.has("verbose") || (named && !args.has("quiet"));
+    let headers = args.last_of(&["v", "q"]).map_or(named, |last| last == "v");
     let mut input = Some(input);
     let mut out = Vec::new();
     let mut rows = hashline_rows(0);

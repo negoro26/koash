@@ -1,4 +1,5 @@
 use std::fs::FileType;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use ignore::WalkBuilder;
@@ -26,7 +27,10 @@ enum Kind {
     Dir,
     File,
     Symlink,
-    Special,
+    Fifo,
+    Socket,
+    Block,
+    Char,
 }
 
 impl Kind {
@@ -37,28 +41,58 @@ impl Kind {
             Self::File
         } else if file_type.is_symlink() {
             Self::Symlink
+        } else if file_type.is_fifo() {
+            Self::Fifo
+        } else if file_type.is_socket() {
+            Self::Socket
+        } else if file_type.is_block_device() {
+            Self::Block
         } else {
-            Self::Special
+            Self::Char
         }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "d" | "dir" => Self::Dir,
+            "f" | "file" => Self::File,
+            "l" | "symlink" => Self::Symlink,
+            "p" => Self::Fifo,
+            "s" => Self::Socket,
+            "b" => Self::Block,
+            "c" => Self::Char,
+            _ => return None,
+        })
+    }
+
+    fn list(names: &str) -> Option<Vec<Self>> {
+        let kinds: Vec<Self> = names.split(',').map(Self::parse).collect::<Option<_>>()?;
+        let repeated = |(at, kind)| kinds[..at].contains(kind);
+        (!kinds.iter().enumerate().any(repeated)).then_some(kinds)
     }
 
     fn text(self) -> &'static str {
         match self {
             Self::Dir => "dir",
-            Self::File | Self::Special => "file",
+            Self::File => "file",
             Self::Symlink => "symlink",
+            Self::Fifo => "fifo",
+            Self::Socket => "socket",
+            Self::Block => "block",
+            Self::Char => "char",
         }
     }
 }
 
 struct Filter {
-    kind: Option<Kind>,
+    kinds: Option<Vec<Kind>>,
     names: Vec<Pattern>,
 }
 
 impl Filter {
     fn accepts(&self, kind: Kind, name: &str) -> bool {
-        self.kind.is_none_or(|want| want == kind)
+        let wanted = self.kinds.as_ref();
+        wanted.is_none_or(|kinds| kinds.contains(&kind))
             && self.names.iter().all(|pattern| pattern.matches(name))
     }
 }
@@ -79,7 +113,11 @@ static SIGNATURE: Signature = Signature {
     name: "find",
     description: "Walk directory tree, hidden and ignored entries included",
     flags: &[
-        Flag::predicate("type", "d or dir, f or file, l or symlink").with_short('t'),
+        Flag::predicate(
+            "type",
+            "d or dir, f or file, l or symlink, p, s, b, c, or a list like f,l",
+        )
+        .with_short('t'),
         Flag::predicate("name", "glob matched against the file name"),
         Flag::predicate("iname", "like -name, ignoring case"),
         Flag::predicate("maxdepth", "descend at most N levels"),
@@ -107,7 +145,7 @@ fn beyond_these_tests(sig: &'static Signature, args: &[String]) -> Option<String
             .find(|(at, arg)| {
                 matches!(arg.as_str(), "!" | "(" | ")" | ",")
                     || repeats(arg)
-                    || arg.contains(',') && *at > 0 && args[at - 1] == "-type"
+                    || *at > 0 && args[at - 1] == "-type" && Kind::list(arg).is_none()
             })
             .map(|(_, arg)| arg.clone())
     })
@@ -123,21 +161,20 @@ fn walk_error(err: &ignore::Error) -> Option<(&Path, &std::io::Error)> {
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;
-    let usage = "find [DIR...] [-type d|f|l] [-name GLOB] [-iname GLOB] [-maxdepth N]";
+    let usage =
+        "find [DIR...] [-type d|f|l|p|s|b|c[,...]] [-name GLOB] [-iname GLOB] [-maxdepth N]";
     let default_root = ["."];
     let roots: &[&str] = if args.operands.is_empty() {
         &default_root
     } else {
         &args.operands
     };
-    let kind = match args.value("type") {
+    let kinds = match args.value("type") {
         None => None,
-        Some("d" | "dir") => Some(Kind::Dir),
-        Some("f" | "file") => Some(Kind::File),
-        Some("l" | "symlink") => Some(Kind::Symlink),
-        Some(other) => {
-            return Err(usage_error(format!("find: unknown type '{other}'"), usage));
-        }
+        Some(names) => Some(
+            Kind::list(names)
+                .ok_or_else(|| usage_error(format!("find: unknown type '{names}'"), usage))?,
+        ),
     };
     let max_depth = args.number::<usize>(&SIGNATURE, "maxdepth")?;
     let names = [("name", false), ("iname", true)]
@@ -147,7 +184,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             Some(Pattern::compile(&[(pattern, false)]).folded(fold))
         })
         .collect();
-    let filter = Filter { kind, names };
+    let filter = Filter { kinds, names };
     let mut rows = Rows::of::<FindRow>(0);
     for &label in roots {
         let (root, meta) = match metadata_operand(session, label, false) {

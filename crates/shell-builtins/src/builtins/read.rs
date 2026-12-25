@@ -43,6 +43,7 @@ static SIGNATURE: Signature = Signature {
     ],
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -640,8 +641,9 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
             fail(session, Code::Read, err.to_string());
         }
     } else {
-        let mut targets = Vec::with_capacity(args.operands.len());
-        for operand in &args.operands {
+        let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
+        let last = args.operands.len() - 1;
+        for (i, operand) in args.operands.iter().enumerate() {
             let Some(target) = Target::parse(operand) else {
                 fail(
                     session,
@@ -650,11 +652,6 @@ fn run(session: &mut Session, args: &[String], input: Value) -> Run {
                 );
                 return Ok(Value::Empty);
             };
-            targets.push(target);
-        }
-        let mut splitter = Splitter::new(&record.bytes, &record.escaped, &ifs);
-        let last = targets.len() - 1;
-        for (i, target) in targets.iter().enumerate() {
             let word = if i < last {
                 splitter.next_word().unwrap_or_default()
             } else {

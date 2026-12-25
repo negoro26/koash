@@ -21,6 +21,7 @@ static SIGNATURE: Signature = Signature {
     description: "List the interactive command history, optionally only the last N entries",
     columns: <HistoryRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
+    options_first: true,
     ..Signature::BASE
 };
 

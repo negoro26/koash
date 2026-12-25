@@ -227,6 +227,12 @@ impl Outcome {
     }
 }
 
+pub fn warn(session: &Session, program: &Program, terminal: Terminal) {
+    for warning in &program.warnings {
+        Sink::from_fds(&session.fds, terminal).stderr_line(&format!("koa: warning: {warning}"));
+    }
+}
+
 pub fn run_program(
     session: &mut Session,
     program: &Program,
@@ -235,6 +241,7 @@ pub fn run_program(
 ) -> Status {
     session.fds.install_base(sink.endpoints());
     session.fds.faults().clear();
+    warn(session, program, sink.terminal());
     let notices = Sink::from_fds(&session.fds, sink.terminal());
     for notice in reap_background_jobs(session) {
         notices.stderr_line(&notice);
@@ -292,7 +299,8 @@ pub fn run_text(
     terminal: Terminal,
     registry: &'static dyn Registry,
 ) -> Result<Flow, StructuredDiagnostic> {
-    let program = session.parse(text)?;
+    let program = session.parse_whole(text)?;
+    warn(session, &program, terminal);
     Ok(run_parsed(session, &program, line, terminal, registry))
 }
 
@@ -820,17 +828,18 @@ fn apply_arrays(
 fn peel_command(argv: &mut Vec<String>) -> bool {
     let mut bypass = false;
     while argv.first().is_some_and(|a| a == "command") {
-        let rest = &argv[1..];
-        if rest
-            .first()
-            .is_some_and(|a| a.starts_with('-') && a[1..].contains(['v', 'V']))
-        {
-            break;
+        let mut flags = 0;
+        for word in &argv[1..] {
+            match word.strip_prefix('-') {
+                None | Some("") => break,
+                Some("-") => {
+                    flags += 1;
+                    break;
+                }
+                Some(given) if given.bytes().all(|flag| flag == b'p') => flags += 1,
+                Some(_) => return bypass,
+            }
         }
-        let flags = rest
-            .iter()
-            .take_while(|a| matches!(a.as_str(), "-p" | "--"))
-            .count();
         argv.drain(..1 + flags);
         bypass = true;
     }
@@ -843,6 +852,7 @@ fn build_simple<'a>(
     simple: &'a SimpleCommand,
     alone: bool,
 ) -> Result<Stage<'a>, ExpandError> {
+    session.command = simple.span;
     let mut expander = Expander::new(session, ctx);
     let mut arrays = Vec::new();
     let (mut argv, word_status) = if is_declaration(&simple.words) {

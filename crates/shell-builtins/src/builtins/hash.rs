@@ -13,6 +13,7 @@ static SIGNATURE: Signature = Signature {
     flags: &[Flag::short_switch('r', "forget all remembered commands")],
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 

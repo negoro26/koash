@@ -6,7 +6,7 @@ use shell_core::{Flow, Session};
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
 use shell_core::exec::diagnostics::syntax_error_line;
-use shell_core::exec::pipeline::run_parsed;
+use shell_core::exec::pipeline::{run_parsed, warn};
 use shell_core::exec::sink::Sink;
 use shell_core::exec::traps;
 
@@ -64,7 +64,7 @@ fn source_file(
         }
     };
     let text = String::from_utf8_lossy(&bytes);
-    let program = match session.parse(&text) {
+    let program = match session.parse_whole(&text) {
         Ok(program) => program,
         Err(err) => {
             sink.stderr_line(&syntax_error_line(file, &text, &err));
@@ -78,6 +78,7 @@ fn source_file(
     } else {
         session.vars.push_source(&path.to_string_lossy());
     }
+    warn(session, &program, sink.terminal());
     let withheld = traps::enter_source(session);
     let flow = session.trace_deeper(|s| run_parsed(s, &program, 1, sink.terminal(), registry));
     traps::resume(session, withheld);

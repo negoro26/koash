@@ -6,7 +6,7 @@ use shell_builtins::BUILTINS;
 use shell_core::exec::diagnostics::{syntax_error_line, syntax_error_line_from};
 use shell_core::exec::{Base, STATE_FD, finish, run_program};
 use shell_core::{Session, SessionSnapshot};
-use shell_syntax::{Status, SyntaxError, parse};
+use shell_syntax::{Status, SyntaxError, close_heredocs, parse};
 
 use crate::attach;
 use crate::invocation::{Input, Run, StartupFile};
@@ -43,7 +43,7 @@ fn read_input(input: &Input) -> Result<(String, String), String> {
 }
 
 fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Base) -> Option<Status> {
-    match session.parse(text) {
+    match session.parse_whole(text) {
         Ok(program) => {
             run_program(session, &program, sink, &BUILTINS);
             None
@@ -107,7 +107,7 @@ pub(crate) fn run_lines(
     if chunk.trim().is_empty() {
         return None;
     }
-    match session.parse(&chunk) {
+    match session.parse_whole(&chunk) {
         Ok(program) => {
             run_program(session, &program, sink, &BUILTINS);
             None
@@ -124,17 +124,6 @@ fn report_syntax(label: &str, chunk: &str, first_line: usize, err: &SyntaxError)
     Status::USAGE
 }
 
-pub(crate) fn invoked_path(session: &Session) -> String {
-    let invoked = std::env::args_os().next().unwrap_or_default();
-    let path = if invoked.as_encoded_bytes().contains(&b'/') {
-        Some(std::path::PathBuf::from(invoked))
-    } else {
-        shell_core::find_executable(session, &invoked.to_string_lossy())
-    };
-    path.or_else(|| std::env::current_exe().ok())
-        .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
-}
-
 pub fn execute(run: Run) -> ExitCode {
     if !run.noexec
         && run.state_fd.is_none()
@@ -148,8 +137,13 @@ pub fn execute(run: Run) -> ExitCode {
         std::process::exit(127);
     });
     if run.noexec {
-        return match parse(&text) {
-            Ok(_) => ExitCode::SUCCESS,
+        return match close_heredocs(&text, parse) {
+            Ok(program) => {
+                for warning in &program.warnings {
+                    eprintln!("koa: warning: {warning}");
+                }
+                ExitCode::SUCCESS
+            }
             Err(err) => {
                 eprintln!("{}", syntax_error_line(&label, &text, &err));
                 ExitCode::from(2)
@@ -172,7 +166,6 @@ pub fn execute(run: Run) -> ExitCode {
         session.options.unbound_status = Status::NOT_FOUND;
         session.options.command = true;
     }
-    session.vars.set_last_arg(&invoked_path(&session));
     match run.state_fd {
         Some(fd) => {
             debug_assert_eq!(fd, STATE_FD);

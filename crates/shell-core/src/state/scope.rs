@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
 use serde::{Deserialize, Serialize};
+use shell_syntax::Span;
 use shell_syntax::ast::Command;
 
 use crate::policy::confine::Ceiling;
@@ -186,6 +187,7 @@ struct Saved {
     shell: u32,
     jobs_from: usize,
     last_background: Option<i32>,
+    command: Span,
 }
 
 impl Session {
@@ -264,6 +266,7 @@ impl Session {
             shell: self.shell,
             jobs_from: self.jobs_from,
             last_background: self.vars.last_background(),
+            command: self.command,
         };
         self.options.unbound_status = Status::FAILURE;
         self.shells += 1;
@@ -286,6 +289,7 @@ impl Session {
         self.rearm_traps();
         self.jobs_from = saved.jobs_from;
         self.vars.set_last_background(saved.last_background);
+        self.command = saved.command;
         self.flow = Flow::Next;
         self.last_status = status;
     }

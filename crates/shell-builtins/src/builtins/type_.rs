@@ -38,6 +38,7 @@ static SIGNATURE: Signature = Signature {
     columns: <TypeRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 

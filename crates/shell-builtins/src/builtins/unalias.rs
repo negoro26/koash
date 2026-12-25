@@ -12,6 +12,7 @@ static SIGNATURE: Signature = Signature {
     description: "Remove command aliases from this session",
     flags: &[Flag::short_switch('a', "remove every alias")],
     tx: TxPolicy::Skip,
+    options_first: true,
     ..Signature::BASE
 };
 

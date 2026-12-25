@@ -20,6 +20,7 @@ use super::xtrace;
 const MAX_CALL_DEPTH: u32 = 2000;
 
 pub(crate) fn run(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
+    session.command = compound.span;
     with_redirections(session, ctx, &compound.redirections, |session| {
         run_kind(session, compound, ctx)
     })

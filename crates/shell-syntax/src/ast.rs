@@ -73,6 +73,7 @@ text_newtype!(FunctionName);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub items: Vec<ListItem>,
+    pub warnings: Vec<String>,
     pub source: String,
     pub span: Span,
 }
@@ -328,6 +329,7 @@ pub enum Special {
     ShellPid,
     LastBackground,
     ShellName,
+    CurrentCommand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -25,7 +25,13 @@ static SIGNATURE: Signature = Signature {
     ..Signature::BASE
 };
 
-builtin!(Cp, &SIGNATURE, run);
+builtin!(Cp, &SIGNATURE, run, unsupported_option = names_attributes);
+
+fn names_attributes(sig: &'static Signature, args: &[String]) -> Option<String> {
+    let mut options = args.iter().take_while(|arg| *arg != "--");
+    let list = options.find(|arg| arg.starts_with("--preserve="));
+    list.cloned().or_else(|| Args::unknown_option(sig, args))
+}
 
 fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let args = Args::parse(&SIGNATURE, args)?;

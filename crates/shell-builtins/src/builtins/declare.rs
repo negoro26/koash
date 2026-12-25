@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use shell_core::exec::sink::Terminal;
 use shell_core::value::{Code, Status, StructuredDiagnostic, Value};
-use shell_core::{CaseAttr, Function, Session, VarValue, Variable};
+use shell_core::{CaseAttr, Function, Session, VarValue, Variable, Vars};
 use shell_syntax::ast::{Assignment, Command, CompoundKind, ListOp, Name};
 
 use super::fs_ops::fail;
@@ -73,6 +73,7 @@ static DECLARE_SIG: Signature = Signature {
         Flag::short_switch('F', "display function names only"),
     ],
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -88,6 +89,7 @@ static LOCAL_SIG: Signature = Signature {
         Flag::short_switch('n', "make the name a reference to another variable"),
     ],
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -101,6 +103,7 @@ static READONLY_SIG: Signature = Signature {
         Flag::short_switch('i', "integer arithmetic"),
     ],
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -113,6 +116,7 @@ static EXPORT_SIG: Signature = Signature {
         Flag::short_switch('p', "display declarations"),
     ],
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -457,19 +461,31 @@ fn apply_operand(
         );
         return false;
     };
+    if local
+        && attrs.reference
+        && let Action::Scalar(text) = op.action
+        && text.split('[').next() == Some(op.name.as_str())
+    {
+        let warning = format!(
+            "{}: warning: {}: circular name reference",
+            spec.sig.name, op.name
+        );
+        return !fail(session, Code::ReferenceWarning, warning);
+    }
     if local && let Err(err) = session.vars.declare_local(&op.name) {
         refuse(session, spec, err);
         return false;
     }
     if attrs.reference {
-        let current = session.vars.declared(op.name.as_str());
         let target = match op.action {
             Action::Scalar(text) => text.to_string(),
             Action::Element(_) => operand.to_string(),
-            Action::Bare => current
-                .and_then(|var| var.refers.as_deref().or(var.value.first()))
-                .unwrap_or_default()
-                .to_string(),
+            Action::Bare => {
+                let current = session.vars.declared(op.name.as_str(), &session.options);
+                let current = current.as_deref();
+                let named = current.and_then(|var| var.refers.as_deref().or(var.value.first()));
+                named.unwrap_or_default().to_string()
+            }
         };
         if let Err(err) = session.vars.refer(&op.name, &target) {
             refuse(session, spec, err);
@@ -480,7 +496,8 @@ fn apply_operand(
     let existing = session
         .vars
         .get(op.name.as_str())
-        .map(|var| var.value.clone());
+        .map(|var| var.value.clone())
+        .filter(|value| !(local && attrs.array.is_some() && matches!(value, VarValue::Scalar(_))));
     if !apply_kind(session, spec, &op, existing.as_ref(), attrs) {
         return false;
     }
@@ -492,7 +509,7 @@ fn apply_operand(
     }
     let applied = match &op.action {
         Action::Bare => {
-            if session.vars.get(op.name.as_str()).is_none()
+            if !session.vars.is_declared(op.name.as_str())
                 && let Err(err) = session.vars.assign(&op.name, VarValue::Unset)
             {
                 refuse(session, spec, err);
@@ -520,7 +537,7 @@ fn apply_operand(
         return false;
     }
     if attrs.export {
-        session.vars.set_exported(&op.name, true);
+        session.vars.export(&op.name, &session.options);
     }
     if attrs.readonly {
         session.vars.set_readonly(&op.name);
@@ -539,13 +556,15 @@ fn apply_kind(
     let Some(want) = attrs.array.or(implied.then_some(ArrayKind::Indexed)) else {
         return true;
     };
+    if session.vars.is_readonly(&op.name) {
+        refuse(session, spec, format!("{}: readonly variable", op.name));
+        return false;
+    }
     let refusal = match (existing, want) {
-        (Some(VarValue::Scalar(_)), ArrayKind::Assoc)
-        | (Some(VarValue::Indexed(_)), ArrayKind::Assoc) => {
-            let empty = matches!(existing, Some(VarValue::Indexed(map)) if map.is_empty());
-            (!empty).then_some("cannot convert indexed to associative array")
+        (Some(VarValue::Indexed(_)), ArrayKind::Assoc) => {
+            Some("cannot convert indexed to associative array")
         }
-        (Some(VarValue::Assoc(map)), ArrayKind::Indexed) if !map.is_empty() => {
+        (Some(VarValue::Assoc(_)), ArrayKind::Indexed) => {
             Some("cannot convert associative to indexed array")
         }
         _ => None,
@@ -559,8 +578,9 @@ fn apply_kind(
         (Some(VarValue::Scalar(text)), ArrayKind::Indexed) => Some(VarValue::Indexed(
             [(0u64, text.clone())].into_iter().collect(),
         )),
-        (Some(VarValue::Indexed(_)), ArrayKind::Assoc) => Some(VarValue::Assoc(BTreeMap::new())),
-        (Some(VarValue::Assoc(_)), ArrayKind::Indexed) => Some(VarValue::Indexed(BTreeMap::new())),
+        (Some(VarValue::Scalar(text)), ArrayKind::Assoc) => Some(VarValue::Assoc(BTreeMap::from(
+            [("0".to_string(), text.clone())],
+        ))),
         (None, _) => Some(match want {
             ArrayKind::Indexed => VarValue::Indexed(BTreeMap::new()),
             ArrayKind::Assoc => VarValue::Assoc(BTreeMap::new()),
@@ -761,7 +781,7 @@ fn list_declarations(
 ) -> Value {
     let mut lines = Vec::new();
     if operands.is_empty() {
-        for (name, var) in session.vars.snapshot().vars {
+        for (name, var) in session.vars.all(&session.options) {
             if keep(&var) {
                 lines.push(render_declaration(&name, &var));
             }
@@ -770,9 +790,9 @@ fn list_declarations(
         for operand in operands {
             match Name::parse(operand) {
                 Some(name) => {
-                    let found = session.vars.declared(name.as_str()).cloned();
-                    match found {
-                        Some(var) => lines.push(render_declaration(name.as_str(), &var)),
+                    let found = session.vars.declared(name.as_str(), &session.options);
+                    match found.map(|var| render_declaration(name.as_str(), &var)) {
+                        Some(line) => lines.push(line),
                         None => {
                             fail(session, Code::Decl, format!("{cmd}: {operand}: not found"));
                         }
@@ -792,12 +812,9 @@ fn list_declarations(
 }
 
 pub(super) fn list_variables(session: &Session) -> Value {
-    let lines = session
-        .vars
-        .snapshot()
-        .vars
-        .into_iter()
-        .filter(|(_, var)| var.is_set())
+    let vars = session.vars.all(&session.options).into_iter();
+    let lines = vars
+        .filter(|(name, var)| var.is_set() && (var.readonly || !Vars::is_computed(name)))
         .filter_map(|(name, var)| {
             assignment_rhs(&var.value, Quote::Bare).map(|rhs| format!("{name}={rhs}"))
         })

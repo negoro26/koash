@@ -24,6 +24,7 @@ static SIGNATURE: Signature = Signature {
         Flag::short_switch('P', "resolve symlinks in the new directory"),
     ],
     strict_options: true,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -54,6 +55,7 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
     let target = match operand {
         None => Target::Home,
         Some("-") => Target::Previous,
+        Some("") => return Err(cd_error("cd: null directory")),
         Some(dir) => Target::Named(dir),
     };
     let dir = match target {
@@ -67,7 +69,6 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             session
                 .vars
                 .get_scalar(var)
-                .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .ok_or_else(|| cd_error(format!("cd: {var} not set")))?
         }

@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
-use crate::ast::{Word, WordPart};
+use crate::ast::{Program, Word, WordPart};
 use crate::code::Code;
-use crate::lexer::PResult;
+use crate::lexer::{PResult, SyntaxError};
 use crate::parser::{Coords, Parser};
 use crate::scan;
 use crate::word::Mode;
@@ -69,16 +69,42 @@ impl<'a> Parser<'a> {
                 self.heredocs.push((body_start, next));
                 return Ok((body_start, begin, quoted));
             }
+            if self.in_subst
+                && let Some(after) = whole.strip_prefix(delimiter.as_str())
+                && after.starts_with(')')
+            {
+                let close = at + text.len() - after.len();
+                self.resume = Some(close);
+                self.heredocs.push((body_start, close));
+                self.cut_short.push((self.coords.at(tok_start), delimiter));
+                return Ok((body_start, begin, quoted));
+            }
             joined.clear();
             (at, begin) = (next, next);
         }
-        Err(self.err(
+        if self.complete {
+            self.resume = Some(len);
+            self.heredocs.push((body_start, len));
+            self.cut_short.push((self.coords.at(tok_start), delimiter));
+            return Ok((body_start, len, quoted));
+        }
+        let mut err = self.err(
             true,
             Code::UnterminatedHeredoc,
             format!("unterminated here-document: no line `{delimiter}` found"),
             (tok_start, tok_end),
             &format!("end the here-document with a line containing only `{delimiter}`"),
-        ))
+        );
+        err.delimiter = Some(delimiter);
+        Err(err)
+    }
+
+    pub(crate) fn cut_short_warnings(&mut self) -> Vec<String> {
+        self.cut_short.sort_unstable();
+        self.cut_short.dedup();
+        let ends = self.cut_short.iter();
+        ends.map(|(at, delimiter)| cut_short_warning(self.root, *at, delimiter))
+            .collect()
     }
 
     pub(crate) fn heredoc_body(
@@ -128,7 +154,48 @@ impl<'a> Parser<'a> {
         }
         let mut child = self.child(&text, coords);
         let (parts, _) = child.word_parts(Mode::Heredoc, false)?;
+        let mut cut_short = std::mem::take(&mut child.cut_short);
+        self.cut_short.append(&mut cut_short);
         Ok(Word { parts, span })
+    }
+}
+
+fn cut_short_warning(source: &str, at: usize, delimiter: &str) -> String {
+    let before = source.get(..at).unwrap_or(source);
+    let line = before.matches('\n').count() + 1;
+    format!("here-document at line {line} delimited by end-of-file (wanted `{delimiter}')")
+}
+
+const MAX_UNTERMINATED: usize = 16;
+
+pub fn close_heredocs(
+    source: &str,
+    parse: impl Fn(&str) -> Result<Program, SyntaxError>,
+) -> Result<Program, SyntaxError> {
+    let mut closed = Cow::Borrowed(source);
+    let mut warnings = Vec::new();
+    loop {
+        match parse(&closed) {
+            Ok(mut program) => {
+                program.warnings.append(&mut warnings);
+                return Ok(program);
+            }
+            Err(err) => match &err.delimiter {
+                Some(delimiter) if warnings.len() < MAX_UNTERMINATED => {
+                    warnings.push(cut_short_warning(&closed, err.span.start, delimiter));
+                    let closed = closed.to_mut();
+                    if !closed.ends_with('\n') {
+                        closed.push('\n');
+                    }
+                    if continues(closed) {
+                        closed.push('\n');
+                    }
+                    closed.push_str(delimiter);
+                    closed.push('\n');
+                }
+                _ => return Err(err),
+            },
+        }
     }
 }
 

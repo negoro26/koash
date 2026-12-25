@@ -11,7 +11,7 @@ pub struct Args<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Gnu,
+    Strict,
     Leading,
 }
 
@@ -66,14 +66,14 @@ impl<'a> Args<'a> {
         sig: &'static Signature,
         args: &'a [String],
     ) -> Result<Self, StructuredDiagnostic> {
-        Self::parse_with(sig, args, Mode::Gnu).map_err(|rejected| rejected.into_diagnostic(sig))
+        Self::parse_with(sig, args, Mode::Strict).map_err(|rejected| rejected.into_diagnostic(sig))
     }
 
     pub fn unknown_option(sig: &'static Signature, args: &'a [String]) -> Option<String> {
         if !args.iter().any(|a| a.len() > 1 && a.starts_with('-')) {
             return None;
         }
-        match Self::parse_with(sig, args, Mode::Gnu) {
+        match Self::parse_with(sig, args, Mode::Strict) {
             Err(Rejected::UnknownOption(spelling)) => Some(spelling),
             _ => None,
         }
@@ -99,7 +99,7 @@ impl<'a> Args<'a> {
         while i < args.len() {
             let arg = args[i].as_str();
             i += 1;
-            if arg == "--" && mode == Mode::Gnu {
+            if arg == "--" && mode == Mode::Strict {
                 out.operands.extend(args[i..].iter().map(String::as_str));
                 break;
             }
@@ -110,9 +110,11 @@ impl<'a> Args<'a> {
             };
             match (parsed, mode) {
                 (Ok(Parsed::Flags(found)), _) => out.given.extend(found),
-                (Ok(Parsed::Operand), Mode::Gnu) => out.operands.push(arg),
-                (Err(err), Mode::Gnu) => return Err(err),
-                (Ok(Parsed::Operand) | Err(_), Mode::Leading) => {
+                (Ok(Parsed::Operand), Mode::Strict) if !sig.options_first => {
+                    out.operands.push(arg);
+                }
+                (Err(err), Mode::Strict) => return Err(err),
+                (Ok(Parsed::Operand) | Err(_), _) => {
                     out.operands
                         .extend(args[i - 1..].iter().map(String::as_str));
                     break;

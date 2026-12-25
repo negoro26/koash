@@ -254,6 +254,24 @@ pub struct GrepPlan {
     pub window: Window,
 }
 
+pub(super) fn letters<'a>(args: &'a [String], known: &str) -> Result<(String, &'a [String]), char> {
+    let mut given = String::new();
+    let mut rest = args;
+    while let [word, after @ ..] = rest
+        && let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.is_empty())
+    {
+        rest = after;
+        if flags == "-" {
+            break;
+        }
+        if let Some(unknown) = flags.chars().find(|flag| !known.contains(*flag)) {
+            return Err(unknown);
+        }
+        given.push_str(flags);
+    }
+    Ok((given, rest))
+}
+
 pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Args, message, None, Some(format!("usage: {usage}")))
 }

@@ -58,6 +58,7 @@ static COMPGEN_SIG: Signature = Signature {
         Flag::valued('S', "", "text to put after each result"),
     ],
     tx: TxPolicy::Skip,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -269,6 +270,7 @@ static COMPLETE_SIG: Signature = Signature {
     ],
     placement: Placement::SoleStage,
     tx: TxPolicy::Skip,
+    options_first: true,
     ..Signature::BASE
 };
 
@@ -307,6 +309,7 @@ static COMPOPT_SIG: Signature = Signature {
     description: "Change the options of a running completion, which koa never has",
     placement: Placement::SoleStage,
     tx: TxPolicy::Skip,
+    options_first: true,
     ..Signature::BASE
 };
 

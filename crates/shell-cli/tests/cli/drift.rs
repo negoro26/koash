@@ -496,7 +496,7 @@ const PRODUCERS: &[Producer] = &[
     },
     Producer {
         name: "trap -p",
-        assign: "trap VALUE USR1",
+        assign: "trap -- VALUE USR1",
         show: "trap -p",
         oracle: Oracle::Stable,
     },

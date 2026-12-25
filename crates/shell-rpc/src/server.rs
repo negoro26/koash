@@ -900,7 +900,7 @@ fn classify(req: RpcRequest) -> Incoming {
 fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
     match parse_params::<ExecParams>(req.params) {
         Ok(params) => {
-            let program = shell_syntax::parse(&params.command);
+            let program = shell_syntax::close_heredocs(&params.command, shell_syntax::parse);
             Ok(Box::new(Job {
                 id: req.id,
                 params,
@@ -1009,7 +1009,7 @@ fn vet(
     let parsed = if session.aliases.is_empty() {
         parsed
     } else {
-        session.parse(&params.command)
+        session.parse_whole(&params.command)
     };
     let program = parsed.map_err(|err| Admission::Reject(err.into()))?;
     session

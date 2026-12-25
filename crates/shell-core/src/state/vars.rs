@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,35 @@ const MACHTYPE: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "x86_64-pc-linux-gnu"
 };
+const PLATFORM: [(&str, &str); 3] = [
+    ("OSTYPE", "linux-gnu"),
+    ("HOSTTYPE", std::env::consts::ARCH),
+    ("MACHTYPE", MACHTYPE),
+];
+const SET_AT_START: usize = 12;
+const COMPUTED: [&str; 13] = [
+    "BASHOPTS",
+    "BASHPID",
+    "BASH_ARGV0",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
+    "LINENO",
+    "PPID",
+    "RANDOM",
+    "SECONDS",
+    "SHELLOPTS",
+    "SRANDOM",
+    "UID",
+];
+const DERIVED: [&str; 6] = [
+    "BASH_LINENO",
+    "BASH_SOURCE",
+    "BASH_VERSINFO",
+    "FUNCNAME",
+    "GROUPS",
+    "PIPESTATUS",
+];
 static GROUPS: LazyLock<Variable> = LazyLock::new(|| {
     let own = nix::unistd::getgid();
     let others = nix::unistd::getgroups().unwrap_or_default();
@@ -228,9 +257,15 @@ enum Computed {
     Euid,
     ShellOpts,
     BashOpts,
+    EpochSeconds,
+    EpochRealtime,
+    Argv0,
 }
 
 impl Computed {
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
     fn of(name: &str) -> Option<Self> {
         if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
             return None;
@@ -246,16 +281,23 @@ impl Computed {
             "EUID" => Self::Euid,
             "SHELLOPTS" => Self::ShellOpts,
             "BASHOPTS" => Self::BashOpts,
+            "EPOCHSECONDS" => Self::EpochSeconds,
+            "EPOCHREALTIME" => Self::EpochRealtime,
+            "BASH_ARGV0" => Self::Argv0,
             _ => return None,
         })
     }
 
-    fn attributes(self) -> &'static str {
-        match self {
-            Self::ShellOpts | Self::BashOpts => "r",
-            _ if self.readonly() => "ir",
-            _ => "i",
-        }
+    fn integer(self) -> bool {
+        !matches!(
+            self,
+            Self::Lineno
+                | Self::ShellOpts
+                | Self::BashOpts
+                | Self::EpochSeconds
+                | Self::EpochRealtime
+                | Self::Argv0
+        )
     }
 
     fn readonly(self) -> bool {
@@ -267,6 +309,13 @@ impl Computed {
 }
 
 impl Variable {
+    fn scalar(value: impl Into<String>) -> Self {
+        Self {
+            value: VarValue::Scalar(value.into()),
+            ..Self::default()
+        }
+    }
+
     fn list(items: impl Iterator<Item = String>) -> Self {
         Self {
             value: VarValue::Indexed((0..).zip(items).collect()),
@@ -281,6 +330,14 @@ struct Frame {
     line: u32,
     file: Option<Arc<str>>,
     saved: FxHashMap<Box<str>, Option<Variable>>,
+    hidden: u16,
+    outer: Option<Box<Outer>>,
+}
+
+#[derive(Debug, Clone)]
+struct Outer {
+    dynamic: Dynamic,
+    script_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +360,10 @@ pub struct VarsSnapshot {
     pub file: Option<String>,
     #[serde(default)]
     pub line: u32,
+    #[serde(default)]
+    pub(crate) seconds: i64,
+    #[serde(default)]
+    pub(crate) plain: u16,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,7 +376,7 @@ impl Store {
     fn from_process_env() -> Self {
         let mut store = Self::default();
         let env = std::env::vars_os();
-        store.table.reserve(env.size_hint().0);
+        store.table.reserve(env.size_hint().0 + SET_AT_START);
         for (key, value) in env {
             match (key.into_string(), value.into_string()) {
                 (Ok(key), Ok(value)) if is_name(&key) => {
@@ -337,14 +398,19 @@ impl Store {
             }
         }
         for (name, value) in [("IFS", DEFAULT_IFS), ("BASH_VERSION", BASH_VERSION)] {
-            store.table.insert(
-                name.into(),
-                Variable {
-                    value: VarValue::Scalar(value.into()),
-                    ..Variable::default()
-                },
-            );
+            store.table.insert(name.into(), Variable::scalar(value));
         }
+        for (name, value) in PLATFORM {
+            let entry = store.table.entry(name.into());
+            entry.or_insert_with(|| Variable::scalar(value));
+        }
+        let entry = store.table.entry("HOSTNAME".into());
+        entry.or_insert_with(|| {
+            let name = nix::unistd::gethostname().unwrap_or_default();
+            Variable::scalar(name.to_string_lossy())
+        });
+        let entry = store.table.entry("OPTERR".into()).or_default();
+        entry.value = VarValue::Scalar("1".into());
         store
     }
 }
@@ -358,10 +424,20 @@ static VERSINFO: LazyLock<Variable> = LazyLock::new(|| Variable {
     ..Variable::list(BASH_VERSINFO.into_iter().map(str::to_string))
 });
 
+fn since_epoch() -> Duration {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default()
+}
+
 pub fn epoch_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    i64::try_from(since_epoch().as_secs()).unwrap_or(i64::MAX)
+}
+
+fn next_seed(seed: u32) -> u32 {
+    let last = i64::from(if seed == 0 { 123_459_876 } else { seed });
+    let (high, low) = (last / 127_773, last % 127_773);
+    let next = 16_807 * low - 2_836 * high;
+    (if next < 0 { next + 0x7fff_ffff } else { next }) as u32
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -382,7 +458,9 @@ impl Identity {
 #[derive(Debug, Clone)]
 struct Dynamic {
     inherited: Option<Identity>,
-    random: Cell<Option<u64>>,
+    random: Cell<Option<u32>>,
+    drawn: Cell<u32>,
+    plain: u16,
     started: Instant,
     started_epoch: i64,
     seconds_offset: i64,
@@ -394,6 +472,8 @@ impl Default for Dynamic {
         Self {
             inherited: None,
             random: Cell::new(None),
+            drawn: Cell::new(0),
+            plain: 0,
             started: Instant::now(),
             started_epoch: epoch_now(),
             seconds_offset: 0,
@@ -407,48 +487,26 @@ impl Dynamic {
         self.inherited.unwrap_or_else(Identity::of_process)
     }
 
-    fn next_random(&self) -> u64 {
-        let seed = self.random.get().unwrap_or_else(|| {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as u64);
-            nanos ^ (u64::from(std::process::id()) << 32)
-        });
-        let state = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.random.set(Some(state));
-        (state >> 33) & 0x7fff
+    fn seed_random(&self, seed: Option<u32>) {
+        self.random.set(seed);
+        self.drawn.set(0);
     }
 
-    fn assign(&mut self, var: Computed, text: &str) -> bool {
-        let number = text.trim().parse::<i64>().unwrap_or(0);
-        match var {
-            Computed::Random => self.random.set(Some(number as u64)),
-            Computed::Seconds => {
-                self.started = Instant::now();
-                self.seconds_offset = number;
+    fn next_random(&self) -> u32 {
+        let mut seed = self.random.get().unwrap_or_else(system_random);
+        loop {
+            seed = next_seed(seed);
+            let drawn = ((seed >> 16) ^ (seed & 0xffff)) & 0x7fff;
+            if drawn != self.drawn.get() {
+                self.random.set(Some(seed));
+                self.drawn.set(drawn);
+                return drawn;
             }
-            _ => return false,
         }
-        true
     }
 
-    fn read(&self, var: Computed, options: &Options) -> String {
-        match var {
-            Computed::Random => self.next_random().to_string(),
-            Computed::Srandom => system_random().to_string(),
-            Computed::Seconds => {
-                (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
-            }
-            Computed::Lineno => self.lineno.to_string(),
-            Computed::BashPid => std::process::id().to_string(),
-            Computed::Ppid => self.identity().parent.to_string(),
-            Computed::Uid => nix::unistd::getuid().to_string(),
-            Computed::Euid => nix::unistd::geteuid().to_string(),
-            Computed::ShellOpts => options.enabled(Scope::Set),
-            Computed::BashOpts => options.enabled(Scope::Shopt),
-        }
+    fn seconds(&self) -> i64 {
+        self.started.elapsed().as_secs() as i64 + self.seconds_offset
     }
 }
 
@@ -603,7 +661,111 @@ impl Vars {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         let set = self.store.table.iter().filter(|(_, v)| v.is_set());
-        set.map(|(name, _)| &**name)
+        let set = set.map(|(name, _)| &**name);
+        let computed = COMPUTED.into_iter();
+        set.filter(|name| self.computes(name).is_none())
+            .chain(computed.filter(|name| self.computes(name).is_some()))
+            .chain(DERIVED.into_iter().filter(|name| self.get(name).is_some()))
+    }
+
+    #[inline]
+    fn computes(&self, name: &str) -> Option<Computed> {
+        Computed::of(name).filter(|var| self.dynamic.plain & var.bit() == 0)
+    }
+
+    fn read(&self, var: Computed, options: &Options) -> String {
+        match var {
+            Computed::Random => self.dynamic.next_random().to_string(),
+            Computed::Srandom => system_random().to_string(),
+            Computed::Seconds => self.dynamic.seconds().to_string(),
+            Computed::Lineno => self.dynamic.lineno.to_string(),
+            Computed::BashPid => std::process::id().to_string(),
+            Computed::Ppid => self.identity().parent.to_string(),
+            Computed::Uid => nix::unistd::getuid().to_string(),
+            Computed::Euid => nix::unistd::geteuid().to_string(),
+            Computed::ShellOpts => options.enabled(Scope::Set),
+            Computed::BashOpts => options.enabled(Scope::Shopt),
+            Computed::EpochSeconds => epoch_now().to_string(),
+            Computed::EpochRealtime => {
+                let now = since_epoch();
+                format!("{}.{:06}", now.as_secs(), now.subsec_micros())
+            }
+            Computed::Argv0 => self.script_name.clone(),
+        }
+    }
+
+    fn locked(&self, name: &str, var: Computed) -> bool {
+        var.readonly() || self.store.table.get(name).is_some_and(|v| v.readonly)
+    }
+
+    fn assign_computed(&mut self, name: &str, value: &str) -> Option<Result<(), VarError>> {
+        let var = self.computes(name)?;
+        if self.locked(name, var) {
+            return Some(Err(VarError::Readonly(name.to_string())));
+        }
+        let number = value.trim().parse::<i64>().unwrap_or(0);
+        match var {
+            Computed::Random => self.dynamic.seed_random(Some(number as u32)),
+            Computed::Seconds => {
+                self.dynamic.started = Instant::now();
+                self.dynamic.seconds_offset = number;
+            }
+            Computed::Argv0 => {
+                let old = std::mem::replace(&mut self.script_name, value.to_string());
+                let mut subshells = self.frames.iter_mut().rev();
+                if let Some(outer) = subshells.find_map(|frame| frame.outer.as_mut()) {
+                    outer.script_name.get_or_insert(old);
+                }
+            }
+            _ => return Some(Ok(())),
+        }
+        if self.store.table.get(name).is_some_and(|v| v.exported) {
+            self.slot(name).value = VarValue::Scalar(value.to_string());
+        }
+        Some(Ok(()))
+    }
+
+    fn describe(&self, name: &str, var: Computed, value: VarValue) -> Variable {
+        let given = self.store.table.get(name);
+        Variable {
+            value,
+            exported: given.is_some_and(|v| v.exported),
+            readonly: self.locked(name, var),
+            integer: var.integer(),
+            ..Variable::default()
+        }
+    }
+
+    pub fn is_integer(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|v| v.integer)
+            || self.computes(name).is_some_and(Computed::integer)
+    }
+
+    pub fn is_declared(&self, name: &str) -> bool {
+        self.get(name).is_some() || self.computes(name).is_some()
+    }
+
+    pub fn all(&self, options: &Options) -> BTreeMap<String, Variable> {
+        let mut vars = self.snapshot().vars;
+        let derived = DERIVED
+            .iter()
+            .filter_map(|name| Some((name, self.get(name)?)));
+        vars.extend(derived.map(|(name, var)| (name.to_string(), var.clone())));
+        for name in COMPUTED {
+            if let Some(var) = self.computes(name) {
+                let value = VarValue::Scalar(self.peek(var, options));
+                vars.insert(name.to_string(), self.describe(name, var, value));
+            }
+        }
+        vars
+    }
+
+    fn peek(&self, var: Computed, options: &Options) -> String {
+        let held = (self.dynamic.random.get(), self.dynamic.drawn.get());
+        let text = self.read(var, options);
+        self.dynamic.random.set(held.0);
+        self.dynamic.drawn.set(held.1);
+        text
     }
 
     fn table_mut(&mut self) -> &mut FxHashMap<Box<str>, Variable> {
@@ -633,11 +795,16 @@ impl Vars {
         self.store.table.get(name)?.refers.as_deref()
     }
 
-    pub fn declared(&self, name: &str) -> Option<&Variable> {
+    pub fn declared(&self, name: &str, options: &Options) -> Option<Cow<'_, Variable>> {
+        if let Some(var) = self.computes(name) {
+            let value = VarValue::Scalar(self.read(var, options));
+            return Some(Cow::Owned(self.describe(name, var, value)));
+        }
         match self.reference(name) {
             Some(_) => self.store.table.get(name),
             None => self.get(name),
         }
+        .map(Cow::Borrowed)
     }
 
     pub fn resolved<'a>(&'a self, name: &'a str) -> &'a str {
@@ -652,8 +819,8 @@ impl Vars {
     }
 
     pub fn attributes(&self, name: &str) -> String {
-        match (self.get(name), Computed::of(name)) {
-            (_, Some(computed)) => computed.attributes().to_string(),
+        match (self.get(name), self.computes(name)) {
+            (_, Some(var)) => self.describe(name, var, VarValue::Unset).attributes(),
             (Some(var), None) => var.attributes(),
             (None, None) => String::new(),
         }
@@ -744,10 +911,17 @@ impl Vars {
     }
 
     pub fn scalar(&self, name: &str, options: &Options) -> Option<Cow<'_, str>> {
-        Computed::of(name)
-            .map(|computed| self.dynamic.read(computed, options))
-            .map(Cow::Owned)
-            .or_else(|| self.get_scalar(name).map(Cow::Borrowed))
+        if let Some(var) = self.computes(name) {
+            return Some(Cow::Owned(self.read(var, options)));
+        }
+        match self.get_scalar(name) {
+            Some(text) => Some(Cow::Borrowed(text)),
+            None if self.has_refs => {
+                let var = self.computes(self.resolved(name))?;
+                Some(Cow::Owned(self.read(var, options)))
+            }
+            None => None,
+        }
     }
 
     pub fn set_last_arg(&mut self, arg: &str) {
@@ -790,7 +964,14 @@ impl Vars {
     }
 
     pub fn is_set(&self, name: &str) -> bool {
-        self.get(name).is_some_and(Variable::is_set)
+        match self.computes(name) {
+            Some(Computed::Random) => {
+                self.dynamic.next_random();
+                true
+            }
+            Some(_) => true,
+            None => self.get(name).is_some_and(Variable::is_set),
+        }
     }
 
     pub fn ifs(&self) -> &str {
@@ -945,7 +1126,7 @@ impl Vars {
         let target = self.follow(name);
         let name = target.as_ref().unwrap_or(name);
         let key = name.as_str();
-        if Computed::of(key).is_some_and(Computed::readonly) {
+        if self.computes(key).is_some_and(Computed::readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
         self.journal_isolated(key);
@@ -1012,13 +1193,8 @@ impl Vars {
 
     pub fn set_scalar_str(&mut self, name: &Name, value: &str) -> Result<(), VarError> {
         let key = name.as_str();
-        if let Some(computed) = Computed::of(key) {
-            if self.dynamic.assign(computed, value) {
-                return Ok(());
-            }
-            if computed.readonly() {
-                return Err(VarError::Readonly(name.to_string()));
-            }
+        if let Some(done) = self.assign_computed(key, value) {
+            return done;
         }
         if self.frames.is_empty()
             && !self.has_refs
@@ -1040,10 +1216,10 @@ impl Vars {
         if self.reference(name.as_str()) == Some("") {
             return self.refer(name, &value);
         }
-        if let Some(computed) = Computed::of(name.as_str())
-            && self.dynamic.assign(computed, &value)
-        {
-            return Ok(());
+        let target = self.follow(name);
+        let name = target.as_ref().unwrap_or(name);
+        if let Some(done) = self.assign_computed(name.as_str(), &value) {
+            return done;
         }
         let export_all = self.export_all;
         self.modify(name, |var| {
@@ -1145,8 +1321,11 @@ impl Vars {
     pub fn unset(&mut self, name: &Name) -> Result<(), VarError> {
         let target = self.follow(name);
         let name = target.as_ref().unwrap_or(name);
-        if self.get(name.as_str()).is_some_and(|v| v.readonly) {
+        if self.is_readonly(name) {
             return Err(VarError::Readonly(name.to_string()));
+        }
+        if let Some(var) = self.computes(name.as_str()) {
+            self.dynamic.plain |= var.bit();
         }
         self.journal_isolated(name.as_str());
         self.drop_var(name.as_str());
@@ -1174,6 +1353,14 @@ impl Vars {
         self.touch_env(true);
     }
 
+    pub fn export(&mut self, name: &Name, options: &Options) {
+        if let Some(var) = self.computes(name.as_str()) {
+            let value = self.peek(var, options);
+            self.slot(name.as_str()).value = VarValue::Scalar(value);
+        }
+        self.set_exported(name, true);
+    }
+
     pub fn set_exported(&mut self, name: &Name, on: bool) {
         self.slot(name.as_str()).exported = on;
         self.touch_env(true);
@@ -1187,8 +1374,10 @@ impl Vars {
         self.is_readonly(name) && std::mem::take(&mut self.slot(name.as_str()).readonly)
     }
 
-    pub(crate) fn is_readonly(&self, name: &Name) -> bool {
-        self.get(name.as_str()).is_some_and(|var| var.readonly)
+    pub fn is_readonly(&self, name: &Name) -> bool {
+        let computed = self.computes(name.as_str());
+        computed.is_some_and(Computed::readonly)
+            || self.get(name.as_str()).is_some_and(|var| var.readonly)
     }
 
     pub fn set_integer(&mut self, name: &Name, on: bool) {
@@ -1208,11 +1397,29 @@ impl Vars {
     }
 
     pub fn declare_local(&mut self, name: &Name) -> Result<(), VarError> {
-        self.journal_isolated(name.as_str());
-        if !self.journal_function(name.as_str()) {
-            return Err(VarError::NotInFunction);
+        let key = name.as_str();
+        let calls = |frame: &&mut Frame| matches!(frame.kind, FrameKind::Function(_));
+        let mut frames = self.frames.iter_mut().rev().filter(calls);
+        let frame = frames.next().ok_or(VarError::NotInFunction)?;
+        if frame.saved.contains_key(key) {
+            return Ok(());
         }
-        self.drop_var(name.as_str());
+        let hidden = &mut frame.hidden;
+        let global = !frames.any(|frame| frame.saved.contains_key(key));
+        let computed = Computed::of(key).filter(|var| self.dynamic.plain & var.bit() == 0);
+        let given = self.store.table.get(key);
+        if global && given.is_some_and(|var| var.readonly)
+            || computed.is_some_and(Computed::readonly)
+        {
+            return Err(VarError::Readonly(name.to_string()));
+        }
+        if let Some(var) = computed {
+            self.dynamic.plain |= var.bit();
+            *hidden |= var.bit();
+        }
+        self.journal_isolated(key);
+        self.journal_function(key);
+        self.drop_var(key);
         Ok(())
     }
 
@@ -1243,11 +1450,22 @@ impl Vars {
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
         self.bash_lineno = OnceCell::new();
+        let outer = (kind == FrameKind::Isolated).then(|| {
+            Box::new(Outer {
+                dynamic: self.dynamic.clone(),
+                script_name: None,
+            })
+        });
+        if outer.is_some() {
+            self.dynamic.seed_random(None);
+        }
         self.frames.push(Frame {
             kind,
             line: self.dynamic.lineno,
             file,
             saved: FxHashMap::default(),
+            hidden: 0,
+            outer,
         });
     }
 
@@ -1258,6 +1476,13 @@ impl Vars {
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
         self.bash_lineno = OnceCell::new();
+        if let Some(outer) = frame.outer {
+            self.dynamic = outer.dynamic;
+            if let Some(name) = outer.script_name {
+                self.script_name = name;
+            }
+        }
+        self.dynamic.plain &= !frame.hidden;
         self.dynamic.lineno = frame.line;
         self.file = frame.file;
         for (name, old) in frame.saved {
@@ -1327,6 +1552,8 @@ impl Vars {
                 .collect(),
             file: self.file.as_deref().map(str::to_string),
             line: self.dynamic.lineno,
+            seconds: self.dynamic.seconds(),
+            plain: self.dynamic.plain,
         }
     }
 
@@ -1351,9 +1578,13 @@ impl Vars {
                 line: call.line,
                 file: call.file.map(Arc::from),
                 saved: FxHashMap::default(),
+                hidden: 0,
+                outer: None,
             })
             .collect();
         vars.file = snapshot.file.map(Arc::from);
+        vars.dynamic.seconds_offset = snapshot.seconds;
+        vars.dynamic.plain = snapshot.plain;
         vars.first_line = snapshot.line.max(1);
         vars.script_name = snapshot.script_name;
         vars.last_background = snapshot.last_background;
