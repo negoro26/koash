@@ -740,13 +740,14 @@ fn stale_spill_leaves_are_swept_while_the_helper_is_dead() -> Test {
     let xdg = dir.join("xdg");
     let dead_leaf = xdg.join("koa/w999999-dead");
     std::fs::create_dir_all(&dead_leaf)?;
-    let rpc = RpcClient::start_with_env(
+    let mut rpc = RpcClient::start_with_env(
         &dir,
         &[
             ("KOA_SWEEP_SECS", "1".as_ref()),
             ("XDG_RUNTIME_DIR", xdg.as_os_str()),
         ],
     )?;
+    rpc.request("session.schemas", json!({}))?;
     let helper_pid = wait_for_worker_body(rpc.pid())?;
     kill_pid(helper_pid);
     let wait_dead = Instant::now() + REPLY_TIMEOUT;
