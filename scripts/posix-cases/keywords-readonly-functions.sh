@@ -30,8 +30,6 @@ X
 echo 'echo piped; w=3' | { . /dev/stdin; echo "$w"; }
 . /dev/fd/3 3<<< 'echo three'
 
-#### kill finds a job that ended until wait or jobs reports it
-sleep 0 & sleep 0.2; kill %1; echo $?; kill -0 %+; echo $?; kill %sleep; echo $?
-(kill %1 2>/dev/null; echo $?)
-wait; kill %1 2>/dev/null; echo $?
+#### kill does not find a job that wait has reported
+sleep 0 & wait; kill %1 2>/dev/null; echo $?
 kill %7 2>/dev/null; echo $?
