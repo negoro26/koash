@@ -153,6 +153,7 @@ impl Mode {
             Mode::Dq | Mode::Heredoc => HEREDOC_SPECIAL,
             Mode::Regex => const { DQ_SPECIAL | mask(b"()'") },
             Mode::AssignSubscript => const { DQ_SPECIAL | mask(b"()'[]") },
+            Mode::Subscript => const { DQ_SPECIAL | mask(b"('[") },
             Mode::Operand {
                 dq: true,
                 slash: Slash::No,
@@ -470,7 +471,9 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     match (mode, b) {
-                        (Mode::Regex, b'(') | (Mode::AssignSubscript, b'[') => nest += 1,
+                        (Mode::Regex, b'(') | (Mode::AssignSubscript | Mode::Subscript, b'[') => {
+                            nest += 1
+                        }
                         (Mode::Command | Mode::Elem, b'(')
                             if nest > 0 || self.opens_group(&parts, at) =>
                         {
@@ -482,6 +485,7 @@ impl<'a> Parser<'a> {
                         (Mode::Regex | Mode::Command | Mode::Elem, b')') if nest > 0 => nest -= 1,
                         (Mode::AssignSubscript, b']') if nest == 0 => break,
                         (Mode::AssignSubscript, b']') => nest -= 1,
+                        (Mode::Subscript, b']') if nest > 0 => nest -= 1,
                         _ if has(stops, b) && nest == 0 => break,
                         _ => {}
                     }
