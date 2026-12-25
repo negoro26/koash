@@ -676,62 +676,44 @@ impl Vars {
     pub fn get(&self, name: &str) -> Option<&Variable> {
         let name = self.resolved(name);
         if matches!(name.as_bytes().first(), Some(b'P' | b'F' | b'B' | b'G'))
-            && matches!(
-                name,
-                "PIPESTATUS"
-                    | "FUNCNAME"
-                    | "BASH_SOURCE"
-                    | "BASH_LINENO"
-                    | "BASH_VERSINFO"
-                    | "GROUPS"
-            )
+            && let Some(computed) = self.computed(name)
         {
-            return self.computed(name);
+            return computed;
         }
         self.store.table.get(name)
     }
 
     #[cold]
     #[inline(never)]
-    fn computed(&self, name: &str) -> Option<&Variable> {
-        if name == "PIPESTATUS" {
-            if let Some(code) = self.pipestatus_single {
-                return Some(self.pipestatus.get_or_init(|| Variable {
-                    value: VarValue::Indexed(BTreeMap::from([(0, code.to_string())])),
-                    ..Variable::default()
-                }));
+    fn computed(&self, name: &str) -> Option<Option<&Variable>> {
+        Some(match name {
+            "PIPESTATUS" => match self.pipestatus_single {
+                Some(code) => {
+                    let list = || Variable::list(std::iter::once(code.to_string()));
+                    Some(self.pipestatus.get_or_init(list))
+                }
+                None => self.pipestatus.get().filter(|v| v.value.is_set()),
+            },
+            "FUNCNAME" => self.in_function().then(|| {
+                let names = self.calls().map(|(name, _)| name).chain(["main"]);
+                let list = || Variable::list(names.map(str::to_string));
+                self.funcname.get_or_init(list)
+            }),
+            "BASH_LINENO" => {
+                let lines = self.calls().map(|(_, frame)| frame.line).chain([0]);
+                let list = || Variable::list(lines.map(|line| line.to_string()));
+                Some(self.bash_lineno.get_or_init(list))
             }
-            return self.pipestatus.get().filter(|v| v.value.is_set());
-        }
-        if name == "FUNCNAME" {
-            return self.in_function().then(|| {
-                let names = self.calls().map(|(name, _)| name.to_string());
-                self.funcname.get_or_init(|| Variable {
-                    value: VarValue::Indexed(
-                        (0..).zip(names.chain(["main".to_string()])).collect(),
-                    ),
-                    ..Variable::default()
-                })
-            });
-        }
-        if name == "GROUPS" {
-            return Some(&GROUPS);
-        }
-        if name == "BASH_VERSINFO" {
-            return Some(&VERSINFO);
-        }
-        if name == "BASH_LINENO" {
-            let lines = self.calls().map(|(_, frame)| frame.line).chain([0]);
-            let list = || Variable::list(lines.map(|line| line.to_string()));
-            return Some(self.bash_lineno.get_or_init(list));
-        }
-        let current = self.file.as_ref()?;
-        let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
-        let files = std::iter::once(current).chain(callers);
-        Some(self.bash_source.get_or_init(|| Variable {
-            value: VarValue::Indexed((0..).zip(files.map(ToString::to_string)).collect()),
-            ..Variable::default()
-        }))
+            "BASH_SOURCE" => self.file.as_ref().map(|current| {
+                let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
+                let files = std::iter::once(current).chain(callers);
+                let list = || Variable::list(files.map(ToString::to_string));
+                self.bash_source.get_or_init(list)
+            }),
+            "BASH_VERSINFO" => Some(&*VERSINFO),
+            "GROUPS" => Some(&*GROUPS),
+            _ => return None,
+        })
     }
 
     pub fn scalar(&self, name: &str, options: &Options) -> Option<Cow<'_, str>> {
