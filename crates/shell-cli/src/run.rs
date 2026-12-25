@@ -1,5 +1,6 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::AsFd;
 use std::process::ExitCode;
 
 use shell_builtins::BUILTINS;
@@ -31,7 +32,7 @@ fn read_input(input: &Input) -> Result<(String, String), String> {
         }
         Input::Stdin => {
             let mut bytes = Vec::new();
-            std::io::stdin()
+            io::stdin()
                 .read_to_end(&mut bytes)
                 .map_err(|e| format!("stdin: {e}"))?;
             Ok((
@@ -39,6 +40,61 @@ fn read_input(input: &Input) -> Result<(String, String), String> {
                 "stdin".to_string(),
             ))
         }
+    }
+}
+
+struct StdinLines {
+    file: File,
+    seekable: bool,
+}
+
+impl StdinLines {
+    fn open() -> io::Result<Self> {
+        let mut file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let seekable = file.stream_position().is_ok();
+        Ok(Self { file, seekable })
+    }
+
+    fn read_line(&mut self) -> io::Result<Option<String>> {
+        let mut line = Vec::new();
+        let mut buf = [0; 4096];
+        let step = if self.seekable { buf.len() } else { 1 };
+        loop {
+            let read = match self.file.read(&mut buf[..step]) {
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if shell_core::ending_signal().is_some() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let end = buf[..read].iter().position(|&b| b == b'\n');
+            let taken = end.map_or(read, |at| at + 1);
+            line.extend_from_slice(&buf[..taken]);
+            if taken < read {
+                self.file
+                    .seek(SeekFrom::Current(taken as i64 - read as i64))?;
+            }
+            if end.is_some() || read == 0 {
+                break;
+            }
+        }
+        Ok((!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned()))
+    }
+}
+
+fn stdin_failed(e: &io::Error) -> ! {
+    eprintln!("koa: stdin: {e}");
+    std::process::exit(127);
+}
+
+impl Iterator for StdinLines {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        self.read_line().unwrap_or_else(|e| stdin_failed(&e))
     }
 }
 
@@ -69,18 +125,18 @@ fn continues_on_next_line(chunk: &str) -> bool {
 
 pub(crate) fn run_lines(
     session: &mut Session,
-    text: &str,
+    lines: impl Iterator<Item = impl AsRef<str>>,
     label: &str,
     sink: &Base,
     on_error: OnSyntaxError,
 ) -> Option<Status> {
     let mut chunk = String::new();
     let mut first_line = 1;
-    for (index, line) in text.split_inclusive('\n').enumerate() {
+    for (index, line) in lines.enumerate() {
         if chunk.is_empty() {
             first_line = index + 1;
         }
-        chunk.push_str(line);
+        chunk.push_str(line.as_ref());
         if chunk.trim().is_empty() {
             chunk.clear();
             continue;
@@ -132,10 +188,15 @@ pub fn execute(run: Run) -> ExitCode {
     {
         return code;
     }
-    let (text, label) = read_input(&run.input).unwrap_or_else(|message| {
-        eprintln!("koa: {message}");
-        std::process::exit(127);
-    });
+    let by_line = matches!(run.input, Input::Stdin) && !run.noexec;
+    let (text, label) = if by_line {
+        (String::new(), "stdin".to_string())
+    } else {
+        read_input(&run.input).unwrap_or_else(|message| {
+            eprintln!("koa: {message}");
+            std::process::exit(127);
+        })
+    };
     if run.noexec {
         return match close_heredocs(&text, parse) {
             Ok(program) => {
@@ -208,7 +269,10 @@ pub fn execute(run: Run) -> ExitCode {
         return ExitCode::from(code);
     }
     let failed = match run.input {
-        Input::Stdin => run_lines(&mut session, &text, &label, &sink, OnSyntaxError::Stop),
+        Input::Stdin => {
+            let lines = StdinLines::open().unwrap_or_else(|e| stdin_failed(&e));
+            run_lines(&mut session, lines, &label, &sink, OnSyntaxError::Stop)
+        }
         _ => run_whole(&mut session, &text, &label, &sink),
     };
     if let Some(code) = failed {

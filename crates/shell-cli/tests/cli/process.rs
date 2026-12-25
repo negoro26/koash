@@ -2,7 +2,7 @@
     clippy::disallowed_methods,
     reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
 )]
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -248,6 +248,23 @@ fn script_file_modes_set_name_and_arguments() -> Test {
     )?;
     let executed = run(&dir, "./shebang.sh", &["z"], None)?;
     assert_eq!(executed.stdout, "shebang-z\n");
+    Ok(())
+}
+
+#[test]
+fn a_command_on_stdin_answers_while_the_pipe_is_open() -> Test {
+    let dir = Scratch::new("open-pipe")?;
+    let mut child = hermetic(KOA, &dir).stdin(Stdio::piped()).spawn()?;
+    let mut input = child.stdin.take().ok_or("no stdin")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    for want in ["1\n", "2\n"] {
+        input.write_all(b"n=$((n + 1)); echo $n\n")?;
+        let mut got = String::new();
+        output.read_line(&mut got)?;
+        assert_eq!(got, want);
+    }
+    drop(input);
+    assert!(child.wait()?.success());
     Ok(())
 }
 

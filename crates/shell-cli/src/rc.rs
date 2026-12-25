@@ -32,7 +32,7 @@ pub fn run_startup_file(session: &mut Session, sink: &Base, file: StartupFile) -
     };
     run_lines(
         session,
-        &text,
+        text.split_inclusive('\n'),
         &path.display().to_string(),
         sink,
         OnSyntaxError::Continue,
