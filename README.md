@@ -33,7 +33,7 @@ makepkg -si
 
 ### From source
 
-`rust-toolchain.toml` pins Rust 1.100.1, which rustup installs on the first build.
+`rust-toolchain.toml` pins Rust 1.101.0, which rustup installs on the first build.
 
 ```bash
 cargo install --git https://github.com/negoro26/koash --locked
