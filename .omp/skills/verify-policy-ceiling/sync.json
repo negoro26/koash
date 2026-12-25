@@ -722,7 +722,7 @@
    "struct Session": "2087f57920125064"
   },
   "crates/shell-core/src/sys/exec.rs": {
-   "fn prepare": "5d8a7a608e7244ae",
+   "fn prepare": "d53e2590f04262e0",
    "fn prepare_child": "c8c68af299264ed8"
   },
   "crates/shell-rpc/src/handoff.rs": {
