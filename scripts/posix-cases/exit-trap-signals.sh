@@ -12,7 +12,7 @@ exec 2>/dev/null
 
 #### INT ends the shell only when the program in the foreground died of it
 exec 2>/dev/null
-/proc/$$/exe -c 'trap "echo trap \$?" EXIT; sh -c "kill -INT \$PPID; exit 4"; echo "after $?"'; echo "$?"
+/proc/$$/exe -c 'trap "echo trap \$?" EXIT; sh -c "kill -INT \$PPID; sleep 0.1; exit 4"; echo "after $?"'; echo "$?"
 /proc/$$/exe -c 'trap "echo trap \$?" EXIT; sh -c "kill -INT \$PPID; kill -INT \$\$"; echo never'; echo "$?"
 
 #### nothing runs with the output of a substitution that a signal cut short
