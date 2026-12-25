@@ -761,6 +761,9 @@ fn stale_spill_leaves_are_swept_while_the_helper_is_dead() -> Test {
     while dead_leaf.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!dead_leaf.exists(), "{} was not swept", dead_leaf.display());
+    if dead_leaf.exists() {
+        let sh = |c: &str| String::from_utf8_lossy(&std::process::Command::new("/bin/sh").args(["-c", c]).output().unwrap().stdout).into_owned();
+        panic!("DIAG leaf: {} server: {} kids: {} locks: {}", sh(&format!("ls -la --time-style=full-iso {} | tr '\\n' '~'; date +%T.%N", dead_leaf.display())), rpc.pid(), sh(&format!("ps -o pid=,ppid=,stat=,etimes=,wchan:20=,args= --ppid {} -p {} | tr '\\n' '~'; for t in /proc/{}/task/*; do printf '%s:%s ' \"$(cat $t/comm)\" \"$(cat $t/wchan)\"; done", rpc.pid(), rpc.pid(), rpc.pid())), sh(&format!("i=$(stat -c %i {}/lease.lock 2>/dev/null); grep \":$i \" /proc/locks", dead_leaf.display())));
+    }
     Ok(())
 }

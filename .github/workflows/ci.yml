@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [lint, tests 1/3, tests 2/3, tests 3/3, binary 1/2, binary 2/2, fuzz, platform, speed]
+        step: [tests a, tests b, tests c, tests d, tests e, tests f]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

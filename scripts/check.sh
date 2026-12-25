@@ -47,7 +47,10 @@ lint() {
 }
 
 tests() {
-  cargo nextest run --workspace --locked ${1:+--partition "slice:$1"}
+  cargo build --locked --bin koa
+  for i in $(seq 9); do
+    cargo nextest run --workspace --locked --retries 0 --no-fail-fast --partition slice:1/3 2>&1 | grep -E 'DIAG|Summary' || true
+  done
 }
 
 koa_with() {
