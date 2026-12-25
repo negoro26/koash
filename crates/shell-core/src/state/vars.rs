@@ -3,7 +3,7 @@ use std::cell::{Cell, LazyCell, OnceCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
@@ -15,6 +15,18 @@ use crate::state::options::{Options, Scope};
 
 const DEFAULT_IFS: &str = " \t\n";
 const BASH_VERSION: &str = "5.3.0(1)-release";
+const BASH_VERSINFO: [&str; 6] = ["5", "3", "0", "1", "release", MACHTYPE];
+const MACHTYPE: &str = if cfg!(target_arch = "aarch64") {
+    "aarch64-unknown-linux-gnu"
+} else {
+    "x86_64-pc-linux-gnu"
+};
+static GROUPS: LazyLock<Variable> = LazyLock::new(|| {
+    let own = nix::unistd::getgid();
+    let others = nix::unistd::getgroups().unwrap_or_default();
+    let ids = std::iter::once(own).chain(others.into_iter().filter(|id| *id != own));
+    Variable::list(ids.map(|id| id.to_string()))
+});
 
 type EnvPairs = Arc<[(OsString, OsString)]>;
 type PipeStatus = (OnceCell<Variable>, Option<Status>);
@@ -200,6 +212,7 @@ enum EnvView {
 #[derive(Debug, Clone, Copy)]
 enum Computed {
     Random,
+    Srandom,
     Seconds,
     Lineno,
     BashPid,
@@ -217,6 +230,7 @@ impl Computed {
         }
         Some(match name {
             "RANDOM" => Self::Random,
+            "SRANDOM" => Self::Srandom,
             "SECONDS" => Self::Seconds,
             "LINENO" => Self::Lineno,
             "BASHPID" => Self::BashPid,
@@ -242,6 +256,15 @@ impl Computed {
             self,
             Self::Ppid | Self::Uid | Self::Euid | Self::ShellOpts | Self::BashOpts
         )
+    }
+}
+
+impl Variable {
+    fn list(items: impl Iterator<Item = String>) -> Self {
+        Self {
+            value: VarValue::Indexed((0..).zip(items).collect()),
+            ..Self::default()
+        }
     }
 }
 
@@ -319,6 +342,17 @@ impl Store {
     }
 }
 
+fn system_random() -> u32 {
+    let mut bytes = [0u8; 4];
+    unsafe { nix::libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    u32::from_ne_bytes(bytes)
+}
+
+static VERSINFO: LazyLock<Variable> = LazyLock::new(|| Variable {
+    readonly: true,
+    ..Variable::list(BASH_VERSINFO.into_iter().map(str::to_string))
+});
+
 pub fn epoch_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -377,6 +411,7 @@ impl Dynamic {
     fn read(&self, var: Computed, options: &Options) -> String {
         match var {
             Computed::Random => self.next_random().to_string(),
+            Computed::Srandom => system_random().to_string(),
             Computed::Seconds => {
                 (self.started.elapsed().as_secs() as i64 + self.seconds_offset).to_string()
             }
@@ -442,6 +477,7 @@ pub struct Vars {
     pipestatus_single: Option<Status>,
     funcname: OnceCell<Variable>,
     bash_source: OnceCell<Variable>,
+    bash_lineno: OnceCell<Variable>,
     frames: Vec<Frame>,
     file: Option<Arc<str>>,
     first_line: u32,
@@ -462,6 +498,7 @@ impl Clone for Vars {
             pipestatus_single: self.pipestatus_single,
             funcname: OnceCell::new(),
             bash_source: OnceCell::new(),
+            bash_lineno: OnceCell::new(),
             frames: self.frames.clone(),
             file: self.file.clone(),
             first_line: self.first_line,
@@ -498,6 +535,7 @@ impl Vars {
             pipestatus_single: None,
             funcname: OnceCell::new(),
             bash_source: OnceCell::new(),
+            bash_lineno: OnceCell::new(),
             frames: Vec::new(),
             file: None,
             first_line: 1,
@@ -638,8 +676,16 @@ impl Vars {
 
     pub fn get(&self, name: &str) -> Option<&Variable> {
         let name = self.resolved(name);
-        if matches!(name.as_bytes().first(), Some(b'P' | b'F' | b'B'))
-            && matches!(name, "PIPESTATUS" | "FUNCNAME" | "BASH_SOURCE")
+        if matches!(name.as_bytes().first(), Some(b'P' | b'F' | b'B' | b'G'))
+            && matches!(
+                name,
+                "PIPESTATUS"
+                    | "FUNCNAME"
+                    | "BASH_SOURCE"
+                    | "BASH_LINENO"
+                    | "BASH_VERSINFO"
+                    | "GROUPS"
+            )
         {
             return self.computed(name);
         }
@@ -668,6 +714,17 @@ impl Vars {
                     ..Variable::default()
                 })
             });
+        }
+        if name == "GROUPS" {
+            return Some(&GROUPS);
+        }
+        if name == "BASH_VERSINFO" {
+            return Some(&VERSINFO);
+        }
+        if name == "BASH_LINENO" {
+            let lines = self.calls().map(|(_, frame)| frame.line).chain([0]);
+            let list = || Variable::list(lines.map(|line| line.to_string()));
+            return Some(self.bash_lineno.get_or_init(list));
         }
         let current = self.file.as_ref()?;
         let callers = self.calls().filter_map(|(_, frame)| frame.file.as_ref());
@@ -868,7 +925,7 @@ impl Vars {
         let target = self.follow(name);
         let name = target.as_ref().unwrap_or(name);
         let key = name.as_str();
-        if Computed::of(key).is_some_and(Computed::readonly) {
+        if key == "BASH_VERSINFO" || Computed::of(key).is_some_and(Computed::readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
         self.journal_isolated(key);
@@ -1145,6 +1202,7 @@ impl Vars {
     fn enter(&mut self, kind: FrameKind, file: Option<Arc<str>>) {
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
+        self.bash_lineno = OnceCell::new();
         self.frames.push(Frame {
             kind,
             line: self.dynamic.lineno,
@@ -1159,6 +1217,7 @@ impl Vars {
         };
         self.funcname = OnceCell::new();
         self.bash_source = OnceCell::new();
+        self.bash_lineno = OnceCell::new();
         self.dynamic.lineno = frame.line;
         self.file = frame.file;
         for (name, old) in frame.saved {
