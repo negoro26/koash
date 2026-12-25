@@ -18,6 +18,7 @@ use nix::unistd::Pid;
 use crate::state::io::Endpoint;
 use crate::state::kill::wait_child;
 use crate::state::session::{Job, JobState, Session};
+use crate::sys::job_signals::{ForegroundWait, ending_signal, forget_signal, signal_foreground};
 
 #[derive(Debug, Clone, Copy)]
 pub enum ChildGroup {
@@ -481,6 +482,18 @@ fn find_in_path(path: &str, cwd: &Path, name: &str) -> Option<PathBuf> {
     path_matches(path, cwd, name).next()
 }
 
+pub(crate) fn names_no_file(session: &Session, name: &str, env: &[(String, String)]) -> bool {
+    let assigned = env.iter().rev().find(|(name, _)| name == "PATH");
+    let path = match assigned {
+        Some((_, path)) => Some(path.as_str()),
+        None => session.vars.get_scalar("PATH"),
+    };
+    let is_file = |dir: PathBuf| {
+        std::fs::metadata(session.cwd.join(dir).join(name)).is_ok_and(|meta| !meta.is_dir())
+    };
+    !name.contains('/') && path.is_some_and(|path| !std::env::split_paths(path).any(is_file))
+}
+
 pub fn find_executable(session: &Session, name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         return is_executable(&session.cwd.join(name)).then(|| PathBuf::from(name));
@@ -506,6 +519,7 @@ pub struct ForegroundOutcome {
     pub watched: Option<Status>,
     pub exits: Vec<(Pid, Status)>,
     pub stopped: Option<Stopped>,
+    pub ended: bool,
 }
 
 fn finished(status: WaitStatus) -> Option<(Pid, Status)> {
@@ -523,19 +537,38 @@ fn end_of(pid: Pid) -> Option<OwnedFd> {
 }
 
 /// Waits on each pid, never on the group or on `-1`: a program may leave the group, and unrelated children are not reaped.
-pub fn wait_foreground(pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
+pub fn wait_foreground(pids: &[Pid], watch: Option<Pid>, own_group: bool) -> ForegroundOutcome {
     let mut alive = pids.to_vec();
     let mut outcome = ForegroundOutcome {
         watched: None,
         exits: Vec::with_capacity(pids.len()),
         stopped: None,
+        ended: false,
     };
+    let waiting = ForegroundWait::begin();
+    let mut interrupted = false;
     let mut ends: Vec<(Pid, OwnedFd)> = Vec::new();
-    if pids.len() > 1 {
+    if pids.len() > 1 || waiting.watches_signals() {
         ends.extend(pids.iter().filter_map(|&pid| Some((pid, end_of(pid)?))));
     }
     while !alive.is_empty() {
-        let block = alive.len() == 1;
+        match ending_signal() {
+            Some(Signal::SIGINT) => {
+                if own_group && !interrupted {
+                    signal_foreground(Signal::SIGINT);
+                }
+                interrupted = true;
+            }
+            Some(sig) => {
+                if own_group {
+                    signal_foreground(sig);
+                }
+                outcome.ended = true;
+                return outcome;
+            }
+            None => {}
+        }
+        let block = alive.len() == 1 && !waiting.watches_signals();
         let before = alive.len();
         for pid in alive.clone() {
             match wait_child(pid, block) {
@@ -566,6 +599,16 @@ pub fn wait_foreground(pids: &[Pid], watch: Option<Pid>) -> ForegroundOutcome {
                 .map(|(_, end)| PollFd::new(end.as_fd(), PollFlags::POLLIN))
                 .collect();
             let _ = poll(&mut fds, STOP_CHECK);
+        }
+    }
+    let last = pids.last().copied();
+    let died = |(pid, code): &(Pid, Status)| {
+        Some(*pid) == last && *code == Status::signaled(Signal::SIGINT as i32)
+    };
+    if ending_signal() == Some(Signal::SIGINT) {
+        outcome.ended = own_group || outcome.exits.iter().any(died);
+        if !outcome.ended {
+            forget_signal(Signal::SIGINT);
         }
     }
     outcome

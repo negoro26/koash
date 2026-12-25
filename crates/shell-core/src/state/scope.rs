@@ -20,6 +20,7 @@ mod function_text {
     use serde::{Deserializer, Serializer};
 
     const EXPORT: &str = "export -f ";
+    const SEAL: &str = "readonly -f ";
 
     pub fn serialize<S: Serializer>(
         functions: &Arc<Functions>,
@@ -31,6 +32,9 @@ mod function_text {
             text.push('\n');
             if function.exported {
                 text.push_str(&format!("{EXPORT}{name}\n"));
+            }
+            if function.readonly {
+                text.push_str(&format!("{SEAL}{name}\n"));
             }
         }
         serializer.serialize_str(&text)
@@ -44,10 +48,16 @@ mod function_text {
         let source: Arc<str> = Arc::from(program.source.as_str());
         let mut functions = Functions::new();
         for item in program.items {
-            if let Some(name) = item.pipeline.span.slice(&source).strip_prefix(EXPORT)
+            let written = item.pipeline.span.slice(&source);
+            if let Some(name) = written.strip_prefix(EXPORT)
                 && let Some(function) = functions.get_mut(name)
             {
                 Arc::make_mut(function).exported = true;
+            }
+            if let Some(name) = written.strip_prefix(SEAL)
+                && let Some(function) = functions.get_mut(name)
+            {
+                Arc::make_mut(function).readonly = true;
             }
             for command in item.pipeline.commands {
                 if let Command::Function(def) = command {
@@ -56,6 +66,7 @@ mod function_text {
                         source: Arc::clone(&source),
                         file: None,
                         exported: false,
+                        readonly: false,
                     };
                     functions.insert(function.def.name.clone(), Arc::new(function));
                 }
@@ -123,6 +134,8 @@ pub(crate) struct SessionState {
     functions_name_pid: bool,
     #[serde(skip_serializing_if = "is_zero")]
     condition_depth: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    missing_handlers: u32,
 }
 
 fn is_zero(depth: &u32) -> bool {
@@ -186,6 +199,7 @@ struct Saved {
     shell: u32,
     jobs_from: usize,
     last_background: Option<i32>,
+    level: i32,
 }
 
 impl Session {
@@ -210,6 +224,7 @@ impl Session {
             trace_shown: self.trace_shown,
             functions_name_pid: self.functions_name_pid,
             condition_depth: self.condition_depth,
+            missing_handlers: self.missing_handlers,
         }
     }
 
@@ -233,6 +248,7 @@ impl Session {
         self.trace_shown = state.trace_shown;
         self.functions_name_pid = state.functions_name_pid;
         self.condition_depth = state.condition_depth;
+        self.missing_handlers = state.missing_handlers;
         for (name, action) in state.traced {
             self.traps.insert(&name, action);
         }
@@ -264,17 +280,20 @@ impl Session {
             shell: self.shell,
             jobs_from: self.jobs_from,
             last_background: self.vars.last_background(),
+            level: self.vars.level(),
         };
         self.options.unbound_status = Status::FAILURE;
         self.shells += 1;
         self.shell = self.shells;
         self.shell_chain.push(self.shell);
         self.vars.push_frame(FrameKind::Isolated);
+        self.vars.shift_level(1);
         saved
     }
 
     fn leave_scope(&mut self, saved: Saved, status: Status) {
         self.vars.pop_frame();
+        self.vars.set_level(saved.level);
         self.vars.set_positional(saved.positional);
         self.set_state(saved.state);
         self.traps = saved.traps;

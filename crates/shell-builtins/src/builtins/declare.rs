@@ -99,6 +99,7 @@ static READONLY_SIG: Signature = Signature {
         Flag::short_switch('a', "indexed array"),
         Flag::short_switch('A', "associative array"),
         Flag::short_switch('i', "integer arithmetic"),
+        Flag::short_switch('f', "mark functions read only"),
     ],
     strict_options: true,
     ..Signature::BASE
@@ -109,6 +110,8 @@ static EXPORT_SIG: Signature = Signature {
     description: "Export environment variables",
     flags: &[
         Flag::short_switch('n', "remove the export attribute"),
+        Flag::short_switch('a', "indexed array"),
+        Flag::short_switch('A', "associative array"),
         Flag::short_switch('f', "export functions"),
         Flag::short_switch('p', "display declarations"),
     ],
@@ -166,13 +169,14 @@ enum FunctionList {
 enum Request<'a> {
     Functions {
         list: FunctionList,
-        exported: bool,
+        keep: fn(&Function) -> bool,
         names: &'a [&'a str],
     },
     ExportFunctions {
         names: &'a [&'a str],
         on: bool,
     },
+    SealFunctions(&'a [&'a str]),
     Declarations {
         keep: fn(&Variable) -> bool,
         names: &'a [&'a str],
@@ -192,7 +196,7 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
         return if names.is_empty() {
             Request::Functions {
                 list: FunctionList::Definitions,
-                exported: true,
+                keep: |function| function.exported,
                 names,
             }
         } else {
@@ -202,6 +206,23 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
             }
         };
     }
+    if spec.implied == Implied::Readonly && args.has("f") {
+        return if names.is_empty() {
+            Request::Functions {
+                list: FunctionList::Definitions,
+                keep: |function| function.readonly,
+                names,
+            }
+        } else {
+            Request::SealFunctions(names)
+        };
+    }
+    let keep: fn(&Function) -> bool = match (args.has("x"), args.has("r")) {
+        (false, false) => |_| true,
+        (true, false) => |function| function.exported,
+        (false, true) => |function| function.readonly,
+        (true, true) => |function| function.exported && function.readonly,
+    };
     match spec.listing {
         Listing::Declare => {
             if args.has("F") {
@@ -211,17 +232,20 @@ fn request<'a>(spec: &Spec, args: &'a Args, in_function: bool) -> Request<'a> {
                     } else {
                         FunctionList::Names
                     },
-                    exported: args.has("x"),
+                    keep,
                     names,
                 };
             }
             if args.has("f") && args.has("x") && !names.is_empty() {
                 return Request::ExportFunctions { names, on: true };
             }
+            if args.has("f") && args.has("r") && !names.is_empty() {
+                return Request::SealFunctions(names);
+            }
             if args.has("f") {
                 return Request::Functions {
                     list: FunctionList::Definitions,
-                    exported: args.has("x"),
+                    keep,
                     names,
                 };
             }
@@ -283,11 +307,15 @@ fn run_decl(spec: &Spec, session: &mut Session, args: &[String]) -> Run {
         return Ok(Value::Empty);
     }
     match request(spec, &args, session.vars.in_function()) {
-        Request::Functions {
-            list,
-            exported,
-            names,
-        } => Ok(list_functions(session, &list, exported, names)),
+        Request::Functions { list, keep, names } => Ok(list_functions(session, &list, keep, names)),
+        Request::SealFunctions(names) => {
+            for name in names {
+                if !session.seal_function(name) {
+                    refuse(session, spec, format!("{name}: not a function"));
+                }
+            }
+            Ok(Value::Empty)
+        }
         Request::ExportFunctions { names, on } => {
             for name in names {
                 if !session.export_function(name, on) {
@@ -717,12 +745,20 @@ pub(super) fn definition(name: &str, function: &Function) -> String {
 }
 
 fn describe_function(name: &str, function: &Function, list: &FunctionList) -> String {
-    let attributes = if function.exported { "fx" } else { "f" };
+    let attributes = match (function.readonly, function.exported) {
+        (false, false) => "f",
+        (false, true) => "fx",
+        (true, false) => "fr",
+        (true, true) => "frx",
+    };
     match list {
         FunctionList::Names => name.to_string(),
         FunctionList::Attributes => format!("declare -{attributes} {name}"),
-        FunctionList::Definitions if function.exported => {
-            format!("{}\ndeclare -fx {name}", definition(name, function))
+        FunctionList::Definitions if attributes != "f" => {
+            format!(
+                "{}\ndeclare -{attributes} {name}",
+                definition(name, function)
+            )
         }
         FunctionList::Definitions => definition(name, function),
     }
@@ -731,20 +767,23 @@ fn describe_function(name: &str, function: &Function, list: &FunctionList) -> St
 fn list_functions(
     session: &mut Session,
     list: &FunctionList,
-    exported: bool,
+    keep: fn(&Function) -> bool,
     names: &[&str],
 ) -> Value {
     let mut lines = Vec::new();
     if names.is_empty() {
         for (name, function) in session.functions.iter() {
-            if function.exported || !exported {
+            if keep(function) {
                 lines.push(describe_function(name.as_str(), function, list));
             }
         }
     } else {
         for name in names {
             if let Some(function) = session.function(name) {
-                lines.push(describe_function(name, function, list));
+                lines.push(match list {
+                    FunctionList::Definitions => definition(name, function),
+                    _ => describe_function(name, function, list),
+                });
             } else {
                 session.report_status(Status::FAILURE);
             }

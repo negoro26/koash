@@ -137,6 +137,7 @@ pub struct Function {
     pub source: Arc<str>,
     pub file: Option<Arc<str>>,
     pub exported: bool,
+    pub readonly: bool,
 }
 
 pub(crate) fn names_pid(text: &str) -> bool {
@@ -182,6 +183,7 @@ impl Function {
                     source: Arc::from(program.source),
                     file: Some("environment".into()),
                     exported: true,
+                    readonly: false,
                 })
             }
             _ => None,
@@ -357,6 +359,8 @@ pub struct Session {
     pub(crate) busy_traps: Vec<&'static str>,
     pub(crate) loops: u32,
     pub owns_process: bool,
+    pub ended_by: Option<Signal>,
+    pub(crate) missing_handlers: u32,
     pub mutated_files: Vec<String>,
     pub read_files: Vec<String>,
     sandbox: SandboxPolicy,
@@ -417,6 +421,8 @@ impl Session {
             busy_traps: Vec::new(),
             loops: 0,
             owns_process: false,
+            ended_by: None,
+            missing_handlers: 0,
             mutated_files: Vec::new(),
             read_files: Vec::new(),
             sandbox: SandboxPolicy::default(),
@@ -702,14 +708,25 @@ impl Session {
         self.loops = self.loops.saturating_sub(1);
     }
 
-    pub fn define_function(&mut self, name: FunctionName, mut function: Function) {
-        function.exported |= self.options.allexport
-            || self
-                .functions
-                .get(name.as_str())
-                .is_some_and(|old| old.exported);
+    pub fn define_function(&mut self, name: FunctionName, mut function: Function) -> bool {
+        let old = self.functions.get(name.as_str());
+        if old.is_some_and(|old| old.readonly) {
+            return false;
+        }
+        function.exported |= self.options.allexport || old.is_some_and(|old| old.exported);
         self.functions_name_pid |= names_pid(&function.text());
         Arc::make_mut(&mut self.functions).insert(name, Arc::new(function));
+        true
+    }
+
+    pub fn seal_function(&mut self, name: &str) -> bool {
+        match Arc::make_mut(&mut self.functions).get_mut(name) {
+            Some(function) => {
+                Arc::make_mut(function).readonly = true;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn export_function(&mut self, name: &str, on: bool) -> bool {
