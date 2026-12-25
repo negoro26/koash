@@ -552,6 +552,7 @@ cd here; export CDPATH=.:$OLDPWD/base; cd target; pwd; cd ..; export CDPATH=$OLD
 ---
 $PWD/here/target
 $PWD/here/target
+$PWD/here/target
 
 #### cd to a missing directory or a file fails and stays put
 ## setup: echo x > file

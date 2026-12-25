@@ -3,6 +3,7 @@ use std::cell::{Cell, LazyCell, OnceCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -343,9 +344,7 @@ impl Store {
 }
 
 fn system_random() -> u32 {
-    let mut bytes = [0u8; 4];
-    unsafe { nix::libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    u32::from_ne_bytes(bytes)
+    RandomState::new().hash_one(0u8) as u32
 }
 
 static VERSINFO: LazyLock<Variable> = LazyLock::new(|| Variable {
