@@ -924,7 +924,7 @@ impl Vars {
         let target = self.follow(name);
         let name = target.as_ref().unwrap_or(name);
         let key = name.as_str();
-        if key == "BASH_VERSINFO" || Computed::of(key).is_some_and(Computed::readonly) {
+        if Computed::of(key).is_some_and(Computed::readonly) {
             return Err(VarError::Readonly(name.to_string()));
         }
         self.journal_isolated(key);
@@ -937,6 +937,9 @@ impl Vars {
             let result = f(var);
             (result, exported || var.exported)
         } else {
+            if key == "BASH_VERSINFO" {
+                return Err(VarError::Readonly(name.to_string()));
+            }
             let mut var = Variable::default();
             let result = f(&mut var);
             let exported = var.exported;
