@@ -204,7 +204,7 @@ fn candidates(session: &Session, dir: &Path, search: Search) -> Vec<Candidate> {
         .to_string();
     cdpath
         .split(':')
-        .chain(std::iter::once("."))
+        .chain(std::iter::once(""))
         .map(|entry| {
             let here = entry.is_empty() || entry == ".";
             let base = if here {
@@ -214,7 +214,7 @@ fn candidates(session: &Session, dir: &Path, search: Search) -> Vec<Candidate> {
             };
             Candidate {
                 path: base.join(dir),
-                from_cdpath: !here,
+                from_cdpath: !entry.is_empty(),
             }
         })
         .collect()
