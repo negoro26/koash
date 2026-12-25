@@ -201,19 +201,20 @@ struct Lifted {
     fds: Vec<OwnedFd>,
 }
 
+pub fn duplicate_from(fd: BorrowedFd<'_>, lowest: i32) -> std::io::Result<OwnedFd> {
+    let copy = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, lowest) };
+    if copy < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
 fn lift_above_targets(fds: Vec<(i32, OwnedFd)>) -> std::io::Result<Lifted> {
     let floor = fds.iter().map(|(target, _)| *target).max().unwrap_or(0);
     let mut mappings = Vec::with_capacity(fds.len());
     let mut lifted = Vec::with_capacity(fds.len());
     for (target, fd) in fds {
-        let mut parked = Vec::new();
-        let copy = loop {
-            let copy = fd.try_clone()?;
-            if copy.as_raw_fd() > floor {
-                break copy;
-            }
-            parked.push(copy);
-        };
+        let copy = duplicate_from(fd.as_fd(), floor + 1)?;
         mappings.push((target, copy.as_raw_fd()));
         lifted.push(copy);
     }
