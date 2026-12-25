@@ -139,6 +139,10 @@ pub struct Function {
     pub exported: bool,
 }
 
+pub(crate) fn names_pid(text: &str) -> bool {
+    memchr::memmem::find(text.as_bytes(), b"BASHPID").is_some()
+}
+
 const IMPORT_PREFIX: &str = "BASH_FUNC_";
 const IMPORT_SUFFIX: &str = "%%";
 
@@ -240,6 +244,7 @@ pub struct Job {
     pub shell: u32,
     pub disowned: bool,
     pub noticed: bool,
+    pub(crate) processes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +271,8 @@ pub struct FinishedJob {
     pub waited: bool,
     pub command: String,
     pub noticed: bool,
+    pub disowned: bool,
+    pub(crate) unsignaled: usize,
 }
 
 impl Job {
@@ -331,6 +338,8 @@ pub struct Session {
     pub jobs: Vec<Job>,
     pub(crate) coprocs: Vec<Coproc>,
     pub finished_jobs: Vec<FinishedJob>,
+    pub(crate) ended_children: usize,
+    pub(crate) functions_name_pid: bool,
     pub next_job_id: usize,
     pub(crate) shell: u32,
     pub(crate) shells: u32,
@@ -389,6 +398,8 @@ impl Session {
             jobs: Vec::new(),
             coprocs: Vec::new(),
             finished_jobs: Vec::new(),
+            ended_children: 0,
+            functions_name_pid: false,
             next_job_id: 1,
             shell: 0,
             shells: 0,
@@ -697,6 +708,7 @@ impl Session {
                 .functions
                 .get(name.as_str())
                 .is_some_and(|old| old.exported);
+        self.functions_name_pid |= names_pid(&function.text());
         Arc::make_mut(&mut self.functions).insert(name, Arc::new(function));
     }
 
@@ -735,6 +747,7 @@ impl Session {
             };
             match Function::import(name, value) {
                 Some(function) => {
+                    self.functions_name_pid |= names_pid(value);
                     functions.insert(function.def.name.clone(), Arc::new(function));
                     false
                 }
@@ -809,6 +822,7 @@ impl Session {
                 },
                 shell: 0,
                 disowned: false,
+                processes: 0,
                 noticed: true,
             })
             .collect();
@@ -894,6 +908,7 @@ impl Session {
     pub fn from_fork_image(image: ForkImage, ceiling: Ceiling) -> Self {
         let mut child = Self::restore(image.snapshot);
         child.traps = image.traps.into();
+        child.arm_traps();
         child.taint = image.taint;
         child.seen_secrets = Arc::new(image.seen_secrets);
         child.origin = image.origin;
@@ -1108,6 +1123,7 @@ impl Session {
         let id = self.next_job_id;
         self.next_job_id += 1;
         self.jobs.push(Job {
+            processes: pids.len(),
             id,
             pgid,
             pids,
@@ -1161,6 +1177,7 @@ impl Session {
     pub fn retire_job(&mut self, id: usize, code: Status, noticed: bool) {
         if let Some(job) = self.remove_job(id)
             && let Some(last) = job.last.pid()
+            && !job.disowned
         {
             self.finished_jobs.push(FinishedJob {
                 id,
@@ -1168,8 +1185,39 @@ impl Session {
                 status: code,
                 shell: job.shell,
                 waited: false,
-                noticed: noticed || job.disowned,
+                noticed,
+                disowned: false,
+                unsignaled: job.processes,
                 command: job.command,
+            });
+        }
+    }
+
+    pub fn disown_job(&mut self, id: usize, keep_pid: bool) {
+        let shell = self.shell;
+        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else {
+            let mine = |job: &FinishedJob| job.shell == shell && job.id == id;
+            if keep_pid {
+                for job in self.finished_jobs.iter_mut().filter(|job| mine(job)) {
+                    (job.waited, job.disowned) = (true, true);
+                }
+            } else {
+                self.finished_jobs.retain(|job| !mine(job));
+            }
+            return;
+        };
+        job.disowned = true;
+        if keep_pid && let Some(pid) = job.last.pid() {
+            self.finished_jobs.push(FinishedJob {
+                id,
+                pid,
+                status: Status::OK,
+                shell: job.shell,
+                waited: true,
+                noticed: true,
+                disowned: true,
+                unsignaled: 0,
+                command: job.command.clone(),
             });
         }
     }

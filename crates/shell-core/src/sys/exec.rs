@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::value::{Code, Status, StructuredDiagnostic};
 use nix::errno::Errno;
@@ -15,6 +15,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 
+use crate::state::io::Endpoint;
 use crate::state::kill::wait_child;
 use crate::state::session::{Job, JobState, Session};
 
@@ -104,6 +105,54 @@ pub struct ExternalSpec<'a> {
     pub group: ChildGroup,
     pub claim_terminal: bool,
     pub koa_child: bool,
+    pub exec_options: Option<&'a ExecOptions>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOptions {
+    name: Option<String>,
+    login: bool,
+    clear_env: bool,
+}
+
+impl ExecOptions {
+    pub fn parse(words: &[String]) -> Result<(Self, usize), String> {
+        let mut options = Self::default();
+        let mut at = 0;
+        while let Some(flags) = words.get(at).and_then(|word| word.strip_prefix('-')) {
+            if flags.is_empty() {
+                break;
+            }
+            at += 1;
+            if flags == "-" {
+                break;
+            }
+            for (index, flag) in flags.char_indices() {
+                match flag {
+                    'c' => options.clear_env = true,
+                    'l' => options.login = true,
+                    'a' => {
+                        let attached = &flags[index + 1..];
+                        let name = if attached.is_empty() {
+                            at += 1;
+                            words.get(at - 1).cloned()
+                        } else {
+                            Some(attached.to_string())
+                        };
+                        options.name = Some(name.ok_or("exec: -a: option requires an argument")?);
+                        break;
+                    }
+                    _ => return Err(format!("exec: -{flag}: invalid option")),
+                }
+            }
+        }
+        Ok((options, at))
+    }
+
+    fn arg0(&self, program: &str) -> String {
+        let dash = if self.login { "-" } else { "" };
+        format!("{dash}{}", self.name.as_deref().unwrap_or(program))
+    }
 }
 
 #[derive(Debug)]
@@ -315,7 +364,9 @@ fn prepare(
             .and_then(|path| find_in_path(path, &session.cwd, program))
     };
     let mut command = Command::new(resolved.as_deref().unwrap_or(Path::new(program)));
-    if resolved.is_some() {
+    if let Some(options) = spec.exec_options {
+        command.arg0(options.arg0(program));
+    } else if resolved.is_some() {
         command.arg0(program);
     }
     command
@@ -335,6 +386,9 @@ fn prepare(
     command.env("_", program_path);
     if session.sandbox().restricted() {
         command.env_remove("KOA_SOCK");
+    }
+    if spec.exec_options.is_some_and(|options| options.clear_env) {
+        command.env_clear();
     }
     let sandbox = session.landlock_ruleset().map_err(|diag| SpawnError {
         status: Status::FAILURE,
@@ -385,6 +439,21 @@ pub fn replace_process(session: &mut Session, spec: ExternalSpec) -> SpawnError 
     match prepare(session, spec) {
         Ok((mut command, _)) => spawn_error(&argv[0], &command.exec()),
         Err(err) => err,
+    }
+}
+
+pub fn adopt_descriptors(session: &mut Session, below: i32) {
+    for fd in 3..below {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
+            continue;
+        }
+        let owned = unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            OwnedFd::from_raw_fd(fd)
+        };
+        let number = fd.unsigned_abs();
+        session.fds.set(number, Endpoint::File(Arc::new(owned)));
     }
 }
 

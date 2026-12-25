@@ -12,8 +12,9 @@ use shell_syntax::ast::{
 };
 use shell_syntax::{Span, ansi_decode, parse_prompt};
 
+use super::detach;
 use super::diagnostics::diag;
-use super::pipeline::{Ctx, run_list};
+use super::pipeline::{Ctx, run_apart, run_list};
 use super::quote::{Quote, assignment_rhs, pairs, quote};
 use super::transform::{change_case, decode_prompt};
 use super::xtrace;
@@ -776,9 +777,15 @@ impl<'a> Expander<'a> {
                     s.trace_depth += 1;
                     s.options.errexit &= s.options.inherit_errexit;
                     s.fds.set(1, endpoint);
-                    run_list(s, body, ctx);
+                    let span = detach::list_span(ctx, body);
+                    if detach::wants_process(s, ctx, span) {
+                        run_apart(s, body, span, ctx);
+                    } else {
+                        run_list(s, body, ctx);
+                    }
                     s.last_status
                 });
+                self.session.note_children(1);
                 let bytes = std::mem::take(
                     &mut *buffer
                         .lock()
@@ -875,7 +882,7 @@ impl<'a> Expander<'a> {
                 .map_or(Val::Unset, |s| Val::One(s.clone())),
             Param::Special(special) => match special {
                 Special::Status => Val::One(session.last_status.to_string()),
-                Special::ShellPid => Val::One(std::process::id().to_string()),
+                Special::ShellPid => Val::One(session.vars.shell_pid().to_string()),
                 Special::Count => Val::One(session.vars.positional().len().to_string()),
                 Special::All => Val::Many(positional(), false),
                 Special::Joined => Val::Many(positional(), true),

@@ -122,14 +122,8 @@ fn set_traps(session: &mut Session, args: &[String], sink: &Sink) -> Status {
         if !session.interactive() && session.ignored_on_entry.contains(&name) {
             continue;
         }
-        match action {
-            None | Some("-") => {
-                session.traps.remove(&name);
-            }
-            Some(command) => {
-                session.traps.insert(&name, command.to_string());
-            }
-        }
+        let command = action.filter(|action| *action != "-");
+        session.set_trap(&name, command.map(str::to_string));
     }
     status
 }

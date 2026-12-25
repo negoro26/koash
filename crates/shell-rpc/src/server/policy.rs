@@ -5,7 +5,7 @@ use shell_core::exec::walk::{Node, walk_items};
 use shell_core::exec::{
     NETWORK_COMMANDS, Registry as BuiltinRegistry, expand_words_without_effects, writes_file,
 };
-use shell_core::{SandboxPolicy, Session, discards_output};
+use shell_core::{ExecOptions, SandboxPolicy, Session, discards_output};
 use shell_syntax::Program;
 use shell_syntax::ast::{Command, Redirection, SimpleCommand, Word, WordPart};
 
@@ -105,7 +105,15 @@ fn unvouched_command(
             return Some("a command whose name is only known at run time".to_string());
         };
         match name.as_str() {
-            "command" | "builtin" | "exec" | "-p" => continue,
+            "exec" => {
+                let known: Vec<String> = words.clone().map_while(static_text).collect();
+                match ExecOptions::parse(&known) {
+                    Ok((_, 0)) => {}
+                    Ok((_, used)) => drop(words.nth(used - 1)),
+                    Err(problem) => return Some(problem),
+                }
+            }
+            "command" | "builtin" | "-p" => continue,
             _ => {
                 let known = builtins.lookup(&name).is_some()
                     || defined.contains(&name)
@@ -151,7 +159,10 @@ fn check_command(
     while let Some((first, tail)) = rest.split_first()
         && (first == "command" || first == "builtin" || first == "exec")
     {
-        rest = tail.strip_prefix(&["-p".to_string()]).unwrap_or(tail);
+        rest = match ExecOptions::parse(tail) {
+            Ok((_, used)) if first == "exec" => &tail[used..],
+            _ => tail.strip_prefix(&["-p".to_string()]).unwrap_or(tail),
+        };
     }
     let prog = rest.first().map(String::as_str).unwrap_or("");
 

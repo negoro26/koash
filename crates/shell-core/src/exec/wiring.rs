@@ -25,6 +25,7 @@ use super::sink::{Sink, write_endpoint};
 
 const STOP_POLL: Duration = Duration::from_millis(50);
 const FITS_PIPE_BUFFER: usize = 32 * 1024;
+const EXEC_USAGE: &str = "usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]";
 
 pub(crate) enum Link {
     None,
@@ -51,8 +52,7 @@ pub(crate) struct Plan<'scope, 'env> {
     pub sink: &'env Sink,
     pub ctx: &'env Ctx<'env>,
     pub scope: &'scope Scope<'scope, 'env>,
-    pub background: bool,
-    pub pipeline: &'env Pipeline,
+    pub background: Option<&'env Pipeline>,
 }
 
 pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), SpawnError> {
@@ -187,7 +187,7 @@ fn child_fd(
     shared: &mut Vec<(Endpoint, OwnedFd)>,
 ) -> Result<Option<OwnedFd>, SpawnError> {
     let dup_err = |e| io_error(Code::Pipe, "dup", &e);
-    let background = plan.is_some_and(|p| p.background);
+    let background = plan.is_some_and(|p| p.background.is_some());
     Ok(match endpoint {
         Endpoint::Closed | Endpoint::Null => None,
         Endpoint::Tty(Stream::In) if plan.is_none() || background => None,
@@ -265,6 +265,7 @@ pub(crate) fn spawn_procsubst(
         group: ChildGroup::Shared,
         claim_terminal: false,
         koa_child: true,
+        exec_options: None,
     };
     let mut child = spawn_external(session, spec).map_err(|e| e.diag)?;
     drop(shared);
@@ -295,11 +296,27 @@ pub(crate) fn launch_external(
     plan: &Plan,
     launched: &mut Launched,
 ) -> Result<(), SpawnError> {
+    let exec_options = match &stage.exec_options {
+        Some(Err(message)) => {
+            return Err(SpawnError {
+                status: Status::USAGE,
+                diag: StructuredDiagnostic::new(
+                    Code::Args,
+                    message.clone(),
+                    None,
+                    Some(EXEC_USAGE.to_string()),
+                ),
+            });
+        }
+        Some(Ok(options)) => Some(options),
+        None => None,
+    };
+    let background = plan.background.is_some();
     let mut shared = Vec::new();
     let mut std_fd = |number: u32| -> Result<Stdio, SpawnError> {
         let endpoint = fds.get(number).unwrap_or(&Endpoint::Closed);
         Ok(match endpoint {
-            Endpoint::Tty(stream) if stream.fd() == number && !(number == 0 && plan.background) => {
+            Endpoint::Tty(stream) if stream.fd() == number && !(number == 0 && background) => {
                 Stdio::inherit()
             }
             _ => child_fd(endpoint, Some(plan), &mut shared)?.map_or_else(Stdio::null, Stdio::from),
@@ -328,7 +345,7 @@ pub(crate) fn launch_external(
             Some(Endpoint::Rpc(_) | Endpoint::Buffer(_))
         )
     });
-    let grouped = session.interactive() || captured || plan.background;
+    let grouped = session.interactive() || captured || background;
     let group = match (grouped, launched.pgid) {
         (false, _) => ChildGroup::Shared,
         (true, None) => ChildGroup::Leader,
@@ -342,10 +359,11 @@ pub(crate) fn launch_external(
         stderr,
         extra_fds,
         group,
-        claim_terminal: !plan.background && session.interactive() && launched.pgid.is_none(),
+        claim_terminal: !background && session.interactive() && launched.pgid.is_none(),
         koa_child: matches!(stage.kind, Kind::Detached(_)),
+        exec_options,
     };
-    if stage.then_exit && session.owns_process && !plan.background {
+    if stage.then_exit && session.owns_process && !background {
         return Err(replace_process(session, spec));
     }
     let child = spawn_external(session, spec)?;
@@ -360,7 +378,7 @@ pub(crate) fn launch_external(
         .get_or_insert(if grouped { pid } else { session.shell_pgid });
     launched.pids.push(pid);
     launched.last_pid = Some(pid);
-    if grouped && !plan.background {
+    if grouped && !background {
         session.kill.track(pgid);
         launched.tracked = Some(pgid);
     }

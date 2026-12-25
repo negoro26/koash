@@ -109,9 +109,11 @@ fn deliver(session: &Session, target: Target, sig: Option<Signal>) -> Result<(),
         Target::Process(pid) => {
             if let Some(sig) = sig
                 && pid == nix::unistd::getpid()
-                && session
-                    .traps
-                    .contains_key(sig.as_str().trim_start_matches("SIG"))
+                && sig != Signal::SIGCHLD
+                && (shell_core::queues_signal(sig)
+                    || session
+                        .traps
+                        .contains_key(sig.as_str().trim_start_matches("SIG")))
             {
                 shell_core::queue_signal(sig as i32);
                 return Ok(());

@@ -3,19 +3,62 @@ use std::io::{Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
+use crate::state::session::names_pid;
 use crate::value::Code;
 use crate::value::StructuredDiagnostic;
 use crate::{Session, SessionSnapshot};
 use nix::sys::memfd::{MemFdCreateFlag, memfd_create};
 use shell_syntax::Span;
-use shell_syntax::ast::{Command, RedirectKind};
+use shell_syntax::ast::{Command, ListItem, ListOp, RedirectKind};
 
 use super::diagnostics::diag_cause;
 use super::pipeline::{Ctx, Kind, Stage};
 use super::walk::{Node, command_node};
 use shell_syntax::continues;
 
-pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> String {
+pub(crate) fn wants_process(session: &Session, ctx: &Ctx<'_>, span: Span) -> bool {
+    session.functions_name_pid || names_pid(span.slice(ctx.source))
+}
+
+pub(crate) fn list_stage<'a>(
+    session: &Session,
+    ctx: &Ctx<'_>,
+    items: &[ListItem],
+    span: Span,
+) -> Result<Stage<'a>, StructuredDiagnostic> {
+    let commands = items.iter().flat_map(|item| &item.pipeline.commands);
+    stage(session, ctx, source_text(ctx, span, commands))
+}
+
+pub(crate) fn list_span(ctx: &Ctx<'_>, items: &[ListItem]) -> Span {
+    let [first, .., last] = items else {
+        return items
+            .first()
+            .map_or(Span { start: 0, end: 0 }, |only| item_span(ctx, only));
+    };
+    Span {
+        start: first.pipeline.span.start,
+        end: item_span(ctx, last).end,
+    }
+}
+
+fn item_span(ctx: &Ctx<'_>, item: &ListItem) -> Span {
+    let Span { start, end } = item.pipeline.span;
+    let operator = match item.op {
+        Some(ListOp::Background) => ctx.source.get(end..).and_then(|rest| rest.find('&')),
+        _ => None,
+    };
+    Span {
+        start,
+        end: operator.map_or(end, |at| end + at + 1),
+    }
+}
+
+pub(crate) fn source_text<'c>(
+    ctx: &Ctx<'_>,
+    span: Span,
+    commands: impl IntoIterator<Item = &'c Command>,
+) -> String {
     let mut text = span.slice(ctx.source).to_string();
     let mut bodies = Vec::new();
     for command in commands {
@@ -42,7 +85,9 @@ pub(crate) fn source_text(ctx: &Ctx<'_>, span: Span, commands: &[Command]) -> St
                 break;
             }
         }
-        text.push('\n');
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
         text.push_str(ctx.source.get(body.start..body.end + line).unwrap_or(""));
     }
     text

@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use crate::state::budget::Lease;
 use crate::value::{Code, Status, StructuredDiagnostic, TaintLevel, Value, is_hashline};
 use crate::{
-    ByteSource, Endpoint, Fds, Function, JobState, Last, Session, SpawnError, Stream, Variable,
-    find_executable, reap_background_jobs, reap_background_jobs_silent,
+    ByteSource, Endpoint, ExecOptions, Fds, Function, JobState, Last, Session, SpawnError, Stream,
+    Variable, find_executable, reap_background_jobs, reap_background_jobs_silent,
 };
 use nix::unistd::Pid;
+use shell_syntax::Span;
 use shell_syntax::ast::{
     AssignValue, Assignment, Command, Compound, CompoundKind, FunctionDef, ListItem, ListOp, Name,
     Pipeline, Program, RedirectKind, Redirection, SimpleCommand, Word, WordPart,
@@ -106,6 +107,7 @@ pub struct Stage<'a> {
     pub(crate) assigns: &'a [Assignment],
     pub(crate) arrays: Vec<Assignment>,
     pub(crate) then_exit: bool,
+    pub(crate) exec_options: Option<Result<ExecOptions, String>>,
     pub(crate) fused: Option<Box<dyn FusedStage>>,
     pub(crate) lease: Option<Lease>,
 }
@@ -120,6 +122,7 @@ impl<'a> Stage<'a> {
             assigns: &[],
             arrays: Vec::new(),
             then_exit: false,
+            exec_options: None,
             fused: None,
             lease: None,
         }
@@ -353,6 +356,10 @@ fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut u
         }
         if !session.jobs.is_empty() && !session.interactive() {
             reap_background_jobs_silent(session);
+            traps::fire_children(session, ctx.terminal, ctx.registry);
+            if session.exit_requested().is_some() {
+                return Flow::Exit;
+            }
         }
         if !session.coprocs.is_empty() {
             session.retire_coprocs();
@@ -578,11 +585,16 @@ pub(crate) fn run_pipeline(
             sink: &sink,
             ctx,
             scope,
-            background,
-            pipeline,
+            background: background.then_some(pipeline),
         };
         run_stages(session, stages.as_slice(), &plan, pipefail)
     });
+    if !background {
+        session.note_children(match stages.as_slice() {
+            [stage] => usize::from(matches!(stage.kind, Kind::External(_) | Kind::Detached(_))),
+            stages => stages.len(),
+        });
+    }
     if let Some(pgid) = end.tracked {
         session.kill.untrack(pgid);
     }
@@ -601,6 +613,31 @@ pub(crate) fn run_pipeline(
             flow_after(session)
         },
     }
+}
+
+pub(crate) fn run_apart(session: &mut Session, items: &[ListItem], span: Span, ctx: &Ctx<'_>) {
+    let sink = Sink::from_fds(&session.fds, ctx.terminal);
+    let stage = match detach::list_stage(session, ctx, items, span) {
+        Ok(stage) => stage,
+        Err(diag) => {
+            sink.diag(&diag);
+            session.last_status = Status::FAILURE;
+            return;
+        }
+    };
+    let end = std::thread::scope(|scope| {
+        let plan = Plan {
+            sink: &sink,
+            ctx,
+            scope,
+            background: None,
+        };
+        run_stages(session, std::slice::from_ref(&stage), &plan, false)
+    });
+    if let Some(pgid) = end.tracked {
+        session.kill.untrack(pgid);
+    }
+    session.last_status = end.status;
 }
 
 fn run_inline(
@@ -839,9 +876,17 @@ fn build_simple<'a>(
     };
     let bypass = peel_command(&mut argv);
     let replaces = argv.first().is_some_and(|name| name == "exec");
-    let bare_exec = replaces && argv.len() == 1;
-    if replaces && !bare_exec {
-        argv.remove(0);
+    let mut bare_exec = false;
+    let mut exec_options = None;
+    if replaces {
+        match ExecOptions::parse(&argv[1..]) {
+            Ok((options, used)) => {
+                bare_exec = argv.len() == 1 + used;
+                argv.drain(..if bare_exec { used } else { 1 + used });
+                exec_options = (used > 0).then_some(Ok(options));
+            }
+            Err(message) => exec_options = Some(Err(message)),
+        }
     }
     let kind = if argv.is_empty() {
         Kind::Assign(word_status)
@@ -894,7 +939,8 @@ fn build_simple<'a>(
         session.vars.set_last_arg(last);
     }
     let mut stage = Stage::new(kind, argv);
-    stage.then_exit = replaces && !matches!(stage.kind, Kind::ExecRedirs);
+    stage.then_exit = replaces && alone && !bare_exec && !matches!(exec_options, Some(Err(_)));
+    stage.exec_options = exec_options;
     stage.env = env;
     stage.arrays = arrays;
     stage.redirs = &simple.redirections;
@@ -932,6 +978,15 @@ fn build_stage<'a>(
 ) -> Result<Stage<'a>, ExpandError> {
     match command {
         Command::Simple(simple) => build_simple(session, ctx, simple, alone),
+        Command::Compound(Compound {
+            kind: CompoundKind::Subshell(items),
+            redirections,
+            span,
+        }) if detach::wants_process(session, ctx, *span) => {
+            let mut stage = detach::list_stage(session, ctx, items, detach::list_span(ctx, items))?;
+            stage.redirs = redirections;
+            Ok(stage)
+        }
         Command::Compound(c) if alone => {
             Ok(Stage::new(Kind::Inline(Inline::Compound(c)), Vec::new()))
         }
@@ -984,6 +1039,7 @@ fn starts_directly(session: &Session, ctx: &Ctx<'_>, command: &Command) -> bool 
     simple.assignments.iter().all(quiet)
         && ctx.registry.lookup(name).is_none()
         && session.function(name).is_none()
+        && find_executable(session, name).is_some()
         && simple.words.iter().all(expands_quietly)
 }
 
@@ -1425,16 +1481,19 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
             unstarted,
         };
     };
-    if plan.background {
+    if let Some(pipeline) = plan.background {
         let last = launched.last_pid.unwrap_or(pgid);
         session.vars.set_last_background(Some(last.as_raw()));
         let id = session.add_job(
             pgid,
             launched.pids,
             launched.last_pid.map_or(Last::None, Last::Live),
-            spell::pipeline(plan.ctx, plan.pipeline),
+            spell::pipeline(plan.ctx, pipeline),
             JobState::Running,
         );
+        if let Some(job) = session.jobs.last_mut() {
+            job.processes = pipeline.commands.len();
+        }
         if session.shell() == 0 && (session.interactive() || !session.owns_process) {
             plan.sink.stderr_line(&format!("[{id}] {last}"));
         }

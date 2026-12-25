@@ -8,7 +8,8 @@ use super::pipeline::{Ctx, is_checked, run_text};
 use super::sink::{Base, Sink, Terminal};
 use super::spell;
 
-pub use crate::state::traps::{DEBUG, ERR, RETURN};
+use crate::state::traps::signal_name;
+pub use crate::state::traps::{CHLD, DEBUG, ERR, RETURN};
 
 pub const EXIT: &str = "EXIT";
 
@@ -191,11 +192,33 @@ pub(crate) fn fire_pending(
         let Ok(sig) = Signal::try_from(sig) else {
             continue;
         };
-        let name = sig.as_str().trim_start_matches("SIG");
+        let name = signal_name(sig);
         let Some(text) = session.traps.get(name).cloned() else {
+            if session.shell() != 0 {
+                crate::queue_signal(sig as i32);
+            }
             continue;
         };
         run(session, name, &text, 1, terminal, registry);
+    }
+    fire_children(session, terminal, registry);
+}
+
+pub fn fire_children(session: &mut Session, terminal: Terminal, registry: &'static dyn Registry) {
+    if !session.traps_children() || session.busy_traps.contains(&CHLD) {
+        return;
+    }
+    if !session.interactive() {
+        crate::reap_background_jobs_silent(session);
+    }
+    for _ in 0..session.take_ended_children() {
+        let Some(text) = session.traps.get(CHLD).cloned() else {
+            break;
+        };
+        run(session, CHLD, &text, 1, terminal, registry);
+        if session.exit_requested().is_some() {
+            break;
+        }
     }
 }
 
