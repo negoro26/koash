@@ -1033,6 +1033,15 @@ fn build_stage<'a>(
     alone: bool,
 ) -> Result<Stage<'a>, ExpandError> {
     match command {
+        Command::Simple(simple)
+            if !alone && redirect::opens_fifo(session, ctx, &simple.redirections) =>
+        {
+            let text = detach::source_text(ctx, simple.span, std::slice::from_ref(command));
+            session.vars.shift_level(1);
+            let stage = detach::stage(session, ctx, text);
+            session.vars.shift_level(-1);
+            stage.map_err(Into::into)
+        }
         Command::Simple(simple) => build_simple(session, ctx, simple, alone),
         Command::Compound(Compound {
             kind: CompoundKind::Subshell(items),
