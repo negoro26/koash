@@ -1,19 +1,20 @@
 use std::fs::File;
 use std::io::{self, Read, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 
-use shell_core::Session;
 use shell_core::exec::{StreamOut, open_stdin_reader};
 use shell_core::value::{
     Code, StructuredDiagnostic, Value, hashline_bytes, hashline_bytes_x4, write_json_str,
     write_u64_ascii,
 };
+use shell_core::{Endpoint, Session};
 
 use super::common::{
     GrepPlan, HASHLINE_COLUMNS, Opened, OperandRead, ReadSeek, Window, count_newlines,
     hashline_rows, open_guarded_operand, operands_read_stdin, push_hashline_rows, raw_lines,
     read_operand, resolve_path, usage_error,
 };
-use super::fs_ops::fail_io;
+use super::fs_ops::{fail, fail_io};
 use super::grep::grep_files;
 use super::slice::select_lines;
 use crate::builtin;
@@ -119,6 +120,11 @@ fn copy_reader(
     }
 }
 
+fn fail_own_output(session: &mut Session, operand: &str) {
+    let message = format!("cat: {operand}: input file is output file");
+    fail(session, Code::Cat, message);
+}
+
 fn stream_raw_operands(
     session: &mut Session,
     operands: &[&str],
@@ -129,6 +135,15 @@ fn stream_raw_operands(
     for operand in operands {
         if *operand == "-" {
             match stdin.take() {
+                Some(Value::Empty)
+                    if session
+                        .fds
+                        .get(0)
+                        .and_then(Endpoint::raw)
+                        .is_some_and(|input| out.feeds_on(input)) =>
+                {
+                    fail_own_output(session, operand);
+                }
                 Some(Value::Empty) => match open_stdin_reader(&session.fds) {
                     Ok(Some((reader, regular))) => {
                         match copy_reader(reader, !regular, &mut out, &mut buf) {
@@ -159,6 +174,9 @@ fn stream_raw_operands(
                 if out.write_bytes(&bytes).is_err() {
                     break;
                 }
+            }
+            Ok(OperandRead::File(file)) if out.feeds_on(file.as_raw_fd()) => {
+                fail_own_output(session, operand);
             }
             Ok(OperandRead::File(file)) => match copy_reader(file, false, &mut out, &mut buf) {
                 Ok(true) => {}

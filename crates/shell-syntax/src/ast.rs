@@ -366,6 +366,7 @@ pub enum ParamOp {
         pattern: Option<Word>,
     },
     Transform(Transform),
+    BadTransform,
     Invalid,
 }
 

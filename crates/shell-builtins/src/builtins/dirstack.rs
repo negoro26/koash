@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use shell_core::Session;
-use shell_core::value::{Code, Column, Record, Rows, StructuredDiagnostic, Value, record};
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 
 use super::cd::{Search, enter, resolve};
 use super::common::{all_digits, usage_error};
@@ -10,19 +10,9 @@ use crate::simple;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
-record! {
-    struct DirRow<'a> {
-        index: u64,
-        #[text] path: &'a str,
-    }
-}
-
-static DIR_COLUMNS: &[Column] = <DirRow<'static> as Record>::COLUMNS;
-
 static PUSHD_SIG: Signature = Signature {
     name: "pushd",
     description: "Push current directory onto the directory stack and change to DIR",
-    columns: DIR_COLUMNS,
     tx: TxPolicy::Skip,
     strict_options: true,
     ..Signature::BASE
@@ -31,7 +21,6 @@ static PUSHD_SIG: Signature = Signature {
 static POPD_SIG: Signature = Signature {
     name: "popd",
     description: "Pop top directory from the directory stack and change to it",
-    columns: DIR_COLUMNS,
     tx: TxPolicy::Skip,
     strict_options: true,
     ..Signature::BASE
@@ -94,7 +83,7 @@ fn run_pushd(session: &mut Session, args: &[String]) -> Run {
         }
         false => session.dir_stack.push(old),
     }
-    render_stack(session)
+    Ok(render_stack(session))
 }
 
 fn run_popd(session: &mut Session, args: &[String]) -> Run {
@@ -112,7 +101,7 @@ fn run_popd(session: &mut Session, args: &[String]) -> Run {
     };
     change_dir(session, "popd", &top)?;
     session.dir_stack.pop();
-    render_stack(session)
+    Ok(render_stack(session))
 }
 
 fn run_dirs(session: &mut Session, args: &[String]) -> Run {
@@ -120,22 +109,7 @@ fn run_dirs(session: &mut Session, args: &[String]) -> Run {
     if !parsed.operands.is_empty() {
         return Err(usage_error("dirs takes no arguments", "dirs"));
     }
-    let home = session.vars.get_scalar("HOME").map(str::to_string);
-    let abbreviate = |path: &str| -> String {
-        match &home {
-            Some(home) if !home.is_empty() => path
-                .strip_prefix(home.as_str())
-                .map_or_else(|| path.to_string(), |rest| format!("~{rest}")),
-            _ => path.to_string(),
-        }
-    };
-    let mut text = abbreviate(&session.cwd.to_string_lossy());
-    for dir in session.dir_stack.iter().rev() {
-        text.push(' ');
-        text.push_str(&abbreviate(&dir.to_string_lossy()));
-    }
-    text.push('\n');
-    Ok(Value::from_bytes(text.into_bytes()))
+    Ok(render_stack(session))
 }
 
 fn is_rotation(operand: &str) -> bool {
@@ -153,19 +127,22 @@ fn change_dir(session: &mut Session, who: &str, dir: &Path) -> Result<(), Struct
     Ok(())
 }
 
-fn render_stack(session: &Session) -> Result<Value, StructuredDiagnostic> {
-    let mut rows = Rows::of::<DirRow>(session.dir_stack.len() + 1);
-    let cwd = session.cwd.to_string_lossy();
-    rows.push(&DirRow {
-        index: 0,
-        path: &cwd,
-    });
-    for (i, p) in session.dir_stack.iter().rev().enumerate() {
-        let text = p.to_string_lossy();
-        rows.push(&DirRow {
-            index: (i + 1) as u64,
-            path: &text,
-        });
+fn render_stack(session: &Session) -> Value {
+    let home = session.vars.get_scalar("HOME").filter(|h| h.len() > 1);
+    let mut text = String::new();
+    for dir in std::iter::once(&*session.cwd).chain(session.dir_stack.iter().rev().map(|d| &**d)) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let path = dir.to_string_lossy();
+        match home.and_then(|home| path.strip_prefix(home)) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                text.push('~');
+                text.push_str(rest);
+            }
+            _ => text.push_str(&path),
+        }
     }
-    Ok(Value::from_batch(rows.finish()))
+    text.push('\n');
+    Value::from_bytes(text.into_bytes())
 }

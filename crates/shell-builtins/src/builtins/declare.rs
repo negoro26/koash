@@ -498,7 +498,9 @@ fn apply_operand(
                 refuse(session, spec, err);
                 return false;
             }
-            if session.options.allexport && !local && !session.vars.is_set(op.name.as_str()) {
+            let var = session.vars.get(op.name.as_str());
+            let valued = var.is_some_and(|var| var.value.is_set());
+            if session.options.allexport && !local && !valued {
                 session.vars.set_exported(&op.name, true);
             }
             true
@@ -568,7 +570,12 @@ fn apply_kind(
     let Some(value) = replacement else {
         return true;
     };
-    if let Err(err) = session.vars.assign(&op.name, value) {
+    let changed = if existing.is_some() {
+        session.vars.assign(&op.name, value)
+    } else {
+        session.vars.declare_array(&op.name, value)
+    };
+    if let Err(err) = changed {
         refuse(session, spec, err);
         return false;
     }
@@ -790,6 +797,7 @@ pub(super) fn list_variables(session: &Session) -> Value {
         .snapshot()
         .vars
         .into_iter()
+        .filter(|(_, var)| var.is_set())
         .filter_map(|(name, var)| {
             assignment_rhs(&var.value, Quote::Bare).map(|rhs| format!("{name}={rhs}"))
         })
@@ -818,7 +826,9 @@ fn render_declaration(name: &str, var: &Variable) -> String {
         format!("declare -{attrs} ")
     };
     out.push_str(name);
-    if let Some(rhs) = assignment_rhs(&var.value, Quote::Double) {
+    if var.is_set()
+        && let Some(rhs) = assignment_rhs(&var.value, Quote::Double)
+    {
         out.push('=');
         out.push_str(&rhs);
     }

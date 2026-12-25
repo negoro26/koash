@@ -611,10 +611,10 @@ find . -name '*.rs' -type f | select path | to compact; find . -t d | select pat
 
 #### kill rejects an unknown option without signalling
 ## setup: mkdir empty
-## stderr: --bogus
+## stderr: -bogus
 /bin/sleep 30 & pid=$!; PATH=$PWD/empty; kill --bogus $pid; echo $?; /bin/kill -0 $pid && echo alive; /bin/kill $pid
 ---
-2
+1
 alive
 
 #### help lists flags as their spellings

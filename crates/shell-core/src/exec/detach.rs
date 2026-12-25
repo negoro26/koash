@@ -4,8 +4,7 @@ use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
 use crate::state::session::names_pid;
-use crate::value::Code;
-use crate::value::StructuredDiagnostic;
+use crate::value::{Code, Status, StructuredDiagnostic};
 use crate::{Session, SessionSnapshot};
 use nix::sys::memfd::{MemFdCreateFlag, memfd_create};
 use shell_syntax::Span;
@@ -21,13 +20,13 @@ pub(crate) fn wants_process(session: &Session, ctx: &Ctx<'_>, span: Span) -> boo
 }
 
 pub(crate) fn list_stage<'a>(
-    session: &Session,
+    session: &mut Session,
     ctx: &Ctx<'_>,
     items: &[ListItem],
     span: Span,
 ) -> Result<Stage<'a>, StructuredDiagnostic> {
     let commands = items.iter().flat_map(|item| &item.pipeline.commands);
-    stage(session, ctx, source_text(ctx, span, commands))
+    subshell(session, ctx, source_text(ctx, span, commands))
 }
 
 pub(crate) fn list_span(ctx: &Ctx<'_>, items: &[ListItem]) -> Span {
@@ -60,6 +59,13 @@ pub(crate) fn source_text<'c>(
     commands: impl IntoIterator<Item = &'c Command>,
 ) -> String {
     let mut text = span.slice(ctx.source).to_string();
+    let commands: Vec<&Command> = commands.into_iter().collect();
+    if let [Command::Compound(compound)] = commands.as_slice()
+        && let Some(last) = compound.redirections.last()
+        && last.span.start >= span.end
+    {
+        text.push_str(" 2>&1");
+    }
     let mut bodies = Vec::new();
     for command in commands {
         let _ = command_node(command, &mut |node| {
@@ -116,6 +122,17 @@ pub(crate) fn argv(ctx: &Ctx<'_>, text: String) -> Result<Vec<String>, Structure
     argv.push("-c".to_string());
     argv.push(text);
     Ok(argv)
+}
+
+pub(crate) fn subshell<'a>(
+    session: &mut Session,
+    ctx: &Ctx<'_>,
+    text: String,
+) -> Result<Stage<'a>, StructuredDiagnostic> {
+    let ending = std::mem::replace(&mut session.options.unbound_status, Status::FAILURE);
+    let stage = stage(session, ctx, text);
+    session.options.unbound_status = ending;
+    stage
 }
 
 pub(crate) fn stage<'a>(

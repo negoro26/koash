@@ -265,6 +265,7 @@ impl Session {
             jobs_from: self.jobs_from,
             last_background: self.vars.last_background(),
         };
+        self.options.unbound_status = Status::FAILURE;
         self.shells += 1;
         self.shell = self.shells;
         self.shell_chain.push(self.shell);

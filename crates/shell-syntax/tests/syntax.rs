@@ -87,6 +87,7 @@ fn param_shape(p: &ParamExpansion) -> String {
         ),
         ParamOp::Transform(how) => format!("{how:?}").to_lowercase(),
         ParamOp::Invalid => "invalid".to_string(),
+        ParamOp::BadTransform => "bad transform".to_string(),
     };
     format!("{name}|{op}")
 }
@@ -436,8 +437,15 @@ fn arithmetic_table() {
             each.join(" ")
         },
     );
+    for src in ["09", "2#", "65#1", "1#0", "1e3"] {
+        assert!(
+            matches!(source_arith(src), Some(Arith::Source(_))),
+            "{src:?}"
+        );
+        assert!(parse_expanded_arith(src).is_err());
+    }
     for src in [
-        "1 +", "1 2", "a b", "09", "2#", "65#1", "1#0", "a[", "a[]", "1=2", "a ? b", "@", "1e3",
+        "1 +", "1 2", "a b", "09 +", "a[", "a[]", "1=2", "09=2", "a ? b", "@",
     ] {
         assert_eq!(err_code(&format!("(( {src} ))")), "E_ARITH", "{src:?}");
         assert!(parse_expanded_arith(src).is_err());
