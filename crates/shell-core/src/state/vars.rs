@@ -1226,22 +1226,30 @@ impl Vars {
             .any(|f| matches!(f.kind, FrameKind::Isolated))
     }
 
+    #[inline]
+    fn plain_text(&mut self, key: &str) -> Option<&mut String> {
+        if !self.frames.is_empty() || self.has_refs || self.export_all {
+            return None;
+        }
+        let table = &mut LazyCell::get_mut(&mut self.store)?.table;
+        let var = table.get_mut(key)?;
+        if var.readonly || var.exported || var.case != CaseAttr::Plain {
+            return None;
+        }
+        match &mut var.value {
+            VarValue::Scalar(text) => Some(text),
+            _ => None,
+        }
+    }
+
     pub fn set_scalar_str(&mut self, name: &Name, value: &str) -> Result<(), VarError> {
         let key = name.as_str();
         if let Some(var) = self.computes(key) {
             return self.assign_computed(key, var, value);
         }
-        if self.frames.is_empty()
-            && !self.has_refs
-            && !self.export_all
-            && let Some(var) = LazyCell::get_mut(&mut self.store).and_then(|s| s.table.get_mut(key))
-            && !var.readonly
-            && !var.exported
-            && var.case == CaseAttr::Plain
-            && let VarValue::Scalar(buf) = &mut var.value
-        {
-            buf.clear();
-            buf.push_str(value);
+        if let Some(text) = self.plain_text(key) {
+            text.clear();
+            text.push_str(value);
             return Ok(());
         }
         self.set_scalar(name, value.to_owned())
@@ -1259,6 +1267,10 @@ impl Vars {
         }
         if let Some(var) = self.computes(name.as_str()) {
             return self.assign_computed(name.as_str(), var, &value);
+        }
+        if let Some(text) = self.plain_text(name.as_str()) {
+            *text = value;
+            return Ok(());
         }
         let export_all = self.export_all;
         self.modify(name, |var| {
