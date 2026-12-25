@@ -696,33 +696,33 @@
   "crates/shell-core/src/state/scope.rs": {
    "ForkImage::origin": "60555ef00fa27fa5",
    "Session::adopt": "bb1876357785eeb8",
-   "Session::adopt_handoff": "876c80a6ddec8d4a",
-   "Session::handoff": "345ab47271ad3a5c",
+   "Session::adopt_handoff": "f00382b8feaf9d5e",
+   "Session::handoff": "45cdbfba79d306c7",
    "Session::restore": "84560dc7185d6e4d",
-   "Session::snapshot": "5a1ccaded866fb2b",
+   "Session::snapshot": "82c4d16d9a7a44dd",
    "struct ForkImage": "cec52ca8043ee45c",
-   "struct SessionSnapshot": "52159ec7ef0f6e18",
-   "struct SessionState": "60adf4c6450c1ceb"
+   "struct SessionSnapshot": "b5c2860e924604ca",
+   "struct SessionState": "964b8cbdc3e34500"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "ac1af10f5da8db0d",
+   "Session::blank": "08f656be9e924b1f",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
    "Session::end_exec": "dc8a58a67590d40d",
    "Session::fork_image": "9b84da7eb1fb328d",
-   "Session::from_fork_image": "f167a8aa0f34f682",
+   "Session::from_fork_image": "21525a713c914918",
    "Session::gate": "84f98267bfc75356",
    "Session::landlock_ruleset": "f921438a67316c41",
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "32968c67ac2cb16a"
+   "struct Session": "59c5a9770b695e5a"
   },
   "crates/shell-core/src/sys/exec.rs": {
-   "fn prepare": "fcb7d52290eb606b",
+   "fn prepare": "5d8a7a608e7244ae",
    "fn prepare_child": "c8c68af299264ed8"
   },
   "crates/shell-rpc/src/handoff.rs": {
@@ -804,11 +804,11 @@
    "const DYNAMIC_COMMANDS": "cf4bf758824c62d4",
    "const MUTATING_COMMANDS": "f2f742f95a2af396",
    "const RUNS_PROGRAMS": "a93cee59c70f8588",
-   "fn check_command": "a46ba2aff9c9e8ba",
+   "fn check_command": "c7e8badad4185550",
    "fn check_path": "cb652bf3d62788ea",
    "fn check_policy": "6c94e2253d95606d",
    "fn check_redirections": "bb9382ac4c0f0dd0",
-   "fn unvouched_command": "72556de8966586ca"
+   "fn unvouched_command": "56be2fbb4c4f8dce"
   },
   "crates/shell-rpc/src/socket.rs": {
    "fn bind_private": "c9fd20abb39a9498",
