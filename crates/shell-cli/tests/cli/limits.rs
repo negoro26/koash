@@ -67,7 +67,7 @@ fn a_session_carries_its_memory_cap_and_cannot_lift_it() -> Test {
         if !has_cgroup {
             let raised = rpc.exec(&sid, "ulimit -d unlimited", None)?;
             assert!(
-                stream(&raised, "stderr").contains("cannot set limit"),
+                stream(&raised, "stderr").contains("cannot modify limit"),
                 "{mode}: the session raised its own cap: {raised:?}"
             );
         }

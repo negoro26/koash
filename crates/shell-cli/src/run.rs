@@ -167,6 +167,7 @@ pub fn execute(run: Run) -> ExitCode {
     });
     shell_core::forward_to_jobs(false);
     session.owns_process = true;
+    shell_core::own_forks_follow_ulimit();
     if matches!(run.input, Input::Command(_)) {
         session.options.unbound_status = Status::NOT_FOUND;
         session.options.command = true;

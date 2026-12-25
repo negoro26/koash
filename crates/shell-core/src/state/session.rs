@@ -4,7 +4,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::value::{Code, SeenSecrets, Status, StructuredDiagnostic, TaintLevel};
@@ -49,6 +49,30 @@ fn startup_cwd() -> Result<(PathBuf, bool), StructuredDiagnostic> {
             .or_else(|e| deleted_process_cwd().ok_or(e))
             .map(|cwd| (cwd, false))
             .map_err(|e| StructuredDiagnostic::from_io(Code::Getcwd, &e, None)),
+    }
+}
+
+static OWN_FORKS: OnceLock<u64> = OnceLock::new();
+
+pub fn own_forks_follow_ulimit() {
+    if let Ok((soft, _)) = getrlimit(Resource::RLIMIT_NPROC) {
+        let _ = OWN_FORKS.set(soft);
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the kernel checks RLIMIT_NPROC of the process that forks; only the soft limit moves, so a subshell can end its own"
+)]
+fn limit_own_forks(soft: Option<u64>) {
+    let Some(&inherited) = OWN_FORKS.get() else {
+        return;
+    };
+    let wanted = soft.unwrap_or(inherited);
+    if let Ok((current, hard)) = getrlimit(Resource::RLIMIT_NPROC)
+        && current != wanted
+    {
+        let _ = setrlimit(Resource::RLIMIT_NPROC, wanted.min(hard), hard);
     }
 }
 
@@ -344,6 +368,7 @@ pub struct Session {
     pub options: Options,
     pub umask: u32,
     pub(crate) soft_limits: BTreeMap<i32, u64>,
+    pub(crate) hard_limits: BTreeMap<i32, u64>,
 }
 
 impl Session {
@@ -401,6 +426,7 @@ impl Session {
             options: Options::default(),
             umask: with_masks(|masks| masks.inherited),
             soft_limits: BTreeMap::new(),
+            hard_limits: BTreeMap::new(),
         }
     }
 
@@ -551,23 +577,37 @@ impl Session {
         with_masks(|masks| (masks.process != self.umask).then_some(self.umask))
     }
 
-    pub fn soft_limit(&self, resource: Resource) -> Option<u64> {
-        let resource = resource as i32;
-        self.soft_limits.get(&resource).copied()
+    fn soft_limit(&self, resource: Resource) -> Option<u64> {
+        self.soft_limits.get(&(resource as i32)).copied()
     }
 
-    pub fn set_soft_limit(&mut self, resource: Resource, soft: u64) {
+    pub fn limits(&self, resource: Resource) -> (u64, u64) {
+        let (soft, hard) = getrlimit(resource).unwrap_or((0, 0));
+        let hard_set = self.hard_limits.get(&(resource as i32)).copied();
+        (
+            self.soft_limit(resource).unwrap_or(soft),
+            hard_set.unwrap_or(hard),
+        )
+    }
+
+    pub fn set_limits(&mut self, resource: Resource, (soft, hard): (u64, u64)) {
         self.soft_limits.insert(resource as i32, soft);
-        self.apply_file_limit();
+        self.hard_limits.insert(resource as i32, hard);
+        self.apply_own_limits();
     }
 
-    pub(crate) fn apply_file_limit(&self) {
+    pub(crate) fn apply_own_limits(&self) {
         let limit = self.soft_limit(Resource::RLIMIT_FSIZE).unwrap_or(u64::MAX);
         self.fds.faults().set_file_limit(limit);
+        limit_own_forks(self.soft_limit(Resource::RLIMIT_NPROC));
     }
 
-    pub(crate) fn child_soft_limits(&self) -> Vec<(i32, u64)> {
-        self.soft_limits.iter().map(|(r, v)| (*r, *v)).collect()
+    pub(crate) fn child_limits(&self) -> Vec<(i32, u64, u64)> {
+        let hard = |r| self.hard_limits.get(r).copied().unwrap_or(u64::MAX);
+        self.soft_limits
+            .iter()
+            .map(|(r, soft)| (*r, *soft, hard(r)))
+            .collect()
     }
 
     pub fn request_exit(&mut self, status: Status) {

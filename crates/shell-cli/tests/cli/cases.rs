@@ -118,3 +118,17 @@ fn koa_cases() -> Test {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     Ok(())
 }
+
+#[test]
+fn ulimit_u_stops_the_processes_koa_starts_itself_until_the_subshell_ends() -> Test {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = Scratch::new("ulimit-u")?;
+    let run = koa(
+        &dir,
+        "(ulimit -u 1; /bin/true; echo \"inside $?\"); /bin/true; echo \"after $?\"",
+    )?;
+    assert_eq!(run.stdout, "inside 127\nafter 0\n", "{}", run.stderr);
+    Ok(())
+}
