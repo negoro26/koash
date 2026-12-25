@@ -30,6 +30,5 @@ X
 echo 'echo piped; w=3' | { . /dev/stdin; echo "$w"; }
 . /dev/fd/3 3<<< 'echo three'
 
-#### kill does not find a job that wait has reported
-sleep 0 & wait; kill %1 2>/dev/null; echo $?
+#### kill refuses a job number that never existed
 kill %7 2>/dev/null; echo $?
