@@ -180,6 +180,8 @@ Snapshots live in private files without a name (`O_TMPFILE`) on the filesystem o
 
 End a line with `&` to run it in the background. `jobs`, `fg`, `bg`, `wait`, `kill %1` and Ctrl-Z work as in bash, and `$!` is the last background pid. A background command that uses a builtin or a compound command runs in a child `koa` that starts with a copy of the shell state and the sandbox policy. Its variable and directory changes do not come back, and over RPC its output is dropped. A compound command or function in a multi-stage pipeline also runs in a child `koa`.
 
+`ulimit -u N` caps the processes of your whole user, so a runaway script stops before it fills the machine: `koa -c "ulimit -u 5000; ./agent-command"`. Without `-S` the limit can not be raised again.
+
 ### The interactive shell
 
 Before the first prompt, koa runs `~/.koarc` one line at a time, so keep each `alias`, `export` or `source` on its own line. `KOA_RC=FILE` names another file. An empty `KOA_RC` runs none. `-c`, scripts and RPC never read it. koa reports a syntax error and still runs the rest of the file.

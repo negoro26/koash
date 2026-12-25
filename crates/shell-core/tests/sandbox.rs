@@ -237,9 +237,9 @@ fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
 }
 
 #[test]
-fn a_lowered_soft_limit_survives_a_snapshot_and_a_fork_image() {
+fn a_lowered_limit_survives_a_snapshot_and_a_fork_image() {
     let mut parent = Session::new(false).unwrap();
-    parent.set_soft_limit(nix::sys::resource::Resource::RLIMIT_NOFILE, 256);
+    parent.set_limits(nix::sys::resource::Resource::RLIMIT_NOFILE, (256, 512));
     let mut wire = Vec::new();
     parent.snapshot().write_to(&mut wire).unwrap();
     let restored =
@@ -250,8 +250,8 @@ fn a_lowered_soft_limit_survives_a_snapshot_and_a_fork_image() {
     );
     for session in [restored, forked] {
         assert_eq!(
-            session.soft_limit(nix::sys::resource::Resource::RLIMIT_NOFILE),
-            Some(256)
+            session.limits(nix::sys::resource::Resource::RLIMIT_NOFILE),
+            (256, 512)
         );
     }
 }

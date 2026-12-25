@@ -181,7 +181,7 @@ fn install_child_steps(
     command: &mut Command,
     umask: Option<u32>,
     mappings: Vec<(i32, i32)>,
-    limits: Vec<(i32, u64)>,
+    limits: Vec<(i32, u64, u64)>,
 ) {
     if umask.is_none() && mappings.is_empty() && limits.is_empty() {
         return;
@@ -203,7 +203,7 @@ fn install_child_steps(
                     return Err(std::io::Error::last_os_error());
                 }
             }
-            for &(resource, soft) in &limits {
+            for &(resource, soft, hard) in &limits {
                 let mut current = libc::rlimit {
                     rlim_cur: 0,
                     rlim_max: 0,
@@ -211,6 +211,7 @@ fn install_child_steps(
                 if libc::getrlimit(resource as _, &mut current) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                current.rlim_max = hard.min(current.rlim_max);
                 current.rlim_cur = soft.min(current.rlim_max);
                 if libc::setrlimit(resource as _, &current) < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -356,7 +357,7 @@ fn prepare(
         &mut command,
         session.child_umask(),
         lifted.mappings,
-        session.child_soft_limits(),
+        session.child_limits(),
     );
     let mut fds = lifted.fds;
     fds.extend(sandbox);

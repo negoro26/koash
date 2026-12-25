@@ -1,8 +1,8 @@
-use nix::sys::resource::{Resource, getrlimit};
+use nix::sys::resource::Resource;
 use shell_core::Session;
-use shell_core::value::{StructuredDiagnostic, Value};
+use shell_core::value::{Code, StructuredDiagnostic, Value};
 
-use super::common::usage_error;
+use super::common::{parse_digits, usage_error};
 use crate::simple;
 use shell_core::exec::builtin::{Run, Signature, TxPolicy};
 
@@ -165,121 +165,127 @@ static SIGNATURE: Signature = Signature {
 
 simple!(Ulimit, &SIGNATURE, run_ulimit);
 
-enum Op<'a> {
-    Show(&'static LimitSpec),
-    Set(&'static LimitSpec, &'a str),
+#[derive(Clone, Copy, Default)]
+struct Which {
+    soft: bool,
+    hard: bool,
 }
 
-enum Request<'a> {
-    All,
-    Ops(Vec<Op<'a>>),
+struct Request<'a> {
+    all: bool,
+    which: Which,
+    ops: Vec<(&'static LimitSpec, Option<&'a str>)>,
+}
+
+fn refused(message: String) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(Code::Param, message, None, None)
 }
 
 fn parse(args: &[String]) -> Result<Request<'_>, StructuredDiagnostic> {
-    let mut all = false;
+    let (mut all, mut which) = (false, Which::default());
     let mut ops = Vec::new();
-    let mut rest = args.iter().peekable();
-    while let Some(arg) = rest.next() {
-        if arg == "-a" {
-            all = true;
-            continue;
+    let mut rest = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = rest.next_if(|arg| arg.starts_with('-') && *arg != "-") {
+        if arg == "--" {
+            break;
         }
-        if arg == "-S" || arg == "-H" {
-            continue;
-        }
-        let Some(flag) = arg.strip_prefix('-') else {
-            return Err(usage_error(format!("ulimit: {arg}: invalid option"), USAGE));
-        };
-        let mut chars = flag.chars();
-        let Some(c) = chars.next() else {
-            return Err(usage_error("ulimit: option requires a letter", USAGE));
-        };
-        if chars.next().is_some() {
-            return Err(usage_error(format!("ulimit: {c}: invalid option"), USAGE));
-        }
-        let Some(spec) = LIMITS.iter().find(|spec| spec.letter == c) else {
-            return Err(usage_error(format!("ulimit: {c}: invalid option"), USAGE));
-        };
-        match rest.next_if(|next| !next.starts_with('-')) {
-            Some(value) => ops.push(Op::Set(spec, value)),
-            None => ops.push(Op::Show(spec)),
+        for (at, letter) in arg.char_indices().skip(1) {
+            match letter {
+                'a' => all = true,
+                'S' => which.soft = true,
+                'H' => which.hard = true,
+                _ => {
+                    let Some(spec) = LIMITS.iter().find(|spec| spec.letter == letter) else {
+                        let message = format!("ulimit: -{letter}: invalid option");
+                        return Err(usage_error(message, USAGE));
+                    };
+                    let joined = &arg[at + letter.len_utf8()..];
+                    let value = if joined.is_empty() {
+                        rest.next_if(|next| !next.starts_with('-'))
+                    } else {
+                        Some(joined)
+                    };
+                    ops.push((spec, value));
+                    break;
+                }
+            }
         }
     }
-    Ok(if all {
-        Request::All
-    } else if ops.is_empty() {
-        Request::Ops(vec![Op::Show(&FILE_SIZE)])
-    } else {
-        Request::Ops(ops)
-    })
+    if ops.is_empty() {
+        ops.push((&FILE_SIZE, rest.next()));
+    }
+    Ok(Request { all, which, ops })
 }
 
 fn run_ulimit(session: &mut Session, args: &[String]) -> Run {
     let mut out = String::new();
-    match parse(args)? {
-        Request::All => {
-            for spec in &LIMITS {
-                show(&mut out, session, spec, true);
-            }
+    let Request { all, which, ops } = parse(args)?;
+    if all {
+        for spec in &LIMITS {
+            show(&mut out, session, spec, which, true);
         }
-        Request::Ops(ops) => {
-            let labelled = ops.len() > 1;
-            for op in ops {
-                match op {
-                    Op::Show(spec) => show(&mut out, session, spec, labelled),
-                    Op::Set(spec, text) => set(session, spec, text)?,
-                }
-            }
+        return Ok(Value::from_bytes(out.into_bytes()));
+    }
+    let labelled = ops.len() > 1;
+    for (spec, value) in ops {
+        match value {
+            None => show(&mut out, session, spec, which, labelled),
+            Some(text) => set(session, spec, which, text)?,
         }
     }
     Ok(Value::from_bytes(out.into_bytes()))
 }
 
-fn show(out: &mut String, session: &Session, spec: &LimitSpec, labelled: bool) {
+fn show(out: &mut String, session: &Session, spec: &LimitSpec, which: Which, labelled: bool) {
     if labelled {
         out.push_str(&spec.label());
     }
-    out.push_str(&limit_text(spec, limit_soft(session, spec)));
+    let (soft, hard) = match spec.resource {
+        Some(resource) => session.limits(resource),
+        None => (PIPE_BUF, PIPE_BUF),
+    };
+    let shown = if which.hard && !which.soft {
+        hard
+    } else {
+        soft
+    };
+    out.push_str(&limit_text(spec, shown));
     out.push('\n');
 }
 
-fn set(session: &mut Session, spec: &LimitSpec, text: &str) -> Result<(), StructuredDiagnostic> {
+fn set(
+    session: &mut Session,
+    spec: &LimitSpec,
+    which: Which,
+    text: &str,
+) -> Result<(), StructuredDiagnostic> {
+    let cannot = |why: &str| {
+        let name = spec.name;
+        refused(format!("ulimit: {name}: cannot modify limit: {why}"))
+    };
     let Some(resource) = spec.resource else {
-        return Err(usage_error(
-            format!("ulimit: {}: cannot set", spec.letter),
-            USAGE,
-        ));
+        return Err(cannot("Invalid argument"));
     };
-    let new_soft = match text {
+    let (soft, hard) = session.limits(resource);
+    let value = match text {
         "unlimited" => u64::MAX,
-        number => number
-            .parse::<u64>()
-            .map_err(|_| usage_error(format!("ulimit: {text}: invalid limit"), USAGE))?
-            .checked_mul(spec.unit.divisor())
-            .ok_or_else(|| usage_error(format!("ulimit: {text}: invalid limit"), USAGE))?,
+        "soft" => soft,
+        "hard" => hard,
+        number => parse_digits(number)
+            .and_then(|n| n.checked_mul(spec.unit.divisor()))
+            .ok_or_else(|| refused(format!("ulimit: {text}: invalid number")))?,
     };
-    let (_, hard) = limit_pair(resource);
-    if new_soft > hard {
-        return Err(usage_error(
-            format!("ulimit: {text}: cannot set limit"),
-            USAGE,
-        ));
+    let both = which.soft == which.hard;
+    let new_hard = if both || which.hard { value } else { hard };
+    let new_soft = if both || which.soft { value } else { soft };
+    if new_soft > new_hard {
+        return Err(cannot("Invalid argument"));
     }
-    session.set_soft_limit(resource, new_soft);
+    if new_hard > hard {
+        return Err(cannot("Operation not permitted"));
+    }
+    session.set_limits(resource, (new_soft, new_hard));
     Ok(())
-}
-
-fn limit_pair(resource: Resource) -> (u64, u64) {
-    getrlimit(resource).unwrap_or((0, 0))
-}
-
-fn limit_soft(session: &Session, spec: &LimitSpec) -> u64 {
-    match spec.resource {
-        Some(resource) => session
-            .soft_limit(resource)
-            .unwrap_or_else(|| limit_pair(resource).0),
-        None => PIPE_BUF,
-    }
 }
 
 fn limit_text(spec: &LimitSpec, soft: u64) -> String {

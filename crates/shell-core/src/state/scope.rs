@@ -108,6 +108,8 @@ pub(crate) struct SessionState {
     umask: Option<u32>,
     #[serde(with = "limit_keys")]
     soft_limits: BTreeMap<i32, u64>,
+    #[serde(with = "limit_keys")]
+    hard_limits: BTreeMap<i32, u64>,
     #[serde(with = "function_text")]
     functions: Arc<Functions>,
     ignored_on_entry: HashSet<String>,
@@ -190,6 +192,7 @@ impl Session {
             last_status: self.last_status,
             umask: Some(self.umask),
             soft_limits: self.soft_limits.clone(),
+            hard_limits: self.hard_limits.clone(),
             functions: Arc::clone(&self.functions),
             ignored_on_entry: self.ignored_on_entry.clone(),
             announced: self.announced,
@@ -213,7 +216,8 @@ impl Session {
             self.set_umask(mask);
         }
         self.soft_limits = state.soft_limits;
-        self.apply_file_limit();
+        self.hard_limits = state.hard_limits;
+        self.apply_own_limits();
         self.functions = state.functions;
         self.ignored_on_entry = state.ignored_on_entry;
         self.announced = state.announced;

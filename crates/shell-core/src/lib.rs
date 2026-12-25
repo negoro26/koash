@@ -17,6 +17,7 @@ pub use state::ledger::{Ledger, TxRecord};
 pub use state::scope::{ForkImage, SessionSnapshot};
 pub use state::session::{
     FinishedJob, Flow, Function, Job, JobState, Last, Refusal, Reports, Session, cap_process,
+    own_forks_follow_ulimit,
 };
 pub use state::vars::{CaseAttr, FrameKind, GetoptsCursor, Key, VarError, VarValue, Variable};
 pub use sys::exec::{

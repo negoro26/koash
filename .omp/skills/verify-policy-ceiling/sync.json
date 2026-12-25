@@ -702,11 +702,11 @@
    "Session::snapshot": "5a1ccaded866fb2b",
    "struct ForkImage": "cec52ca8043ee45c",
    "struct SessionSnapshot": "52159ec7ef0f6e18",
-   "struct SessionState": "e381eff288b9b731"
+   "struct SessionState": "60adf4c6450c1ceb"
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "f0f9c8a58f244382",
+   "Session::blank": "ac1af10f5da8db0d",
    "Session::ceiling": "d792a694764537c1",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "3cb662ea56f9927a",
@@ -719,10 +719,10 @@
    "Session::seal_deny_all": "8da3c35f322818f1",
    "Session::set_ceiling": "77745cf185846c2a",
    "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "7739f032e0193086"
+   "struct Session": "32968c67ac2cb16a"
   },
   "crates/shell-core/src/sys/exec.rs": {
-   "fn prepare": "d1bcff7abaf3af95",
+   "fn prepare": "fcb7d52290eb606b",
    "fn prepare_child": "c8c68af299264ed8"
   },
   "crates/shell-rpc/src/handoff.rs": {
