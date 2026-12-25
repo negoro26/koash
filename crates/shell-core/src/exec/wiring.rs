@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
 
+use crate::sys::exec::duplicate_from;
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
 use crate::{
     ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Last, Session, SpawnError, Stream,
@@ -224,6 +225,8 @@ fn child_fd(
     })
 }
 
+const FIRST_SUBSTITUTION_FD: i32 = 63;
+
 pub(crate) fn spawn_procsubst(
     session: &mut Session,
     ctx: &Ctx<'_>,
@@ -273,18 +276,17 @@ pub(crate) fn spawn_procsubst(
         let _ = child.wait();
     });
     session.mark_opaque(body.to_string());
-    let mut parked = Vec::new();
+    let mut lowest = FIRST_SUBSTITUTION_FD;
     let number = loop {
-        let copy = kept
-            .try_clone()
-            .map_err(|e| fail("process substitution", &e))?;
-        let number = u32::try_from(copy.as_raw_fd()).unwrap_or(0);
-        if number > 2 && number != STATE_FD as u32 && session.fds.get(number).is_none() {
+        let copy =
+            duplicate_from(kept.as_fd(), lowest).map_err(|e| fail("process substitution", &e))?;
+        let number = copy.as_raw_fd() as u32;
+        if session.fds.get(number).is_none() {
             session.fds.set(number, Endpoint::File(Arc::new(copy)));
             session.procsubst.push(number);
             break number;
         }
-        parked.push(copy);
+        lowest = copy.as_raw_fd() + 1;
     };
     Ok(format!("/dev/fd/{number}"))
 }
