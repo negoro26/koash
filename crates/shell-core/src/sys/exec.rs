@@ -33,6 +33,7 @@ pub struct ChildSetup<'a> {
     pub tty: Option<BorrowedFd<'a>>,
     pub die_with_parent: bool,
     pub reset_signals: bool,
+    pub ignore_interrupts: bool,
     pub landlock: Option<BorrowedFd<'a>>,
 }
 
@@ -51,10 +52,16 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup<'_>) {
         tty,
         die_with_parent,
         reset_signals,
+        ignore_interrupts,
         landlock,
         ..
     } = setup;
-    if tty.is_none() && !die_with_parent && !reset_signals && landlock.is_none() {
+    if tty.is_none()
+        && !die_with_parent
+        && !reset_signals
+        && !ignore_interrupts
+        && landlock.is_none()
+    {
         return;
     }
     let parent = std::process::id() as libc::pid_t;
@@ -91,6 +98,10 @@ pub fn prepare_child(command: &mut Command, setup: ChildSetup<'_>) {
                     libc::signal(sig, libc::SIG_DFL);
                 }
             }
+            if ignore_interrupts {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+            }
             Ok(())
         });
     }
@@ -105,6 +116,7 @@ pub struct ExternalSpec<'a> {
     pub extra_fds: Vec<(i32, OwnedFd)>,
     pub group: ChildGroup,
     pub claim_terminal: bool,
+    pub ignore_interrupts: bool,
     pub koa_child: bool,
     pub exec_options: Option<&'a ExecOptions>,
 }
@@ -458,6 +470,7 @@ fn prepare(
         tty,
         die_with_parent: false,
         reset_signals: session.interactive(),
+        ignore_interrupts: spec.ignore_interrupts,
         landlock: sandbox.as_ref().map(AsFd::as_fd),
     };
     prepare_child(&mut command, setup);

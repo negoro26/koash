@@ -75,7 +75,7 @@ for job in ("/bin/sleep {t} &", "sleep {t} | ls > x.txt &"):
         ("Ctrl-C, koa -c leads the session", leader_ctrl_c, lambda s: s),
     ):
         t, f = tag(), tag()
-        cases.append((label, run, wrap(f"{job.format(t=t)} /bin/sleep {f}"), t, f, False))
+        cases.append((label, run, wrap(f"{job.format(t=t)} /bin/sleep {f}"), t, f, run is sigterm))
 t, f = tag(), tag()
 cases.append(("normal exit", normal_exit, f"/bin/sleep {t} & /bin/sleep 0.{f.replace('.', '')}", t, f, True))
 t, f = tag(), tag()

@@ -75,7 +75,7 @@ platform() {
 speed() {
   local main=~/.cache/koa-speed/koa new tree
   export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-  command -v valgrind >/dev/null || sudo apt-get install -qq -y --no-install-recommends valgrind >/dev/null
+  command -v valgrind >/dev/null || { sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends valgrind >/dev/null; }
   cargo build --locked --release --bin koa
   new=$(realpath "${CARGO_TARGET_DIR:-target}")/release/koa
   mkdir -p "${main%/*}"

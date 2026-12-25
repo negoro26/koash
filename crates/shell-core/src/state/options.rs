@@ -47,6 +47,7 @@ live_options! {
     InheritErrexit => inherit_errexit,
     CdableVars => cdable_vars,
     Extglob => extglob,
+    Monitor => monitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +106,7 @@ static TABLE: [OptionDef; 86] = [
     set("ignoreeof", None, OFF),
     set("interactive-comments", None, ON),
     set("keyword", Some('k'), OFF),
-    set("monitor", Some('m'), OFF),
+    set("monitor", Some('m'), Effect::Live(Opt::Monitor)),
     set("noclobber", Some('C'), Effect::Live(Opt::Noclobber)),
     set("noexec", Some('n'), Effect::Refused),
     set("noglob", Some('f'), Effect::Live(Opt::Noglob)),
@@ -247,6 +248,7 @@ pub struct Options {
     #[serde(default)]
     pub shift_verbose: bool,
     pub execfail: bool,
+    pub monitor: bool,
     #[serde(default)]
     pub inherit_errexit: bool,
     #[serde(default)]
@@ -281,6 +283,7 @@ impl Default for Options {
             xpg_echo: false,
             shift_verbose: false,
             execfail: false,
+            monitor: false,
             inherit_errexit: false,
             cdable_vars: false,
             extglob: false,

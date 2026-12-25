@@ -278,6 +278,7 @@ fn confined_run(policy: &SandboxPolicy, mode: &str, target: &str) -> Ran {
         extra_fds: Vec::new(),
         group: ChildGroup::Shared,
         claim_terminal: false,
+        ignore_interrupts: false,
         koa_child: false,
         exec_options: None,
     };
