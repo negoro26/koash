@@ -132,9 +132,8 @@ fn a_big_cat_needs_little_memory() -> Test {
         ("/bin/cat big | cat | wc -l", "16777216\n"),
         ("cat big | head -c 3", "012"),
     ] {
-        let script = format!(
-            "{script}; while read -r k v _; do [ $k = VmHWM: ] && echo \"$v\" >&2; done < /proc/$$/status"
-        );
+        let script =
+            format!("{script}; s=$(</proc/$$/status); s=${{s#*VmHWM:}}; echo ${{s%%kB*}} >&2");
         let (stdout, stderr) = run(&dir, &script)?;
         assert_eq!(stdout, out, "{script}");
         let peak: u64 = stderr.trim().parse()?;
