@@ -755,8 +755,8 @@ fn stale_spill_leaves_are_swept_while_the_helper_is_dead() -> Test {
     {
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::fs::write(dead_leaf.join("lease.lock"), b"")?;
     std::fs::write(dead_leaf.join("spill-old.log"), b"old")?;
+    std::fs::write(dead_leaf.join("lease.lock"), b"")?;
     let deadline = Instant::now() + Duration::from_secs(6);
     while dead_leaf.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
