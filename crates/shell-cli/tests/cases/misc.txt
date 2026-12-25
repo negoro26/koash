@@ -256,7 +256,6 @@ interactive-comments
 
 #### options koa ignores prints exactly one notice and still runs
 ## stderr: verbose
-## stderr: monitor
 ## stderr: keyword
 set -v; echo hi; set -ev; echo hi; set -o monitor; echo hi; set -euvo pipefail; echo hi; set -o allexport -o keyword; echo hi
 ---

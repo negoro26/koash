@@ -1557,6 +1557,15 @@ fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bo
         Some(Exit::Done(status)) => Some(*status),
         _ => None,
     };
+    if plan.background.is_some() && launched.pgid.is_none() {
+        let status = last_done.unwrap_or(Status::OK);
+        let ended = detach::stage(session, plan.ctx, format!("exit {status}"))
+            .map_err(|diag| SpawnError { status, diag })
+            .and_then(|stage| launch_external(session, &stage, &ambient, plan, &mut launched));
+        if let Err(SpawnError { diag, .. }) = ended {
+            plan.sink.diag(&diag);
+        }
+    }
     let Some(pgid) = launched.pgid else {
         settle_copies(copies, &mut exits, stages, plan.sink);
         let codes: Vec<Status> = exits

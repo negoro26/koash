@@ -492,6 +492,7 @@ impl<'a> Parser<'a> {
                             nest += 1;
                         }
                         (Mode::Regex | Mode::Command | Mode::Elem, b')') if nest > 0 => nest -= 1,
+                        (Mode::Regex, b')') => break,
                         (Mode::AssignSubscript, b']') if nest == 0 => break,
                         (Mode::AssignSubscript, b']') => nest -= 1,
                         (Mode::Subscript, b']') if nest > 0 => nest -= 1,

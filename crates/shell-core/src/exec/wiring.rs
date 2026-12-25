@@ -304,6 +304,7 @@ pub(crate) fn spawn_procsubst(
         extra_fds: vec![(STATE_FD, state)],
         group: ChildGroup::Shared,
         claim_terminal: false,
+        ignore_interrupts: false,
         koa_child: true,
         exec_options: None,
     };
@@ -384,7 +385,9 @@ pub(crate) fn launch_external(
             Some(Endpoint::Rpc(_) | Endpoint::Buffer(_))
         )
     });
-    let grouped = session.interactive() || captured || background;
+    let grouped = session.interactive()
+        || captured
+        || (background && (session.options.monitor || !session.owns_process));
     let group = match (grouped, launched.pgid) {
         (false, _) => ChildGroup::Shared,
         (true, None) => ChildGroup::Leader,
@@ -399,6 +402,7 @@ pub(crate) fn launch_external(
         extra_fds,
         group,
         claim_terminal: !background && session.interactive() && launched.pgid.is_none(),
+        ignore_interrupts: background && !grouped,
         koa_child: matches!(stage.kind, Kind::Detached(_)),
         exec_options,
     };

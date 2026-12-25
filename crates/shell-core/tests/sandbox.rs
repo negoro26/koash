@@ -285,6 +285,7 @@ fn touch_through_external(
         extra_fds: Vec::new(),
         group: ChildGroup::Shared,
         claim_terminal: false,
+        ignore_interrupts: false,
         koa_child,
         exec_options: None,
     };
