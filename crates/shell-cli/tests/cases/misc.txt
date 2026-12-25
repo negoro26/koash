@@ -387,3 +387,17 @@ alive
 grep -E -F a f; echo st=$?
 ---
 st=2
+
+#### INT does not end the shell when the program in the foreground went on after it
+$KOA -c 'trap "echo trap \$?" EXIT; sh -c "kill -INT \$PPID; exit 4"; echo "after $?"'; echo "$?"
+---
+after 4
+trap 0
+0
+
+#### kill finds a job that ended until wait or jobs reports it
+sleep 0 & sleep 0.2; kill %1; echo $?; kill -0 %+; echo $?; kill %sleep; echo $?
+---
+0
+0
+0
