@@ -12,7 +12,7 @@ window	crates/shell-builtins/src/builtins/first.rs	81d33a500dd00b7571f65a10f1180
 window	crates/shell-builtins/src/builtins/head.rs	cdb02cab329aab4ea7c164e9323641bb3ab0a126
 window	crates/shell-builtins/src/builtins/last.rs	7a11a49de5b4761cebf2e11823bb338a776bf155
 window	crates/shell-builtins/src/builtins/skip.rs	cc414585c1343a4f8923b522102514f1c0e4ab85
-window	crates/shell-builtins/src/builtins/slice.rs	ab073d4e78254080ca860c745bc3a93599615d85
+window	crates/shell-builtins/src/builtins/slice.rs	8b69f13984f597ccae424823adcb1b1abaa5cfe1
 window	crates/shell-builtins/src/fuse.rs	3c5dc9b836e73622770f6d9d800f330c871b469a
 window	crates/shell-core/src/exec/builtin.rs	bc757659a17d3190279a162014a7391fc2108d35
 grep	crates/shell-builtins/src/builtins/cat.rs	e24ebf061eacab46e93e9a139334d9361cebd451
