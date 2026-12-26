@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::io::IoSliceMut;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,10 +9,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat};
+use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
+
+use crate::policy::landlock::open_at;
 
 const STRFTIME_BUFFER: usize = 128;
 const FICLONERANGE: nix::libc::Ioctl = 0x4020_940D;
@@ -32,10 +34,6 @@ fn refused(path: &Path, why: &str) -> io::Error {
 
 fn owned_by_us(uid: u32) -> bool {
     uid == nix::unistd::geteuid().as_raw()
-}
-
-fn opened(fd: nix::Result<RawFd>) -> io::Result<OwnedFd> {
-    Ok(unsafe { OwnedFd::from_raw_fd(fd?) })
 }
 
 pub fn receive_with_fd(
@@ -76,7 +74,7 @@ impl DirFd {
         } else {
             path
         };
-        opened(openat(None, path, directory_flags(), Mode::empty())).map(Self)
+        Ok(Self(open_at(None, path, directory_flags(), Mode::empty())?))
     }
 
     fn raw(&self) -> Option<RawFd> {
@@ -92,12 +90,11 @@ impl DirFd {
             }
         }
         let flags = directory_flags() | OFlag::O_NOFOLLOW;
-        let fd = opened(openat(self.raw(), name, flags, Mode::empty())).map_err(|e| {
-            match e.raw_os_error().map(Errno::from_raw) {
-                Some(Errno::ELOOP | Errno::ENOTDIR) => refused(name, "is not a real directory"),
-                _ => e,
-            }
-        })?;
+        let fd =
+            open_at(Some(self.0.as_fd()), name, flags, Mode::empty()).map_err(|e| match e {
+                Errno::ELOOP | Errno::ENOTDIR => refused(name, "is not a real directory"),
+                _ => e.into(),
+            })?;
         let stat = fstat(fd.as_raw_fd())?;
         if !owned_by_us(stat.st_uid) {
             return Err(refused(name, "is owned by another user"));
@@ -112,7 +109,7 @@ impl DirFd {
         let name = name.as_ref();
         let flags = access | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         let mode = Mode::from_bits_truncate(PRIVATE_FILE);
-        let file = File::from(opened(openat(self.raw(), name, flags, mode))?);
+        let file = File::from(open_at(Some(self.0.as_fd()), name, flags, mode)?);
         if !file.metadata()?.is_file() {
             return Err(refused(name, "is not a regular file"));
         }
@@ -141,7 +138,8 @@ impl DirFd {
     pub(crate) fn unnamed_file(&self) -> io::Result<File> {
         let flags = OFlag::O_TMPFILE | OFlag::O_EXCL | OFlag::O_RDWR | OFlag::O_CLOEXEC;
         let mode = Mode::from_bits_truncate(PRIVATE_FILE);
-        opened(openat(self.raw(), ".", flags, mode)).map(File::from)
+        let file = open_at(Some(self.0.as_fd()), Path::new("."), flags, mode)?;
+        Ok(file.into())
     }
 
     fn link(&self, from: &str, to: &str) -> io::Result<()> {

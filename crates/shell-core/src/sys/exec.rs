@@ -515,8 +515,7 @@ pub fn replace_process(session: &mut Session, spec: ExternalSpec) -> SpawnError 
 
 pub fn adopt_descriptors(session: &mut Session, below: i32) {
     for fd in 3..below {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
+        if !is_inherited(fd) {
             continue;
         }
         let owned = unsafe {
@@ -528,8 +527,15 @@ pub fn adopt_descriptors(session: &mut Session, below: i32) {
     }
 }
 
+fn is_inherited(fd: RawFd) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags >= 0 && flags & libc::FD_CLOEXEC == 0
+}
+
 pub fn close_inherited(fd: i32) {
-    let _ = nix::unistd::close(fd);
+    if fd > 2 && is_inherited(fd) {
+        let _ = nix::unistd::close(fd);
+    }
 }
 
 fn is_executable(candidate: &Path) -> bool {

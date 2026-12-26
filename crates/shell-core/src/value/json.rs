@@ -164,7 +164,7 @@ fn write_datum_compact_slow(out: &mut impl Write, datum: Datum<'_>) -> io::Resul
     out.write_all(formatted.as_bytes())
 }
 
-fn write_datum_pretty(out: &mut impl Write, datum: Datum<'_>) -> io::Result<()> {
+fn write_datum<const PRETTY: bool>(out: &mut impl Write, datum: Datum<'_>) -> io::Result<()> {
     match datum {
         Datum::Null => out.write_all(b"null"),
         Datum::Bool(true) => out.write_all(b"true"),
@@ -174,20 +174,7 @@ fn write_datum_pretty(out: &mut impl Write, datum: Datum<'_>) -> io::Result<()> 
         Datum::Str(text) => write_json_str(out, text),
         Datum::Time(time) => write_json_str(out, &time.to_string()),
         Datum::Mode(mode) => write_json_str(out, &mode.to_string()),
-        Datum::Float(_) | Datum::Json(_) => write_datum_pretty_slow(out, datum),
-    }
-}
-
-fn write_datum_compact(out: &mut impl Write, datum: Datum<'_>) -> io::Result<()> {
-    match datum {
-        Datum::Null => out.write_all(b"null"),
-        Datum::Bool(true) => out.write_all(b"true"),
-        Datum::Bool(false) => out.write_all(b"false"),
-        Datum::Int(n) => write_i64_ascii(out, n),
-        Datum::UInt(n) => write_u64_ascii(out, n),
-        Datum::Str(text) => write_json_str(out, text),
-        Datum::Time(time) => write_json_str(out, &time.to_string()),
-        Datum::Mode(mode) => write_json_str(out, &mode.to_string()),
+        Datum::Float(_) | Datum::Json(_) if PRETTY => write_datum_pretty_slow(out, datum),
         Datum::Float(_) | Datum::Json(_) => write_datum_compact_slow(out, datum),
     }
 }
@@ -261,19 +248,22 @@ pub(crate) fn visible_columns<'a>(
     order: &'a [usize],
     row: Row<'a>,
 ) -> impl Iterator<Item = usize> + 'a {
-    let mut rest = order;
-    std::iter::from_fn(move || {
-        while let Some(&first) = rest.first() {
-            let name = &columns[first];
-            let same = rest.iter().take_while(|&&c| columns[c] == *name).count();
-            let (group, tail) = rest.split_at(same);
-            rest = tail;
-            if let Some(&col) = group.iter().rev().find(|&&c| !row.get(c).is_null()) {
-                return Some(col);
-            }
-        }
-        None
-    })
+    column_groups(columns, order).filter_map(move |group| shown_column(group, row))
+}
+
+fn column_groups<'a>(
+    columns: &'a [Column],
+    order: &'a [usize],
+) -> impl Iterator<Item = &'a [usize]> {
+    order.chunk_by(|&a, &b| columns[a] == columns[b])
+}
+
+#[inline]
+fn shown_column(group: &[usize], row: Row<'_>) -> Option<usize> {
+    match group {
+        [only] => (!row.get(*only).is_null()).then_some(*only),
+        many => many.iter().rev().copied().find(|&c| !row.get(c).is_null()),
+    }
 }
 
 struct JsonRow<'a> {
@@ -370,97 +360,60 @@ impl RecordBatch {
     }
 
     pub fn write_pretty_json(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_json::<true>(out)
+    }
+
+    pub fn write_compact_json(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_json::<false>(out)
+    }
+
+    fn write_json<const PRETTY: bool>(&self, out: &mut impl Write) -> io::Result<()> {
         if self.is_empty() {
             return out.write_all(b"[]\n");
         }
         let columns = self.schema().columns();
         let order = name_order(self);
-        let mut groups: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
-        let mut rest = order.as_slice();
-        while let Some(&first) = rest.first() {
-            let name = &columns[first];
-            let same = rest.iter().take_while(|&&c| columns[c] == *name).count();
-            let (group, tail) = rest.split_at(same);
-            rest = tail;
-            let mut prefix = Vec::with_capacity(name.name().len() + 8);
-            prefix.extend_from_slice(b"    ");
-            write_json_str(&mut prefix, name.name())?;
-            prefix.extend_from_slice(b": ");
-            groups.push((prefix, group.to_vec()));
+        let mut groups = Vec::new();
+        for group in column_groups(columns, &order) {
+            let name = columns[group[0]].name();
+            let mut prefix = Vec::with_capacity(name.len() + 8);
+            if PRETTY {
+                prefix.extend_from_slice(b"    ");
+            }
+            write_json_str(&mut prefix, name)?;
+            prefix.extend_from_slice(if PRETTY { b": " } else { b":" });
+            groups.push((prefix, group));
         }
-        out.write_all(b"[\n")?;
+        out.write_all(if PRETTY { b"[\n" } else { b"[" })?;
         for (row_idx, row) in self.rows().enumerate() {
             if row_idx > 0 {
-                out.write_all(b",\n")?;
+                out.write_all(if PRETTY { b",\n" } else { b"," })?;
+            }
+            if !PRETTY {
+                out.write_all(b"{")?;
             }
             let mut first_field = true;
             for (prefix, group) in &groups {
-                let col = match group.as_slice() {
-                    [only] => (!row.get(*only).is_null()).then_some(*only),
-                    many => many.iter().rev().copied().find(|&c| !row.get(c).is_null()),
-                };
-                if let Some(col) = col {
-                    if first_field {
-                        out.write_all(b"  {\n")?;
-                        first_field = false;
-                    } else {
-                        out.write_all(b",\n")?;
+                if let Some(col) = shown_column(group, row) {
+                    if PRETTY {
+                        out.write_all(if first_field { b"  {\n" } else { b",\n" })?;
+                    } else if !first_field {
+                        out.write_all(b",")?;
                     }
+                    first_field = false;
                     out.write_all(prefix)?;
-                    write_datum_pretty(out, row.get(col))?;
+                    write_datum::<PRETTY>(out, row.get(col))?;
                 }
             }
-            if first_field {
+            if !PRETTY {
+                out.write_all(b"}")?;
+            } else if first_field {
                 out.write_all(b"  {}")?;
             } else {
                 out.write_all(b"\n  }")?;
             }
         }
-        out.write_all(b"\n]\n")
-    }
-
-    pub fn write_compact_json(&self, out: &mut impl Write) -> io::Result<()> {
-        if self.is_empty() {
-            return out.write_all(b"[]\n");
-        }
-        let columns = self.schema().columns();
-        let order = name_order(self);
-        let mut groups: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
-        let mut rest = order.as_slice();
-        while let Some(&first) = rest.first() {
-            let name = &columns[first];
-            let same = rest.iter().take_while(|&&c| columns[c] == *name).count();
-            let (group, tail) = rest.split_at(same);
-            rest = tail;
-            let mut prefix = Vec::with_capacity(name.name().len() + 4);
-            write_json_str(&mut prefix, name.name())?;
-            prefix.push(b':');
-            groups.push((prefix, group.to_vec()));
-        }
-        out.write_all(b"[")?;
-        for (row_idx, row) in self.rows().enumerate() {
-            if row_idx > 0 {
-                out.write_all(b",")?;
-            }
-            out.write_all(b"{")?;
-            let mut first_field = true;
-            for (prefix, group) in &groups {
-                let col = match group.as_slice() {
-                    [only] => (!row.get(*only).is_null()).then_some(*only),
-                    many => many.iter().rev().copied().find(|&c| !row.get(c).is_null()),
-                };
-                if let Some(col) = col {
-                    if !first_field {
-                        out.write_all(b",")?;
-                    }
-                    first_field = false;
-                    out.write_all(prefix)?;
-                    write_datum_compact(out, row.get(col))?;
-                }
-            }
-            out.write_all(b"}")?;
-        }
-        out.write_all(b"]\n")
+        out.write_all(if PRETTY { b"\n]\n" } else { b"]\n" })
     }
 
     pub fn write_toon(&self, out: &mut impl Write) -> io::Result<()> {
