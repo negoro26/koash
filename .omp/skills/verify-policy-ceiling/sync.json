@@ -57,10 +57,6 @@
    "let mut session = Session::new(false).unwrap_or_else(|diag| {"
   ],
   [
-   "crates/shell-core/src/exec/detach.rs",
-   "let state = state_file(&session.handoff())?;"
-  ],
-  [
    "crates/shell-core/src/exec/pipeline.rs",
    "session.end_exec();"
   ],
@@ -179,6 +175,10 @@
   [
    "crates/shell-core/src/state/scope.rs",
    "let ceiling = match Ceiling::pin(&sandbox, &snapshot.state.cwd) {"
+  ],
+  [
+   "crates/shell-core/src/state/scope.rs",
+   "let mut snapshot = self.handoff();"
   ],
   [
    "crates/shell-core/src/state/scope.rs",

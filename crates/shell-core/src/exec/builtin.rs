@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, BufReader, Read};
 
 use crate::Session;
-use crate::value::{Column, Status, StructuredDiagnostic, Value};
+use crate::value::{Column, HASHLINE_NAMES, Status, StructuredDiagnostic, Value};
 
 use super::sink::Sink;
 
@@ -145,6 +145,11 @@ impl Signature {
         write_error: Status::FAILURE,
     };
 
+    /// Whether the output is `file¦line¦hash¦text`, which reads as plain text when it is not a table.
+    pub fn prints_hashlines(&self) -> bool {
+        self.column_names().eq(HASHLINE_NAMES)
+    }
+
     pub fn column_names(&self) -> impl Iterator<Item = &'static str> {
         self.columns.iter().map(Column::name)
     }
@@ -185,6 +190,17 @@ pub trait Builtin: Sync {
 
     fn streams_stdin(&self, _args: &[String], _wants_text: bool) -> bool {
         false
+    }
+
+    /// Whether the command only copies its standard input to its output.
+    fn relays_stdin(&self, _args: &[String]) -> bool {
+        false
+    }
+
+    /// The option with which the command itself reads operands such as devices and pipes.
+    /// `None` if there are no such operands; otherwise the system's program is preferred.
+    fn raw_option(&self, _session: &Session, _args: &[String]) -> Option<&'static str> {
+        None
     }
 
     fn read_bound(&self, _args: &[String]) -> Option<ReadBound> {

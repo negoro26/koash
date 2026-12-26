@@ -3,6 +3,7 @@ use std::io::{Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 
+use crate::state::scope::Shown;
 use crate::state::session::names_pid;
 use crate::value::{Code, Status, StructuredDiagnostic};
 use crate::{Session, SessionSnapshot};
@@ -26,7 +27,12 @@ pub(crate) fn list_stage<'a>(
     span: Span,
 ) -> Result<Stage<'a>, StructuredDiagnostic> {
     let commands = items.iter().flat_map(|item| &item.pipeline.commands);
-    subshell(session, ctx, source_text(ctx, span, commands))
+    subshell(
+        session,
+        ctx,
+        source_text(ctx, span, commands),
+        Shown::default(),
+    )
 }
 
 pub(crate) fn list_span(ctx: &Ctx<'_>, items: &[ListItem]) -> Span {
@@ -128,9 +134,10 @@ pub(crate) fn subshell<'a>(
     session: &mut Session,
     ctx: &Ctx<'_>,
     text: String,
+    shown: Shown,
 ) -> Result<Stage<'a>, StructuredDiagnostic> {
     let ending = std::mem::replace(&mut session.options.unbound_status, Status::FAILURE);
-    let stage = stage(session, ctx, text);
+    let stage = stage(session, ctx, text, shown);
     session.options.unbound_status = ending;
     stage
 }
@@ -139,7 +146,8 @@ pub(crate) fn stage<'a>(
     session: &Session,
     ctx: &Ctx<'_>,
     text: String,
+    shown: Shown,
 ) -> Result<Stage<'a>, StructuredDiagnostic> {
-    let state = state_file(&session.handoff())?;
+    let state = state_file(&session.handoff_shown(shown))?;
     Ok(Stage::new(Kind::Detached(state), argv(ctx, text)?))
 }

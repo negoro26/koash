@@ -14,6 +14,16 @@ macro_rules! builtin {
             $hook(args, wants_text)
         }
     };
+    (@relays_stdin $hook:path) => {
+        fn relays_stdin(&self, args: &[String]) -> bool {
+            $hook(args)
+        }
+    };
+    (@raw_option $hook:path) => {
+        fn raw_option(&self, session: &shell_core::Session, args: &[String]) -> Option<&'static str> {
+            $hook(session, args)
+        }
+    };
     (@read_bound $hook:path) => {
         fn read_bound(&self, args: &[String]) -> Option<shell_core::exec::ReadBound> {
             $hook(args)

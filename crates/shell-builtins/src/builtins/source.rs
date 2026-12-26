@@ -6,8 +6,9 @@ use shell_core::{Endpoint, Flow, Session};
 use crate::alone;
 use shell_core::exec::builtin::{Placement, Registry, Signature, TxPolicy};
 use shell_core::exec::diagnostics::syntax_error_line;
-use shell_core::exec::pipeline::{read_endpoint, run_parsed, warn};
+use shell_core::exec::pipeline::{run_parsed, warn};
 use shell_core::exec::sink::Sink;
+use shell_core::exec::stages::read_endpoint;
 use shell_core::exec::traps;
 
 static SIGNATURE: Signature = Signature {

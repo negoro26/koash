@@ -214,8 +214,10 @@ pub fn hashline_tag(line: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+pub const HASHLINE_NAMES: [&str; 4] = ["file", "line", "hash", "text"];
+
 pub fn is_hashline(batch: &RecordBatch) -> bool {
-    batch.schema().names().eq(["file", "line", "hash", "text"])
+    batch.schema().names().eq(HASHLINE_NAMES)
 }
 
 #[cfg(test)]

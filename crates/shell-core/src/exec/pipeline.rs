@@ -1,50 +1,41 @@
 use std::cell::Cell;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::state::budget::Lease;
-use crate::value::{Code, Status, StructuredDiagnostic, TaintLevel, Value, is_hashline};
+use crate::value::{Code, Status, StructuredDiagnostic, TaintLevel};
 use crate::{
-    ByteSource, Endpoint, ExecOptions, Fds, Function, JobState, Last, Session, SpawnError, Stream,
-    Variable, find_executable, reap_background_jobs, reap_background_jobs_silent,
+    ExecOptions, Function, Session, Variable, find_executable, reap_background_jobs,
+    reap_background_jobs_silent,
 };
-use nix::unistd::Pid;
 use shell_syntax::Span;
 use shell_syntax::ast::{
     AssignValue, Assignment, Command, Compound, CompoundKind, FunctionDef, ListItem, ListOp, Name,
-    Pipeline, Program, RedirectKind, Redirection, SimpleCommand, Word, WordPart,
+    Pipeline, Program, Redirection, SimpleCommand, Word, WordPart,
 };
 
-use super::args::Args;
-use super::builtin::{Builtin, FusedStage, Placement, ReadBound, Registry, Signature, TxPolicy};
+use super::builtin::{Builtin, FusedStage, Placement, Registry, TxPolicy};
 use super::compound;
 use super::detach;
-use super::diagnostics::{diag, diag_cause};
+use super::diagnostics::diag;
 use super::expand::{ExpandError, Expanded, Expander, Failure, expands_quietly};
+use super::formats::{self, redirects_stdin};
 use super::quote::{Quote, quote};
 use super::redirect;
 use super::sink::{Base, Sink, Terminal};
-use super::spell;
+use super::stages::run_stages;
 use super::timing;
 use super::traps;
-use super::wiring::{
-    Copying, Launched, Link, Plan, Tracked, any_open_for_output, copy_files, finish_foreground,
-    launch_external, pipe, read_fd, read_pipe_watching,
-};
+use super::wiring::Plan;
 use super::xtrace;
-use crate::state::io::own_stdin;
-use crate::sys::exec::names_no_file;
-use crate::sys::job_signals::{ending_signal, was_cut_short};
+use crate::state::scope::Shown;
+use crate::sys::job_signals::ending_signal;
 
 pub use crate::Flow;
 
 fn base_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
-
-const MISSING_HANDLER: &str = "command_not_found_handle";
-const MAX_MISSING_HANDLERS: u32 = 8;
 
 pub const NETWORK_COMMANDS: [&str; 6] = ["curl", "wget", "nc", "ssh", "scp", "rsync"];
 
@@ -201,7 +192,7 @@ impl<'a> Stage<'a> {
         name.map_or("", String::as_str)
     }
 
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         match self.kind {
             Kind::Detached(_) => self.label().to_string(),
             _ => self.argv.join(" "),
@@ -489,7 +480,7 @@ pub fn failure(session: &mut Session, ctx: &Ctx<'_>, err: &ExpandError, single: 
     }
 }
 
-fn begin_temporary(
+pub(super) fn begin_temporary(
     session: &mut Session,
     env: &[(String, String)],
 ) -> Vec<(Name, Option<Variable>)> {
@@ -504,7 +495,7 @@ fn begin_temporary(
     saved
 }
 
-fn end_temporary(session: &mut Session, saved: Vec<(Name, Option<Variable>)>) {
+pub(super) fn end_temporary(session: &mut Session, saved: Vec<(Name, Option<Variable>)>) {
     for (name, previous) in saved.into_iter().rev() {
         session.vars.restore(&name, previous);
     }
@@ -537,18 +528,20 @@ pub(crate) fn run_pipeline(
     let whole = |session: &mut Session| {
         let text = detach::source_text(ctx, pipeline.span, &pipeline.commands);
         let mut commands = pipeline.commands.iter();
-        session.announced = commands.all(|command| matches!(command, Command::Simple(_)));
+        let shown = Shown {
+            announced: commands.all(|command| matches!(command, Command::Simple(_))),
+            traced: false,
+        };
         let deeper = match pipeline.commands.as_slice() {
             [command] => 1 - opens_subshell(command),
             _ => 1,
         };
         session.vars.shift_level(deeper);
         let stage = match pipeline.commands.as_slice() {
-            [Command::Compound(_)] => detach::subshell(session, ctx, text),
-            _ => detach::stage(session, ctx, text),
+            [Command::Compound(_)] => detach::subshell(session, ctx, text, shown),
+            _ => detach::stage(session, ctx, text, shown),
         };
         session.vars.shift_level(-deeper);
-        session.announced = false;
         stage
     };
     let expands_in_child = background
@@ -607,7 +600,7 @@ pub(crate) fn run_pipeline(
     }
 
     if !session.sandbox().dry_run {
-        use_system_text(session, stages.as_mut_slice(), ctx.terminal);
+        formats::use_system_text(session, stages.as_mut_slice(), ctx.terminal);
     }
     if stages.as_slice().len() >= 2 {
         ctx.registry.fuse(stages.as_mut_slice());
@@ -732,7 +725,7 @@ fn run_inline(
     }
 }
 
-fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
+pub(super) fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
     let mut text = String::new();
     for (name, value) in env {
         text.push_str(&format!("{name}={} ", quote(value, Quote::Single)));
@@ -740,21 +733,6 @@ fn argv_text(env: &[(String, String)], argv: &[String]) -> String {
     let words: Vec<String> = argv.iter().map(|a| quote(a, Quote::Single)).collect();
     text.push_str(&words.join(" "));
     text
-}
-
-fn streams_non_regular(session: &Session, sig: &'static Signature, argv: &[String]) -> bool {
-    if sig.name != "cat" {
-        return false;
-    }
-    let Ok(parsed) = Args::parse(sig, &argv[1..]) else {
-        return false;
-    };
-    !parsed.has("raw")
-        && parsed.operands.iter().any(|op| {
-            *op != "-"
-                && std::fs::metadata(session.resolve_path(op))
-                    .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
-        })
 }
 
 fn defers_to_executable(
@@ -767,9 +745,9 @@ fn defers_to_executable(
     if !sig.strict_options && unaccepted.is_none() {
         return None;
     }
-    if streams_non_regular(session, sig, argv) {
+    if let Some(raw) = builtin.raw_option(session, &argv[1..]) {
         if session.sandbox().dry_run {
-            argv.insert(1, "--raw".to_string());
+            argv.insert(1, raw.to_string());
             return None;
         }
         if find_executable(session, &argv[0]).is_some() {
@@ -829,7 +807,7 @@ fn array_assignment(word: &Word) -> Option<Assignment> {
     })
 }
 
-fn apply_arrays(
+pub(super) fn apply_arrays(
     session: &mut Session,
     ctx: &Ctx<'_>,
     stage: &Stage<'_>,
@@ -960,13 +938,13 @@ fn build_simple<'a>(
             if let Some(argv) = &traced {
                 xtrace::command(session, ctx, &env, argv);
             }
-            session.announced = true;
-            session.trace_shown = traced.is_some();
+            let shown = Shown {
+                announced: true,
+                traced: traced.is_some(),
+            };
             session.vars.shift_level(1);
-            let stage = detach::stage(session, ctx, argv_text(&env, &argv));
+            let stage = detach::stage(session, ctx, argv_text(&env, &argv), shown);
             session.vars.shift_level(-1);
-            session.announced = false;
-            session.trace_shown = false;
             let mut stage = stage?;
             stage.redirs = &simple.redirections;
             return Ok(stage);
@@ -1038,7 +1016,7 @@ fn build_stage<'a>(
         {
             let text = detach::source_text(ctx, simple.span, std::slice::from_ref(command));
             session.vars.shift_level(1);
-            let stage = detach::stage(session, ctx, text);
+            let stage = detach::stage(session, ctx, text, Shown::default());
             session.vars.shift_level(-1);
             stage.map_err(Into::into)
         }
@@ -1062,7 +1040,7 @@ fn build_stage<'a>(
             let text = detach::source_text(ctx, c.span, std::slice::from_ref(command));
             let deeper = 1 - opens_subshell(command);
             session.vars.shift_level(deeper);
-            let stage = detach::subshell(session, ctx, text);
+            let stage = detach::subshell(session, ctx, text, Shown::default());
             session.vars.shift_level(-deeper);
             stage.map_err(Into::into)
         }
@@ -1134,34 +1112,12 @@ fn begin_tx(session: &mut Session, stages: &[Stage]) {
     session.begin_tx(summary);
 }
 
-#[derive(Clone, Copy)]
-enum Exit {
-    Done(Status),
-    Child(Pid),
-}
-
-struct StagesEnd {
-    status: Status,
-    tracked: Option<Tracked>,
-    fatal: bool,
-    aborted: bool,
-    unstarted: bool,
-}
-
-fn redirects_stdin(redirs: &[Redirection]) -> bool {
-    redirs.iter().any(|r| {
-        r.touches(0)
-            && !matches!(
-                r.kind,
-                RedirectKind::Write
-                    | RedirectKind::Append
-                    | RedirectKind::Clobber
-                    | RedirectKind::DupWrite
-            )
-    })
-}
-
-fn run_assignments(session: &mut Session, stage: &Stage, ctx: &Ctx<'_>, single: bool) -> Outcome {
+pub(super) fn run_assignments(
+    session: &mut Session,
+    stage: &Stage,
+    ctx: &Ctx<'_>,
+    single: bool,
+) -> Outcome {
     let word_status = match stage.kind {
         Kind::Assign(status) => status,
         _ => None,
@@ -1169,698 +1125,5 @@ fn run_assignments(session: &mut Session, stage: &Stage, ctx: &Ctx<'_>, single: 
     match Expander::new(session, ctx).assign_all(stage.assigns) {
         Ok(status) => Outcome::of(status.or(word_status).unwrap_or(Status::OK)),
         Err(err) => failure(session, ctx, &err, single),
-    }
-}
-
-pub fn read_endpoint(endpoint: &Endpoint, bound: Option<ReadBound>) -> std::io::Result<Vec<u8>> {
-    match endpoint {
-        Endpoint::Tty(Stream::In) => read_fd(own_stdin()?, bound),
-        Endpoint::File(fd) => read_fd(std::fs::File::from(fd.try_clone()?), bound),
-        Endpoint::Bytes(source) => Ok(source.take_rest()),
-        _ => Ok(Vec::new()),
-    }
-}
-
-fn builtin_input(
-    builtin: &dyn Builtin,
-    stage: &Stage,
-    input: Link,
-    fds: &mut Fds,
-    ambient: &Fds,
-    watch: Option<Pid>,
-    plan: &Plan,
-) -> Result<Value, StructuredDiagnostic> {
-    let args = &stage.argv[1..];
-    let stdin = fds.get(0).cloned().unwrap_or(Endpoint::Closed);
-    let redirected = !ambient.get(0).is_some_and(|e| e.same(&stdin));
-    let io_err = |e: std::io::Error| StructuredDiagnostic::from_io(Code::Stdin, &e, None);
-    let reads = builtin.reads_input(args);
-    let bound = builtin.read_bound(args);
-    let stream = builtin.streams_stdin(args, fds.wants_text()) && bound.is_none();
-    if redirected && redirects_stdin(stage.redirs) && reads {
-        if stream && matches!(stdin, Endpoint::File(_) | Endpoint::Tty(Stream::In)) {
-            return Ok(Value::Empty);
-        }
-        return read_endpoint(&stdin, bound)
-            .map(Value::Bytes)
-            .map_err(io_err);
-    }
-    match input {
-        Link::Value(value) => Ok(value),
-        Link::Pipe(_) if !reads => Ok(Value::Empty),
-        Link::Pipe(fd) => {
-            if stream && watch.is_none() {
-                fds.set(0, Endpoint::File(Arc::new(fd)));
-                return Ok(Value::Empty);
-            }
-            match watch {
-                Some(producers) => read_pipe_watching(plan, fd, producers, bound),
-                None => read_fd(std::fs::File::from(fd), bound),
-            }
-            .map(Value::Bytes)
-            .map_err(|e| StructuredDiagnostic::from_io(Code::Pipe, &e, None))
-        }
-        Link::None => {
-            if (is_live(&stdin) || matches!(stdin, Endpoint::Bytes(_))) && reads {
-                if stream && matches!(stdin, Endpoint::File(_) | Endpoint::Tty(Stream::In)) {
-                    return Ok(Value::Empty);
-                }
-                read_endpoint(&stdin, bound)
-                    .map(Value::Bytes)
-                    .map_err(io_err)
-            } else {
-                Ok(Value::Empty)
-            }
-        }
-    }
-}
-
-fn is_live(stdin: &Endpoint) -> bool {
-    match stdin {
-        Endpoint::Tty(Stream::In) => !nix::unistd::isatty(0).unwrap_or(true),
-        Endpoint::File(_) => true,
-        _ => false,
-    }
-}
-
-fn run_native(
-    session: &mut Session,
-    builtin: &dyn Builtin,
-    stage: &Stage,
-    value: Value,
-    fds: &Fds,
-    ctx: &Ctx<'_>,
-    single: bool,
-) -> Result<Value, StructuredDiagnostic> {
-    let saved = begin_temporary(session, &stage.env);
-    let locked: Vec<bool> = stage
-        .arrays
-        .iter()
-        .map(|assignment| session.vars.is_readonly(&assignment.name))
-        .collect();
-    let outer = std::mem::replace(&mut session.fds, fds.clone());
-    let args = &stage.argv[1..];
-    let result = match &stage.fused {
-        Some(fused) => fused.run(session, args, value),
-        None => builtin.run(session, args, value),
-    };
-    apply_arrays(session, ctx, stage, &locked, single);
-    session.fds = outer;
-    end_temporary(session, saved);
-    result
-}
-
-fn settle_copies(
-    copies: Vec<(usize, Copying<'_>)>,
-    exits: &mut [Exit],
-    stages: &[Stage],
-    sink: &Sink,
-) {
-    for (idx, copying) in copies {
-        let result = copying
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("copy thread failed")));
-        if let Err(e) = result {
-            let diag = diag_cause(Code::Read, stages[idx].label(), &e);
-            sink.diag(&diag);
-            exits[idx] = Exit::Done(diag.code.status());
-        }
-    }
-}
-
-fn run_stages(session: &mut Session, stages: &[Stage], plan: &Plan, pipefail: bool) -> StagesEnd {
-    let single = stages.len() == 1;
-    let ambient = if single {
-        session.fds.clone()
-    } else {
-        session.without_coprocs(&session.fds)
-    };
-    let mut link = Link::None;
-    let mut launched = Launched::default();
-    let mut exits: Vec<Exit> = Vec::with_capacity(stages.len());
-    let mut copies = Vec::new();
-    let mut inherited = Status::OK;
-    let mut fatal = false;
-    let mut aborted = false;
-    let mut unstarted = false;
-    let settle = |exits: &mut Vec<Exit>, link: &mut Link, status: Status| {
-        *link = Link::Value(Value::Empty);
-        exits.push(Exit::Done(status));
-    };
-
-    for (idx, stage) in stages.iter().enumerate() {
-        if session.kill.is_killed() {
-            exits.resize(stages.len(), Exit::Done(Status::KILLED));
-            break;
-        }
-        if ending_signal().is_some() {
-            exits.resize(stages.len(), Exit::Done(session.last_status));
-            break;
-        }
-        let last = idx + 1 == stages.len();
-        let incoming = std::mem::replace(&mut link, Link::None);
-        let carried = std::mem::take(&mut inherited);
-        let reads_table = matches!(&incoming, Link::Value(Value::Batch(b)) if !is_hashline(b))
-            && !redirects_stdin(stage.redirs);
-        let twin = match stage.kind {
-            Kind::Builtin(b) => text_twin(session, b, stage, reads_table),
-            _ => None,
-        };
-        let native = matches!(stage.kind, Kind::Builtin(_)) && twin.is_none();
-
-        let mut fds = ambient.clone();
-        let input = match incoming {
-            Link::Value(_) if native => {
-                fds.set(0, Endpoint::Null);
-                incoming
-            }
-            Link::Pipe(_) if native => incoming,
-            Link::Value(value) => {
-                fds.set(0, Endpoint::Bytes(ByteSource::new(value.into_text_bytes())));
-                Link::None
-            }
-            Link::Pipe(fd) => {
-                fds.set(0, Endpoint::File(Arc::new(fd)));
-                Link::None
-            }
-            Link::None => Link::None,
-        };
-
-        let mut next_pipe: Option<OwnedFd> = None;
-        let mut marker: Option<(Endpoint, Arc<Mutex<Vec<u8>>>)> = None;
-        if !last {
-            if native || matches!(stage.kind, Kind::Assign(_) | Kind::ExecRedirs) {
-                let (endpoint, captured) = Endpoint::buffer();
-                fds.set(1, endpoint.clone());
-                marker = Some((endpoint, captured));
-            } else {
-                match pipe() {
-                    Ok((reader, writer)) => {
-                        fds.set(1, Endpoint::File(Arc::new(writer)));
-                        next_pipe = Some(reader);
-                    }
-                    Err(SpawnError { status, diag }) => {
-                        plan.sink.diag(&diag);
-                        settle(&mut exits, &mut link, status);
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if let Err(err) = redirect::apply(session, plan.ctx, &mut fds, stage.redirs) {
-            let out = failure(session, plan.ctx, &err, single);
-            fatal |= out.flow == Flow::Exit;
-            settle(&mut exits, &mut link, out.status);
-            continue;
-        }
-
-        if let Kind::External(Some(notice)) = &stage.kind {
-            Sink::from_fds(&fds, plan.ctx.terminal).stderr_line(notice);
-        }
-
-        match &stage.kind {
-            Kind::Assign(_) => {
-                let end = isolated(session, !single, Outcome::of(Status::OK), |session| {
-                    run_assignments(session, stage, plan.ctx, single)
-                });
-                fatal |= end.flow == Flow::Exit;
-                aborted |= end.flow == Flow::Abort;
-                settle(&mut exits, &mut link, end.status);
-            }
-            Kind::ExecRedirs => {
-                if single {
-                    session.fds = fds;
-                }
-                settle(&mut exits, &mut link, Status::OK);
-            }
-            Kind::Inline(_) => unreachable!("inline stages run on the alone path"),
-            Kind::Builtin(builtin) if native => {
-                let sink = Sink::from_fds(&fds, plan.ctx.terminal);
-                let piped = marker
-                    .as_ref()
-                    .is_some_and(|(m, _)| fds.get(1).is_some_and(|e| e.same(m)));
-                fds.want_text(if piped {
-                    let produces_table = !builtin
-                        .signature()
-                        .columns
-                        .iter()
-                        .map(|c| c.name())
-                        .eq(["file", "line", "hash", "text"]);
-                    downstream_takes_text(
-                        session,
-                        &stages[idx + 1..],
-                        &ambient,
-                        plan.ctx.terminal,
-                        produces_table,
-                    ) || (builtin.streams_stdin(&stage.argv[1..], true)
-                        && (downstream_takes_bytes(&stages[idx + 1..])
-                            || stage.fused.is_none()
-                                && stage.argv.len() == 2
-                                && downstream_is_text(
-                                    &stages[idx + 1..],
-                                    &ambient,
-                                    plan.ctx.terminal,
-                                )))
-                } else {
-                    sink.wants_text()
-                });
-                let watch = launched.pgid.filter(|_| session.interactive());
-                let streams = piped
-                    && watch.is_none()
-                    && stage.is_bare_builtin().is_some()
-                    && !may_overwrite_files(&stages[idx + 1..]);
-                let input = match input {
-                    Link::Pipe(fd) if streams && is_identity_cat(stage) => {
-                        settle(&mut exits, &mut link, carried);
-                        link = Link::Pipe(fd);
-                        continue;
-                    }
-                    other => other,
-                };
-                if streams
-                    && let Some(files) =
-                        builtin.output_files(session, &stage.argv[1..], fds.wants_text())
-                    && !any_open_for_output(&files, &ambient)
-                    && let Ok((reader, copying)) = copy_files(plan, files)
-                {
-                    copies.push((idx, copying));
-                    settle(&mut exits, &mut link, carried);
-                    link = Link::Pipe(reader);
-                    continue;
-                }
-                let result = builtin_input(*builtin, stage, input, &mut fds, &ambient, watch, plan)
-                    .and_then(|value| {
-                        isolated(session, !single, Ok(Value::Empty), |session| {
-                            run_native(session, *builtin, stage, value, &fds, plan.ctx, single)
-                        })
-                    });
-                let reports = session.take_reports();
-                if !was_cut_short() {
-                    for report in &reports.diags {
-                        sink.diag(report);
-                    }
-                }
-                let soft_failure = reports.status.max(carried);
-                inherited = reports.downstream;
-                let mut produced = None;
-                let status = match result {
-                    _ if was_cut_short() => session.last_status,
-                    Ok(value) if piped => {
-                        produced = Some(value);
-                        soft_failure
-                    }
-                    Ok(value) => {
-                        let columns = matches!(value, Value::Batch(_))
-                            .then(|| {
-                                stage
-                                    .env
-                                    .iter()
-                                    .rev()
-                                    .find(|(name, _)| name == "COLUMNS")
-                                    .map(|(_, value)| value.clone())
-                                    .or_else(|| {
-                                        session.vars.get_scalar("COLUMNS").map(str::to_string)
-                                    })
-                            })
-                            .flatten();
-                        sink.emit(value, columns.as_deref());
-                        soft_failure
-                    }
-                    Err(diag) => {
-                        sink.diag(&diag);
-                        diag.code.status()
-                    }
-                };
-                let status = sink.settle(stage.label(), builtin.signature().write_error, status);
-                let written = marker.as_ref().map(|(_, buf)| {
-                    std::mem::take(&mut *buf.lock().unwrap_or_else(|p| p.into_inner()))
-                });
-                if let Some(mut bytes) = written.filter(|bytes| !bytes.is_empty()) {
-                    bytes.extend(
-                        produced
-                            .take()
-                            .map(Value::into_text_bytes)
-                            .unwrap_or_default(),
-                    );
-                    produced = Some(Value::Bytes(bytes));
-                }
-                settle(&mut exits, &mut link, status);
-                if let Some(value) = produced {
-                    link = Link::Value(value);
-                }
-            }
-            Kind::Builtin(_) | Kind::External(_) | Kind::Detached(_) => {
-                let targets = twin.unwrap_or_default();
-                for path in &targets {
-                    session.record_output_target(path);
-                }
-                let handler = match missing_handler(session, plan.ctx, stage) {
-                    Ok(handler) => handler,
-                    Err(diag) => {
-                        Sink::from_fds(&fds, plan.ctx.terminal).diag(&diag);
-                        settle(&mut exits, &mut link, diag.code.status());
-                        continue;
-                    }
-                };
-                let stage = handler.as_ref().unwrap_or(stage);
-                match launch_external(session, stage, &fds, plan, &mut launched) {
-                    Ok(()) => {
-                        for path in targets {
-                            session.record_mutation(path.to_string_lossy().to_string());
-                        }
-                        if let Some(pid) = launched.last_pid {
-                            exits.push(Exit::Child(pid));
-                        }
-                        link = match next_pipe {
-                            Some(reader) => Link::Pipe(reader),
-                            None if last => Link::None,
-                            None => Link::Value(Value::Empty),
-                        };
-                    }
-                    Err(SpawnError { status, diag }) => {
-                        unstarted = true;
-                        Sink::from_fds(&fds, plan.ctx.terminal).diag(&diag);
-                        settle(&mut exits, &mut link, status);
-                        if let Some(reader) = next_pipe {
-                            link = Link::Pipe(reader);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    drop(link);
-
-    let tracked = launched.tracked;
-    let last_done = match exits.last() {
-        Some(Exit::Done(status)) => Some(*status),
-        _ => None,
-    };
-    if plan.background.is_some() && launched.pgid.is_none() {
-        let status = last_done.unwrap_or(Status::OK);
-        let ended = detach::stage(session, plan.ctx, format!("exit {status}"))
-            .map_err(|diag| SpawnError { status, diag })
-            .and_then(|stage| launch_external(session, &stage, &ambient, plan, &mut launched));
-        if let Err(SpawnError { diag, .. }) = ended {
-            plan.sink.diag(&diag);
-        }
-    }
-    let Some(pgid) = launched.pgid else {
-        settle_copies(copies, &mut exits, stages, plan.sink);
-        let codes: Vec<Status> = exits
-            .iter()
-            .map(|e| match e {
-                Exit::Done(status) => *status,
-                Exit::Child(_) => Status::OK,
-            })
-            .collect();
-        let status = record_pipestatus(session, &codes, last_done.unwrap_or(Status::OK), pipefail);
-        return StagesEnd {
-            status,
-            tracked,
-            fatal,
-            aborted,
-            unstarted,
-        };
-    };
-    if let Some(pipeline) = plan.background {
-        let last = launched.last_pid.unwrap_or(pgid);
-        session.vars.set_last_background(Some(last.as_raw()));
-        let id = session.add_job(
-            pgid,
-            launched.pids,
-            launched.last_pid.map_or(Last::None, Last::Live),
-            spell::pipeline(plan.ctx, pipeline),
-            JobState::Running,
-        );
-        if let Some(job) = session.jobs.last_mut() {
-            job.processes = pipeline.commands.len();
-        }
-        if session.shell() == 0 && (session.interactive() || !session.owns_process) {
-            plan.sink.stderr_line(&format!("[{id}] {last}"));
-        }
-        return StagesEnd {
-            status: last_done.unwrap_or(Status::OK),
-            tracked,
-            fatal,
-            aborted,
-            unstarted,
-        };
-    }
-    let summary = stages
-        .iter()
-        .map(Stage::summary)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let watch = launched.last_pid.filter(|_| last_done.is_none());
-    let finished = finish_foreground(
-        session,
-        plan.sink,
-        pgid,
-        &launched.pids,
-        watch,
-        &summary,
-        None,
-    );
-    settle_copies(copies, &mut exits, stages, plan.sink);
-    let codes: Vec<Status> = exits
-        .iter()
-        .map(|exit| match exit {
-            Exit::Done(status) => *status,
-            Exit::Child(pid) => finished
-                .exits
-                .iter()
-                .find(|(p, _)| p == pid)
-                .map_or(finished.status, |(_, code)| *code),
-        })
-        .collect();
-    let status = record_pipestatus(
-        session,
-        &codes,
-        last_done.unwrap_or(finished.status),
-        pipefail,
-    );
-    StagesEnd {
-        status,
-        tracked,
-        fatal,
-        aborted,
-        unstarted,
-    }
-}
-
-fn missing_handler<'a>(
-    session: &mut Session,
-    ctx: &Ctx<'_>,
-    stage: &Stage<'a>,
-) -> Result<Option<Stage<'a>>, StructuredDiagnostic> {
-    if !matches!(stage.kind, Kind::External(_))
-        || stage.replaces
-        || session.function(MISSING_HANDLER).is_none()
-        || session.missing_handlers >= MAX_MISSING_HANDLERS
-        || session.sandbox().dry_run
-        || !names_no_file(session, stage.label(), &stage.env)
-    {
-        return Ok(None);
-    }
-    let mut argv = vec![MISSING_HANDLER.to_string()];
-    argv.extend_from_slice(&stage.argv);
-    let conditions = std::mem::take(&mut session.condition_depth);
-    session.missing_handlers += 1;
-    session.announced = true;
-    session.trace_shown = true;
-    let handler = detach::subshell(session, ctx, argv_text(&stage.env, &argv));
-    session.trace_shown = false;
-    session.announced = false;
-    session.missing_handlers -= 1;
-    session.condition_depth = conditions;
-    handler.map(Some)
-}
-
-fn isolated<T>(
-    session: &mut Session,
-    active: bool,
-    placeholder: T,
-    body: impl FnOnce(&mut Session) -> T,
-) -> T {
-    if !active {
-        return body(session);
-    }
-    let mut out = placeholder;
-    let kept = session.last_status;
-    session.scoped(|session| {
-        out = body(session);
-        kept
-    });
-    out
-}
-
-fn record_pipestatus(
-    session: &mut Session,
-    codes: &[Status],
-    last: Status,
-    pipefail: bool,
-) -> Status {
-    if !codes.is_empty() {
-        session.vars.set_pipestatus(codes);
-    }
-    if pipefail {
-        codes
-            .iter()
-            .rev()
-            .copied()
-            .find(|c| !c.is_ok())
-            .unwrap_or(last)
-    } else {
-        last
-    }
-}
-
-fn text_twin(
-    session: &Session,
-    builtin: &dyn Builtin,
-    stage: &Stage,
-    reads_table: bool,
-) -> Option<Vec<PathBuf>> {
-    let writes = builtin.text_writes(&stage.argv[1..])?;
-    if reads_table || find_executable(session, &stage.argv[0]).is_none() {
-        return None;
-    }
-    Some(writes.iter().map(|raw| session.resolve_path(raw)).collect())
-}
-
-fn use_system_text(session: &Session, stages: &mut [Stage], terminal: Terminal) {
-    let reads_table = |stage: &Stage| {
-        stage
-            .builtin()
-            .is_some_and(|builtin| !builtin.signature().text_tool)
-    };
-    for at in 0..stages.len() {
-        let (stage, rest) = (&stages[at], &stages[at + 1..]);
-        let Some(builtin) = stage.builtin() else {
-            continue;
-        };
-        if stage.argv[0] != builtin.signature().name || !builtin.system_text(&stage.argv[1..]) {
-            continue;
-        }
-        let as_text = redirects_stdout(stage.redirs)
-            || if rest.is_empty() {
-                Sink::from_fds(&session.fds, terminal).wants_text()
-            } else {
-                !rest.iter().any(reads_table)
-            };
-        if as_text && find_executable(session, &stage.argv[0]).is_some() {
-            stages[at].kind = Kind::External(None);
-        }
-    }
-}
-
-fn is_identity_cat(stage: &Stage) -> bool {
-    stage.builtin().is_some_and(|b| b.signature().name == "cat")
-        && stage.argv.len() == 1
-        && stage.fused.is_none()
-        && stage.env.is_empty()
-        && stage.assigns.is_empty()
-        && stage.arrays.is_empty()
-        && !redirects_stdin(stage.redirs)
-}
-
-fn redirects_stdout(redirs: &[Redirection]) -> bool {
-    redirs.iter().any(|r| {
-        r.touches(1)
-            && matches!(
-                r.kind,
-                RedirectKind::Write
-                    | RedirectKind::Append
-                    | RedirectKind::Clobber
-                    | RedirectKind::ReadWrite
-                    | RedirectKind::DupWrite
-            )
-    })
-}
-
-fn may_overwrite_files(rest: &[Stage]) -> bool {
-    rest.iter().any(|stage| {
-        let names_output = match stage.kind {
-            Kind::Builtin(builtin) => builtin
-                .text_writes(&stage.argv[1..])
-                .is_some_and(|files| !files.is_empty()),
-            Kind::External(_) => false,
-            _ => true,
-        };
-        names_output
-            || stage.redirs.iter().any(|r| {
-                matches!(
-                    r.kind,
-                    RedirectKind::Write
-                        | RedirectKind::Append
-                        | RedirectKind::Clobber
-                        | RedirectKind::ReadWrite
-                        | RedirectKind::WriteBoth
-                        | RedirectKind::AppendBoth
-                ) && !is_dev_null(&r.target)
-            })
-    })
-}
-
-fn is_dev_null(word: &Word) -> bool {
-    matches!(word.parts.as_slice(), [WordPart::Literal { text, .. }] if text == "/dev/null")
-}
-
-fn downstream_is_text(rest: &[Stage], ambient: &Fds, terminal: Terminal) -> bool {
-    let [search, window, after @ ..] = rest else {
-        return false;
-    };
-    search.fused.as_ref().is_some_and(|f| f.uses_only_text())
-        && match after {
-            [] => redirects_stdout(window.redirs) || Sink::from_fds(ambient, terminal).wants_text(),
-            [next, ..] => matches!(next.kind, Kind::External(_) | Kind::Detached(_)),
-        }
-}
-
-fn downstream_takes_bytes(rest: &[Stage]) -> bool {
-    rest.iter()
-        .find(|stage| !is_identity_cat(stage) || stage.has_redirs())
-        .and_then(|stage| stage.builtin()?.read_bound(&stage.argv[1..]))
-        .is_some_and(|bound| matches!(bound, ReadBound::Bytes(_)))
-}
-
-fn downstream_takes_text(
-    session: &Session,
-    rest: &[Stage],
-    ambient: &Fds,
-    terminal: Terminal,
-    mut upstream_table: bool,
-) -> bool {
-    let mut i = 0;
-    while let Some(stage) = rest.get(i) {
-        if is_identity_cat(stage) {
-            if redirects_stdout(stage.redirs) {
-                return true;
-            }
-            if i + 1 == rest.len() {
-                return Sink::from_fds(ambient, terminal).wants_text();
-            }
-            upstream_table = false;
-            i += 1;
-            continue;
-        }
-        return takes_text(session, stage, upstream_table);
-    }
-    false
-}
-
-fn takes_text(session: &Session, stage: &Stage, upstream_table: bool) -> bool {
-    match &stage.kind {
-        Kind::External(_) | Kind::Detached(_) => true,
-        Kind::Builtin(builtin) => text_twin(
-            session,
-            *builtin,
-            stage,
-            upstream_table && !redirects_stdin(stage.redirs),
-        )
-        .is_some(),
-        _ => false,
     }
 }
