@@ -40,8 +40,13 @@ def parse_cases(path):
             continue
         elif not started and line.startswith("## "):
             key, _, value = line[3:].partition(":")
+            value = value.removeprefix(" ")
             if key.strip() == "koa-divergence":
-                divergence = value.strip()
+                divergence = {"reason": value.strip(), "stdout": "", "status": None}
+            elif key.strip() == "koa-stdout":
+                divergence["stdout"] += value + "\n"
+            elif key.strip() == "koa-status":
+                divergence["status"] = int(value)
             elif key.strip() == "stdin":
                 stdin = True
         else:
@@ -49,6 +54,9 @@ def parse_cases(path):
             body.append(line)
     if title is not None:
         cases.append((title, divergence, stdin, "\n".join(body) + "\n"))
+    for title, divergence, _, _ in cases:
+        if divergence is not None and divergence["status"] is None:
+            raise ValueError(f"{path}: {title}: koa-divergence needs koa-status")
     return cases
 
 
@@ -85,10 +93,21 @@ def differences(want, got):
     return reasons
 
 
-def stdout_diff(want, got):
-    a = want["out"].decode("utf-8", "replace").splitlines()
-    b = got["out"].decode("utf-8", "replace").splitlines()
-    return list(difflib.unified_diff(a, b, "bash", "koa", lineterm=""))[:10]
+def unstated(divergence, got):
+    if got["timeout"]:
+        return ["koa timeout"]
+    reasons = []
+    if got["out"] != divergence["stdout"].encode():
+        reasons.append("koa stdout differs from koa-stdout")
+    if got["rc"] != divergence["status"]:
+        reasons.append(f"koa exit status {got['rc']}, koa-status {divergence['status']}")
+    return reasons
+
+
+def stdout_diff(label, want, got):
+    a = want.decode("utf-8", "replace").splitlines()
+    b = got.decode("utf-8", "replace").splitlines()
+    return list(difflib.unified_diff(a, b, label, "koa", lineterm=""))[:10]
 
 
 def observe(run):
@@ -124,8 +143,15 @@ def main():
     for (_, name, title, divergence, _, _), (want, got) in zip(jobs, parallel(run_both, jobs)):
         checked += 1
         reasons = differences(want, got)
+        expected, label = want["out"], "bash"
         if divergence is not None:
-            if reasons:
+            broken = unstated(divergence, got)
+            if broken or want["timeout"]:
+                failed += 1
+                status = "fail"
+                reasons = broken or reasons
+                expected, label = divergence["stdout"].encode(), "koa-stdout"
+            elif reasons:
                 diverged += 1
                 status = "divergence"
             else:
@@ -146,11 +172,11 @@ def main():
             "koa": observe(got),
         }
         if divergence is not None:
-            entry["divergence"] = divergence
+            entry["divergence"] = divergence["reason"]
         if status in ("fail", "stale-divergence"):
             entry["reasons"] = reasons
-            if want["out"] != got["out"]:
-                entry["diff"] = stdout_diff(want, got)
+            if expected != got["out"]:
+                entry["diff"] = stdout_diff(label, expected, got["out"])
         results.append(entry)
 
     if as_json:

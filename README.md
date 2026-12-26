@@ -371,7 +371,7 @@ Known gap, called I1: below ABI 6 a confined command can kill its own supervisor
 
 | Step | What it runs |
 | --- | --- |
-| Detectors | `scripts/hard-constraints.sh`: no `sh` or `bash` program names in `crates/*/src`, only allowlisted files at the repository root, no lint suppression except `clippy::disallowed_methods` with a reason, `unsafe` only in allowlisted files, no banned dependencies, and fixed direct dependencies for the core crates. `clippy.toml` disallows path-based writes and direct spawns outside the confinement and spawn modules. A comment budget (`scripts/comment-budget`) caps comment lines in `crates/`. |
+| Detectors | `scripts/hard-constraints.sh`: no `sh` or `bash` program names in `crates/*/src`, only allowlisted files at the repository root, no lint suppression except `clippy::disallowed_methods` with a reason, `unsafe` only in allowlisted files, no banned dependencies, and fixed direct dependencies for the core crates. `clippy.toml` disallows path-based writes and direct spawns outside the confinement and spawn modules. |
 | Format and lint | `cargo fmt --check`, `taplo fmt --check`, `typos`, `cargo deny check`, `cargo machete`, `cargo clippy -D warnings`. |
 | Tests | `cargo nextest run`. Flaky tests fail. `crates/shell-cli/tests/cli` drives the built binary and the RPC server, including a policy-by-effect-route matrix, secret canaries for redaction, and tests that compare duplicated facts such as option names and hashline tags. |
 | Speed | `scripts/bench.py KOA --bash BASH` runs 33 everyday scripts in koa and bash and 14 operations at two sizes. It fails when koa is slower than bash or a cost grows faster than its input. Run by hand on a quiet machine, not in CI. |

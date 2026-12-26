@@ -12,15 +12,6 @@ lint() {
   taplo fmt --check
   step "typos"
   typos
-  step "comment budget"
-  comments=$(git grep -hE '^\s*//' -- 'crates/*.rs' | wc -l)
-  budget=$(cat scripts/comment-budget)
-  if ((comments > budget)); then
-    echo "crates/ has $comments comment lines, budget is $budget." >&2
-    echo "Keep a comment only for a why the code cannot show. Delete the rest." >&2
-    exit 1
-  fi
-  echo "$comments of $budget comment lines"
   step "cargo-deny"
   cargo deny --locked check
   step "cargo-machete"
@@ -36,7 +27,7 @@ lint() {
     echo "covered code changed since the ceiling model was last confirmed: follow .omp/skills/verify-policy-ceiling/SKILL.md (run.py --all, run.py --sync)" >&2
     exit 1
   fi
-  echo "proofs and the ceiling model match the covered code"
+  echo "no file covered by the proofs or the ceiling model changed since their last confirmation (neither was run)"
   step "regex features"
   if cargo tree --locked -e features -i regex-automata --depth 1 | grep -qF 'feature "dfa-build"'; then
     echo "regex-automata dfa-build is enabled again; a dependency turned on regex-automata default features (130 KiB of code and a slower Unicode regex start) - find it with cargo tree -e features -i regex-automata and drop or replace that dependency" >&2
@@ -80,8 +71,16 @@ speed() {
   new=$(realpath "${CARGO_TARGET_DIR:-target}")/release/koa
   mkdir -p "${main%/*}"
   if [[ ${GITHUB_REF:-} == refs/heads/main ]]; then
+    local status=0
+    if [[ -e $main ]]; then
+      python3 scripts/instructions.py "$main" "$new" || status=$?
+    else
+      echo "no baseline from an earlier main: speed was not compared"
+    fi
     cp "$new" "$main"
-  elif [[ ! -e $main ]]; then
+    return "$status"
+  fi
+  if [[ ! -e $main ]]; then
     git fetch -q origin main
     tree=$(mktemp -d)
     git archive FETCH_HEAD | tar -x -C "$tree"

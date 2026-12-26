@@ -15,10 +15,70 @@ shopt -u dotglob
 shopt dotglob
 #### shopt-set-without-names-lists-enabled-options
 ## koa-divergence: globstar defaults on in koa so ** expands recursively, as in zsh; bash defaults it off
+## koa-stdout: checkwinsize        	on
+## koa-stdout: cmdhist             	on
+## koa-stdout: complete_fullquote  	on
+## koa-stdout: extquote            	on
+## koa-stdout: force_fignore       	on
+## koa-stdout: globasciiranges     	on
+## koa-stdout: globskipdots        	on
+## koa-stdout: globstar            	on
+## koa-stdout: hostcomplete        	on
+## koa-stdout: interactive_comments	on
+## koa-stdout: patsub_replacement  	on
+## koa-stdout: progcomp            	on
+## koa-stdout: promptvars          	on
+## koa-stdout: sourcepath          	on
+## koa-status: 0
 shopt -s | grep -v expand_aliases
 
 #### shopt-unset-without-names-lists-disabled-options
 ## koa-divergence: globstar defaults on in koa so ** expands recursively, as in zsh; bash defaults it off
+## koa-stdout: array_expand_once   	off
+## koa-stdout: assoc_expand_once   	off
+## koa-stdout: autocd              	off
+## koa-stdout: bash_source_fullpath	off
+## koa-stdout: cdable_vars         	off
+## koa-stdout: cdspell             	off
+## koa-stdout: checkhash           	off
+## koa-stdout: checkjobs           	off
+## koa-stdout: compat31            	off
+## koa-stdout: compat32            	off
+## koa-stdout: compat40            	off
+## koa-stdout: compat41            	off
+## koa-stdout: compat42            	off
+## koa-stdout: compat43            	off
+## koa-stdout: compat44            	off
+## koa-stdout: direxpand           	off
+## koa-stdout: dirspell            	off
+## koa-stdout: dotglob             	off
+## koa-stdout: execfail            	off
+## koa-stdout: extdebug            	off
+## koa-stdout: extglob             	off
+## koa-stdout: failglob            	off
+## koa-stdout: gnu_errfmt          	off
+## koa-stdout: histappend          	off
+## koa-stdout: histreedit          	off
+## koa-stdout: histverify          	off
+## koa-stdout: huponexit           	off
+## koa-stdout: inherit_errexit     	off
+## koa-stdout: lastpipe            	off
+## koa-stdout: lithist             	off
+## koa-stdout: localvar_inherit    	off
+## koa-stdout: localvar_unset      	off
+## koa-stdout: login_shell         	off
+## koa-stdout: mailwarn            	off
+## koa-stdout: no_empty_cmd_completion	off
+## koa-stdout: nocaseglob          	off
+## koa-stdout: nocasematch         	off
+## koa-stdout: noexpand_translation	off
+## koa-stdout: nullglob            	off
+## koa-stdout: progcomp_alias      	off
+## koa-stdout: restricted_shell    	off
+## koa-stdout: shift_verbose       	off
+## koa-stdout: varredir_close      	off
+## koa-stdout: xpg_echo            	off
+## koa-status: 0
 shopt -u | grep -v expand_aliases
 
 #### shopt-listing-follows-changes
@@ -165,16 +225,27 @@ shopt dotglob -q 2>/dev/null; echo rc=$?
 
 #### shopt-refuses-lastpipe
 ## koa-divergence: koa does not implement lastpipe and refuses to turn it on; bash accepts it
+## koa-stdout: rc=1
+## koa-stdout: lastpipe            	off
+## koa-stdout: rc=1
+## koa-status: 0
 shopt -s lastpipe; echo rc=$?
 shopt lastpipe; echo rc=$?
 
 #### shopt-refuses-compat-levels
 ## koa-divergence: koa does not implement bash compatibility levels and refuses to turn them on; bash accepts them
+## koa-stdout: rc=1
+## koa-stdout: rc=1
+## koa-status: 0
 shopt -s compat44; echo rc=$?
 shopt -s compat31 compat40 2>/dev/null; echo rc=$?
 
 #### shopt-refuses-interactive-only-options
 ## koa-divergence: koa has no history or completion options and refuses to change them; bash accepts them
+## koa-stdout: rc=1
+## koa-stdout: rc=1
+## koa-stdout: rc=1
+## koa-status: 0
 shopt -s histappend; echo rc=$?
 shopt -u hostcomplete; echo rc=$?
 shopt -u checkwinsize; echo rc=$?

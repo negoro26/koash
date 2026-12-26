@@ -934,6 +934,9 @@ printf 'final-ok\n'
 
 #### brace-product-over-the-word-limit-is-refused
 ## koa-divergence: koa refuses a brace product over 1048576 words with E_EXPANSION; bash 5.3.20 leaves the word literal and runs the command
+## koa-stdout: refused
+## koa-stdout: after
+## koa-status: 0
 if (echo {1..1000000}{1..1000000}) 2>/dev/null; then echo ran; else echo refused; fi
 echo after
 
