@@ -94,6 +94,7 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [profile.dev.package."*"]
 debug = "line-tables-only"

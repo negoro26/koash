@@ -37,6 +37,8 @@ impl InterruptGuard {
             SigSet::empty(),
         );
         let previous = if enabled {
+            // SAFETY: the handler must be async-signal-safe; `note_interrupt` does one atomic store
+            // to a static and calls nothing else.
             unsafe { sigaction(Signal::SIGINT, &action) }.ok()
         } else {
             None
@@ -48,6 +50,8 @@ impl InterruptGuard {
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
         if let Some(previous) = &self.0 {
+            // SAFETY: `previous` is the SIGINT action the kernel returned in `install`, so this puts
+            // back a handler the process was already running under and introduces no new code.
             unsafe {
                 let _ = sigaction(Signal::SIGINT, previous);
             }

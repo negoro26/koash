@@ -548,7 +548,11 @@ impl Session {
             (Signal::SIGTTOU, "TTOU"),
         ];
         for (sig, name) in TRAPABLE {
+            // SAFETY: `sigaction` is a C struct of integers, a signal set and a nullable function
+            // pointer, so all zero bytes are a valid value.
             let mut old: nix::libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: a null new action only queries; the kernel writes the current one into `old`,
+            // a live local of the type the call expects.
             let rc = unsafe { nix::libc::sigaction(sig as i32, std::ptr::null(), &mut old) };
             if rc == 0 && old.sa_sigaction == nix::libc::SIG_IGN {
                 self.ignored_on_entry.insert(name.to_string());
@@ -573,6 +577,7 @@ impl Session {
             Signal::SIGTTIN,
             Signal::SIGTTOU,
         ] {
+            // SAFETY: the obligation concerns the code a handler runs, and SIG_IGN runs none.
             let _ = unsafe { signal(sig, SigHandler::SigIgn) };
         }
         let my_pid = nix::unistd::getpid();

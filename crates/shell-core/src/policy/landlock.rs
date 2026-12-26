@@ -139,6 +139,7 @@ pub(crate) fn open_at2(
 ) -> nix::Result<OwnedFd> {
     let dir = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
     let fd = openat2(dir, path, how)?;
+    // SAFETY: openat2 succeeded, so `fd` is a descriptor it just created and nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -428,6 +429,8 @@ pub fn confine_process(ruleset: Option<&OwnedFd>) -> Result<bool, StructuredDiag
         return Ok(false);
     };
     single_threaded()?;
+    // SAFETY: both calls take only integers, so no memory is passed to the kernel; the borrowed
+    // `ruleset` keeps its descriptor open until they return.
     let rc = unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             -1
