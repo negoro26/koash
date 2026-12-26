@@ -50,4 +50,6 @@ t a = b c; t '(' x; t x -a; t -f; t a b c d; t x y z; t t -o t -a f extra; t t -
 
 #### test with an operator at the end of a long expression
 ## koa-divergence: bash reads the last -n as a plain string, koa asks for its operand
+## koa-stdout: 2
+## koa-status: 0
 test t -a y -o -n; echo $?

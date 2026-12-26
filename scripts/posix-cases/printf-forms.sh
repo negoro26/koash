@@ -40,14 +40,20 @@ printf '[%07f][%-7f][%+07e][%07g]\n' inf inf nan -inf
 
 #### printf floats beyond 64 bits
 ## koa-divergence: koa computes with 64-bit floats, bash with 80-bit ones, so digits after the 17th differ
+## koa-stdout: [0.100000000000000005551115123126][12345678901234567168.000000]
+## koa-status: 0
 printf '[%.30f][%f]\n' 0.1 12345678901234567890
 
 #### printf \x without a digit
 ## koa-divergence: both print it unchanged, bash also warns
+## koa-stdout: a\x
+## koa-status: 0
 printf 'a\x\n'
 
 #### printf binary integers
 ## koa-divergence: bash reads 0b101 as 5 through the C library, koa rejects it
+## koa-stdout: [0]1
+## koa-status: 0
 printf '[%d]' 0b101; echo $?
 
 #### printf reads floats in every form

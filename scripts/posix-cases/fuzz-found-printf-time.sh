@@ -47,6 +47,10 @@ export TZ=UTC; printf '%(%H %Z)T\n' 10800
 
 #### printf-time-refuses-a-session-time-zone-koa-did-not-start-with
 ## koa-divergence: koa cannot change the time zone inside a session and refuses a TZ that differs from its own; bash follows TZ
+## koa-stdout: rc=1
+## koa-stdout: rc=1
+## koa-stdout: rc=1
+## koa-status: 0
 TZ=Asia/Tokyo; printf '%(%H %Z)T\n' 0; echo rc=$?
 TZ=America/New_York printf '%(%H %Z)T\n' 0; echo rc=$?
 unset TZ; printf '%(%H)T\n' 0; echo rc=$?
