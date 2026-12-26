@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::policy::write_access::WriteAccess;
 use crate::value::{Code, StructuredDiagnostic};
+use nix::fcntl::{OFlag, OpenHow, openat, openat2};
 use nix::libc;
+use nix::sys::stat::Mode;
 use serde::{Deserialize, Serialize};
 
 use super::confine::WriteRoots;
@@ -119,14 +121,25 @@ pub fn probe_landlock_abi() -> Option<i32> {
     )
 }
 
-pub(crate) fn own_fd(raw: RawFd) -> OwnedFd {
-    // SAFETY: callers pass the descriptor a successful open returned, which nothing else owns.
-    unsafe { OwnedFd::from_raw_fd(raw) }
+pub(crate) fn open_at(
+    dir: Option<BorrowedFd<'_>>,
+    path: &Path,
+    flags: OFlag,
+    mode: Mode,
+) -> nix::Result<OwnedFd> {
+    let fd = openat(dir.map(|dir| dir.as_raw_fd()), path, flags, mode)?;
+    // SAFETY: the descriptor this open just returned is fresh and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn own(raw: libc::c_long) -> Option<OwnedFd> {
-    // SAFETY: a non-negative return from these calls is a fresh descriptor that nothing else owns.
-    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) })
+pub(crate) fn open_at2(
+    dir: Option<BorrowedFd<'_>>,
+    path: &Path,
+    how: OpenHow,
+) -> nix::Result<OwnedFd> {
+    let dir = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
+    let fd = openat2(dir, path, how)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn components_of(path: &Path) -> impl DoubleEndedIterator<Item = OsString> {
@@ -315,12 +328,14 @@ impl SandboxPolicy {
                 0u32,
             )
         };
-        let ruleset = own(raw_fd).ok_or_else(|| {
-            refuse(format!(
+        if raw_fd < 0 {
+            return Err(refuse(format!(
                 "landlock_create_ruleset: {}",
                 std::io::Error::last_os_error()
-            ))
-        })?;
+            )));
+        }
+        // SAFETY: a non-negative return is a fresh descriptor that nothing else owns.
+        let ruleset = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
         let add = |fd: BorrowedFd<'_>, label: &Path, access: u64| {
             add_rule(&ruleset, fd, access & handled_fs, handled_fs)
                 .map_err(|e| refuse(format!("landlock rule for `{}`: {e}", label.display())))
@@ -353,13 +368,12 @@ impl SandboxPolicy {
 }
 
 fn open_path(path: &str) -> Result<OwnedFd, StructuredDiagnostic> {
-    nix::fcntl::openat(
+    open_at(
         None,
-        path,
-        nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
+        Path::new(path),
+        OFlag::O_PATH | OFlag::O_CLOEXEC,
+        Mode::empty(),
     )
-    .map(own_fd)
     .map_err(|e| {
         StructuredDiagnostic::new(
             Code::Policy,
@@ -371,16 +385,12 @@ fn open_path(path: &str) -> Result<OwnedFd, StructuredDiagnostic> {
 }
 
 fn open_leaf(path: &Path) -> Result<OwnedFd, StructuredDiagnostic> {
-    nix::fcntl::openat(
+    open_at(
         None,
         path,
-        nix::fcntl::OFlag::O_PATH
-            | nix::fcntl::OFlag::O_DIRECTORY
-            | nix::fcntl::OFlag::O_NOFOLLOW
-            | nix::fcntl::OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
     )
-    .map(own_fd)
     .map_err(|e| {
         StructuredDiagnostic::new(
             Code::Policy,

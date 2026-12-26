@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, FileTimes, Metadata, Permissions};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,12 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::value::{Code, StructuredDiagnostic};
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat, openat2};
+use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat};
 use nix::sys::stat::{FchmodatFlags, Mode, UtimensatFlags, fchmodat, mkdirat, utimensat};
 use nix::sys::time::TimeSpec;
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 
-use super::landlock::{SandboxPolicy, own_fd, resolved};
+use super::landlock::{SandboxPolicy, open_at, open_at2, resolved};
 
 pub fn discards_output(path: &Path) -> bool {
     path == Path::new("/dev/null")
@@ -30,9 +30,8 @@ fn open_dir_no_symlinks(path: &Path) -> Result<OwnedFd, StructuredDiagnostic> {
     let how = OpenHow::new()
         .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
         .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_MAGICLINKS);
-    let raw = openat2(nix::libc::AT_FDCWD, path, how)
-        .map_err(|e| policy_error(format!("writable root `{}`: {}", path.display(), e.desc())))?;
-    Ok(own_fd(raw))
+    open_at2(None, path, how)
+        .map_err(|e| policy_error(format!("writable root `{}`: {}", path.display(), e.desc())))
 }
 
 fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
@@ -103,23 +102,25 @@ fn open_beneath_ceiling(
     for path in paths {
         let abs = origin.join(path);
         let (index, rel) = select_for_narrow(ceiling, &abs)?;
-        let raw = openat2(ceiling.roots[index].fd.as_raw_fd(), dot_if_empty(&rel), how).map_err(
-            |errno| {
-                if errno == Errno::EXDEV {
-                    policy_error(format!(
-                        "writable path `{}` is outside the session's policy",
-                        abs.display()
-                    ))
-                } else {
-                    policy_error(format!(
-                        "writable path `{}` cannot be resolved: {}",
-                        abs.display(),
-                        errno.desc()
-                    ))
-                }
-            },
-        )?;
-        let fd = own_fd(raw);
+        let fd = open_at2(
+            Some(ceiling.roots[index].fd.as_fd()),
+            dot_if_empty(&rel),
+            how,
+        )
+        .map_err(|errno| {
+            if errno == Errno::EXDEV {
+                policy_error(format!(
+                    "writable path `{}` is outside the session's policy",
+                    abs.display()
+                ))
+            } else {
+                policy_error(format!(
+                    "writable path `{}` cannot be resolved: {}",
+                    abs.display(),
+                    errno.desc()
+                ))
+            }
+        })?;
         let real = fd_path(&fd).unwrap_or_else(|| abs.clone());
         resolved_paths.push(real.clone());
         roots.push(Root {
@@ -393,17 +394,17 @@ impl Place {
     fn descriptor(&self, rel: &Path, flags: OFlag, mode: u32) -> io::Result<OwnedFd> {
         let flags = flags | OFlag::O_CLOEXEC;
         let mode = Mode::from_bits_truncate(mode & 0o7777);
-        let raw = match &self.base {
-            Base::Process => openat(None, dot_if_empty(rel), flags, mode).map_err(io::Error::from),
+        match &self.base {
+            Base::Process => open_at(None, dot_if_empty(rel), flags, mode).map_err(io::Error::from),
             Base::Root(roots, index) => {
                 let how = OpenHow::new()
                     .flags(flags)
                     .mode(mode)
                     .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_MAGICLINKS);
-                openat2(roots.roots[*index].fd.as_raw_fd(), dot_if_empty(rel), how).map_err(escaped)
+                open_at2(Some(roots.roots[*index].fd.as_fd()), dot_if_empty(rel), how)
+                    .map_err(escaped)
             }
-        }?;
-        Ok(own_fd(raw))
+        }
     }
 
     pub fn join(&self, name: impl AsRef<Path>) -> Self {
