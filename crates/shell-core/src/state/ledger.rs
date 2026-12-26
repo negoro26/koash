@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::Permissions;
+use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -7,11 +8,11 @@ use nix::fcntl::OFlag;
 
 use crate::value::{Code, StructuredDiagnostic};
 
-use crate::policy::confine::Gate;
+use crate::policy::confine::{Gate, Removal};
 use crate::state::postimage::{Fingerprint, Postimages};
 use crate::state::undo_store::{Snapshot, SnapshotError, UndoStore};
 
-fn rollback_error(e: std::io::Error) -> StructuredDiagnostic {
+fn rollback_error(e: io::Error) -> StructuredDiagnostic {
     StructuredDiagnostic::from_io(Code::Rollback, &e, None)
 }
 
@@ -31,7 +32,7 @@ const CAPTURE_LIMIT: &str = "capture limit exceeded";
 fn stat_for_capture(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
     }
 }
@@ -62,6 +63,19 @@ fn save_state(
     }
 }
 
+fn save_replaced(store: &mut UndoStore, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
+    store.begin_entry();
+    let mut saved = TxRecord::new(String::new(), String::new());
+    for (root, descend) in absent_paths_first(txs) {
+        walk(vec![root.clone()], |path| {
+            let outcome = saved.capture(store, path)?;
+            Ok(outcome.fresh && outcome.descend && descend)
+        })
+        .ok()?;
+    }
+    Some(saved.preimages)
+}
+
 fn restore_state(gate: &Gate, path: &Path, state: &Preimage) -> Result<(), StructuredDiagnostic> {
     let place = gate.at(path)?;
     match state {
@@ -80,16 +94,23 @@ fn restore_state(gate: &Gate, path: &Path, state: &Preimage) -> Result<(), Struc
             place.chmod(*mode).map_err(rollback_error)
         }
         Preimage::Absent => {
-            match place.metadata(false) {
+            let removed = match place.metadata(false) {
                 Ok(meta) if meta.is_dir() => {
-                    place.remove_tree(path, &mut |_| {});
+                    let mut failed = None;
+                    place.remove_tree(path, &mut |event| {
+                        if let Removal::Failed { error, .. } = event {
+                            failed.get_or_insert(error);
+                        }
+                    });
+                    failed.map_or(Ok(()), Err)
                 }
-                Ok(_) => {
-                    let _ = place.unlink();
-                }
-                Err(_) => {}
+                Ok(_) => place.unlink(),
+                Err(e) => Err(e),
+            };
+            match removed {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(rollback_error(e)),
+                _ => Ok(()),
             }
-            Ok(())
         }
     }
 }
@@ -184,7 +205,7 @@ fn walk(
     let mut pending = roots;
     while let Some(path) = pending.pop() {
         if visit(&path)? {
-            let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+            let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
             for entry in std::fs::read_dir(&path).map_err(unreadable)? {
                 pending.push(entry.map_err(unreadable)?.path());
             }
@@ -393,13 +414,16 @@ impl Ledger {
         {
             gate.at(path)?;
         }
-        let drained: Vec<TxRecord> = self.log.drain(pos..).collect();
-        self.keep_opaque_guard(&drained);
-        let replaced = self.save_replaced(&drained);
-        let restored = drained.iter().map(|t| t.preimages.len()).sum();
-        for (path, pre) in drained.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
+        let undone = &self.log[pos..];
+        let replaced = save_replaced(&mut self.store, undone);
+        let restored = undone.iter().map(|t| t.preimages.len()).sum();
+        // The records hold the only copy of the old contents: they stay until every file is
+        // back, so that a rollback that failed half way can be repeated.
+        for (path, pre) in undone.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
             restore_state(gate, path, pre)?;
         }
+        let drained: Vec<TxRecord> = self.log.drain(pos..).collect();
+        self.keep_opaque_guard(&drained);
         if let Some(replaced) = replaced {
             let record = RedoRecord {
                 txs: drained,
@@ -417,19 +441,6 @@ impl Ledger {
         }
     }
 
-    fn save_replaced(&mut self, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
-        self.store.begin_entry();
-        let mut saved = TxRecord::new(String::new(), String::new());
-        for (root, descend) in absent_paths_first(txs) {
-            walk(vec![root.clone()], |path| {
-                let outcome = saved.capture(&mut self.store, path)?;
-                Ok(outcome.fresh && outcome.descend && descend)
-            })
-            .ok()?;
-        }
-        Some(saved.preimages)
-    }
-
     pub(crate) fn redo_last(
         &mut self,
         gate: &Gate,
@@ -441,12 +452,12 @@ impl Ledger {
         for (path, _) in record.replaced.iter().rev() {
             gate.at(path)?;
         }
-        let Some(record) = self.redo.pop() else {
-            return Ok(None);
-        };
         for (path, state) in record.replaced.iter().rev() {
             restore_state(gate, path, state)?;
         }
+        let Some(record) = self.redo.pop() else {
+            return Ok(None);
+        };
         let restored = record.replaced.len();
         let first = record.txs.first().map(|t| t.id.clone()).unwrap_or_default();
         self.log.extend(record.txs);

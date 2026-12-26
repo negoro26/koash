@@ -262,3 +262,27 @@ undo; echo st=$?; redo; echo st=$?
 ---
 st=0
 st=0
+
+#### undo that cannot remove a new file fails and says so
+## stderr: E_ROLLBACK
+mkdir d; echo new > d/file; chmod 555 d; undo --force; echo st=$?; chmod 755 d; cat --raw d/file
+---
+st=1
+new
+
+#### undo that cannot empty a new folder fails and says so
+## stderr: E_ROLLBACK
+mkdir -p s/in; echo a > s/in/a; cp -r s t; chmod 555 t/in; undo --force; echo st=$?; chmod 755 t/in; cat --raw t/in/a
+---
+st=1
+a
+
+#### undo that failed half way can be repeated
+## setup: mkdir p q; echo one > p/a; echo two > q/b
+## stderr: E_ROLLBACK
+rm q/b p/a; chmod 555 q; undo --force > /dev/null; echo st=$?; chmod 755 q; undo --force > /dev/null; echo st=$?; cat --raw p/a q/b
+---
+st=1
+st=0
+one
+two
