@@ -85,6 +85,7 @@ extern "C" fn end_script(sig: libc::c_int) {
     queue_signal(sig);
     let outlived = sig == libc::SIGINT && WAITING.load(Ordering::Relaxed);
     if LATE.load(Ordering::Relaxed) && !outlived {
+        // SAFETY: this runs in a signal handler; `alarm` is async-signal-safe and takes no pointers.
         unsafe {
             libc::alarm(GRACE_SECONDS);
         }
@@ -94,6 +95,8 @@ extern "C" fn end_script(sig: libc::c_int) {
 extern "C" fn end_late(sig: libc::c_int) {
     match ending_signal() {
         Some(ending) => forward(ending as libc::c_int),
+        // SAFETY: this runs in a signal handler; `signal` and `raise` are async-signal-safe, and
+        // SIG_DFL installs no code.
         None => unsafe {
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
@@ -278,6 +281,8 @@ pub(crate) fn dispose(sig: Signal, to: Disposition) {
             SigSet::empty(),
         ),
     };
+    // SAFETY: `action` is SIG_IGN, an action the kernel returned earlier, or `queue`, `end_script` or
+    // `end_late`, which use atomics, `alarm`, `signal`, `raise` and `forward`: all async-signal-safe.
     let Ok(old) = (unsafe { sigaction(sig, &action) }) else {
         return;
     };
@@ -339,6 +344,8 @@ pub(crate) fn signal_foreground(sig: Signal) {
 
 fn signal_group(pgid: i32, sig: libc::c_int) {
     if pgid > 0 {
+        // SAFETY: killpg takes no pointers. `forward` reaches this from a signal handler: glibc's
+        // killpg is `kill(-pgrp)`, which is async-signal-safe.
         unsafe {
             libc::killpg(pgid, sig);
             libc::killpg(pgid, libc::SIGCONT);
@@ -357,6 +364,8 @@ extern "C" fn forward(sig: libc::c_int) {
         signal_group(slot.load(Ordering::Relaxed), to_jobs);
     }
     signal_group(FOREGROUND.load(Ordering::Relaxed), sig);
+    // SAFETY: this runs in a signal handler; `signal` and `raise` are async-signal-safe, and SIG_DFL
+    // installs no code.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
@@ -376,9 +385,12 @@ pub fn forward_to_jobs(interactive: bool) {
         (false, true) => &[Signal::SIGHUP, Signal::SIGTERM, Signal::SIGINT],
     };
     for &sig in signals {
+        // SAFETY: the handler, `forward`, only loads atomics and calls killpg, signal and raise, all
+        // async-signal-safe.
         if let Ok(old) = unsafe { sigaction(sig, &action) }
             && old.handler() == SigHandler::SigIgn
         {
+            // SAFETY: `old` is the SIG_IGN action the kernel just returned; it runs no code.
             let _ = unsafe { sigaction(sig, &old) };
         }
     }

@@ -37,8 +37,12 @@ fn the_ruleset_ignores_roots_under_dry_run() {
         .expect("dry_run builds a ruleset");
     let target = std::ffi::CString::new(dir.join("made").to_str().unwrap()).unwrap();
     let fd = ruleset.as_raw_fd();
+    // SAFETY: the test harness has other threads, so the child is limited to async-signal-safe calls
+    // and `_exit`s without returning into Rust; the arm below does so.
     let pid = unsafe { libc::fork() };
     match pid {
+        // SAFETY: only prctl, syscall, open, close and _exit run, without allocating; `target` and
+        // `fd` were made before the fork and `ruleset` is still alive.
         0 => unsafe {
             libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
             if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0 {
@@ -57,6 +61,7 @@ fn the_ruleset_ignores_roots_under_dry_run() {
         },
         p if p > 0 => {
             let mut status = 0;
+            // SAFETY: `status` is a live, writable int, and `p` is the child forked above.
             unsafe { libc::waitpid(p, &mut status, 0) };
             let existed = dir.join("made").exists();
             let _ = std::fs::remove_dir_all(&dir);

@@ -50,6 +50,8 @@ fn stdout_columns() -> Option<usize> {
         ws_ypixel: 0,
     };
     let fd = std::io::stdout().as_raw_fd();
+    // SAFETY: TIOCGWINSZ writes one `winsize` through the pointer, and `size` is a live, exclusively
+    // borrowed one. A closed or non-terminal stdout only makes the call fail.
     let rc = unsafe { nix::libc::ioctl(fd, nix::libc::TIOCGWINSZ, &mut size) };
     (rc == 0 && size.ws_col > 0).then_some(usize::from(size.ws_col))
 }

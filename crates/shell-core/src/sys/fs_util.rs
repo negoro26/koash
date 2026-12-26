@@ -56,6 +56,8 @@ pub fn receive_with_fd(
             _ => None,
         })
         .flatten()
+        // SAFETY: the kernel installed each SCM_RIGHTS number in this process during the `recvmsg`
+        // above, and only this iterator sees them, so each gets exactly one owner.
         .map(|raw| unsafe { OwnedFd::from_raw_fd(raw) });
     Ok((received, descriptors.next()))
 }
@@ -289,6 +291,8 @@ pub(crate) fn reflink_range(
         src_length,
         dest_offset,
     };
+    // SAFETY: FICLONERANGE reads one `file_clone_range`, whose layout the `repr(C)` `CloneRange`
+    // matches; `range` is live, and the `&File` borrows keep both descriptors open.
     let rc = unsafe { nix::libc::ioctl(dst.as_raw_fd(), FICLONERANGE, &raw const range) };
     Ok(Errno::result(rc).map(drop)?)
 }
@@ -323,6 +327,7 @@ impl Lease {
 }
 
 fn try_lock_exclusive(file: &File) -> bool {
+    // SAFETY: flock takes only integers, and the `&File` borrow keeps the descriptor open.
     let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
     rc == 0
 }
@@ -333,12 +338,16 @@ pub(crate) fn format_time(format: &str, epoch: i64) -> Vec<u8> {
     };
     let broken_down = |at: nix::libc::time_t| {
         let mut tm = std::mem::MaybeUninit::<nix::libc::tm>::uninit();
+        // SAFETY: `at` is a live `time_t` and `tm` is writable space for one `tm`.
         let done = unsafe { nix::libc::localtime_r(&at, tm.as_mut_ptr()) };
+        // SAFETY: a non-null return means localtime_r filled `tm`.
         (!done.is_null()).then(|| unsafe { tm.assume_init() })
     };
     let mut buffer = [0u8; STRFTIME_BUFFER];
     let len = broken_down(epoch)
         .or_else(|| broken_down(0))
+        // SAFETY: `buffer` is writable for the length passed, `format` is a NUL-terminated
+        // `CString`, and `tm` was initialised by localtime_r.
         .map_or(0, |tm| unsafe {
             nix::libc::strftime(
                 buffer.as_mut_ptr().cast(),

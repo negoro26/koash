@@ -681,7 +681,7 @@
    "SandboxPolicy::same_write_scope": "4e081c8d420d139c",
    "fn add_rule": "0aebb350be0cc4f9",
    "fn cap_abi": "269b7225115bb09f",
-   "fn confine_process": "7f079adb8b9a0cd2",
+   "fn confine_process": "cd1419b443c7f7f6",
    "fn probe_landlock_abi": "c41c4ff8b5ff5bdf",
    "fn resolved": "dddbe8e9ad22d48f",
    "struct SandboxPolicy": "a8ccbbbd23e229bb"

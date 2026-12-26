@@ -257,10 +257,12 @@ struct Lifted {
 }
 
 pub fn duplicate_from(fd: BorrowedFd<'_>, lowest: i32) -> std::io::Result<OwnedFd> {
+    // SAFETY: F_DUPFD_CLOEXEC takes only integers, and the `BorrowedFd` keeps `fd` open for the call.
     let copy = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, lowest) };
     if copy < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: a non-negative F_DUPFD_CLOEXEC result is a new descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
@@ -343,10 +345,13 @@ pub fn restart_in_cgroup(
         list.iter().map(|text| text.as_ptr()).chain(null).collect()
     };
     let (argv, envp) = (pointers(args), pointers(env));
+    // SAFETY: `clone_args` holds only integers, so all zero bytes are a valid value.
     let mut request: libc::clone_args = unsafe { std::mem::zeroed() };
     request.flags = CLONE_INTO_CGROUP;
     request.exit_signal = libc::SIGCHLD as u64;
     request.cgroup = cgroup.as_raw_fd() as u64;
+    // SAFETY: `request` is live and the size passed is its own; the borrowed `cgroup` is open. With
+    // no CLONE_VM the child gets a copy of memory, and it only runs the block below.
     let pid = unsafe {
         libc::syscall(
             libc::SYS_clone3,
@@ -355,6 +360,9 @@ pub fn restart_in_cgroup(
         )
     };
     if pid == 0 {
+        // SAFETY: only sigemptyset, sigprocmask, signal, dup2, execve and _exit run, all
+        // async-signal-safe; argv and envp are null-terminated and point into `args` and `env`,
+        // which the child's copy of memory still holds. Nothing here allocates or locks.
         unsafe {
             let mut open: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut open);
@@ -518,6 +526,9 @@ pub fn adopt_descriptors(session: &mut Session, below: i32) {
         if !is_inherited(fd) {
             continue;
         }
+        // SAFETY: the one caller (`--state-fd` startup in shell-cli) passes 3..STATE_FD before any
+        // script runs; an open descriptor there without close-on-exec came across exec, and no
+        // Rust value owns it (std and the startup path open with close-on-exec).
         let owned = unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             OwnedFd::from_raw_fd(fd)
@@ -528,6 +539,7 @@ pub fn adopt_descriptors(session: &mut Session, below: i32) {
 }
 
 fn is_inherited(fd: RawFd) -> bool {
+    // SAFETY: F_GETFD takes no pointers; a number that is not open only returns EBADF.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     flags >= 0 && flags & libc::FD_CLOEXEC == 0
 }
@@ -606,8 +618,10 @@ fn finished(status: WaitStatus) -> Option<(Pid, Status)> {
 }
 
 fn end_of(pid: Pid) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and a flags word, no pointers; a dead pid only returns an error.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0) };
     let fd = RawFd::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+    // SAFETY: a non-negative pidfd_open result is a new descriptor that nothing else owns.
     Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 

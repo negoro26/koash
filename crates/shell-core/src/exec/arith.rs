@@ -38,9 +38,11 @@ pub fn plain(mut err: ExpandError) -> ExpandError {
 }
 
 fn plain_int(text: &str) -> Option<i64> {
-    let text = text.trim();
+    let (n, text) = match text.parse::<i64>() {
+        Ok(n) => (n, text),
+        Err(_) => (text.trim().parse().ok()?, text.trim()),
+    };
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let n = text.parse::<i64>().ok()?;
     (digits.len() == 1 || !digits.starts_with('0')).then_some(n)
 }
 
@@ -316,16 +318,14 @@ impl Expander<'_> {
         if !self.has_effects() {
             return Ok(());
         }
-        let text = decimal(value, &mut [0; 20]).to_owned();
+        let mut digits = [0; 20];
+        let text = decimal(value, &mut digits);
+        let vars = &mut self.session.vars;
         match place.key {
-            None => self.assign_scalar(place.name, text, false),
-            Some(key) => {
-                self.session
-                    .vars
-                    .set_element(place.name, key, text, false)?;
-                Ok(())
-            }
+            None => vars.set_scalar_str(place.name, text)?,
+            Some(key) => vars.set_element(place.name, key, text.to_owned(), false)?,
         }
+        Ok(())
     }
 
     pub fn arith_text(&mut self, text: &str) -> Expanded<i64> {

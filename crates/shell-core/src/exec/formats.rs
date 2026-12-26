@@ -1,8 +1,8 @@
-//! What passes between the stages of a pipeline: text, or a table as Arrow batches.
+//! What passes between the stages of a pipeline: text, or a table as a `RecordBatch`.
 //!
 //! A builtin produces a table only if the next reader wants one. Each builtin declares how it
-//! reads and writes (`Signature` and the hooks of `Builtin`); this module is the only place
-//! that combines those declarations into an answer for a whole pipeline.
+//! reads and writes (`Signature` and the hooks of `Builtin`); this module combines them into
+//! an answer for the pipeline. Commands that run as one (`Registry::fuse`) are chosen earlier.
 
 use std::path::PathBuf;
 
@@ -10,6 +10,7 @@ use shell_syntax::ast::{RedirectKind, Redirection, Word, WordPart};
 
 use super::builtin::{Builtin, ReadBound};
 use super::pipeline::{Kind, Stage};
+use super::redirect::writes_file;
 use super::sink::{Sink, Terminal};
 use crate::{Fds, Session, find_executable};
 
@@ -175,17 +176,10 @@ pub(super) fn may_overwrite_files(rest: &[Stage]) -> bool {
             _ => true,
         };
         names_output
-            || stage.redirs.iter().any(|r| {
-                matches!(
-                    r.kind,
-                    RedirectKind::Write
-                        | RedirectKind::Append
-                        | RedirectKind::Clobber
-                        | RedirectKind::ReadWrite
-                        | RedirectKind::WriteBoth
-                        | RedirectKind::AppendBoth
-                ) && !is_dev_null(&r.target)
-            })
+            || stage
+                .redirs
+                .iter()
+                .any(|r| writes_file(r) && !is_dev_null(&r.target))
     })
 }
 
