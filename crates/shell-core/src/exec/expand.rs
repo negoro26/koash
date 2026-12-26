@@ -22,13 +22,22 @@ use super::traps::{current_command, run_exit_trap};
 use super::xtrace;
 use crate::sys::job_signals::ending_signal;
 
+/// What a failed expansion ends, as in bash. `pipeline::failure` applies it; inside a pipeline
+/// of several commands only the stage ends, whatever the kind.
 pub enum Failure {
+    /// `set -u` met this unset variable: ends the script.
     Unbound(String),
+    /// Ends the script with the same status as `Unbound`, for example `${x?message}`.
     Fatal,
+    /// Ends the script with status 1.
     Abort,
+    /// Ends the script under `set -e`, otherwise the rest of the line.
     Errexit,
+    /// Ends the rest of the line, for example a division by zero in `$(( ))`.
     Line,
+    /// Only the command fails.
     Plain,
+    /// A signal that ends the shell arrived during a command substitution.
     Ended,
 }
 
