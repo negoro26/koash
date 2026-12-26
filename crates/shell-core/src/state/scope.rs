@@ -143,6 +143,16 @@ fn is_zero(depth: &u32) -> bool {
     *depth == 0
 }
 
+/// What the parent has already reported about the command that a detached shell runs, so that
+/// the shell does not report it again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shown {
+    /// the DEBUG and ERR traps
+    pub announced: bool,
+    /// the `set -x` line
+    pub traced: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     #[serde(flatten)]
@@ -339,6 +349,14 @@ impl Session {
             identity: Some(self.vars.identity()),
             ..self.snapshot()
         }
+    }
+
+    /// The state for a detached shell whose command the caller has already reported in part.
+    pub(crate) fn handoff_shown(&self, shown: Shown) -> SessionSnapshot {
+        let mut snapshot = self.handoff();
+        snapshot.state.announced = shown.announced;
+        snapshot.state.trace_shown = shown.traced;
+        snapshot
     }
 
     pub(crate) fn handoff_with_jobs(&self) -> SessionSnapshot {

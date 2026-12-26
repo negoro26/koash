@@ -59,3 +59,9 @@ nosuch 2>/dev/null; echo last
 command_not_found_handle() { echo "child $1"; return 6; }
 export -f command_not_found_handle
 /proc/$$/exe -c 'nosuch; echo $?'
+
+#### a handler for missing commands that turns on tracing
+## stdin
+exec 2>&1
+command_not_found_handle() { set -x; echo first; echo second; }
+missing-command

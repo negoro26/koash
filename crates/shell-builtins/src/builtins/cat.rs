@@ -58,8 +58,24 @@ builtin!(
     reads_input = reads_input,
     streams_stdin = streams_stdin,
     system_text = system_text,
+    relays_stdin = relays_stdin,
+    raw_option = raw_option,
     output_files = output_files
 );
+
+fn relays_stdin(args: &[String]) -> bool {
+    args.is_empty()
+}
+
+fn raw_option(session: &Session, args: &[String]) -> Option<&'static str> {
+    let parsed = Args::parse(&SIGNATURE, args).ok()?;
+    let special = |operand: &str| {
+        operand != "-"
+            && std::fs::metadata(session.resolve_path(operand))
+                .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+    };
+    (!parsed.has("raw") && parsed.operands.iter().any(|o| special(o))).then_some("--raw")
+}
 
 fn system_text(args: &[String]) -> bool {
     Args::parse(&SIGNATURE, args)
