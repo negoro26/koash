@@ -3,12 +3,14 @@
     reason = "test fixtures are built in private temp dirs and helper programs are spawned directly"
 )]
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
@@ -144,6 +146,31 @@ fn names(dir: &Path) -> Result<Vec<String>, std::io::Error> {
     std::fs::read_dir(dir)?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect()
+}
+
+/// Linux gives a user with many open pipes new ones of one or two pages instead of sixteen.
+#[test]
+fn text_larger_than_a_small_pipe_reaches_a_program() -> Test {
+    let mut held = Vec::new();
+    let small = loop {
+        let pipe = std::io::pipe()?;
+        let holds = fcntl(pipe.1.as_raw_fd(), FcntlArg::F_GETPIPE_SZ)?;
+        if holds <= 8192 || held.len() == 400 {
+            break holds <= 8192;
+        }
+        let _ = fcntl(pipe.1.as_raw_fd(), FcntlArg::F_SETPIPE_SZ(1 << 20));
+        held.push(pipe);
+    };
+    assert!(small, "could not use up the pipe budget of this user");
+    let dir = Scratch::new("small-pipe")?;
+    let script =
+        "printf '%020000d' 1 | /usr/bin/wc -c; /usr/bin/wc -c <<< \"$(printf '%020000d' 1)\"";
+    let out = hermetic("timeout", &dir)
+        .args(["10", KOA, "-c", script])
+        .output()?;
+    drop(held);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "20000\n20001\n");
+    Ok(())
 }
 
 #[test]

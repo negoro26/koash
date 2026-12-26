@@ -15,6 +15,7 @@ use crate::{
     ChildGroup, Endpoint, ExternalSpec, Fds, JobState, Last, Session, SpawnError, Stream,
     WriteFaults, group_stopped, replace_process, resume_group, spawn_external, wait_foreground,
 };
+use nix::fcntl::{FcntlArg, fcntl};
 use nix::unistd::Pid;
 use shell_syntax::Span;
 use shell_syntax::ast::Pipeline;
@@ -26,7 +27,6 @@ use super::pipeline::{Ctx, Kind, Stage};
 use super::sink::{Sink, write_endpoint};
 
 const STOP_POLL: Duration = Duration::from_millis(50);
-const FITS_PIPE_BUFFER: usize = 32 * 1024;
 const EXEC_USAGE: &str = "usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]";
 
 pub(crate) enum Link {
@@ -100,7 +100,10 @@ fn feed<'scope, 'env>(
         return Ok(None);
     }
     let (reader, writer) = pipe()?;
-    if bytes.len() <= FITS_PIPE_BUFFER {
+    // Nobody reads yet, so only what the pipe holds may be written here. That is not always
+    // 64 KiB: a user with many open pipes gets new ones of one or two pages.
+    let holds = fcntl(writer.as_raw_fd(), FcntlArg::F_GETPIPE_SZ).unwrap_or(0);
+    if usize::try_from(holds).is_ok_and(|holds| bytes.len() <= holds) {
         let _ = File::from(writer).write_all(&bytes);
         return Ok(Some(reader));
     }
