@@ -145,38 +145,38 @@ fn route(session: &Session, stage: &Stage, incoming: &Link) -> Route {
     }
 }
 
-/// Makes the previous stage's output the standard input. A builtin takes it as a value instead.
-fn connect_input(incoming: Link, native: bool, fds: &mut Fds) -> Link {
-    match incoming {
-        Link::Value(_) if native => {
-            fds.set(0, Endpoint::Null);
-            incoming
+impl Wired {
+    /// Makes the previous stage's output the standard input. A builtin takes it as a value instead.
+    #[inline(always)]
+    fn connect_input(&mut self, incoming: Link, native: bool) {
+        match incoming {
+            Link::None => {}
+            Link::Value(_) if native => {
+                self.fds.set(0, Endpoint::Null);
+                self.input = incoming;
+            }
+            Link::Pipe(_) if native => self.input = incoming,
+            Link::Value(value) => {
+                let bytes = ByteSource::new(value.into_text_bytes());
+                self.fds.set(0, Endpoint::Bytes(bytes));
+            }
+            Link::Pipe(fd) => self.fds.set(0, Endpoint::File(Arc::new(fd))),
         }
-        Link::Pipe(_) if native => incoming,
-        Link::Value(value) => {
-            fds.set(0, Endpoint::Bytes(ByteSource::new(value.into_text_bytes())));
-            Link::None
-        }
-        Link::Pipe(fd) => {
-            fds.set(0, Endpoint::File(Arc::new(fd)));
-            Link::None
-        }
-        Link::None => Link::None,
     }
-}
 
-fn open_output(route: &Route, last: bool, fds: &mut Fds) -> Result<Output, SpawnError> {
-    if last {
-        return Ok(Output::Inherited);
+    /// Opens the way to the next stage.
+    fn open_output(&mut self, route: &Route) -> Result<(), SpawnError> {
+        if let Route::Program(_) = route {
+            let (reader, writer) = pipe()?;
+            self.fds.set(1, Endpoint::File(Arc::new(writer)));
+            self.output = Output::Pipe(reader);
+        } else {
+            let (endpoint, captured) = Endpoint::buffer();
+            self.fds.set(1, endpoint.clone());
+            self.output = Output::Buffer(endpoint, captured);
+        }
+        Ok(())
     }
-    if let Route::Program(_) = route {
-        let (reader, writer) = pipe()?;
-        fds.set(1, Endpoint::File(Arc::new(writer)));
-        return Ok(Output::Pipe(reader));
-    }
-    let (endpoint, captured) = Endpoint::buffer();
-    fds.set(1, endpoint.clone());
-    Ok(Output::Buffer(endpoint, captured))
 }
 
 impl<'r> Runner<'r, '_, '_> {
@@ -184,11 +184,13 @@ impl<'r> Runner<'r, '_, '_> {
         self.stages.len() == 1
     }
 
+    #[inline]
     fn settle(&mut self, status: Status) {
         self.link = Link::Value(Value::Empty);
         self.exits.push(Exit::Done(status));
     }
 
+    #[inline(always)]
     fn step(&mut self, session: &mut Session, at: usize) {
         let stage = &self.stages[at];
         let last = at + 1 == self.stages.len();
@@ -196,16 +198,17 @@ impl<'r> Runner<'r, '_, '_> {
         let carried = std::mem::take(&mut self.inherited);
         let route = route(session, stage, &incoming);
 
-        let mut fds = self.ambient.clone();
-        let input = connect_input(incoming, matches!(route, Route::Native(_)), &mut fds);
-        let output = match open_output(&route, last, &mut fds) {
-            Ok(output) => output,
-            Err(SpawnError { status, diag }) => {
-                self.plan.sink.diag(&diag);
-                return self.settle(status);
-            }
+        let mut wired = Wired {
+            fds: self.ambient.clone(),
+            input: Link::None,
+            output: Output::Inherited,
         };
-        if let Err(err) = redirect::apply(session, self.plan.ctx, &mut fds, stage.redirs) {
+        wired.connect_input(incoming, matches!(route, Route::Native(_)));
+        if !last && let Err(SpawnError { status, diag }) = wired.open_output(&route) {
+            self.plan.sink.diag(&diag);
+            return self.settle(status);
+        }
+        if let Err(err) = redirect::apply(session, self.plan.ctx, &mut wired.fds, stage.redirs) {
             let out = failure(session, self.plan.ctx, &err, self.single());
             self.fatal |= out.flow == Flow::Exit;
             return self.settle(out.status);
@@ -214,15 +217,12 @@ impl<'r> Runner<'r, '_, '_> {
             Route::Assign => self.assign(session, stage),
             Route::Redirect => {
                 if self.single() {
-                    session.fds = fds;
+                    session.fds = wired.fds;
                 }
                 self.settle(Status::OK);
             }
-            Route::Native(builtin) => {
-                let wired = Wired { fds, input, output };
-                self.native(session, at, builtin, wired, carried);
-            }
-            Route::Program(writes) => self.program(session, stage, &writes, output, &fds),
+            Route::Native(builtin) => self.native(session, at, builtin, &mut wired, carried),
+            Route::Program(writes) => self.program(session, stage, &writes, wired),
         }
     }
 
@@ -236,23 +236,21 @@ impl<'r> Runner<'r, '_, '_> {
         self.settle(end.status);
     }
 
+    // called once per command: inlined, or the large values it is handed get copied
+    #[inline(always)]
     fn native(
         &mut self,
         session: &mut Session,
         at: usize,
         builtin: &'static dyn Builtin,
-        wired: Wired,
+        wired: &mut Wired,
         carried: Status,
     ) {
-        let Wired {
-            mut fds,
-            mut input,
-            output,
-        } = wired;
+        let Wired { fds, input, output } = wired;
         let (stage, plan, single) = (&self.stages[at], self.plan, self.single());
-        let sink = Sink::from_fds(&fds, plan.ctx.terminal);
+        let sink = Sink::from_fds(fds, plan.ctx.terminal);
         // a redirection may have taken descriptor 1 away from the next stage
-        let piped = matches!(&output, Output::Buffer(buffer, _)
+        let piped = matches!(output, Output::Buffer(buffer, _)
             if fds.get(1).is_some_and(|e| e.same(buffer)));
         let rest = &self.stages[at + 1..];
         fds.want_text(if piped {
@@ -268,15 +266,16 @@ impl<'r> Runner<'r, '_, '_> {
         let watch = self.launched.pgid.filter(|_| session.interactive());
         if piped
             && watch.is_none()
-            && let Some(reader) = self.bypass(session, at, builtin, &mut input, &fds)
+            && let Some(reader) = self.bypass(session, at, builtin, input, fds)
         {
             return self.hand_on(reader, carried);
         }
 
-        let result = builtin_input(builtin, stage, input, &mut fds, &self.ambient, watch, plan)
+        let input = std::mem::replace(input, Link::None);
+        let result = builtin_input(builtin, stage, input, fds, &self.ambient, watch, plan)
             .and_then(|value| {
                 isolated(session, !single, Ok(Value::Empty), |session| {
-                    run_native(session, builtin, stage, value, &fds, plan.ctx, single)
+                    run_native(session, builtin, stage, value, fds, plan.ctx, single)
                 })
             });
         let reports = session.take_reports();
@@ -304,16 +303,16 @@ impl<'r> Runner<'r, '_, '_> {
             }
         };
         let status = sink.settle(stage.label(), builtin.signature().write_error, status);
-        self.settle(status);
-        if let Output::Buffer(_, written) = &output {
+        self.exits.push(Exit::Done(status));
+        if let Output::Buffer(_, written) = output {
             let mut bytes = std::mem::take(&mut *written.lock().unwrap_or_else(|p| p.into_inner()));
             if !bytes.is_empty() {
                 bytes.extend(produced.map(Value::into_text_bytes).unwrap_or_default());
                 produced = Some(Value::Bytes(bytes));
             }
         }
-        if let Some(value) = produced {
-            self.link = Link::Value(value);
+        if !matches!(output, Output::Inherited) {
+            self.link = Link::Value(produced.unwrap_or(Value::Empty));
         }
     }
 
@@ -356,10 +355,9 @@ impl<'r> Runner<'r, '_, '_> {
         session: &mut Session,
         stage: &Stage,
         writes: &[PathBuf],
-        output: Output,
-        fds: &Fds,
+        Wired { fds, output, .. }: Wired,
     ) {
-        let sink = Sink::from_fds(fds, self.plan.ctx.terminal);
+        let sink = Sink::from_fds(&fds, self.plan.ctx.terminal);
         if let Kind::External(Some(notice)) = &stage.kind {
             sink.stderr_line(notice);
         }
@@ -374,7 +372,7 @@ impl<'r> Runner<'r, '_, '_> {
             }
         };
         let stage = handler.as_ref().unwrap_or(stage);
-        match launch_external(session, stage, fds, self.plan, &mut self.launched) {
+        match launch_external(session, stage, &fds, self.plan, &mut self.launched) {
             Ok(()) => {
                 for path in writes {
                     session.record_mutation(path.to_string_lossy().to_string());
