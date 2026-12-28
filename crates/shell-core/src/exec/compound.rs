@@ -9,7 +9,6 @@ use shell_syntax::ast::{
 use super::cond;
 use super::coproc;
 use super::expand::{globs, iter_default_ifs};
-use super::fast_loop;
 use super::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
 use super::redirect;
 use super::select;
@@ -331,7 +330,8 @@ fn for_in(
             Err(out) => return out,
         };
         if session.vars.ifs() == " \t\n" && !globs(&output, &session.options) {
-            return run_for_default_ifs(session, var, body, ctx, &output, head);
+            let mut items = iter_default_ifs(&output);
+            return run_for_strs(session, var, body, ctx, &mut items, head);
         }
         let (items, _lease) = match expand(session, ctx, true, |e| {
             let mut out = Vec::new();
@@ -358,35 +358,6 @@ fn for_in(
     run_for_strs(session, var, body, ctx, &mut iter, head)
 }
 
-fn run_for_default_ifs(
-    session: &mut Session,
-    var: &Name,
-    body: &[ListItem],
-    ctx: &Ctx<'_>,
-    output: &str,
-    head: impl FnMut(&mut Session) -> Run<()>,
-) -> Outcome {
-    if let Some(outcome) = fast_loop::try_for_default_ifs(session, var, body, ctx, output) {
-        return outcome;
-    }
-    let mut items = iter_default_ifs(output);
-    iterate_for_strs(session, var, body, ctx, &mut items, Status::OK, head)
-}
-
-fn run_for_strs<'a>(
-    session: &mut Session,
-    var: &Name,
-    body: &[ListItem],
-    ctx: &Ctx<'_>,
-    items: &mut impl Iterator<Item = &'a str>,
-    head: impl FnMut(&mut Session) -> Run<()>,
-) -> Outcome {
-    if let Some(outcome) = fast_loop::try_for_strs(session, var, body, ctx, items) {
-        return outcome;
-    }
-    iterate_for_strs(session, var, body, ctx, items, Status::OK, head)
-}
-
 pub(super) fn assign_loop_var(s: &mut Session, var: &Name, item: &str, ctx: &Ctx<'_>) -> Run<()> {
     let assigned = if s.vars.reference(var.as_str()).is_some() {
         s.vars.refer(var, item)
@@ -400,20 +371,18 @@ pub(super) fn assign_loop_var(s: &mut Session, var: &Name, item: &str, ctx: &Ctx
     })
 }
 
-pub(super) fn iterate_for_strs<'a>(
+fn run_for_strs<'a>(
     session: &mut Session,
     var: &Name,
     body: &[ListItem],
     ctx: &Ctx<'_>,
     items: &mut impl Iterator<Item = &'a str>,
-    initial: Status,
     mut head: impl FnMut(&mut Session) -> Run<()>,
 ) -> Outcome {
-    iterate_from(
+    iterate(
         session,
         ctx,
         body,
-        initial,
         |s| {
             let Some(item) = items.next() else {
                 return Ok(false);
@@ -424,87 +393,6 @@ pub(super) fn iterate_for_strs<'a>(
         },
         |_| Ok(()),
     )
-}
-
-pub(super) fn iterate_from(
-    session: &mut Session,
-    ctx: &Ctx<'_>,
-    body: &[ListItem],
-    mut status: Status,
-    mut head: impl FnMut(&mut Session) -> Run<bool>,
-    mut tail: impl FnMut(&mut Session) -> Run<()>,
-) -> Outcome {
-    session.begin_loop();
-    let out = loop {
-        if killed(session) {
-            break status_of(session, Flow::Exit);
-        }
-        match head(session) {
-            Ok(true) => {}
-            Ok(false) => break finished(session, status),
-            Err(out) => break out,
-        }
-        let flow = run_list(session, body, ctx);
-        status = session.last_status;
-        match flow {
-            Flow::Next | Flow::Continue(0 | 1) => {}
-            Flow::Break(0 | 1) => break finished(session, status),
-            Flow::Break(n) => {
-                break Outcome {
-                    status,
-                    flow: Flow::Break(n - 1),
-                };
-            }
-            Flow::Continue(n) => {
-                break Outcome {
-                    status,
-                    flow: Flow::Continue(n - 1),
-                };
-            }
-            Flow::Return | Flow::Exit | Flow::Abort => break Outcome { status, flow },
-        }
-        if let Err(out) = tail(session) {
-            break out;
-        }
-    };
-    session.end_loop();
-    out
-}
-
-pub(super) fn resume_after_body_fail(
-    session: &mut Session,
-    body: &[ListItem],
-    start_idx: usize,
-    ctx: &Ctx<'_>,
-    head: impl FnMut(&mut Session) -> Run<bool>,
-    mut tail: impl FnMut(&mut Session) -> Run<()>,
-) -> Outcome {
-    session.begin_loop();
-    let flow = run_list(session, &body[start_idx..], ctx);
-    let status = session.last_status;
-    let early = match flow {
-        Flow::Next | Flow::Continue(0 | 1) => None,
-        Flow::Break(0 | 1) => Some(finished(session, status)),
-        Flow::Break(n) => Some(Outcome {
-            status,
-            flow: Flow::Break(n - 1),
-        }),
-        Flow::Continue(n) => Some(Outcome {
-            status,
-            flow: Flow::Continue(n - 1),
-        }),
-        Flow::Return | Flow::Exit | Flow::Abort => Some(Outcome { status, flow }),
-    };
-    if let Some(out) = early {
-        session.end_loop();
-        return out;
-    }
-    if let Err(out) = tail(session) {
-        session.end_loop();
-        return out;
-    }
-    session.end_loop();
-    iterate_from(session, ctx, body, status, head, tail)
 }
 
 #[cold]
@@ -535,9 +423,6 @@ fn arith_for(
     ctx: &Ctx<'_>,
     compound: &Compound,
 ) -> Outcome {
-    if let Some(outcome) = fast_loop::try_arith_for(session, init, cond, step, body, ctx) {
-        return outcome;
-    }
     let run = |s: &mut Session, at: usize, expr: Option<&Arith>| {
         if s.options.xtrace || s.debug_armed() {
             return watched_part(s, compound, ctx, at, expr);

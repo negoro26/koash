@@ -7,7 +7,6 @@ mod coproc;
 pub mod detach;
 pub mod diagnostics;
 pub mod expand;
-mod fast_loop;
 mod formats;
 pub mod pipeline;
 pub mod quote;
