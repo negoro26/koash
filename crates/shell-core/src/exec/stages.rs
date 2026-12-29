@@ -600,7 +600,13 @@ fn builtin_input(
     }
     match input {
         Link::Value(value) => Ok(value),
-        Link::Pipe(_) if !reads => Ok(Value::Empty),
+        // `read`, `mapfile` and the like take what they need from descriptor 0 themselves
+        Link::Pipe(fd) if !reads => {
+            if !redirects_stdin(stage.redirs) {
+                fds.set(0, Endpoint::File(Arc::new(fd)));
+            }
+            Ok(Value::Empty)
+        }
         Link::Pipe(fd) => {
             if stream && watch.is_none() {
                 fds.set(0, Endpoint::File(Arc::new(fd)));
