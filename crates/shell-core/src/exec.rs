@@ -28,7 +28,9 @@ pub use builtin::{
 };
 pub use detach::STATE_FD;
 pub use expand::expand_words_without_effects;
-pub use pipeline::{Ctx, Flow, NETWORK_COMMANDS, Stage, run_parsed, run_program, run_text};
+pub use pipeline::{
+    Ctx, Flow, NETWORK_COMMANDS, Stage, run_last_program, run_parsed, run_program, run_text,
+};
 pub use redirect::writes_file;
 pub use sink::{Base, Sink, StreamOut, Terminal, TerminalRender, open_stdin_reader};
 pub use traps::finish;

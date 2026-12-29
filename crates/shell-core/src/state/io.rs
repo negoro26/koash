@@ -1,7 +1,8 @@
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::stat::{SFlag, fstat};
@@ -95,14 +96,66 @@ pub enum Endpoint {
     Null,
     Tty(Stream),
     Rpc(Arc<RpcOut>),
-    Buffer(Arc<Mutex<Vec<u8>>>),
+    Buffer(Arc<Capture>),
     File(Arc<OwnedFd>),
     Bytes(Arc<ByteSource>),
 }
 
+/// The output of a `$( )` or of a builtin before a pipe. A program in the background writes to it
+/// through a pipe of its own and may outlive the command that started it.
+#[derive(Debug, Default)]
+pub struct Capture {
+    state: Mutex<Captured>,
+    closed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    writers: usize,
+}
+
+/// Counts as a writer of the capture until it is dropped.
+pub(crate) struct CaptureWriter(Arc<Capture>);
+
+impl Drop for CaptureWriter {
+    fn drop(&mut self) {
+        self.0.lock().writers -= 1;
+        self.0.closed.notify_all();
+    }
+}
+
+impl Capture {
+    fn lock(&self) -> MutexGuard<'_, Captured> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) {
+        self.lock().bytes.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn writer(self: &Arc<Self>) -> CaptureWriter {
+        self.lock().writers += 1;
+        CaptureWriter(Arc::clone(self))
+    }
+
+    /// The whole output, once every writer has closed its end or `stop` says not to wait for them.
+    pub(crate) fn finish(&self, stop: impl Fn() -> bool) -> Vec<u8> {
+        const LOOK_UP: Duration = Duration::from_millis(50);
+        let mut state = self.lock();
+        while state.writers > 0 && !stop() {
+            (state, _) = self
+                .closed
+                .wait_timeout(state, LOOK_UP)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        std::mem::take(&mut state.bytes)
+    }
+}
+
 impl Endpoint {
-    pub fn buffer() -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let buf = Arc::new(Mutex::new(Vec::new()));
+    pub fn buffer() -> (Self, Arc<Capture>) {
+        let buf = Arc::new(Capture::default());
         (Self::Buffer(Arc::clone(&buf)), buf)
     }
 

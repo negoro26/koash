@@ -93,7 +93,8 @@ fn source_file(
     }
     warn(session, &program, sink.terminal());
     let withheld = traps::enter_source(session);
-    let flow = session.trace_deeper(|s| run_parsed(s, &program, 1, sink.terminal(), registry));
+    let flow =
+        session.trace_deeper(|s| run_parsed(s, &program, 1, sink.terminal(), registry, false));
     traps::resume(session, withheld);
     session.vars.pop_frame();
     session.end_call();

@@ -268,7 +268,7 @@ hi
 #### a function in the environment is ignored when a second line follows it
 ## stderr: W_FUNC
 env 'BASH_FUNC_f%%=() { echo hi; }
-echo more' /proc/$$/exe -c 'declare -F; f 2>/dev/null; echo $?'
+echo more' /proc/$$/exe -c 'declare -F; f 2>/dev/null; echo $?'; :
 ---
 127
 
@@ -400,3 +400,16 @@ sleep 0 & sleep 0.2; kill %1; echo $?; kill -0 %+; echo $?; kill %sleep; echo $?
 0
 0
 0
+
+#### killing a job ends the program that its last command started
+left() { /usr/bin/sleep 0.2; if /usr/bin/pgrep -fx "/usr/bin/sleep 7[0-9].$$" > /dev/null; then echo left; /usr/bin/pkill -fx "/usr/bin/sleep 7[0-9].$$"; else echo gone; fi; }
+n=$$; ( cd /; /usr/bin/sleep 70.$n ) & /usr/bin/sleep 0.2; kill $!; wait $!; echo $?; left
+serve() { /usr/bin/sleep 71.$n; }; serve & /usr/bin/sleep 0.2; kill $!; wait $!; echo $?; left
+cd / && X=1 /usr/bin/sleep 72.$n > /dev/null & /usr/bin/sleep 0.2; kill -KILL $!; wait $!; echo $?; left
+---
+143
+gone
+143
+gone
+137
+gone

@@ -5,7 +5,7 @@
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nix::unistd::Pid;
 use shell_syntax::ast::Pipeline;
@@ -25,7 +25,7 @@ use super::wiring::{
     Copying, Launched, Link, Plan, Tracked, any_open_for_output, copy_files, finish_foreground,
     launch_external, pipe, read_fd, read_pipe_watching,
 };
-use crate::state::io::own_stdin;
+use crate::state::io::{Capture, own_stdin};
 use crate::state::scope::Shown;
 use crate::sys::exec::names_no_file;
 use crate::sys::job_signals::{ending_signal, was_cut_short};
@@ -60,7 +60,7 @@ enum Route {
 /// Where a stage writes before its own redirections apply.
 enum Output {
     Inherited,
-    Buffer(Endpoint, Arc<Mutex<Vec<u8>>>),
+    Buffer(Endpoint, Arc<Capture>),
     Pipe(OwnedFd),
 }
 
@@ -305,7 +305,8 @@ impl<'r> Runner<'r, '_, '_> {
         let status = sink.settle(stage.label(), builtin.signature().write_error, status);
         self.exits.push(Exit::Done(status));
         if let Output::Buffer(_, written) = output {
-            let mut bytes = std::mem::take(&mut *written.lock().unwrap_or_else(|p| p.into_inner()));
+            let mut bytes =
+                written.finish(|| session.kill.is_killed() || ending_signal().is_some());
             if !bytes.is_empty() {
                 bytes.extend(produced.map(Value::into_text_bytes).unwrap_or_default());
                 produced = Some(Value::Bytes(bytes));

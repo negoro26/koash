@@ -104,6 +104,7 @@ pub struct Stage<'a> {
     pub(crate) assigns: &'a [Assignment],
     pub(crate) arrays: Vec<Assignment>,
     pub(crate) replaces: bool,
+    /// The shell ends with this command, so a program may take its place: `exec`, or nothing follows.
     pub(crate) then_exit: bool,
     pub(crate) exec_options: Option<Result<ExecOptions, String>>,
     pub(crate) fused: Option<Box<dyn FusedStage>>,
@@ -238,6 +239,26 @@ pub fn run_program(
     sink: &Base,
     registry: &'static dyn Registry,
 ) -> Status {
+    run_program_as(session, program, sink, registry, false)
+}
+
+/// Like `run_program`, for a process that ends with the program.
+pub fn run_last_program(
+    session: &mut Session,
+    program: &Program,
+    sink: &Base,
+    registry: &'static dyn Registry,
+) -> Status {
+    run_program_as(session, program, sink, registry, true)
+}
+
+fn run_program_as(
+    session: &mut Session,
+    program: &Program,
+    sink: &Base,
+    registry: &'static dyn Registry,
+    is_last: bool,
+) -> Status {
     session.fds.install_base(sink.endpoints());
     session.fds.faults().clear();
     warn(session, program, sink.terminal());
@@ -246,7 +267,7 @@ pub fn run_program(
         notices.stderr_line(&notice);
     }
     let line = session.vars.take_first_line();
-    run_parsed(session, program, line, sink.terminal(), registry);
+    run_parsed(session, program, line, sink.terminal(), registry, is_last);
     if let Some(item) = program.items.last()
         && session.exit_requested().is_none()
         && session.traps.used()
@@ -265,12 +286,13 @@ pub fn run_parsed(
     line: u32,
     terminal: Terminal,
     registry: &'static dyn Registry,
+    is_last: bool,
 ) -> Flow {
     let ctx = Ctx::from_line(terminal, registry, &program.source, line);
     let items = &program.items;
     let mut at = 0;
     loop {
-        let flow = run_items(session, &items[at..], &ctx, &mut at);
+        let flow = run_from(session, &items[at..], &ctx, &mut at, is_last);
         if flow != Flow::Abort {
             return flow;
         }
@@ -300,7 +322,9 @@ pub fn run_text(
 ) -> Result<Flow, StructuredDiagnostic> {
     let program = session.parse_whole(text)?;
     warn(session, &program, terminal);
-    Ok(run_parsed(session, &program, line, terminal, registry))
+    Ok(run_parsed(
+        session, &program, line, terminal, registry, false,
+    ))
 }
 
 pub(crate) fn stop(session: &mut Session, status: Status) -> Flow {
@@ -330,21 +354,44 @@ pub(crate) fn is_checked(pipeline: &Pipeline) -> bool {
 }
 
 pub(crate) fn run_list(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>) -> Flow {
-    run_items(session, items, ctx, &mut 0)
+    run_items(session, items, ctx, false)
 }
 
-fn run_items(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut usize) -> Flow {
+/// Runs a list. `is_last` says that this process has nothing to do after it, so that its last
+/// program may take the place of the process.
+pub(super) fn run_items(
+    session: &mut Session,
+    items: &[ListItem],
+    ctx: &Ctx<'_>,
+    is_last: bool,
+) -> Flow {
+    run_from(session, items, ctx, &mut 0, is_last)
+}
+
+fn run_from(
+    session: &mut Session,
+    items: &[ListItem],
+    ctx: &Ctx<'_>,
+    at: &mut usize,
+    is_last: bool,
+) -> Flow {
     if let Err(diag) = session.enter(1) {
         report(session, ctx, &diag);
         session.last_status = Status::FAILURE;
         return stop(session, Status::FAILURE);
     }
-    let flow = run_each(session, items, ctx, at);
+    let flow = run_each(session, items, ctx, at, is_last);
     session.leave(1);
     flow
 }
 
-fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut usize) -> Flow {
+fn run_each(
+    session: &mut Session,
+    items: &[ListItem],
+    ctx: &Ctx<'_>,
+    at: &mut usize,
+    is_last: bool,
+) -> Flow {
     let base = *at;
     let mut prev_op: Option<ListOp> = None;
     for (index, item) in items.iter().enumerate() {
@@ -385,8 +432,14 @@ fn run_each(session: &mut Session, items: &[ListItem], ctx: &Ctx<'_>, at: &mut u
             session.begin_condition();
         }
         let opened = session.procsubst.len();
+        let is_last = is_last
+            && index + 1 == items.len()
+            && !background
+            && !guarded
+            && item.pipeline.timed.is_none()
+            && session.nothing_left_to_do();
         let end = timing::measure(session, ctx.terminal, item.pipeline.timed, |s| {
-            run_pipeline(s, &item.pipeline, background, ctx)
+            run_pipeline(s, &item.pipeline, background, ctx, is_last)
         });
         for fd in session.procsubst.drain(opened..) {
             session.fds.close(fd);
@@ -513,6 +566,7 @@ pub(crate) fn run_pipeline(
     pipeline: &Pipeline,
     background: bool,
     ctx: &Ctx<'_>,
+    is_last: bool,
 ) -> Outcome {
     if pipeline.commands.is_empty() {
         return Outcome::of(Status::from_success(!pipeline.negated));
@@ -574,13 +628,16 @@ pub(crate) fn run_pipeline(
             Err(diag) => return failure(session, ctx, &ExpandError::from(diag), false),
         }
     }
+    if let [stage] = stages.as_mut_slice() {
+        stage.then_exit |= is_last && matches!(stage.kind, Kind::External(_));
+    }
     let alone = match stages.as_slice() {
         [stage] => match &stage.kind {
             Kind::Inline(inline @ (Inline::Function(_) | Inline::Compound(_))) => {
                 let label = stage.argv.first().map_or("compound", String::as_str);
-                Some(session.in_tx(label, |s| run_inline(s, inline, stage, ctx)))
+                Some(session.in_tx(label, |s| run_inline(s, inline, stage, ctx, is_last)))
             }
-            Kind::Inline(inline) => Some(run_inline(session, inline, stage, ctx)),
+            Kind::Inline(inline) => Some(run_inline(session, inline, stage, ctx, is_last)),
             Kind::Assign(_) if stage.redirs.is_empty() => {
                 Some(run_assignments(session, stage, ctx, true))
             }
@@ -673,6 +730,7 @@ fn run_inline(
     inline: &Inline<'_>,
     stage: &Stage<'_>,
     ctx: &Ctx<'_>,
+    is_last: bool,
 ) -> Outcome {
     match inline {
         Inline::Builtin(builtin) => {
@@ -697,6 +755,7 @@ fn run_inline(
                     &stage.argv[1..],
                     ctx.terminal,
                     ctx.registry,
+                    is_last,
                 );
                 end_temporary(session, saved);
                 let last = stage.argv.last().map_or("", String::as_str);
@@ -704,7 +763,7 @@ fn run_inline(
                 end
             })
         }
-        Inline::Compound(c) => compound::run(session, c, ctx),
+        Inline::Compound(c) => compound::run(session, c, ctx, is_last),
         Inline::Define(def) => {
             let defined = session.define_function(
                 def.name.clone(),

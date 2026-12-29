@@ -328,6 +328,7 @@ impl<'a> Parser<'a> {
                     return Ok(items);
                 }
                 items.push(p.parse_item(stop)?);
+                send_chain_to_background(&mut items);
             }
         })
     }
@@ -1126,4 +1127,41 @@ fn op_of(kind: &TokenKind) -> Op {
         TokenKind::CaseEnd(_) => Op::CaseEnd,
         TokenKind::Redirect { .. } => Op::Redirect,
     }
+}
+
+/// `a && b &` runs all of the chain in the background, so it becomes one command: a group.
+fn send_chain_to_background(items: &mut Vec<ListItem>) {
+    let Some((last, before)) = items.split_last() else {
+        return;
+    };
+    if last.op != Some(ListOp::Background) {
+        return;
+    }
+    let chained = |item: &&ListItem| matches!(item.op, Some(ListOp::And | ListOp::Or));
+    let links = before.iter().rev().take_while(chained).count();
+    if links == 0 {
+        return;
+    }
+    let mut chain = items.split_off(items.len() - links - 1);
+    let (Some(first), Some(last)) = (chain.first().map(|item| item.span), chain.last_mut()) else {
+        return;
+    };
+    let whole = first.merge(last.span);
+    let span = first.merge(last.pipeline.span);
+    last.op = None;
+    last.span = last.pipeline.span;
+    items.push(ListItem {
+        pipeline: Pipeline {
+            commands: vec![Command::Compound(Compound {
+                kind: CompoundKind::Brace(chain),
+                redirections: Vec::new(),
+                span,
+            })],
+            negated: false,
+            timed: None,
+            span,
+        },
+        op: Some(ListOp::Background),
+        span: whole,
+    });
 }
