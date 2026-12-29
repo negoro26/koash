@@ -1,6 +1,7 @@
 use shell_core::Session;
 use shell_core::value::{Code, RecordBatch, StructuredDiagnostic, Value};
 
+use super::common::find_columns;
 use crate::builtin;
 use shell_core::exec::builtin::{InputMode, Run, Signature};
 
@@ -23,7 +24,7 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
         ));
     }
     let mut batch = input.into_batch();
-    let keep: Vec<usize> = args.iter().filter_map(|col| batch.col_index(col)).collect();
+    let keep: Vec<usize> = find_columns(&batch, args)?;
     if keep.is_empty() {
         return Ok(Value::from_batch(RecordBatch::empty()));
     }

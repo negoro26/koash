@@ -19,7 +19,7 @@ builtin!(FromFormat, &SIGNATURE, run);
 
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     let fmt = args.first().map(|s| s.as_str()).unwrap_or("json");
-    let bytes = input.into_raw_bytes();
+    let bytes = input.into_text_bytes();
     match fmt {
         "json" => parse_json(&bytes),
         "csv" => parse_delimited(&bytes, ','),
@@ -34,23 +34,36 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     }
 }
 
+fn not_json(why: &str) -> StructuredDiagnostic {
+    StructuredDiagnostic::new(
+        Code::Args,
+        format!("from json: {why}"),
+        None,
+        Some("reads an array of objects, or one object per line".to_string()),
+    )
+}
+
 fn parse_json(bytes: &[u8]) -> Result<Value, StructuredDiagnostic> {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(Value::from_batch(RecordBatch::empty()));
     }
-    let objs = if let Ok(JsonVal::Array(arr)) = serde_json::from_str::<JsonVal>(trimmed) {
-        arr.into_iter().filter_map(object_of).collect()
-    } else if let Ok(JsonVal::Object(map)) = serde_json::from_str::<JsonVal>(trimmed) {
-        vec![map]
-    } else {
-        trimmed
+    // one document, or one object per line
+    let rows = match serde_json::from_str::<JsonVal>(trimmed) {
+        Ok(JsonVal::Array(rows)) => rows,
+        Ok(row) => vec![row],
+        Err(whole) => trimmed
             .lines()
-            .filter_map(|line| serde_json::from_str::<JsonVal>(line).ok())
-            .filter_map(object_of)
-            .collect()
+            .filter(|line| !line.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .map_err(|_| not_json(&whole.to_string()))?,
     };
+    let objs = rows
+        .into_iter()
+        .map(|row| object_of(row).ok_or_else(|| not_json("a row is not an object")))
+        .collect::<Result<_, _>>()?;
     Ok(Value::from_batch(batch_from_json_objects(objs)?))
 }
 

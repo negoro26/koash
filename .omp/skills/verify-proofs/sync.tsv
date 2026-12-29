@@ -7,7 +7,7 @@ glob-scan	crates/shell-core/tests/unit/sys/pattern/equiv.rs	4f2a3badb38fae676420
 glob-scan	crates/shell-core/tests/unit/sys/pattern/matching.rs	acc224e4c61265eb165e8b2150346feea09c2472
 glob-scan	crates/shell-core/tests/unit/sys/pattern/spec.rs	82aac88c2ac9e3e7d0690213e50efa8e4beaadee
 window	crates/shell-builtins/src/builtins/cat.rs	078b911b813c69606725c0d86024f6d86b14eedd
-window	crates/shell-builtins/src/builtins/common.rs	936ec8ffa747e17da4d77f47dd0322bd8a27c827
+window	crates/shell-builtins/src/builtins/common.rs	ba0c0df68e71dbc64cdff117b0302ca8347960c3
 window	crates/shell-builtins/src/builtins/first.rs	81d33a500dd00b7571f65a10f118086802aaa01b
 window	crates/shell-builtins/src/builtins/head.rs	cdb02cab329aab4ea7c164e9323641bb3ab0a126
 window	crates/shell-builtins/src/builtins/last.rs	7a11a49de5b4761cebf2e11823bb338a776bf155
@@ -16,11 +16,11 @@ window	crates/shell-builtins/src/builtins/slice.rs	5183f2cd084817f71975399c9e79c
 window	crates/shell-builtins/src/fuse.rs	3c5dc9b836e73622770f6d9d800f330c871b469a
 window	crates/shell-core/src/exec/builtin.rs	7552054c9c5ae1e4dd7d415afab2475908aa5209
 grep	crates/shell-builtins/src/builtins/cat.rs	078b911b813c69606725c0d86024f6d86b14eedd
-grep	crates/shell-builtins/src/builtins/common.rs	936ec8ffa747e17da4d77f47dd0322bd8a27c827
+grep	crates/shell-builtins/src/builtins/common.rs	ba0c0df68e71dbc64cdff117b0302ca8347960c3
 grep	crates/shell-builtins/src/builtins/grep.rs	c0cb9b2e1997a3ea2560e0be5a4d2bb18deb02e9
 grep	crates/shell-builtins/src/fuse/grep_rule.rs	10578055dcc5f10a667e55bce591ede168dca2ee
 late	crates/shell-builtins/src/builtins/ls.rs	7040f91b7190ca5655d1f3f5e4ad19c411e96c9a
-late	crates/shell-builtins/src/builtins/sort_by.rs	779f9f310da55b74651b7403b6a5a5137329bb6e
-late	crates/shell-builtins/src/builtins/where_.rs	63e2da188ac7bb7f4dbc349ac1e502b0ed317faa
+late	crates/shell-builtins/src/builtins/sort_by.rs	4ec2623b40e8471d8a398dce9e4f4be80754fadf
+late	crates/shell-builtins/src/builtins/where_.rs	e7a7881e1b255838138ca8851993d38f07237c93
 late	crates/shell-builtins/src/fuse/ls_rule.rs	641d75ceae1017b579ea1f12e03171308f6881b6
 late	crates/shell-core/src/value/batch.rs	828d2984355668340e7c4b28fdd0a06f4a859bdd

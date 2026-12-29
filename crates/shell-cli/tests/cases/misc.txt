@@ -183,7 +183,7 @@ xtrace¦false
 
 #### ls | reject drops the named columns
 ## setup: echo x > a.txt
-ls | reject mode mtime type size modified permissions | first 1 | to compact
+ls | reject size modified permissions | first 1 | to compact
 ---
 @schema:ext|kind|name
 txt¦file¦a.txt

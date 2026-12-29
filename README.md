@@ -107,7 +107,7 @@ koa -c 'ls | where size > 1000 | sort-by size | select name size'
 koa -c 'find src | where ext == rs | group-by ext'
 ```
 
-`to json`, `to compact`, `to csv`, `to tsv` and `to md` print a table in another form. `from json`, `from csv`, `from tsv` and `from lines` read one. A command holds a whole table in memory before it passes it on. The exception is `cat FILE...`, or `cat FILE... | grep PATTERN`, followed by `first`, `last`, `skip`, `head` or `tail` with a line count. It holds only the lines it keeps, and with `first` or `head` it stops reading there.
+`to json`, `to compact`, `to csv`, `to tsv` and `to md` print a table in another form. `from json`, `from csv`, `from tsv` and `from lines` read one. A column that the table does not have is an error, and so is input that `from json` cannot read. A command holds a whole table in memory before it passes it on. The exception is `cat FILE...`, or `cat FILE... | grep PATTERN`, followed by `first`, `last`, `skip`, `head` or `tail` with a line count. It holds only the lines it keeps, and with `first` or `head` it stops reading there.
 
 On a terminal, a table fits the screen. koa reads the width from the terminal or `COLUMNS`, cuts the widest columns first, and ends a cut cell in `…`. A single row that does not fit prints as one `name  value` line per column.
 

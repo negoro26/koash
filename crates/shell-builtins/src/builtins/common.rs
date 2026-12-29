@@ -272,6 +272,35 @@ pub(super) fn letters<'a>(args: &'a [String], known: &str) -> Result<(String, &'
     Ok((given, rest))
 }
 
+/// Where the named column is, or an error that lists the ones there are. A table without any
+/// column holds no rows, so there every name is fine and the answer is `None`.
+pub(crate) fn find_column(
+    batch: &RecordBatch,
+    name: &str,
+) -> Result<Option<usize>, StructuredDiagnostic> {
+    let found = batch.col_index(name);
+    if found.is_some() || batch.ncols() == 0 {
+        return Ok(found);
+    }
+    let names: Vec<&str> = batch.schema().names().collect();
+    Err(StructuredDiagnostic::new(
+        Code::Args,
+        format!("no column named `{name}`, only {}", names.join(", ")),
+        None,
+        None,
+    ))
+}
+
+pub(crate) fn find_columns<S: AsRef<str>>(
+    batch: &RecordBatch,
+    names: &[S],
+) -> Result<Vec<usize>, StructuredDiagnostic> {
+    names
+        .iter()
+        .filter_map(|name| find_column(batch, name.as_ref()).transpose())
+        .collect()
+}
+
 pub(crate) fn usage_error(message: impl Into<String>, usage: &str) -> StructuredDiagnostic {
     StructuredDiagnostic::new(Code::Args, message, None, Some(format!("usage: {usage}")))
 }
