@@ -1,6 +1,7 @@
 use shell_core::Session;
 use shell_core::value::{Code, Datum, StructuredDiagnostic, Value};
 
+use super::common::find_column;
 use crate::builtin;
 use shell_core::exec::builtin::{InputMode, Run, Signature};
 
@@ -120,9 +121,29 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     let mut batch = input.into_batch();
     let columns: Vec<Vec<Option<usize>>> = any
         .iter()
-        .map(|all| all.iter().map(|c| batch.col_index(c.field)).collect())
-        .collect();
+        .map(|all| all.iter().map(|c| find_column(&batch, c.field)).collect())
+        .collect::<Result<_, _>>()?;
     let mut scratch = String::new();
+    for (clause, col) in any
+        .iter()
+        .zip(&columns)
+        .flat_map(|(all, cols)| all.iter().zip(cols))
+    {
+        if let Some(col) = *col
+            && clause.predicate.orders_by_text()
+            && batch.rows().any(|row| row.get(col).as_f64().is_some())
+        {
+            return Err(StructuredDiagnostic::new(
+                Code::Args,
+                format!(
+                    "`{}` holds numbers and `{}` is not one",
+                    clause.field, clause.predicate.rhs_raw
+                ),
+                None,
+                Some("example: ls | where size > 10kb".to_string()),
+            ));
+        }
+    }
     batch.retain_rows(|row| {
         any.iter().zip(&columns).any(|(all, cols)| {
             all.iter().zip(cols).all(|(clause, col)| {
@@ -146,6 +167,10 @@ impl<'a> Predicate<'a> {
             rhs_raw,
             rhs_num: parse_size_or_number(rhs_raw),
         }
+    }
+
+    fn orders_by_text(&self) -> bool {
+        matches!(self.cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) && self.rhs_num.is_none()
     }
 
     fn matches(&self, lhs: Datum<'_>, scratch: &mut String) -> bool {

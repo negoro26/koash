@@ -1,6 +1,7 @@
 use shell_core::Session;
 use shell_core::value::{Column, Datum, RecordBatch, Rows, Schema, Value};
 
+use super::common::find_columns;
 use crate::builtin;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{InputMode, Run, Signature};
@@ -29,19 +30,14 @@ builtin!(Stats, &SIGNATURE, run);
 fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     let parsed = Args::parse(&SIGNATURE, args)?;
     let batch = input.into_batch();
-    if batch.is_empty() {
-        return Ok(Value::from_batch(RecordBatch::empty()));
-    }
-
     let target_cols: Vec<usize> = if parsed.operands.is_empty() {
         (0..batch.ncols()).collect()
     } else {
-        parsed
-            .operands
-            .iter()
-            .filter_map(|name| batch.col_index(name))
-            .collect()
+        find_columns(&batch, &parsed.operands)?
     };
+    if batch.is_empty() {
+        return Ok(Value::from_batch(RecordBatch::empty()));
+    }
 
     let mut out = Rows::new(Schema::of(COLUMNS));
     let mut any = false;

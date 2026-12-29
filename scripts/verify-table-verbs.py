@@ -225,7 +225,17 @@ expect([(r["group"], r["count"]) for r in got] == want, f"group-by lang: koa {go
 got = rows(f"{FROM} | group-by --asc lang | to json", root)
 want = sorted(by_lang.items(), key=lambda kv: (kv[1], kv[0]))
 expect([(r["group"], r["count"]) for r in got] == want, f"group-by --asc lang: koa {got}, counted {want}")
-expect(rows(f"{FROM} | group-by missing | to json", root) == [], "group-by on a missing column is not empty")
+for verb in ("group-by nope", "reject nope", "select lang nope", "sort-by nope", "uniq nope", "stats nope", "where nope == 1", "where lines > many"):
+    out = run_koa(f"{FROM} | {verb}", root)
+    expect(out.returncode == 2 and not out.stdout and b"E_ARGS" in out.stderr, f"{verb} on a table without it: koa {out}")
+for verb in ("group-by x", "reject x", "select x", "sort-by x", "uniq x", "stats x", "where x > y"):
+    out = run_koa(f"echo '[]' | from json | {verb}", root)
+    expect(out.returncode == 0 and not out.stderr, f"{verb} on an empty table: koa {out}")
+expect(rows("cat data.json | from json | to json", root) == DATA, "from json does not read the text of the file cat shows")
+expect(rows("cat data.json | where line == 1 | from json | to json", root) == DATA, "from json does not read the text of selected lines")
+for bad in ("hello", "[1, 2]", '{"a": 1}\\nnope'):
+    out = run_koa(f"printf '{bad}' | from json", root)
+    expect(out.returncode == 2 and not out.stdout and b"E_ARGS" in out.stderr, f"from json accepts {bad!r}: koa {out}")
 
 for column in ("lines", "ratio"):
     values = [r[column] for r in DATA]
@@ -251,7 +261,6 @@ expect(len(got) == 4, f"describe alias: {got}")
 
 got = rows(f"{FROM} | reject lines ratio | to json", root)
 expect(got == [{"lang": r["lang"], "ok": r["ok"]} for r in DATA], f"reject lines ratio: {got}")
-expect(rows(f"{FROM} | reject nope | to json", root) == DATA, "reject on a missing column changed the table")
 
 BIG = [{"n": 9007199254740993}, {"n": 1}, {"n": -9007199254740995}, {"n": 18446744073709551615}]
 with open(os.path.join(root, "big.json"), "w") as fh:

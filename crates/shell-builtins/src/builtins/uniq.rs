@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use shell_core::Session;
 use shell_core::value::{Column, Datum, RecordBatch, Rows, Schema, Value};
 
-use super::common::usage_error;
+use super::common::{find_column, usage_error};
 use crate::builtin;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
@@ -41,17 +41,13 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     };
 
     let batch = input.into_batch();
+    let key_col = match col_name {
+        Some(name) => find_column(&batch, name)?,
+        None => None,
+    };
     if batch.is_empty() {
         return Ok(Value::from_batch(RecordBatch::empty()));
     }
-
-    let key_col = match col_name {
-        Some(name) => match batch.col_index(name) {
-            Some(idx) => Some(idx),
-            None => return Ok(Value::from_batch(RecordBatch::empty())),
-        },
-        None => None,
-    };
 
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     let mut unique_rows: Vec<(usize, u64)> = Vec::new();

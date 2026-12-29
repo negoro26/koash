@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use shell_core::Session;
 use shell_core::value::{Record, RecordBatch, Rows, Value, record};
 
-use super::common::usage_error;
+use super::common::{find_column, usage_error};
 use crate::builtin;
 use shell_core::exec::args::Args;
 use shell_core::exec::builtin::{Flag, InputMode, Run, Signature};
@@ -43,7 +43,7 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
     };
 
     let batch = input.into_batch();
-    let Some(col_idx) = batch.col_index(col) else {
+    let Some(col_idx) = find_column(&batch, col)? else {
         return Ok(Value::from_batch(RecordBatch::empty()));
     };
 

@@ -1,6 +1,7 @@
 use shell_core::Session;
 use shell_core::value::{Code, RecordBatch, StructuredDiagnostic, Value};
 
+use super::common::find_columns;
 use crate::builtin;
 use shell_core::exec::builtin::{InputMode, Run, Signature};
 
@@ -19,16 +20,12 @@ fn run(_session: &mut Session, args: &[String], input: Value) -> Run {
             Code::Args,
             "reject requires at least one column name",
             None,
-            Some("example: ls | reject mode mtime".to_string()),
+            Some("example: ls | reject permissions modified".to_string()),
         ));
     }
     let mut batch = input.into_batch();
-    let keep: Vec<usize> = batch
-        .schema()
-        .names()
-        .enumerate()
-        .filter_map(|(idx, name)| (!args.iter().any(|drop| drop == name)).then_some(idx))
-        .collect();
+    let drop = find_columns(&batch, args)?;
+    let keep: Vec<usize> = (0..batch.ncols()).filter(|i| !drop.contains(i)).collect();
     if keep.is_empty() {
         return Ok(Value::from_batch(RecordBatch::empty()));
     }
