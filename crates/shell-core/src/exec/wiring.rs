@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
 
+use crate::state::kill::wait_ended;
 use crate::sys::exec::duplicate_from;
 use crate::sys::job_signals::{UntilEnding, armed_to_end, set_foreground};
 use crate::value::{Code, Status, StructuredDiagnostic, Value};
@@ -298,6 +299,8 @@ pub(crate) fn spawn_procsubst(
         (Stdio::null(), Stdio::from(writer), reader)
     };
     let stderr = stdio(&session.fds, 2)?;
+    // a session of a server ends its commands group by group
+    let own_group = !session.owns_process;
     let spec = ExternalSpec {
         argv: &argv,
         env: &[],
@@ -305,7 +308,11 @@ pub(crate) fn spawn_procsubst(
         stdout,
         stderr,
         extra_fds: vec![(STATE_FD, state)],
-        group: ChildGroup::Shared,
+        group: if own_group {
+            ChildGroup::Leader
+        } else {
+            ChildGroup::Shared
+        },
         claim_terminal: false,
         ignore_interrupts: false,
         koa_child: true,
@@ -313,7 +320,15 @@ pub(crate) fn spawn_procsubst(
     };
     let mut child = spawn_external(session, spec).map_err(|e| e.diag)?;
     drop(shared);
+    let tracked = own_group.then(|| (session.kill.clone(), Pid::from_raw(child.id() as i32)));
+    if let Some((kill, pid)) = &tracked {
+        kill.track(*pid);
+    }
     std::thread::spawn(move || {
+        if let Some((kill, pid)) = tracked {
+            wait_ended(pid);
+            kill.untrack(pid);
+        }
         let _ = child.wait();
     });
     session.mark_opaque(body.to_string());
