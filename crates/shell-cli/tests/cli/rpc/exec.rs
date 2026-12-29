@@ -1,10 +1,13 @@
 use std::io::{BufRead, BufReader, Write};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{exec_with, mentions, new_session, processes_with_cmdline};
-use crate::common::{RpcClient, Scratch, Test, completed, spawn_rpc, stream};
+use crate::common::{
+    KOA, REPLY_TIMEOUT, RpcClient, Scratch, Test, completed, hermetic, spawn_rpc, stream,
+};
 
 #[test]
 fn external_output_arrives_inside_protocol_messages() -> Test {
@@ -30,6 +33,87 @@ fn files_written_inside_a_session_keep_the_bytes_that_json_cannot_carry() -> Tes
     for name in ["g", "h", "i", "j", "k"] {
         assert_eq!(std::fs::read(dir.join(name))?, source, "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_timeout_ends_process_substitutions_too() -> Test {
+    let dir = Scratch::new("rpc-timeout-procsubst")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for (n, command) in [
+        "cat <(/bin/sleep {marker}; echo late > late)",
+        "v=$(cat <(/bin/sleep {marker}))",
+        "while read -r l; do :; done < <(/bin/sleep {marker})",
+        "/usr/bin/diff <(/bin/sleep {marker}) <(/bin/sleep {marker})",
+        "echo x > >(/bin/sleep {marker}); /bin/sleep {marker}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marker = format!("4{n}.{}", std::process::id());
+        let command = command.replace("{marker}", &marker);
+        let events = rpc.exec(&sid, &command, Some(300))?;
+        assert_eq!(completed(&events)?["exit_code"], 124, "{command}");
+        assert_eq!(
+            processes_with_cmdline(&format!("sleep {marker}"))?,
+            0,
+            "{command}"
+        );
+        let events = rpc.exec(&sid, "echo next", None)?;
+        assert_eq!(
+            completed(&events)?["exit_code"],
+            0,
+            "after {command}: {events:?}"
+        );
+    }
+    assert!(!dir.join("late").exists());
+    Ok(())
+}
+
+#[test]
+fn a_client_that_is_gone_ends_its_command_but_closing_stdin_alone_does_not() -> Test {
+    let dir = Scratch::new("rpc-client-gone")?;
+    let ask = |command: &str| {
+        let params = json!({"session_id": "s", "auto_create": true, "command": command});
+        format!("{}\n", json!({"id": 1, "method": "exec", "params": params}))
+    };
+    let mut server = hermetic(KOA, &dir)
+        .arg("--rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = server.stdin.take().ok_or("stdin")?;
+    stdin.write_all(ask("/bin/sleep 1; echo answered").as_bytes())?;
+    drop(stdin);
+    let out = server.wait_with_output()?;
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("answered"),
+        "{out:?}"
+    );
+
+    let marker = format!("49.{}", std::process::id());
+    let mut server = hermetic(KOA, &dir)
+        .arg("--rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = server.stdin.take().ok_or("stdin")?;
+    stdin.write_all(ask(&format!("/bin/sleep {marker}")).as_bytes())?;
+    let start = Instant::now();
+    while processes_with_cmdline(&format!("sleep {marker}"))? == 0 {
+        assert!(start.elapsed() < REPLY_TIMEOUT, "the command never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop((stdin, server.stdout.take()));
+    let start = Instant::now();
+    while server.try_wait()?.is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the server outlives its client"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(processes_with_cmdline(&format!("sleep {marker}"))?, 0);
     Ok(())
 }
 

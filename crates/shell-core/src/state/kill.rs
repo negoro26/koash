@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 
 #[derive(Debug, Default)]
@@ -20,7 +21,9 @@ impl KillSwitch {
         self.0.killed.load(Ordering::Relaxed)
     }
 
+    /// For a new command: what earlier ones left running is no longer its business.
     pub fn reset(&self) {
+        self.lock().clear();
         self.0.killed.store(false, Ordering::SeqCst);
     }
 
@@ -52,6 +55,12 @@ impl KillSwitch {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Waits until `pid` has ended but leaves it unreaped, so that its number stays taken.
+pub fn wait_ended(pid: Pid) {
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+    while waitid(Id::Pid(pid), flags) == Err(Errno::EINTR) {}
 }
 
 pub fn wait_child(pid: Pid, block: bool) -> nix::Result<Option<WaitStatus>> {

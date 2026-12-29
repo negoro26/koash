@@ -30,6 +30,7 @@ impl Monitor {
         &self,
         reader: R,
         writer: W,
+        at_end: impl FnOnce(),
     ) -> Result<(), StructuredDiagnostic> {
         let client = Arc::new(Client {
             out: Mutex::new(BufWriter::with_capacity(CHANNEL_BUFFER, Box::new(writer))),
@@ -42,6 +43,7 @@ impl Monitor {
             helper: None,
         };
         let read = frame::requests(reader, |arrival| conn.handle(arrival));
+        at_end();
         conn.finish();
         read
     }

@@ -1008,11 +1008,32 @@ fn watch_termination(monitor: Monitor) {
     }
 }
 
+/// A client may close its end of stdin and still wait for the answers. Once nobody reads stdout
+/// either, the client is gone and whatever still runs for it has to end.
+fn leave_with_reader(monitor: Monitor) {
+    let _ = thread::Builder::new().spawn(move || {
+        let stdout = std::io::stdout();
+        let mut watched = [PollFd::new(stdout.as_fd(), PollFlags::empty())];
+        loop {
+            match poll(&mut watched, PollTimeout::NONE) {
+                Err(Errno::EINTR) => {}
+                Err(_) => return,
+                Ok(_) => break,
+            }
+        }
+        monitor.leave();
+        std::process::exit(0);
+    });
+}
+
 pub fn serve_stdio() -> Result<(), StructuredDiagnostic> {
     block_termination();
     let monitor = Monitor::start()?;
     watch_termination(monitor.clone());
-    let outcome = monitor.serve(std::io::stdin(), std::io::stdout());
+    let watched = monitor.clone();
+    let outcome = monitor.serve(std::io::stdin(), std::io::stdout(), || {
+        leave_with_reader(watched);
+    });
     monitor.leave();
     outcome
 }
@@ -1050,7 +1071,7 @@ pub fn serve_socket(socket_path: &Path) -> Result<(), StructuredDiagnostic> {
         let spawned = thread::Builder::new().spawn(move || {
             let _seat = seat;
             if let Ok(peer) = stream.try_clone() {
-                let _ = monitor.serve(peer, stream);
+                let _ = monitor.serve(peer, stream, || {});
             }
         });
         if let Err(e) = spawned {
