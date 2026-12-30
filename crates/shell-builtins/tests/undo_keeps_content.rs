@@ -296,15 +296,22 @@ fn force_never_removes_the_only_copy() -> Test {
 fn a_restored_file_keeps_its_attributes() -> Test {
     let mut sh = Shell::new("xattr")?;
     sh.run("echo v1 > f")?;
-    let set = Command::new("setfattr")
-        .args(["-n", "user.k", "-v", "kept"])
-        .arg(sh.path("f"))
-        .status()?;
-    assert!(set.success());
+    // `setfattr` is not installed everywhere
+    let xattr = |code: &str| {
+        Command::new("python3")
+            .args(["-c", code])
+            .arg(sh.path("f"))
+            .output()
+    };
+    let set = xattr("import os, sys; os.setxattr(sys.argv[1], 'user.k', b'kept')")?;
+    assert!(set.status.success(), "{set:?}");
     sh.run("echo v2 > f")?;
     assert!(sh.run("undo")?);
-    let got = Command::new("getfattr")
-        .args(["--only-values", "-n", "user.k"])
+    let got = Command::new("python3")
+        .args([
+            "-c",
+            "import os, sys; print(os.getxattr(sys.argv[1], 'user.k').decode(), end='')",
+        ])
         .arg(sh.path("f"))
         .output()?;
     assert_eq!(got.stdout, b"kept");
@@ -646,5 +653,38 @@ fn a_link_over_a_directory_the_entry_never_saved_is_not_written_through() -> Tes
     assert!(!sh.run("undo")?);
     assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"));
     assert!(sh.said.contains("d/k (behind a link)"), "{}", sh.said);
+    Ok(())
+}
+
+#[test]
+fn a_directory_that_was_swapped_for_a_new_one_comes_back_alone() -> Test {
+    for swap in [
+        "{ mv build build.old; mv build.new build; }",
+        "{ rm -rf build; mv build.new build; }",
+    ] {
+        let mut sh = Shell::new("deploy")?;
+        fs::create_dir_all(sh.path("build/sub"))?;
+        fs::create_dir_all(sh.path("build.new/sub"))?;
+        fs::write(sh.path("build/both"), "old\n")?;
+        fs::write(sh.path("build/sub/old"), "old\n")?;
+        fs::write(sh.path("build.new/both"), "new\n")?;
+        fs::write(sh.path("build.new/sub/new"), "new\n")?;
+        sh.run(swap)?;
+        assert!(sh.run("undo")?, "{swap}: {}", sh.said);
+        assert_eq!(sh.read("build/both").as_deref(), Some("old\n"), "{swap}");
+        assert_eq!(sh.read("build/sub/old").as_deref(), Some("old\n"), "{swap}");
+        assert_eq!(sh.read("build/sub/new"), None, "{swap}");
+        assert_eq!(
+            sh.read("build.new/both").as_deref(),
+            Some("new\n"),
+            "{swap}"
+        );
+        assert_eq!(
+            sh.read("build.new/sub/new").as_deref(),
+            Some("new\n"),
+            "{swap}"
+        );
+        assert!(!sh.path("build.old").exists(), "{swap}");
+    }
     Ok(())
 }

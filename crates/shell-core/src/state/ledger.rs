@@ -269,8 +269,8 @@ impl Ledger {
         }
     }
 
-    /// Saves what `mv src dest` is about to change: both trees, and under a directory that takes
-    /// the place of an empty one, the names it brings.
+    /// Saves what `mv src dest` is about to change: both trees, and when `dest` was a directory
+    /// before the command, the names that the new one brings under it.
     pub(crate) fn record_move(&mut self, src: &Path, dest: &Path) {
         self.record_tree(src);
         self.record_tree(dest);
@@ -278,7 +278,8 @@ impl Ledger {
             self.real_name(src.to_path_buf()),
             self.real_name(dest.to_path_buf()),
         );
-        if !dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let was = self.log.last().and_then(|tx| tx.saved(&dest));
+        if !matches!(was, Some(Preimage::Dir { .. })) {
             return;
         }
         let mut pending = vec![src.clone()];
