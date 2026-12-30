@@ -73,7 +73,7 @@ enum Captured {
         walk: bool,
     },
     /// Saved before, made by this command, or past the limit.
-    Known {
+    Skipped {
         walk: bool,
     },
 }
