@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -11,12 +11,14 @@ use crate::sys::fs_util::{open_unfollowed, reflink_range, unnamed_beside};
 
 const SHARED_ARENA_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     arena: Arc<File>,
     start: u64,
     len: u64,
     copied: u64,
+    /// Device and inode of the file the bytes came from.
+    pub(crate) inode: (u64, u64),
 }
 
 impl Snapshot {
@@ -31,6 +33,35 @@ impl Snapshot {
         let mut from = self.arena.as_ref();
         from.seek(SeekFrom::Start(self.start))?;
         io::copy(&mut from.take(self.len), to).map(drop)
+    }
+
+    /// Whether `file` holds exactly the saved bytes.
+    pub(crate) fn same_as(&self, file: &File) -> bool {
+        if !file.metadata().is_ok_and(|meta| meta.len() == self.len) {
+            return false;
+        }
+        let (mut saved, mut present) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
+        let mut at = 0;
+        while at < self.len {
+            let n = saved
+                .len()
+                .min(usize::try_from(self.len - at).unwrap_or(usize::MAX));
+            if self
+                .arena
+                .read_exact_at(&mut saved[..n], self.start + at)
+                .is_err()
+                || file.read_exact_at(&mut present[..n], at).is_err()
+                || saved[..n] != present[..n]
+            {
+                return false;
+            }
+            at += n as u64;
+        }
+        true
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
     }
 
     pub(crate) fn copied_bytes(&self) -> u64 {
@@ -71,6 +102,7 @@ impl UndoStore {
     ) -> Result<Snapshot, SnapshotError> {
         let mut from = open_unfollowed(src)?;
         let source = from.metadata()?;
+        let inode = (source.dev(), source.ino());
         let (limit, _) = getrlimit(Resource::RLIMIT_FSIZE).map_err(io::Error::from)?;
         let arena = self.arena(src, source.dev(), source.len(), limit)?;
         let meta = arena.metadata()?;
@@ -85,6 +117,7 @@ impl UndoStore {
                 start,
                 len,
                 copied: 0,
+                inode,
             });
         }
         if source.len() > copy_budget.min(limit) {
@@ -98,6 +131,7 @@ impl UndoStore {
                 start: end,
                 len,
                 copied: len,
+                inode,
             }),
             Err(e) => {
                 arena.set_len(end)?;

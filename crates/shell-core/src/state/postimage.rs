@@ -13,6 +13,7 @@ pub(crate) enum Fingerprint {
     Absent,
     File { len: u64, mode: u32, hash: u64 },
     Dir { mode: u32, entries: Vec<OsString> },
+    Link(PathBuf),
 }
 
 const HASH_CHUNK: usize = 16 * 1024;
@@ -66,9 +67,19 @@ fn hash_contents(file: &mut File) -> io::Result<u64> {
 fn fingerprint(path: &Path, bytes_left: &mut u64, max_entries: usize) -> Option<Fingerprint> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Fingerprint::Absent),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(Fingerprint::Absent);
+        }
         Err(_) => return None,
     };
+    if meta.is_symlink() {
+        return fs::read_link(path).ok().map(Fingerprint::Link);
+    }
     let mode = meta.mode() & 0o7777;
     if meta.is_dir() {
         let mut entries = fs::read_dir(path)

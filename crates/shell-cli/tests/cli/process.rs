@@ -222,12 +222,10 @@ fn a_file_over_the_copy_budget_is_undoable_exactly_when_the_filesystem_can_refli
             out.stderr
         );
     } else {
-        assert!(out.stderr.contains("E_TX_OPAQUE"), "{}", out.stderr);
+        assert!(out.stderr.contains("cannot bring back"), "{}", out.stderr);
+        assert!(out.stderr.contains("/big2 (larger"), "{}", out.stderr);
         assert!(out.stdout.starts_with("st=1\nearlier\n"), "{}", out.stdout);
-        assert!(
-            !dir.join("big").exists(),
-            "a refused undo must not restore half-way"
-        );
+        assert!(out.stdout.ends_with("s: OK\n"), "{}", out.stdout);
     }
     Ok(())
 }

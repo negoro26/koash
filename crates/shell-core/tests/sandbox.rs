@@ -142,8 +142,8 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
     let mut session = Session::new(false).unwrap();
     session.cwd = root.clone().into();
     session.begin_tx("edit-both");
-    assert!(session.record_preimage(&a));
-    assert!(session.record_preimage(&b));
+    session.record_preimage(&a);
+    session.record_preimage(&b);
     std::fs::write(&a, "v1\n").unwrap();
     std::fs::write(&b, "b1\n").unwrap();
     session.finish_tx();
@@ -164,9 +164,9 @@ fn undo_checks_the_sandbox_and_refuses_over_external_edits_unless_forced() {
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "b0\n");
 
     confine(&mut session, &confined(&root, true)).unwrap();
-    assert!(session.redo_last().is_err());
+    assert!(session.redo_last(false).is_err());
     confine(&mut session, &confined(&root, false)).unwrap();
-    assert!(session.redo_last().is_ok());
+    assert!(session.redo_last(false).is_ok());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1\n");
     std::fs::remove_dir_all(&root).unwrap();
 }

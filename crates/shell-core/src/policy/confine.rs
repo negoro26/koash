@@ -455,6 +455,14 @@ impl Place {
             })
     }
 
+    /// Another name in the same directory.
+    pub(crate) fn sibling(&self, name: impl AsRef<Path>) -> Self {
+        Self {
+            base: self.base.clone(),
+            rel: self.rel.with_file_name(name.as_ref()),
+        }
+    }
+
     pub fn mkdir(&self, mode: u32) -> io::Result<()> {
         if self.rel.file_name().is_none() {
             self.descriptor(&self.rel, OFlag::O_PATH | OFlag::O_DIRECTORY, 0)?;

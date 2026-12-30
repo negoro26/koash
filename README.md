@@ -164,7 +164,7 @@ koa -c 'patch --what-if main.rs 2:x6k "x"'              # check the tags, write 
 
 ### Undo, redo and rollback
 
-Before a builtin changes a file, koa saves the old one. That covers `rm`, `cp`, `mv`, `mkdir`, `patch`, `tee` and the `>` and `>>` redirects, also inside functions, loops and scripts. Each pipeline is one entry, and a compound command or function call is one entry.
+Before a builtin changes a file, koa saves the old one, and a symbolic link as its target. A write through a link saves the link and the file it leads to. That covers `rm`, `cp`, `mv`, `mkdir`, `patch`, `tee` and the `>` and `>>` redirects, also inside functions, loops and scripts. Each pipeline is one entry, and a compound command or function call is one entry.
 
 ```bash
 koa -c 'rm notes.txt; tx-log; undo'
@@ -177,9 +177,15 @@ koa -c 'rm notes.txt; tx-log; undo'
 | `redo` | Reapplies what the last `undo` reverted, or everything the last `rollback` reverted. A new entry clears what `redo` can reapply. |
 | `rollback ID` | Reverts that entry and every entry after it. |
 
-An external program such as `touch` or `sh` can change files that koa did not record. After one runs, `undo` refuses with `E_TX_OPAQUE` when it cannot show that the files of the last entry are unchanged. `undo -f` and `rollback ID` overwrite those changes. If an external program ran before anything was recorded, `undo` also refuses.
+`undo`, `redo` and `rollback` first save what they are about to replace or remove, so that the opposite command brings it back. An entry is reverted or reapplied completely or not at all: when a step fails, for example in a directory that takes no changes, koa puts back what it had changed and reports the error. When they cannot keep a path, because it is larger than the limit below, unreadable or a FIFO, socket or device, they change nothing and say so. `-f` does the rest, leaves such a path and the directories that hold it, names what it left and exits 1. `redo` also refuses when a path it would change is no longer as the `undo` left it (edited, removed, or a directory with other entries), unless `-f` is given.
 
-Snapshots live in private files without a name (`O_TMPFILE`) on the filesystem of the changed file, so no directory listing shows them and the kernel frees them when koa exits or is killed. When koa cannot make one beside the changed file, it keeps the copy without a name in the spill directory (see [Output limits and spills](#output-limits-and-spills)). On a filesystem with reflinks a snapshot costs no extra space. Otherwise koa copies, up to 64 MiB and 10,000 paths per entry, and a larger change makes the entry refuse `undo`. The ledger holds the last 50 entries.
+What a command changed but koa could not save is named by `undo`, which restores everything else and exits 1. An exit status of 0 means every file is as promised. If putting back after a failed step fails too, the message names those paths, and `tx-log` lists an entry `unfinished restore of tx_NNN` that `undo -f` restores. `rollback` reverts one entry after the other: when it stops at one, `redo` brings back those already reverted.
+
+A restored file is written beside the old one and renamed over it, so restoring never writes through a symbolic link and a killed koa leaves the old file or the new one. A koa killed in the middle can leave some files of an entry restored and others not, and its unfinished copy beside a file, named `.koa-undo-*`. The new file takes the owner, group and extended attributes (ACLs among them) of the one it replaces; when they cannot be passed on to it, the command says so and exits 1. The saved file itself is written instead when it has other hard links, or when a new file cannot stand in for it; a killed koa can leave that one half written. A hard link that `rm` or `mv` broke is not made again, so two former names of one file can end with different content.
+
+An external program such as `touch` or `sh` can change files that koa did not record. After one runs, `undo` refuses with `E_TX_OPAQUE` when it cannot show that the files of the last entry are unchanged. `undo -f` and `rollback ID` overwrite those changes; `redo` still brings them back. If an external program ran before anything was recorded, `undo` also refuses.
+
+Snapshots live in private files without a name (`O_TMPFILE`) on the filesystem of the changed file, so no directory listing shows them and the kernel frees them when koa exits or is killed. When koa cannot make one beside the changed file, it keeps the copy without a name in the spill directory (see [Output limits and spills](#output-limits-and-spills)). On a filesystem with reflinks a snapshot costs no extra space. Otherwise koa copies, up to 64 MiB and 10,000 paths per entry, and what is beyond that is not saved. The ledger holds the last 50 entries.
 
 ### Jobs
 
