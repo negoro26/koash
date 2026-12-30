@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use shell_syntax::Span;
 use shell_syntax::ast::Command;
 
-use crate::policy::confine::Ceiling;
+use crate::policy::confine::Confinement;
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::io::Fds;
 use crate::state::options::Options;
@@ -385,7 +385,7 @@ impl Session {
                 None,
             ));
         };
-        let ceiling = match Ceiling::pin(&sandbox, &snapshot.state.cwd) {
+        let ceiling = match Confinement::pin(&sandbox, &snapshot.state.cwd) {
             Ok(ceiling) => ceiling,
             Err(diag) => {
                 self.seal_deny_all();

@@ -5,7 +5,7 @@ mod stored_path;
 pub mod sys;
 pub mod value;
 
-pub use policy::confine::{Ceiling, Gate, Narrowed, Place, Removal, discards_output};
+pub use policy::confine::{Confinement, Gate, Place, Removal, discards_output};
 pub use policy::landlock::{
     ABI_MAX_ENV, LandlockStatus, SandboxPolicy, confine_process, probe_landlock_abi,
 };

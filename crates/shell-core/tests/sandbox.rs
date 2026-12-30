@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nix::fcntl::OFlag;
 use shell_core::{
-    Ceiling, ChildGroup, ExternalSpec, Refusal, SandboxPolicy, Session, spawn_external,
+    ChildGroup, Confinement, ExternalSpec, Refusal, SandboxPolicy, Session, spawn_external,
 };
 use shell_syntax::ast::Name;
 
@@ -30,7 +30,7 @@ fn confine(
     session: &mut Session,
     policy: &SandboxPolicy,
 ) -> Result<(), shell_core::value::StructuredDiagnostic> {
-    session.set_ceiling(Ceiling::pin(policy, session.origin())?);
+    session.set_ceiling(Confinement::pin(policy, session.origin())?);
     Ok(())
 }
 
@@ -100,7 +100,7 @@ fn a_root_held_open_for_the_exec_keeps_pointing_at_the_same_directory() {
 fn a_missing_writable_root_refuses_the_exec_instead_of_being_ignored() {
     let root = scratch("missing");
     let session = Session::new(false).unwrap();
-    assert!(Ceiling::pin(&confined(&root.join("nope"), false), session.origin()).is_err());
+    assert!(Confinement::pin(&confined(&root.join("nope"), false), session.origin()).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -204,7 +204,7 @@ fn a_detached_child_inherits_the_policy_but_a_client_snapshot_never_sets_one() {
 fn a_fork_image_carries_the_ceiling_and_the_taint_through_the_wire() {
     let root = scratch("fork-image");
     let mut parent = Session::new(false).unwrap();
-    let ceiling = Ceiling::pin(&confined(&root, false), parent.origin()).unwrap();
+    let ceiling = Confinement::pin(&confined(&root, false), parent.origin()).unwrap();
     parent.set_ceiling(ceiling.clone());
     parent.taint = shell_core::value::TaintLevel::UntrustedExternal;
     parent
@@ -246,7 +246,7 @@ fn a_lowered_limit_survives_a_snapshot_and_a_fork_image() {
         Session::restore(shell_core::SessionSnapshot::read_from(wire.as_slice()).unwrap());
     let forked = Session::from_fork_image(
         serde_json::from_slice(&serde_json::to_vec(&parent.fork_image(false)).unwrap()).unwrap(),
-        Ceiling::unbounded(),
+        Confinement::unbounded(),
     );
     for session in [restored, forked] {
         assert_eq!(
@@ -370,7 +370,7 @@ fn a_narrowed_root_stays_under_the_ceilings_held_directory_after_its_path_is_swa
     std::fs::create_dir_all(r.join("sub")).unwrap();
     std::fs::create_dir_all(d.join("sub")).unwrap();
     let mut session = Session::new(false).unwrap();
-    session.set_ceiling(Ceiling::pin(&confined(&r, false), &root).unwrap());
+    session.set_ceiling(Confinement::pin(&confined(&r, false), &root).unwrap());
     std::fs::rename(&r, root.join("r.old")).unwrap();
     symlink(&d, &r).unwrap();
     session
@@ -390,7 +390,7 @@ fn an_absolute_symlink_inside_the_ceiling_cannot_carry_a_root_out() {
     std::fs::create_dir_all(&r).unwrap();
     std::fs::create_dir_all(&d).unwrap();
     symlink(&d, r.join("a")).unwrap();
-    let ceiling = Ceiling::pin(&confined(&r, false), &root).unwrap();
+    let ceiling = Confinement::pin(&confined(&r, false), &root).unwrap();
     let err = ceiling
         .narrow(Some(&confined(&r.join("a"), false)), &root)
         .unwrap_err();
@@ -409,7 +409,7 @@ fn a_refused_admission_leaves_deny_all_not_the_ceiling() {
     std::fs::create_dir_all(&r).unwrap();
     std::fs::create_dir_all(&d).unwrap();
     let mut session = Session::new(false).unwrap();
-    session.set_ceiling(Ceiling::pin(&confined(&r, false), &root).unwrap());
+    session.set_ceiling(Confinement::pin(&confined(&r, false), &root).unwrap());
 
     assert!(matches!(
         session.admit_policy(Some(&confined(&d, false)), |_, _| None),

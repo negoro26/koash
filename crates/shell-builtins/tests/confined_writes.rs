@@ -9,7 +9,7 @@ use std::sync::mpsc::channel;
 
 use shell_builtins::BUILTINS;
 use shell_core::exec::{Base, run_program};
-use shell_core::{Ceiling, SandboxPolicy, Session};
+use shell_core::{Confinement, SandboxPolicy, Session};
 
 type Test = Result<(), Box<dyn Error>>;
 
@@ -39,7 +39,7 @@ impl World {
             write_access: vec![self.root.join("box")].into(),
             ..SandboxPolicy::default()
         };
-        session.set_ceiling(Ceiling::pin(&policy, &self.root)?);
+        session.set_ceiling(Confinement::pin(&policy, &self.root)?);
         Ok(session)
     }
 }

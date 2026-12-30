@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use shell_core::sys::exec::{ChildGroup, ExternalSpec, spawn_external};
-use shell_core::{Ceiling, ForkImage, SandboxPolicy, Session, WriteAccess, probe_landlock_abi};
+use shell_core::{Confinement, ForkImage, SandboxPolicy, Session, WriteAccess, probe_landlock_abi};
 
 const DIRS: [&str; 2] = ["a", "a/b"];
 const TARGETS: [&str; 3] = ["a", "a/b", "o"];
@@ -72,7 +72,7 @@ fn encode(root: &Path, p: &SandboxPolicy) -> i32 {
 fn pinned(root: &Path, ceiling: usize) -> Session {
     let mut session = Session::new(false).expect("session");
     session.set_ceiling(
-        Ceiling::pin(&policy(root, ceiling), session.origin())
+        Confinement::pin(&policy(root, ceiling), session.origin())
             .expect("a ceiling made of existing directories pins"),
     );
     session
@@ -107,7 +107,7 @@ fn tables() {
         }
         let mut session = Session::new(false).expect("session");
         let wanted = request(&root, r).expect("a pinned request");
-        match Ceiling::pin(&wanted, session.origin()) {
+        match Confinement::pin(&wanted, session.origin()) {
             Ok(ceiling) => {
                 session.set_ceiling(ceiling);
                 encode(&root, session.sandbox()).to_string()
@@ -134,7 +134,7 @@ fn tables() {
             let received: ForkImage =
                 serde_json::from_slice(&bytes).expect("a fork image deserializes");
             let ceiling =
-                Ceiling::pin(&policy(&root, c), received.origin()).expect("fork ceiling pins");
+                Confinement::pin(&policy(&root, c), received.origin()).expect("fork ceiling pins");
             let mut child = Session::from_fork_image(received, ceiling);
             let sandbox = encode(&root, child.sandbox());
             let ceiling = ceiling_of(&root, &mut child);
@@ -194,12 +194,12 @@ fn tables() {
     let _ = writeln!(out, "EXTENDS Integers, Sequences\n");
     let _ = writeln!(
         out,
-        "\\* Pin[r+1]: ceiling after Ceiling::pin(request r); -1 = refused, -2 = r is no policy (confine skips the pin)."
+        "\\* Pin[r+1]: ceiling after Confinement::pin(request r); -1 = refused, -2 = r is no policy (confine skips the pin)."
     );
     let _ = writeln!(out, "PinTab == {pin}\n");
     let _ = writeln!(
         out,
-        "\\* Narrow[c+1][r+1]: Session::sandbox after Ceiling::pin(c) then admit_policy(r); -1 = refused."
+        "\\* Narrow[c+1][r+1]: Session::sandbox after Confinement::pin(c) then admit_policy(r); -1 = refused."
     );
     let _ = writeln!(out, "NarrowTab == {narrow}\n");
     let _ = writeln!(
@@ -257,7 +257,7 @@ enum Ran {
 
 fn confined_run(policy: &SandboxPolicy, mode: &str, target: &str) -> Ran {
     let mut session = Session::new(false).expect("session");
-    session.set_ceiling(Ceiling::pin(policy, session.origin()).expect("probe policy pins"));
+    session.set_ceiling(Confinement::pin(policy, session.origin()).expect("probe policy pins"));
     let exe = std::env::current_exe()
         .expect("own path")
         .to_string_lossy()

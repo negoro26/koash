@@ -16,7 +16,7 @@ use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
 use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{Command, CompoundKind, FunctionDef, FunctionName, ListOp, Name};
 
-use crate::policy::confine::{Ceiling, Gate, WriteRoots};
+use crate::policy::confine::{Confinement, Gate};
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::budget::Pool;
 use crate::state::cwd::{Cwd, deleted_process_cwd};
@@ -364,9 +364,9 @@ pub struct Session {
     pub(crate) missing_handlers: u32,
     pub mutated_files: Vec<String>,
     pub read_files: Vec<String>,
-    sandbox: SandboxPolicy,
-    ceiling: Ceiling,
-    pinned: Option<Arc<WriteRoots>>,
+    ceiling: Confinement,
+    /// What holds for the running command, never wider than `ceiling`.
+    active: Confinement,
     fds_opened_under: SandboxPolicy,
     pub ledger: Ledger,
     pub taint: TaintLevel,
@@ -438,9 +438,8 @@ impl Session {
             missing_handlers: 0,
             mutated_files: Vec::new(),
             read_files: Vec::new(),
-            sandbox: SandboxPolicy::default(),
-            ceiling: Ceiling::unbounded(),
-            pinned: None,
+            ceiling: Confinement::unbounded(),
+            active: Confinement::unbounded(),
             fds_opened_under: SandboxPolicy::default(),
             ledger: Ledger::new(),
             taint: TaintLevel::TrustedLocal,
@@ -955,7 +954,7 @@ impl Session {
         }
     }
 
-    pub fn from_fork_image(image: ForkImage, ceiling: Ceiling) -> Self {
+    pub fn from_fork_image(image: ForkImage, ceiling: Confinement) -> Self {
         let mut child = Self::restore(image.snapshot);
         child.traps = image.traps.into();
         child.arm_traps();
@@ -1038,26 +1037,24 @@ impl Session {
     }
 
     pub fn sandbox(&self) -> &SandboxPolicy {
-        &self.sandbox
+        self.active.policy()
     }
 
-    pub fn ceiling(&self) -> &Ceiling {
+    pub fn ceiling(&self) -> &Confinement {
         &self.ceiling
     }
 
-    pub fn set_ceiling(&mut self, ceiling: Ceiling) {
-        self.sandbox = ceiling.policy().clone();
-        self.pinned = ceiling.roots().cloned();
+    pub fn set_ceiling(&mut self, ceiling: Confinement) {
+        self.active = ceiling.clone();
         self.ceiling = ceiling;
     }
 
     fn deny_all(&mut self) {
-        self.sandbox = SandboxPolicy::deny_all();
-        self.pinned = None;
+        self.active = Confinement::deny_all();
     }
 
     pub(crate) fn seal_deny_all(&mut self) {
-        self.ceiling = Ceiling::deny_all();
+        self.ceiling = Confinement::deny_all();
         self.deny_all();
     }
 
@@ -1074,13 +1071,12 @@ impl Session {
             }
         };
         self.deny_all();
-        self.reconcile_descriptors(&narrowed.policy);
-        if let Some(reason) = precheck(self, &narrowed.policy) {
+        self.reconcile_descriptors(narrowed.policy());
+        if let Some(reason) = precheck(self, narrowed.policy()) {
             self.deny_all();
             return Err(Refusal::Precheck(reason));
         }
-        self.pinned = narrowed.roots;
-        self.sandbox = narrowed.policy;
+        self.active = narrowed;
         Ok(())
     }
 
@@ -1099,30 +1095,12 @@ impl Session {
         }
     }
 
-    fn write_roots(&self) -> Result<Option<Arc<WriteRoots>>, StructuredDiagnostic> {
-        if self.sandbox.dry_run || !self.sandbox.write_access.is_restricted() {
-            return Ok(None);
-        }
-        self.pinned.clone().map(Some).ok_or_else(|| {
-            StructuredDiagnostic::new(
-                Code::Policy,
-                "session policy has no held writable roots".to_string(),
-                None,
-                None,
-            )
-        })
-    }
-
     pub fn gate(&self) -> Result<Gate, StructuredDiagnostic> {
-        if self.sandbox.dry_run {
-            return Ok(Gate::Dry);
-        }
-        Ok(self.write_roots()?.map_or(Gate::Open, Gate::Roots))
+        self.active.gate()
     }
 
     pub(crate) fn landlock_ruleset(&self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
-        let roots = self.write_roots()?;
-        self.sandbox.ruleset(roots.as_deref())
+        self.active.ruleset()
     }
 
     pub fn confine_process(&mut self) -> Result<bool, StructuredDiagnostic> {
@@ -1158,8 +1136,7 @@ impl Session {
     }
 
     pub fn end_exec(&mut self) {
-        self.sandbox = self.ceiling.policy().clone();
-        self.pinned = self.ceiling.roots().cloned();
+        self.active = self.ceiling.clone();
     }
 
     pub fn record_mutation(&mut self, path: impl Into<String>) {
