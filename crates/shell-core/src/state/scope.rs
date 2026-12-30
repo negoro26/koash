@@ -9,8 +9,9 @@ use shell_syntax::ast::Command;
 use crate::policy::confine::Confinement;
 use crate::policy::landlock::SandboxPolicy;
 use crate::state::io::Fds;
+use crate::state::jobs::JobNote;
 use crate::state::options::Options;
-use crate::state::session::{Flow, Function, Functions, JobNote, Session};
+use crate::state::session::{Flow, Function, Functions, Session};
 use crate::state::traps::{DEBUG, ERR, RETURN, Traps};
 use crate::state::vars::{Computable, FrameKind, Identity, Vars, VarsSnapshot};
 use crate::stored_path;
@@ -207,7 +208,6 @@ struct Saved {
     fds: Fds,
     exit_request: Option<Status>,
     owns_process: bool,
-    shell: u32,
     jobs_from: usize,
     last_background: Option<i32>,
     command: Span,
@@ -296,17 +296,13 @@ impl Session {
             fds: self.fds.clone(),
             exit_request: self.exit_request.take(),
             owns_process: std::mem::replace(&mut self.owns_process, false),
-            shell: self.shell,
-            jobs_from: self.jobs_from,
+            jobs_from: self.shells.enter(),
             last_background: self.vars.last_background(),
             command: self.command,
             computable: self.vars.enter_subshell(),
             level: self.vars.level(),
         };
         self.options.unbound_status = Status::FAILURE;
-        self.shells += 1;
-        self.shell = self.shells;
-        self.shell_chain.push(self.shell);
         self.vars.push_frame(FrameKind::Isolated);
         self.vars.shift_level(1);
         saved
@@ -321,10 +317,8 @@ impl Session {
         self.fds = saved.fds;
         self.exit_request = saved.exit_request;
         self.owns_process = saved.owns_process;
-        self.shell = saved.shell;
-        self.shell_chain.pop();
+        self.shells.leave(saved.jobs_from);
         self.rearm_traps();
-        self.jobs_from = saved.jobs_from;
         self.vars.set_last_background(saved.last_background);
         self.command = saved.command;
         self.vars.leave_subshell(saved.computable);
@@ -397,7 +391,7 @@ impl Session {
             self.seal_deny_all();
             return Err(refusal.into_diag());
         }
-        self.inherit_jobs(std::mem::take(&mut snapshot.jobs));
+        self.jobs.inherit(std::mem::take(&mut snapshot.jobs));
         let identity = snapshot.identity.take();
         self.adopt(snapshot);
         if let Some(identity) = identity {

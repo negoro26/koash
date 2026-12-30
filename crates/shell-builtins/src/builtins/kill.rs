@@ -115,7 +115,7 @@ fn deliver(session: &Session, operand: &str, sig: Option<Signal>) -> Result<(), 
         }
         return nix_kill(pid, sig).map_err(refused);
     }
-    let jobs: Vec<&Job> = session.jobs.iter().filter(|j| !j.disowned).collect();
+    let jobs: Vec<&Job> = session.jobs.live().iter().filter(|j| !j.disowned).collect();
     let id = match find(&jobs, operand) {
         Err(_) if ended_unnoticed(session, operand) => return Ok(()),
         found => found?,
@@ -142,7 +142,8 @@ fn deliver(session: &Session, operand: &str, sig: Option<Signal>) -> Result<(), 
 fn ended_unnoticed(session: &Session, operand: &str) -> bool {
     let name = operand.trim_start_matches('%');
     let mut ended = session
-        .finished_jobs
+        .jobs
+        .finished()
         .iter()
         .filter(|job| job.shell == session.shell() && !job.waited && !job.disowned);
     match name {

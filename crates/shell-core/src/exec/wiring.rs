@@ -483,7 +483,7 @@ pub fn finish_foreground(
     let outcome = wait_foreground(pids, watch, pgid != session.shell_pgid);
     session.restore_terminal();
     let prior = existing_job
-        .and_then(|id| session.jobs.iter().find(|j| j.id == id))
+        .and_then(|id| session.jobs.live().iter().find(|j| j.id == id))
         .and_then(|job| job.last.status());
     if outcome.ended {
         return Finished {
@@ -504,7 +504,7 @@ pub fn finish_foreground(
     let last = Last::new(watch, last_status);
     let id = match existing_job {
         Some(id) => {
-            if let Some(job) = session.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(job) = session.jobs.live_mut().iter_mut().find(|j| j.id == id) {
                 job.state = JobState::Stopped;
                 job.pids = stopped.alive;
                 job.last = last;

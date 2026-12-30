@@ -149,7 +149,7 @@ fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>, is_last: 
         }
         CompoundKind::Subshell(items) => {
             let body = |s: &mut Session| {
-                s.hide_outer_jobs();
+                s.shells.hide_outer_jobs();
                 s.fds = s.without_coprocs(&s.fds);
                 run_items(s, items, ctx, is_last);
                 traps::run_exit_trap(s, ctx.terminal, ctx.registry)

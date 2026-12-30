@@ -408,7 +408,7 @@ fn run_each(
         if killed(session) {
             return Flow::Exit;
         }
-        if !session.jobs.is_empty() && !session.interactive() {
+        if !session.jobs.live().is_empty() && !session.interactive() {
             reap_background_jobs_silent(session);
             traps::fire_children(session, ctx.terminal, ctx.registry);
             if session.exit_requested().is_some() {

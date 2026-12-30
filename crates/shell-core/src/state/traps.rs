@@ -106,7 +106,7 @@ impl Session {
                     Disposition::Ending
                 },
             ),
-            None if self.shell == 0 => self.release(sig),
+            None if self.shell() == 0 => self.release(sig),
             None => {}
         }
     }
@@ -117,7 +117,7 @@ impl Session {
                 .traps
                 .get(EXIT)
                 .is_some_and(|action| !action.is_empty())
-            && (self.shell == 0 || disposition(sig) == Disposition::Original)
+            && (self.shell() == 0 || disposition(sig) == Disposition::Original)
     }
 
     fn release(&self, sig: Signal) {
@@ -170,8 +170,8 @@ impl Session {
 
     pub(crate) fn take_ended_children(&mut self) -> usize {
         let mut ended = std::mem::take(&mut self.ended_children);
-        for job in &mut self.finished_jobs {
-            if job.shell == self.shell {
+        for job in self.jobs.finished_mut() {
+            if job.shell == self.shells.current() {
                 ended += std::mem::take(&mut job.unsignaled);
             }
         }
