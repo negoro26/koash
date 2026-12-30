@@ -34,7 +34,8 @@ fn open_dir_no_symlinks(path: &Path) -> Result<OwnedFd, StructuredDiagnostic> {
         .map_err(|e| policy_error(format!("writable root `{}`: {}", path.display(), e.desc())))
 }
 
-fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
+/// The path the kernel knows for an open descriptor.
+pub(crate) fn fd_path(fd: &impl AsRawFd) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()
 }
 

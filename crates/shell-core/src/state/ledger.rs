@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::value::{Code, StructuredDiagnostic};
 
-use crate::policy::confine::Gate;
+use crate::policy::confine::{Gate, fd_path};
+use crate::state::cwd::open_dir;
 use crate::state::postimage::{Fingerprint, Postimages};
 use crate::state::swap::{Failed, Preimage, behind_link, children, save, swap};
 use crate::state::undo_store::UndoStore;
@@ -58,10 +59,11 @@ pub struct TxRecord {
     parent: Option<(PathBuf, PathBuf)>,
 }
 
-/// Where `dir` is, following every link, also when its last components do not exist.
+/// Where `dir` is, following every link, also when its last components do not exist. The kernel
+/// walks the path once; `canonicalize` would ask about each component on its own.
 fn resolve(dir: &Path) -> Option<PathBuf> {
-    dir.canonicalize()
-        .ok()
+    open_dir(dir)
+        .and_then(|dir| fd_path(&dir))
         .or_else(|| Some(resolve(dir.parent()?)?.join(dir.file_name()?)))
 }
 
