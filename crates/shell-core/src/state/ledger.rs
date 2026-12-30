@@ -138,7 +138,7 @@ impl TxRecord {
             self.known_postimages.remove(path);
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
             let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-            return Captured::Known {
+            return Captured::Skipped {
                 walk: was_dir && is_dir,
             };
         }
@@ -150,11 +150,11 @@ impl TxRecord {
             )
         });
         if made {
-            return Captured::Known { walk: false };
+            return Captured::Skipped { walk: false };
         }
         if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
             self.overflow.get_or_insert_with(|| path.to_path_buf());
-            return Captured::Known { walk: false };
+            return Captured::Skipped { walk: false };
         }
         let budget = TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(self.copied_bytes);
         let before = save(store, path, budget);
@@ -345,7 +345,7 @@ impl Ledger {
             return false;
         };
         match tx.capture(&mut self.store, path) {
-            Captured::Known { walk } => walk,
+            Captured::Skipped { walk } => walk,
             Captured::New { walk } => {
                 self.redo.clear();
                 self.floor = None;
