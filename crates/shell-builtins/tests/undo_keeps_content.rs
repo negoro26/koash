@@ -441,3 +441,143 @@ fn a_write_through_a_link_that_the_entry_then_replaces_is_undone() -> Test {
     assert_eq!(fs::read_link(sh.path("l"))?, PathBuf::from("t"));
     Ok(())
 }
+
+/// `t/k` holds "keep", and each name in `links` is a link to `t`.
+fn linked(name: &str, links: &[&str]) -> Result<Shell, Box<dyn Error>> {
+    let sh = Shell::new(name)?;
+    fs::create_dir(sh.path("t"))?;
+    fs::write(sh.path("t/k"), "keep\n")?;
+    for link in links {
+        symlink("t", sh.path(link))?;
+    }
+    Ok(sh)
+}
+
+fn leads_to_t(sh: &Shell, name: &str) -> bool {
+    fs::read_link(sh.path(name)).is_ok_and(|to| to == std::path::Path::new("t"))
+}
+
+#[test]
+fn undo_leaves_what_a_moved_in_link_leads_to() -> Test {
+    for (name, gone) in [("moved-in-rm", "rm -r d"), ("moved-in-mv", "mv d e")] {
+        let mut sh = linked(name, &["lnk"])?;
+        sh.run(&format!("{{ mkdir d; echo x > d/k; {gone}; mv lnk d; }}"))?;
+        for _ in 0..2 {
+            assert!(sh.run("undo")?, "{}", sh.said);
+            assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"), "{gone}");
+            assert!(leads_to_t(&sh, "lnk"));
+            assert!(!sh.path("d").exists() && !sh.path("e").exists());
+            assert!(sh.run("redo")?, "{}", sh.said);
+            assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"), "{gone}");
+            assert!(leads_to_t(&sh, "d"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_leaves_what_a_link_put_back_by_the_entry_leads_to() -> Test {
+    for (name, made) in [
+        ("back-new", "mkdir l; echo x > l/k"),
+        ("back-held", "mv s l; rm l/k"),
+    ] {
+        let mut sh = linked(name, &["l", "l2"])?;
+        fs::create_dir(sh.path("s"))?;
+        fs::write(sh.path("s/k"), "new\n")?;
+        sh.run(&format!("{{ rm l; {made}; rm -r l; mv l2 l; }}"))?;
+        assert!(sh.run("undo")?, "{}", sh.said);
+        assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"), "{made}");
+        assert!(leads_to_t(&sh, "l") && leads_to_t(&sh, "l2"));
+        assert_eq!(sh.read("s/k").as_deref(), Some("new\n"), "{made}");
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_puts_a_link_back_over_a_directory_the_entry_emptied() -> Test {
+    let mut sh = linked("link-over-dir", &["l"])?;
+    fs::create_dir(sh.path("s"))?;
+    fs::write(sh.path("s/k"), "new\n")?;
+    sh.run("{ rm l; mv s l; rm l/k; }")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert!(leads_to_t(&sh, "l"));
+    assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"));
+    assert_eq!(sh.read("s/k").as_deref(), Some("new\n"));
+    Ok(())
+}
+
+#[test]
+fn a_file_made_through_a_moved_in_link_is_undone() -> Test {
+    let mut sh = linked("made-through", &["lnk"])?;
+    sh.run("{ mv lnk d; echo x > d/new; }")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert!(!sh.path("t/new").exists());
+    assert!(leads_to_t(&sh, "lnk"));
+    assert!(sh.run("redo")?, "{}", sh.said);
+    assert_eq!(sh.read("t/new").as_deref(), Some("x\n"));
+    Ok(())
+}
+
+#[test]
+fn a_change_behind_a_link_the_undo_removes_does_not_stop_it() -> Test {
+    let mut sh = linked("behind", &["lnk"])?;
+    sh.run("{ mkdir d; echo x > d/k; rm -r d; mv lnk d; }")?;
+    sh.run("/bin/true")?;
+    fs::write(sh.path("t/k"), "edited\n")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert_eq!(sh.read("t/k").as_deref(), Some("edited\n"));
+    Ok(())
+}
+
+#[test]
+fn a_failed_undo_says_what_may_be_gone_only_when_it_recreated_something() -> Test {
+    let mut sh = Shell::new("said-gone")?;
+    sh.run("mkdir p; echo y > p/y; rm p/y")?;
+    sh.mode("p", 0o555)?;
+    assert!(!sh.run("undo")?);
+    assert!(sh.said.contains("hold their content again"), "{}", sh.said);
+    assert!(!sh.said.contains("hard links"), "{}", sh.said);
+    sh.mode("p", 0o755)?;
+    assert!(sh.run("undo")?);
+    sh.run("{ rm p/y; echo x > n; }")?;
+    fs::hard_link(sh.path("n"), sh.path("k"))?;
+    sh.mode("p", 0o555)?;
+    let done = sh.run("undo -f")?;
+    sh.mode("p", 0o755)?;
+    assert!(!done);
+    assert_eq!(sh.read("n").as_deref(), Some("x\n"));
+    assert!(sh.said.contains("hard links"), "{}", sh.said);
+    Ok(())
+}
+
+#[test]
+fn a_rollback_that_stops_names_the_entries() -> Test {
+    let mut sh = Shell::new("rollback-named")?;
+    sh.run("mkdir p; echo 1 > p/a; echo 2 > f; echo 3 > f")?;
+    sh.mode("p", 0o555)?;
+    let done = sh.run("rollback tx_001")?;
+    sh.mode("p", 0o755)?;
+    assert!(!done);
+    assert!(sh.said.contains("tx_002 stayed"), "{}", sh.said);
+    assert!(
+        sh.said
+            .contains("already undone and in redo: tx_003, tx_004"),
+        "{}",
+        sh.said
+    );
+    Ok(())
+}
+
+#[test]
+fn a_link_another_program_put_over_an_untouched_directory_is_not_written_through() -> Test {
+    let mut sh = linked("over-untouched", &[])?;
+    sh.run("mkdir d; echo old > d/k")?;
+    sh.run("{ rm -r d; mkdir d; echo two > d/k; }")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    fs::remove_dir_all(sh.path("d"))?;
+    symlink("t", sh.path("d"))?;
+    assert!(!sh.run("redo -f")?);
+    assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"));
+    assert!(sh.said.contains("d/k (behind a link)"), "{}", sh.said);
+    Ok(())
+}

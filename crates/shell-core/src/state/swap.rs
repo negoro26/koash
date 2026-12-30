@@ -132,8 +132,6 @@ struct Plan<'a> {
     budget: u64,
     seen: HashSet<PathBuf>,
     changes: Vec<Change>,
-    /// Links and files that give way to a directory: nothing is under them yet.
-    replaced: Vec<PathBuf>,
     /// Paths that are not to be touched, so neither are the directories above them.
     stays: Vec<PathBuf>,
     lost: Vec<String>,
@@ -151,21 +149,51 @@ impl Plan<'_> {
         }
         let recorded = self.record.saved(path);
         // What the record does not speak of is under a directory that goes away.
-        let to = match recorded {
+        let mut to = match recorded {
             Some(Preimage::Skipped(_)) | None => Preimage::Absent,
             Some(to) => to.clone(),
         };
         self.gate.at(path)?;
+        // Behind a link nothing on disk is the record's, and under what will not be a directory
+        // nothing is to exist.
+        let linked = self.record.behind_link(path);
+        // `foreign`: a link over something no swap is going to replace, so another program's.
+        let (mut gone, mut foreign) = (false, false);
+        for above in path.ancestors().skip(1) {
+            match self.record.saved(above) {
+                Some(Preimage::Absent | Preimage::File { .. } | Preimage::Link { .. }) => {
+                    gone = true;
+                }
+                Some(Preimage::Skipped(_) | Preimage::Lost(_)) => foreign |= above.is_symlink(),
+                _ => {}
+            }
+        }
+        if foreign && !matches!(to, Preimage::Absent) {
+            self.lost
+                .push(format!("{} (behind a link)", path.display()));
+        }
+        if foreign
+            || linked && (gone || matches!(to, Preimage::Absent))
+            || gone && std::fs::symlink_metadata(path).is_err()
+        {
+            if recorded.is_some() {
+                self.leave(path.to_path_buf(), to);
+            }
+            return Ok(());
+        }
+        if gone {
+            to = Preimage::Absent;
+        }
         if let Preimage::Lost(why) = &to {
             self.lost.push(format!("{} ({why})", path.display()));
-            if std::fs::symlink_metadata(path).is_ok() {
+            if !linked && std::fs::symlink_metadata(path).is_ok() {
                 self.stays.push(path.to_path_buf());
             }
             self.leave(path.to_path_buf(), to);
             return Ok(());
         }
         let mut same = false;
-        let mut from = if self.replaced.iter().any(|above| path.starts_with(above)) {
+        let mut from = if linked {
             Preimage::Absent
         } else if to.matches(path) {
             same = true;
@@ -206,9 +234,6 @@ impl Plan<'_> {
         }
         for child in below {
             self.visit(&child)?;
-        }
-        if to.is_dir() && !matches!(from, Preimage::Dir { .. } | Preimage::Absent) {
-            self.replaced.push(path.to_path_buf());
         }
         self.changes.push(Change {
             path: path.to_path_buf(),
@@ -278,7 +303,6 @@ pub(crate) fn swap(
         budget: TX_CAPTURE_MAX_COPY_BYTES,
         seen: HashSet::new(),
         changes: Vec::new(),
-        replaced: Vec::new(),
         stays: Vec::new(),
         lost: Vec::new(),
         inverse: record.successor(record.id.clone(), record.command.clone()),
@@ -315,7 +339,7 @@ pub(crate) fn swap(
         inverse
             .preimages
             .iter()
-            .filter(|(_, p)| !matches!(p, Preimage::Skipped(_)))
+            .filter(|(path, p)| !matches!(p, Preimage::Skipped(_)) && !inverse.behind_link(path))
             .map(|(path, _)| path.as_path()),
         &HashMap::new(),
         u64::MAX,
@@ -332,17 +356,33 @@ fn put_back(
     tried: &[Change],
     mut error: StructuredDiagnostic,
 ) -> Failed {
-    let mut stuck: Vec<_> = tried
-        .iter()
-        .rev()
-        .filter(|c| put(gate, &c.path, &c.from, &mut Vec::new()).is_err())
-        .map(|c| c.path.display().to_string())
-        .collect();
+    let (mut stuck, mut recreated) = (Vec::new(), false);
+    for change in tried.iter().rev() {
+        let there = match change.from {
+            Preimage::Absent => true,
+            Preimage::Dir { .. } => {
+                std::fs::symlink_metadata(&change.path).is_ok_and(|m| m.is_dir())
+            }
+            _ => change.from.matches(&change.path),
+        };
+        match put(gate, &change.path, &change.from, &mut Vec::new()) {
+            Ok(()) => recreated |= !there,
+            Err(_) => stuck.push(change.path.display().to_string()),
+        }
+    }
     if let Err(e) = close_dirs(gate, tried.iter().map(|c| (&*c.path, &c.from))) {
         stuck.push(e.message);
     }
     if stuck.is_empty() {
-        error.message = format!("{}; nothing was changed", error.message);
+        let gone = if recreated {
+            ", but hard links or attributes of those that had to be recreated may be gone"
+        } else {
+            ""
+        };
+        error.message = format!(
+            "{}; the files hold their content again{gone}",
+            error.message
+        );
         return error.into();
     }
     error.message = format!(

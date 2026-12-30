@@ -53,8 +53,6 @@ pub struct TxRecord {
     known_postimages: HashMap<PathBuf, Fingerprint>,
     /// The first path past the entry limit; it and what follows were not saved.
     pub(crate) overflow: Option<PathBuf>,
-    /// Something was removed or renamed, so a path may since lead through a new link.
-    moved: bool,
 }
 
 impl TxRecord {
@@ -79,6 +77,14 @@ impl TxRecord {
         self.index.get(path).map(|&i| &self.preimages[i].1)
     }
 
+    /// Whether a recorded path above `path` is a link now. The words then lead to a file that the
+    /// record does not speak of: every path is saved under a name that no recorded link is part of.
+    pub(crate) fn behind_link(&self, path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .any(|above| self.index.contains_key(above) && above.is_symlink())
+    }
+
     /// The one check for changes made by others: `Err` names the paths that no longer hold what
     /// they did when the record was made, or nothing when that cannot be told.
     fn unchanged(&self) -> Result<(), Option<String>> {
@@ -98,16 +104,15 @@ impl TxRecord {
 
     /// Whether the path is new to this record, and whether there is a directory to walk into.
     fn capture(&mut self, store: &mut UndoStore, path: &Path) -> (bool, bool) {
+        if self.behind_link(path)
+            && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(parent) = parent.canonicalize()
+            && let real = parent.join(name)
+            && real != path
+        {
+            return self.capture(store, &real);
+        }
         if let Some(&idx) = self.index.get(path) {
-            // The same words may name another file by now, which has to be saved too.
-            if self.moved
-                && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-                && let Ok(parent) = parent.canonicalize()
-                && let real = parent.join(name)
-                && !self.index.contains_key(&real)
-            {
-                return self.capture(store, &real);
-            }
             self.known_postimages.remove(path);
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
             let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
@@ -268,9 +273,6 @@ impl Ledger {
                 }
             }
         }
-        if let Some(tx) = self.log.last_mut() {
-            tx.moved = true;
-        }
     }
 
     pub(crate) fn record_output_target(&mut self, path: &Path) {
@@ -336,7 +338,10 @@ impl Ledger {
                     && tx.postimages.is_pending()
                 {
                     tx.postimages = Postimages::capture(
-                        tx.preimages.iter().map(|(path, _)| path.as_path()),
+                        tx.preimages
+                            .iter()
+                            .map(|(path, _)| path.as_path())
+                            .filter(|path| !tx.behind_link(path)),
                         &tx.known_postimages,
                         TX_CAPTURE_MAX_COPY_BYTES,
                         TX_CAPTURE_MAX_ENTRIES,
@@ -373,12 +378,24 @@ impl Ledger {
         }
         undone.reverse();
         let restored = undone.iter().map(|t| t.preimages.len()).sum();
+        let ids: Vec<_> = undone.iter().map(|t| t.id.as_str()).collect();
+        let ids = ids.join(", ");
         if !undone.is_empty() {
             self.keep_opaque_guard(&undone);
             push_capped(&mut self.redo, undone);
         }
         match failed {
-            Some(e) => Err(report(self.keep_left(e), &lost)),
+            Some(failed) => {
+                let mut e = self.keep_left(failed);
+                let stayed = self.log.iter().rev().find(|t| !t.id.ends_with("_left"));
+                if let Some(stayed) = stayed {
+                    e.message = format!("{}; {} stayed", e.message, stayed.id);
+                }
+                if !ids.is_empty() {
+                    e.message = format!("{}; already undone and in redo: {ids}", e.message);
+                }
+                Err(report(e, &lost))
+            }
             None => cannot_restore(&lost).map(|()| restored),
         }
     }
