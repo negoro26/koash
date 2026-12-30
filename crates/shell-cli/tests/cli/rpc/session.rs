@@ -758,7 +758,9 @@ fn stale_spill_leaves_are_swept_while_the_helper_is_dead() -> Test {
     }
     std::fs::write(dead_leaf.join("spill-old.log"), b"old")?;
     std::fs::write(dead_leaf.join("lease.lock"), b"")?;
-    let deadline = Instant::now() + Duration::from_secs(6);
+    // The sweep first removes the groups of every dead server on this machine. The other tests
+    // leave up to 200, and with all of them running that took 8 seconds.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while dead_leaf.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
