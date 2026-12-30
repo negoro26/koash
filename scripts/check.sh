@@ -65,7 +65,8 @@ platform() {
 
 speed() {
   local main=~/.cache/koa-speed/koa new tree
-  export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+  # Cut into 16 units, a crate gains or loses 2% by where the cuts fall. The release has one.
+  export CARGO_PROFILE_RELEASE_LTO=off
   command -v valgrind >/dev/null || { sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends valgrind >/dev/null; }
   cargo build --locked --release --bin koa
   new=$(realpath "${CARGO_TARGET_DIR:-target}")/release/koa
