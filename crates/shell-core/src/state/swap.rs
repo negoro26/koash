@@ -98,6 +98,12 @@ pub(crate) fn save(store: &mut UndoStore, path: &Path, copy_budget: u64) -> Prei
     }
 }
 
+/// Whether a directory in `path` is a link now. Saved paths went through none, so what the words
+/// lead to now is not what was saved there.
+pub(crate) fn behind_link(path: &Path) -> bool {
+    path.ancestors().skip(1).any(Path::is_symlink)
+}
+
 pub(crate) fn children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     std::fs::read_dir(dir)?
         .map(|entry| entry.map(|e| e.path()))
@@ -149,44 +155,29 @@ impl Plan<'_> {
         }
         let recorded = self.record.saved(path);
         // What the record does not speak of is under a directory that goes away.
-        let mut to = match recorded {
+        let to = match recorded {
             Some(Preimage::Skipped(_)) | None => Preimage::Absent,
             Some(to) => to.clone(),
         };
         self.gate.at(path)?;
-        // Behind a link nothing on disk is the record's, and under what will not be a directory
-        // nothing is to exist.
-        let linked = self.record.behind_link(path);
-        // `foreign`: a link over something no swap is going to replace, so another program's.
-        let (mut gone, mut foreign) = (false, false);
-        for above in path.ancestors().skip(1) {
-            match self.record.saved(above) {
-                Some(Preimage::Absent | Preimage::File { .. } | Preimage::Link { .. }) => {
-                    gone = true;
-                }
-                Some(Preimage::Skipped(_) | Preimage::Lost(_)) => foreign |= above.is_symlink(),
-                _ => {}
-            }
+        // Behind a link there is nothing of this path, and it can only be made where this swap
+        // puts a directory in the link's place.
+        let (mut linked, mut foreign) = (false, false);
+        for above in path.ancestors().skip(1).filter(|above| above.is_symlink()) {
+            linked = true;
+            foreign |= !matches!(self.record.saved(above), Some(Preimage::Dir { .. }));
         }
-        if foreign && !matches!(to, Preimage::Absent) {
-            self.lost
-                .push(format!("{} (behind a link)", path.display()));
-        }
-        if foreign
-            || linked && (gone || matches!(to, Preimage::Absent))
-            || gone && std::fs::symlink_metadata(path).is_err()
-        {
-            if recorded.is_some() {
-                self.leave(path.to_path_buf(), to);
+        if linked && (foreign || matches!(to, Preimage::Absent)) {
+            if !matches!(to, Preimage::Absent) {
+                self.lost
+                    .push(format!("{} (behind a link)", path.display()));
             }
+            self.leave(path.to_path_buf(), to);
             return Ok(());
-        }
-        if gone {
-            to = Preimage::Absent;
         }
         if let Preimage::Lost(why) = &to {
             self.lost.push(format!("{} ({why})", path.display()));
-            if !linked && std::fs::symlink_metadata(path).is_ok() {
+            if std::fs::symlink_metadata(path).is_ok() {
                 self.stays.push(path.to_path_buf());
             }
             self.leave(path.to_path_buf(), to);
@@ -339,7 +330,7 @@ pub(crate) fn swap(
         inverse
             .preimages
             .iter()
-            .filter(|(path, p)| !matches!(p, Preimage::Skipped(_)) && !inverse.behind_link(path))
+            .filter(|(_, p)| !matches!(p, Preimage::Skipped(_)))
             .map(|(path, _)| path.as_path()),
         &HashMap::new(),
         u64::MAX,

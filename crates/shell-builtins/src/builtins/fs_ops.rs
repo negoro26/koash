@@ -674,8 +674,7 @@ pub(super) fn move_operand(
             format!("cannot move '{src_label}' to '{dest_label}': Device or resource busy"),
         );
     }
-    session.record_tree(src);
-    session.record_tree(dest);
+    session.record_move(src, dest);
     let moved = match src_place.rename_to(&dest_place) {
         Err(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => {
             move_across_devices(session, code, transfer, src_is_dir, out)

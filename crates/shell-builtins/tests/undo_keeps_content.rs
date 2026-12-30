@@ -581,3 +581,70 @@ fn a_link_another_program_put_over_an_untouched_directory_is_not_written_through
     assert!(sh.said.contains("d/k (behind a link)"), "{}", sh.said);
     Ok(())
 }
+
+#[test]
+fn what_was_removed_through_a_link_comes_back_when_its_directory_went_too() -> Test {
+    for (name, last) in [("through-rm", "rm lnk"), ("through-mv", "mv lnk l")] {
+        let mut sh = linked(name, &["lnk"])?;
+        sh.run(&format!("{{ rm lnk/k; rm -r t; {last}; }}"))?;
+        for _ in 0..2 {
+            assert!(sh.run("undo")?, "{}", sh.said);
+            assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"), "{last}");
+            assert!(leads_to_t(&sh, "lnk"));
+            assert!(sh.run("redo")?, "{}", sh.said);
+            assert!(!sh.path("t").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_file_saved_by_two_names_keeps_its_own_mode() -> Test {
+    let mut sh = linked("two-names-mode", &["lnk"])?;
+    sh.mode("t/k", 0o644)?;
+    sh.run("{ rm t/k; mkdir t/k; rm -r lnk/k; }")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"));
+    assert_eq!(fs::metadata(sh.path("t/k"))?.mode() & 0o7777, 0o644);
+    Ok(())
+}
+
+#[test]
+fn undo_of_a_move_onto_an_empty_directory_empties_it_again() -> Test {
+    let mut sh = Shell::new("onto-empty")?;
+    fs::create_dir_all(sh.path("d/s"))?;
+    fs::create_dir_all(sh.path("t/s"))?;
+    fs::write(sh.path("d/s/x"), "x\n")?;
+    sh.run("{ mv d/s t; }")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert_eq!(sh.read("d/s/x").as_deref(), Some("x\n"));
+    assert!(sh.path("t/s").is_dir() && !sh.path("t/s/x").exists());
+    Ok(())
+}
+
+#[test]
+fn undo_removes_every_directory_that_mkdir_p_made() -> Test {
+    let mut sh = Shell::new("parents")?;
+    fs::create_dir(sh.path("d"))?;
+    sh.run("{ mv d m; mkdir -p d/n/o; }")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert!(sh.path("d").is_dir() && !sh.path("d/n").exists() && !sh.path("m").exists());
+    sh.run("mkdir -p a/b/c")?;
+    assert!(sh.run("undo")?, "{}", sh.said);
+    assert!(!sh.path("a").exists());
+    Ok(())
+}
+
+#[test]
+fn a_link_over_a_directory_the_entry_never_saved_is_not_written_through() -> Test {
+    let mut sh = linked("unsaved-parent", &[])?;
+    fs::create_dir(sh.path("d"))?;
+    fs::write(sh.path("d/k"), "old\n")?;
+    sh.run("echo new > d/k")?;
+    fs::remove_dir_all(sh.path("d"))?;
+    symlink("t", sh.path("d"))?;
+    assert!(!sh.run("undo")?);
+    assert_eq!(sh.read("t/k").as_deref(), Some("keep\n"));
+    assert!(sh.said.contains("d/k (behind a link)"), "{}", sh.said);
+    Ok(())
+}

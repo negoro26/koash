@@ -6,7 +6,7 @@ use crate::value::{Code, StructuredDiagnostic};
 
 use crate::policy::confine::Gate;
 use crate::state::postimage::{Fingerprint, Postimages};
-use crate::state::swap::{Failed, Preimage, children, save, swap};
+use crate::state::swap::{Failed, Preimage, behind_link, children, save, swap};
 use crate::state::undo_store::UndoStore;
 
 pub(crate) fn tx_error(code: Code, message: String) -> StructuredDiagnostic {
@@ -44,7 +44,8 @@ const LEDGER_MAX_RECORDS: usize = 50;
 pub struct TxRecord {
     pub id: String,
     pub command: String,
-    /// Each path with what [`swap`] makes of it, oldest first.
+    /// Each path with what [`swap`] makes of it, oldest first. No saved path goes through a link:
+    /// each names the one place it had when it was saved.
     pub preimages: Vec<(PathBuf, Preimage)>,
     pub opaque_after: Option<String>,
     pub(crate) postimages: Postimages,
@@ -53,6 +54,15 @@ pub struct TxRecord {
     known_postimages: HashMap<PathBuf, Fingerprint>,
     /// The first path past the entry limit; it and what follows were not saved.
     pub(crate) overflow: Option<PathBuf>,
+    /// The directory the command named last and where that is, until something may move.
+    parent: Option<(PathBuf, PathBuf)>,
+}
+
+/// Where `dir` is, following every link, also when its last components do not exist.
+fn resolve(dir: &Path) -> Option<PathBuf> {
+    dir.canonicalize()
+        .ok()
+        .or_else(|| Some(resolve(dir.parent()?)?.join(dir.file_name()?)))
 }
 
 impl TxRecord {
@@ -77,46 +87,56 @@ impl TxRecord {
         self.index.get(path).map(|&i| &self.preimages[i].1)
     }
 
-    /// Whether a recorded path above `path` is a link now. The words then lead to a file that the
-    /// record does not speak of: every path is saved under a name that no recorded link is part of.
-    pub(crate) fn behind_link(&self, path: &Path) -> bool {
-        path.ancestors()
-            .skip(1)
-            .any(|above| self.index.contains_key(above) && above.is_symlink())
+    /// `path` with every link above its last component followed.
+    fn real(&mut self, path: PathBuf) -> PathBuf {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return path;
+        };
+        if self.parent.as_ref().is_none_or(|(named, _)| named != dir) {
+            self.parent = resolve(dir).map(|real| (dir.to_path_buf(), real));
+        }
+        match &self.parent {
+            Some((_, real)) if real != dir => real.join(name),
+            _ => path,
+        }
     }
 
     /// The one check for changes made by others: `Err` names the paths that no longer hold what
     /// they did when the record was made, or nothing when that cannot be told.
     fn unchanged(&self) -> Result<(), Option<String>> {
-        match self
-            .postimages
-            .drifted(u64::MAX, TX_CAPTURE_MAX_ENTRIES)
-            .as_deref()
-        {
-            Some([]) => Ok(()),
-            Some(paths) => {
-                let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
-                Err(Some(paths.join(", ")))
-            }
-            None => Err(None),
+        let Some(paths) = self.postimages.drifted(u64::MAX, TX_CAPTURE_MAX_ENTRIES) else {
+            return Err(None);
+        };
+        // What a link now leads to is not what the record saved there; `swap` leaves it alone.
+        let paths: Vec<_> = paths
+            .iter()
+            .filter(|path| !behind_link(path))
+            .map(|path| path.display().to_string())
+            .collect();
+        if paths.is_empty() {
+            Ok(())
+        } else {
+            Err(Some(paths.join(", ")))
         }
     }
 
     /// Whether the path is new to this record, and whether there is a directory to walk into.
     fn capture(&mut self, store: &mut UndoStore, path: &Path) -> (bool, bool) {
-        if self.behind_link(path)
-            && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-            && let Ok(parent) = parent.canonicalize()
-            && let real = parent.join(name)
-            && real != path
-        {
-            return self.capture(store, &real);
-        }
         if let Some(&idx) = self.index.get(path) {
             self.known_postimages.remove(path);
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
             let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
             return (false, was_dir && is_dir);
+        }
+        // Under what was not a directory the command found nothing: what is there now, it made.
+        let made = path.ancestors().skip(1).any(|above| {
+            matches!(
+                self.saved(above),
+                Some(Preimage::Absent | Preimage::File { .. } | Preimage::Link { .. })
+            )
+        });
+        if made {
+            return (false, false);
         }
         if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
             self.overflow.get_or_insert_with(|| path.to_path_buf());
@@ -126,30 +146,13 @@ impl TxRecord {
         let before = save(store, path, budget);
         let is_dir = matches!(before, Preimage::Dir { .. });
         self.copied_bytes += before.copied_bytes();
-        if matches!(before, Preimage::Link { .. }) {
-            self.resolve_below(path);
+        if matches!(before, Preimage::Dir { .. } | Preimage::Link { .. }) {
+            // It may be about to go, and with it where paths lead.
+            self.parent = None;
         }
         self.push(path.to_path_buf(), before);
         self.postimages = Postimages::Pending;
         (true, is_dir)
-    }
-
-    /// What was saved through a link would name another file once the link is gone, so those
-    /// paths take their real names while it is still there.
-    fn resolve_below(&mut self, link: &Path) {
-        for (i, (path, _)) in self.preimages.iter_mut().enumerate() {
-            if path.starts_with(link)
-                && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-                && let Ok(parent) = parent.canonicalize()
-            {
-                let real = parent.join(name);
-                self.index.remove(path);
-                // The older of two copies of one file is the one to bring back.
-                let at = self.index.entry(real.clone()).or_insert(i);
-                *at = i.min(*at);
-                *path = real;
-            }
-        }
     }
 
     pub(crate) fn push(&mut self, path: PathBuf, preimage: Preimage) {
@@ -240,6 +243,7 @@ impl Ledger {
         let mut next = path.to_path_buf();
         // The kernel gives up on a chain of 40 links, so the write fails there too.
         for _ in 0..40 {
+            next = self.real_name(next);
             self.capture_one(&next);
             match std::fs::read_link(&next) {
                 Ok(target) => next = next.parent().map_or(target.clone(), |p| p.join(&target)),
@@ -255,9 +259,43 @@ impl Ledger {
         }
     }
 
+    fn real_name(&mut self, path: PathBuf) -> PathBuf {
+        self.materialize();
+        match self.log.last_mut() {
+            Some(tx) => tx.real(path),
+            None => path,
+        }
+    }
+
+    /// Saves what `mv src dest` is about to change: both trees, and under a directory that takes
+    /// the place of an empty one, the names it brings.
+    pub(crate) fn record_move(&mut self, src: &Path, dest: &Path) {
+        self.record_tree(src);
+        self.record_tree(dest);
+        let (src, dest) = (
+            self.real_name(src.to_path_buf()),
+            self.real_name(dest.to_path_buf()),
+        );
+        if !dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let mut pending = vec![src.clone()];
+        while let Some(path) = pending.pop() {
+            if let Ok(below) = path.strip_prefix(&src)
+                && !below.as_os_str().is_empty()
+            {
+                self.capture_one(&dest.join(below));
+            }
+            if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                pending.extend(children(&path).unwrap_or_default());
+            }
+        }
+    }
+
     /// Saves a path that is about to be removed or renamed, with all that is under it.
     pub(crate) fn record_tree(&mut self, path: &Path) {
-        let mut pending = vec![path.to_path_buf()];
+        // Only the top can be named through a link: the walk follows none.
+        let mut pending = vec![self.real_name(path.to_path_buf())];
         while let Some(path) = pending.pop() {
             if !self.capture_one(&path) {
                 continue;
@@ -308,6 +346,9 @@ impl Ledger {
 
     pub(crate) fn mark_opaque(&mut self, what: String) {
         self.redo.clear();
+        if let Some(tx) = self.log.last_mut() {
+            tx.parent = None;
+        }
         let slot = match (&mut self.tx, self.log.last_mut()) {
             (Tx::Open { opaque, .. }, _) => opaque,
             (_, Some(tx)) => &mut tx.opaque_after,
@@ -338,10 +379,7 @@ impl Ledger {
                     && tx.postimages.is_pending()
                 {
                     tx.postimages = Postimages::capture(
-                        tx.preimages
-                            .iter()
-                            .map(|(path, _)| path.as_path())
-                            .filter(|path| !tx.behind_link(path)),
+                        tx.preimages.iter().map(|(path, _)| path.as_path()),
                         &tx.known_postimages,
                         TX_CAPTURE_MAX_COPY_BYTES,
                         TX_CAPTURE_MAX_ENTRIES,

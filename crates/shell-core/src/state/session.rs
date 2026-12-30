@@ -1004,6 +1004,10 @@ impl Session {
         crate::state::postimage::hash_slices(slices)
     }
 
+    pub fn record_move(&mut self, src: &Path, dest: &Path) {
+        self.ledger.record_move(src, dest);
+    }
+
     pub fn record_tree(&mut self, path: &Path) {
         self.ledger.record_tree(path);
     }
