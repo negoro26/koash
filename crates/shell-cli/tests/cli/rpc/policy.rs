@@ -228,6 +228,31 @@ fn a_descriptor_opened_under_one_policy_is_not_writable_under_another() -> Test 
 }
 
 #[test]
+fn the_dry_run_pre_check_knows_which_functions_later_commands_can_call() -> Test {
+    let dir = Scratch::new("policy-functions")?;
+    let (mut rpc, sid) = RpcClient::session(&dir)?;
+    for (command, runs) in [
+        ("seq() { echo mine; }; seq 3", true),
+        ("{ seq() { echo mine; }; }; seq 3", true),
+        ("{ seq() { echo mine; }; } | cat; seq 3", false),
+        ("seq() { echo mine; } | cat; seq 3", false),
+        ("{ seq() { echo mine; }; } & seq 3", false),
+    ] {
+        let events = exec_with(
+            &mut rpc,
+            &sid,
+            command,
+            json!({"policy": {"dry_run": true}}),
+        )?;
+        let blocked = mentions(&events, "policy_blocked");
+        assert_eq!(!blocked, runs, "{command}: {events:?}");
+        let events = rpc.exec(&sid, "unset -f seq", None)?;
+        assert_eq!(completed(&events)?["exit_code"], 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn builtins_that_would_need_a_program_under_dry_run_are_refused_before_anything_runs() -> Test {
     let dir = Scratch::new("rpc-dry-defer")?;
     let (mut rpc, sid) = RpcClient::session(&dir)?;

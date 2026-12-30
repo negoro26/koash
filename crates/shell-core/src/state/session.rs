@@ -1162,6 +1162,15 @@ impl Session {
         }
     }
 
+    /// Whether nothing would have to run in this process after its last command.
+    pub(crate) fn nothing_left_to_do(&self) -> bool {
+        self.owns_process
+            && !self.interactive()
+            && !self.traps.used()
+            && self.jobs.is_empty()
+            && self.coprocs.is_empty()
+    }
+
     pub fn add_job(
         &mut self,
         pgid: Pid,

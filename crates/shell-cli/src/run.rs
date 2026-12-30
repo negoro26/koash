@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use shell_builtins::BUILTINS;
 use shell_core::exec::diagnostics::{syntax_error_line, syntax_error_line_from};
-use shell_core::exec::{Base, STATE_FD, finish, run_program};
+use shell_core::exec::{Base, STATE_FD, finish, run_last_program, run_program};
 use shell_core::{Session, SessionSnapshot};
 use shell_syntax::{Status, SyntaxError, close_heredocs, parse};
 
@@ -98,10 +98,20 @@ impl Iterator for StdinLines {
     }
 }
 
-fn run_whole(session: &mut Session, text: &str, label: &str, sink: &Base) -> Option<Status> {
+fn run_whole(
+    session: &mut Session,
+    text: &str,
+    label: &str,
+    sink: &Base,
+    is_last: bool,
+) -> Option<Status> {
     match session.parse_whole(text) {
         Ok(program) => {
-            run_program(session, &program, sink, &BUILTINS);
+            if is_last {
+                run_last_program(session, &program, sink, &BUILTINS);
+            } else {
+                run_program(session, &program, sink, &BUILTINS);
+            }
             None
         }
         Err(err) => {
@@ -273,7 +283,8 @@ pub fn execute(run: Run) -> ExitCode {
             let lines = StdinLines::open().unwrap_or_else(|e| stdin_failed(&e));
             run_lines(&mut session, lines, &label, &sink, OnSyntaxError::Stop)
         }
-        _ => run_whole(&mut session, &text, &label, &sink),
+        Input::Command(_) => run_whole(&mut session, &text, &label, &sink, true),
+        _ => run_whole(&mut session, &text, &label, &sink, false),
     };
     if let Some(code) = failed {
         return ExitCode::from(code);

@@ -9,7 +9,9 @@ use shell_syntax::ast::{
 use super::cond;
 use super::coproc;
 use super::expand::{globs, iter_default_ifs};
-use super::pipeline::{Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_list, stop};
+use super::pipeline::{
+    Ctx, Flow, Outcome, Run, expand, failure, killed, report, run_items, run_list, stop,
+};
 use super::redirect;
 use super::select;
 use super::spell;
@@ -18,10 +20,15 @@ use super::xtrace;
 
 const MAX_CALL_DEPTH: u32 = 2000;
 
-pub(crate) fn run(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
+pub(crate) fn run(
+    session: &mut Session,
+    compound: &Compound,
+    ctx: &Ctx<'_>,
+    is_last: bool,
+) -> Outcome {
     session.command = compound.span;
     with_redirections(session, ctx, &compound.redirections, |session| {
-        run_kind(session, compound, ctx)
+        run_kind(session, compound, ctx, is_last)
     })
 }
 
@@ -133,17 +140,26 @@ fn eval_traced(
     expand(session, ctx, true, |e| e.arith_traced(expr, written))
 }
 
-fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>) -> Outcome {
+fn run_kind(session: &mut Session, compound: &Compound, ctx: &Ctx<'_>, is_last: bool) -> Outcome {
     let written = || spell::without_redirections(ctx, compound).to_string();
     match &compound.kind {
-        CompoundKind::Brace(items) => list(session, items, ctx),
+        CompoundKind::Brace(items) => {
+            let flow = run_items(session, items, ctx, is_last);
+            status_of(session, flow)
+        }
         CompoundKind::Subshell(items) => {
-            let status = session.scoped(|s| {
+            let body = |s: &mut Session| {
                 s.hide_outer_jobs();
                 s.fds = s.without_coprocs(&s.fds);
-                run_list(s, items, ctx);
+                run_items(s, items, ctx, is_last);
                 traps::run_exit_trap(s, ctx.terminal, ctx.registry)
-            });
+            };
+            let status = if is_last {
+                session.become_subshell();
+                body(session)
+            } else {
+                session.scoped(body)
+            };
             session.note_children(1);
             Outcome::of(status)
         }
@@ -463,6 +479,7 @@ pub(crate) fn call(
     args: &[String],
     terminal: Terminal,
     registry: &'static dyn super::builtin::Registry,
+    is_last: bool,
 ) -> Outcome {
     if session.call_depth() >= MAX_CALL_DEPTH {
         let message = format!(
@@ -495,7 +512,7 @@ pub(crate) fn call(
     let out = if stopped {
         status_of(session, Flow::Exit)
     } else {
-        run(session, &function.def.body, &ctx)
+        run(session, &function.def.body, &ctx, is_last)
     };
     traps::leave_function(session, withheld, out.flow, terminal, registry);
     session.end_call();

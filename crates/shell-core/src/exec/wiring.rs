@@ -244,7 +244,7 @@ fn child_fd(
             Some(plan) => feed(plan.scope, source.take_rest())?,
             None => None,
         },
-        Endpoint::Rpc(_) | Endpoint::Buffer(_) if background => None,
+        Endpoint::Rpc(_) if background => None,
         Endpoint::Rpc(_) | Endpoint::Buffer(_) => {
             if let Some((_, fd)) = shared.iter().find(|(e, _)| e.same(endpoint)) {
                 return Ok(Some(fd.try_clone().map_err(dup_err)?));
@@ -252,9 +252,19 @@ fn child_fd(
             let (reader, writer) = pipe()?;
             let target = endpoint.clone();
             match plan {
-                Some(plan) => spawn(plan.scope, move || drain_loop(target, reader))?,
-                None => {
-                    std::thread::spawn(move || drain_loop(target, reader));
+                Some(plan) if !background => {
+                    spawn(plan.scope, move || drain_loop(target, reader))?;
+                }
+                // nothing here waits for the writer, so the capture has to
+                _ => {
+                    let writer = match endpoint {
+                        Endpoint::Buffer(capture) => Some(capture.writer()),
+                        _ => None,
+                    };
+                    std::thread::spawn(move || {
+                        drain_loop(target, reader);
+                        drop(writer);
+                    });
                 }
             }
             shared.push((endpoint.clone(), writer.try_clone().map_err(dup_err)?));
@@ -347,6 +357,14 @@ pub(crate) fn spawn_procsubst(
     Ok(format!("/dev/fd/{number}"))
 }
 
+/// Whether the endpoint works without a thread of this process.
+fn outlives_exec(endpoint: &Endpoint) -> bool {
+    matches!(
+        endpoint,
+        Endpoint::File(_) | Endpoint::Tty(_) | Endpoint::Null | Endpoint::Closed
+    )
+}
+
 pub(crate) fn launch_external(
     session: &mut Session,
     stage: &Stage,
@@ -424,7 +442,8 @@ pub(crate) fn launch_external(
         koa_child: matches!(stage.kind, Kind::Detached(_)),
         exec_options,
     };
-    if stage.then_exit && session.owns_process && !background {
+    let replaces = stage.then_exit && fds.iter().all(|(_, e)| outlives_exec(e));
+    if replaces && session.owns_process && !background {
         return Err(replace_process(session, spec));
     }
     let child = spawn_external(session, spec)?;

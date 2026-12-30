@@ -48,7 +48,7 @@ pub(super) fn start(
     let outer = session.fds.clone();
     session.fds.set(0, Endpoint::File(Arc::new(child_in)));
     session.fds.set(1, Endpoint::File(Arc::new(child_out)));
-    let end = run_pipeline(session, body, true, ctx);
+    let end = run_pipeline(session, body, true, ctx, false);
     session.fds = outer;
     let Some(pid) = session.vars.last_background() else {
         return end;

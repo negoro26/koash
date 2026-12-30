@@ -276,6 +276,12 @@ impl Session {
         self.traps.iter().filter(move |(name, _)| traced(name))
     }
 
+    /// Enters a subshell for good: nothing of the outer shell runs in this process any more.
+    pub(crate) fn become_subshell(&mut self) {
+        let _ = self.enter_scope();
+        self.owns_process = true;
+    }
+
     fn enter_scope(&mut self) -> Saved {
         let ignored = self.traps.iter().filter(|(_, action)| action.is_empty());
         let kept: BTreeMap<_, _> = ignored

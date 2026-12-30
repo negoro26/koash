@@ -21,6 +21,7 @@ fn run(
     registry: &'static dyn Registry,
 ) {
     let status = session.last_status;
+    let pipestatus = session.vars.pipestatus();
     session.busy_traps.push(name);
     let ran = if name == EXIT {
         run_text(session, text, line, terminal, registry)
@@ -32,6 +33,7 @@ fn run(
     }
     session.busy_traps.pop();
     session.last_status = status;
+    session.vars.restore_pipestatus(pipestatus);
 }
 
 fn run_once(
@@ -109,9 +111,7 @@ pub(crate) fn fire_debug(
     if let Some(command) = command {
         publish_command(session, command);
     }
-    let pipestatus = session.vars.pipestatus();
     run_once(session, DEBUG, terminal, registry);
-    session.vars.restore_pipestatus(pipestatus);
     session.exit_requested().is_some()
 }
 

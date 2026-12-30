@@ -249,9 +249,7 @@ pub(crate) fn write_endpoint(
             Ok(())
         }
         Endpoint::Buffer(buf) => {
-            buf.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend_from_slice(&bytes);
+            buf.write(&bytes);
             Ok(())
         }
         Endpoint::Closed | Endpoint::Bytes(_) | Endpoint::Tty(Stream::In) => Err(bad_fd()),

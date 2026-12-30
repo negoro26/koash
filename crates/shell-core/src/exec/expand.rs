@@ -813,11 +813,8 @@ impl<'a> Expander<'a> {
                         failure: Failure::Ended,
                     });
                 }
-                let bytes = std::mem::take(
-                    &mut *buffer
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                );
+                let kill = self.session.kill.clone();
+                let bytes = buffer.finish(|| kill.is_killed() || ending_signal().is_some());
                 (status, bytes)
             }
         };

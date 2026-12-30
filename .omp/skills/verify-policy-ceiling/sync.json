@@ -806,7 +806,7 @@
    "const RUNS_PROGRAMS": "a93cee59c70f8588",
    "fn check_command": "c7e8badad4185550",
    "fn check_path": "cb652bf3d62788ea",
-   "fn check_policy": "6c94e2253d95606d",
+   "fn check_policy": "d54a6af965428b7a",
    "fn check_redirections": "bb9382ac4c0f0dd0",
    "fn unvouched_command": "56be2fbb4c4f8dce"
   },

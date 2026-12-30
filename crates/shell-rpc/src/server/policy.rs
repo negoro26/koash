@@ -7,7 +7,9 @@ use shell_core::exec::{
 };
 use shell_core::{ExecOptions, SandboxPolicy, Session, discards_output};
 use shell_syntax::Program;
-use shell_syntax::ast::{Command, Redirection, SimpleCommand, Word, WordPart};
+use shell_syntax::ast::{
+    Command, Compound, CompoundKind, ListItem, ListOp, Redirection, SimpleCommand, Word, WordPart,
+};
 
 const MUTATING_COMMANDS: [&str; 8] = [
     "rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "patch",
@@ -27,7 +29,7 @@ pub(super) fn check_policy(
     if let Err(reason) = policy.enforceable() {
         return Some(reason);
     }
-    let defined = defined_functions(program);
+    let defined = defined_functions(&program.items);
     walk_items(&program.items, &mut |node| match node {
         Node::Command(simple) => check_command(session, simple, policy, &defined, builtins),
         Node::Redirections(redirs) => check_redirections(session, redirs, policy),
@@ -58,16 +60,28 @@ fn check_redirections(
     ControlFlow::Continue(())
 }
 
-fn defined_functions(program: &Program) -> HashSet<String> {
-    program
-        .items
-        .iter()
-        .flat_map(|item| &item.pipeline.commands)
-        .filter_map(|command| match command {
-            Command::Function(def) => Some(def.name.to_string()),
-            _ => None,
-        })
-        .collect()
+/// The functions that later commands can call. A definition in a pipeline or in the background
+/// stays in a subshell, and there the name still means the program for everything after it.
+fn defined_functions(items: &[ListItem]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for item in items {
+        if item.op == Some(ListOp::Background) {
+            continue;
+        }
+        match item.pipeline.commands.as_slice() {
+            [Command::Function(def)] => {
+                names.insert(def.name.to_string());
+            }
+            [
+                Command::Compound(Compound {
+                    kind: CompoundKind::Brace(items),
+                    ..
+                }),
+            ] => names.extend(defined_functions(items)),
+            _ => {}
+        }
+    }
+    names
 }
 
 fn static_text(word: &Word) -> Option<String> {
