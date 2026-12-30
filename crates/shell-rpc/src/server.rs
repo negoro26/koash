@@ -18,7 +18,7 @@ use shell_core::value::{
     Code, Records, Redactor, SeenSecrets, Status, StructuredDiagnostic, TaintLevel,
 };
 use shell_core::{
-    Ceiling, Chunk, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi,
+    Chunk, Confinement, KillSwitch, LandlockStatus, SandboxPolicy, Session, probe_landlock_abi,
 };
 use shell_syntax::ast::Name;
 use shell_syntax::{Program, SyntaxError};
@@ -911,7 +911,7 @@ fn exec_request(req: RpcRequest) -> Result<Box<Job>, Rejected> {
     }
 }
 
-fn format_ceiling_text(ceiling: &Ceiling) -> Option<CeilingText> {
+fn format_ceiling_text(ceiling: &Confinement) -> Option<CeilingText> {
     let policy = ceiling.policy();
     if !policy.restricted() {
         return None;
@@ -923,16 +923,16 @@ fn pin_ceiling(
     floor: Option<&CeilingText>,
     request: Option<&SandboxPolicy>,
     origin: &Path,
-) -> Result<Ceiling, StructuredDiagnostic> {
+) -> Result<Confinement, StructuredDiagnostic> {
     match floor {
         Some(token) => {
             let floor: SandboxPolicy = serde_json::from_str(&token.0)
                 .map_err(|e| diag(Code::Policy, format!("invalid stored ceiling: {e}")))?;
-            Ceiling::pin_under(&floor, request, origin)
+            Confinement::pin_under(&floor, request, origin)
         }
         None => match request {
-            Some(policy) => Ceiling::pin(policy, origin),
-            None => Ok(Ceiling::unbounded()),
+            Some(policy) => Confinement::pin(policy, origin),
+            None => Ok(Confinement::unbounded()),
         },
     }
 }

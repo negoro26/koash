@@ -133,25 +133,20 @@ fn open_beneath_ceiling(
     Ok((resolved_paths, WriteRoots { roots }))
 }
 
+/// A policy together with the directories it lets commands write to, held open.
 #[derive(Debug, Clone)]
-pub struct Narrowed {
-    pub policy: SandboxPolicy,
-    pub roots: Option<Arc<WriteRoots>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Ceiling {
+pub struct Confinement {
     policy: SandboxPolicy,
     roots: Option<Arc<WriteRoots>>,
 }
 
-impl Default for Ceiling {
+impl Default for Confinement {
     fn default() -> Self {
         Self::unbounded()
     }
 }
 
-impl Ceiling {
+impl Confinement {
     pub fn unbounded() -> Self {
         Self {
             policy: SandboxPolicy::default(),
@@ -188,21 +183,38 @@ impl Ceiling {
         request: Option<&SandboxPolicy>,
         origin: &Path,
     ) -> Result<Self, StructuredDiagnostic> {
-        let base = Self::pin(floor, origin)?;
-        let narrowed = base.narrow(request, origin)?;
-        Ok(Self {
-            policy: narrowed.policy,
-            roots: narrowed.roots,
-        })
+        Self::pin(floor, origin)?.narrow(request, origin)
+    }
+
+    fn write_roots(&self) -> Result<Option<&Arc<WriteRoots>>, StructuredDiagnostic> {
+        if self.policy.dry_run || !self.policy.write_access.is_restricted() {
+            return Ok(None);
+        }
+        self.roots
+            .as_ref()
+            .map(Some)
+            .ok_or_else(|| policy_error("session policy has no held writable roots".to_string()))
+    }
+
+    pub fn gate(&self) -> Result<Gate, StructuredDiagnostic> {
+        if self.policy.dry_run {
+            return Ok(Gate::Dry);
+        }
+        let roots = self.write_roots()?.cloned();
+        Ok(roots.map_or(Gate::Open, Gate::Roots))
+    }
+
+    pub(crate) fn ruleset(&self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {
+        self.policy.ruleset(self.write_roots()?.map(Arc::as_ref))
     }
 
     pub fn narrow(
         &self,
         request: Option<&SandboxPolicy>,
         origin: &Path,
-    ) -> Result<Narrowed, StructuredDiagnostic> {
+    ) -> Result<Self, StructuredDiagnostic> {
         let Some(request) = request else {
-            return Ok(Narrowed {
+            return Ok(Self {
                 policy: self.policy.clone(),
                 roots: if self.policy.dry_run {
                     None
@@ -215,7 +227,7 @@ impl Ceiling {
         let dry_run = ceiling.dry_run || request.dry_run;
         let allow_network = ceiling.allow_network && request.allow_network;
         let Some(wanted) = request.write_access.roots() else {
-            return Ok(Narrowed {
+            return Ok(Self {
                 policy: SandboxPolicy {
                     allow_network,
                     dry_run,
@@ -230,7 +242,7 @@ impl Ceiling {
                 policy_error("session ceiling has no held writable roots".to_string())
             })?;
             let (paths, roots) = open_beneath_ceiling(ceiling_roots, origin, wanted)?;
-            Ok(Narrowed {
+            Ok(Self {
                 policy: SandboxPolicy {
                     allow_network,
                     dry_run,
@@ -244,7 +256,7 @@ impl Ceiling {
                 Some(paths) if !dry_run => Some(Arc::new(WriteRoots::open(paths)?)),
                 _ => None,
             };
-            Ok(Narrowed {
+            Ok(Self {
                 policy: SandboxPolicy {
                     allow_network,
                     dry_run,

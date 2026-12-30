@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use nix::fcntl::OFlag;
-use shell_core::{Ceiling, Gate, SandboxPolicy, Session, probe_landlock_abi};
+use shell_core::{Confinement, Gate, SandboxPolicy, Session, probe_landlock_abi};
 
 const ENV_DIR: &str = "KOA_SELF_CONFINE_DIR";
 
@@ -31,7 +31,7 @@ fn child_confine(root: PathBuf) -> Res {
         write_access: vec![inside.clone()].into(),
         dry_run: false,
     };
-    let ceiling = Ceiling::pin(&policy, &root)?;
+    let ceiling = Confinement::pin(&policy, &root)?;
     session.set_ceiling(ceiling);
     let _signal_scope = session.confine_process()?;
 
@@ -93,7 +93,7 @@ fn test_refuses_multithreaded() -> Res {
         write_access: vec![root_canon].into(),
         dry_run: false,
     };
-    let ceiling = Ceiling::pin(&policy, &root)?;
+    let ceiling = Confinement::pin(&policy, &root)?;
     session.set_ceiling(ceiling);
     let err = match session.confine_process() {
         Err(err) => err,

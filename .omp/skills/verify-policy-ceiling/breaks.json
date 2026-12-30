@@ -63,8 +63,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/policy/confine.rs",
-    "old": "        let Some(wanted) = request.write_access.roots() else {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    write_access: ceiling.write_access.clone(),\n                },\n                roots: if dry_run { None } else { self.roots.clone() },\n            });\n        };",
-    "new": "        let Some(wanted) = request.write_access.roots() else {\n            return Ok(Narrowed {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    write_access: Default::default(),\n                },\n                roots: None,\n            });\n        };"
+    "old": "        let Some(wanted) = request.write_access.roots() else {\n            return Ok(Self {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    write_access: ceiling.write_access.clone(),\n                },\n                roots: if dry_run { None } else { self.roots.clone() },\n            });\n        };",
+    "new": "        let Some(wanted) = request.write_access.roots() else {\n            return Ok(Self {\n                policy: SandboxPolicy {\n                    allow_network,\n                    dry_run,\n                    write_access: Default::default(),\n                },\n                roots: None,\n            });\n        };"
    }
   ],
   "replay": [
@@ -82,7 +82,7 @@
    {
     "file": "crates/shell-core/src/policy/confine.rs",
     "old": "        let ceiling = &self.policy;\n        let dry_run = ceiling.dry_run || request.dry_run;",
-    "new": "        let _ = request;\n        if !self.policy.dry_run || self.policy.dry_run {\n            return Ok(Narrowed {\n                policy: self.policy.clone(),\n                roots: if self.policy.dry_run {\n                    None\n                } else {\n                    self.roots.clone()\n                },\n            });\n        }\n        let ceiling = &self.policy;\n        let dry_run = ceiling.dry_run || request.dry_run;"
+    "new": "        let _ = request;\n        if !self.policy.dry_run || self.policy.dry_run {\n            return Ok(Self {\n                policy: self.policy.clone(),\n                roots: if self.policy.dry_run {\n                    None\n                } else {\n                    self.roots.clone()\n                },\n            });\n        }\n        let ceiling = &self.policy;\n        let dry_run = ceiling.dry_run || request.dry_run;"
    }
   ],
   "replay": [
@@ -192,8 +192,8 @@
   ],
   "edits": [
    {
-    "file": "crates/shell-core/src/state/session.rs",
-    "old": "        if self.sandbox.dry_run {\n            return Ok(Gate::Dry);\n        }\n",
+    "file": "crates/shell-core/src/policy/confine.rs",
+    "old": "        if self.policy.dry_run {\n            return Ok(Gate::Dry);\n        }\n",
     "new": ""
    }
   ]
@@ -304,7 +304,7 @@
    {
     "file": "crates/shell-core/src/state/session.rs",
     "old": "        let narrowed = match self.ceiling.narrow(request, &self.origin) {\n            Ok(narrowed) => narrowed,\n            Err(diag) => {\n                self.deny_all();\n                return Err(Refusal::Policy(diag));\n            }\n        };",
-    "new": "        let narrowed = match self.ceiling.narrow(request, &self.origin) {\n            Ok(narrowed) => narrowed,\n            Err(diag) => {\n                if let Some(req) = request {\n                    self.sandbox = req.clone();\n                }\n                return Err(Refusal::Policy(diag));\n            }\n        };"
+    "new": "        let narrowed = match self.ceiling.narrow(request, &self.origin) {\n            Ok(narrowed) => narrowed,\n            Err(diag) => {\n                if let Some(req) = request {\n                    if let Ok(wide) = Confinement::pin(req, &self.origin) {\n                        self.active = wide;\n                    }\n                }\n                return Err(Refusal::Policy(diag));\n            }\n        };"
    },
    {
     "file": "crates/shell-rpc/src/server.rs",
@@ -359,8 +359,8 @@
   "edits": [
    {
     "file": "crates/shell-core/src/state/session.rs",
-    "old": "    pub fn end_exec(&mut self) {\n        self.sandbox = self.ceiling.policy().clone();\n",
-    "new": "    pub fn end_exec(&mut self) {\n        if let Ok(c) = Ceiling::pin(&self.sandbox, &self.origin) {\n            self.ceiling = c;\n        }\n        self.sandbox = self.ceiling.policy().clone();\n"
+    "old": "    pub fn end_exec(&mut self) {\n        self.active = self.ceiling.clone();\n",
+    "new": "    pub fn end_exec(&mut self) {\n        if let Ok(c) = Confinement::pin(self.active.policy(), &self.origin) {\n            self.ceiling = c;\n        }\n        self.active = self.ceiling.clone();\n"
    }
   ],
   "variant": "finish_rewrites_ceiling",
@@ -480,8 +480,8 @@
    "edits": [
     {
      "file": "crates/shell-core/src/state/session.rs",
-     "old": "    fn deny_all(&mut self) {\n        self.sandbox = SandboxPolicy::deny_all();\n",
-     "new": "    fn deny_all(&mut self) {\n        self.sandbox = SandboxPolicy::default();\n"
+     "old": "    fn deny_all(&mut self) {\n        self.active = Confinement::deny_all();\n",
+     "new": "    fn deny_all(&mut self) {\n        self.active = Confinement::unbounded();\n"
     }
    ]
   },

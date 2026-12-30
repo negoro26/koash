@@ -70,7 +70,7 @@
   ],
   [
    "crates/shell-core/src/policy/confine.rs",
-   "ceiling: &WriteRoots,"
+   "Self::pin(floor, origin)?.narrow(request, origin)"
   ],
   [
    "crates/shell-core/src/policy/confine.rs",
@@ -78,7 +78,7 @@
   ],
   [
    "crates/shell-core/src/policy/confine.rs",
-   "let narrowed = base.narrow(request, origin)?;"
+   "ceiling: &WriteRoots,"
   ],
   [
    "crates/shell-core/src/policy/confine.rs",
@@ -103,6 +103,14 @@
   [
    "crates/shell-core/src/policy/confine.rs",
    "pub fn policy(&self) -> &SandboxPolicy {"
+  ],
+  [
+   "crates/shell-core/src/policy/confine.rs",
+   "pub(crate) fn ruleset(&self) -> Result<Option<OwnedFd>, StructuredDiagnostic> {"
+  ],
+  [
+   "crates/shell-core/src/policy/confine.rs",
+   "self.policy.ruleset(self.write_roots()?.map(Arc::as_ref))"
   ],
   [
    "crates/shell-core/src/policy/landlock.rs",
@@ -174,7 +182,7 @@
   ],
   [
    "crates/shell-core/src/state/scope.rs",
-   "let ceiling = match Ceiling::pin(&sandbox, &snapshot.state.cwd) {"
+   "let ceiling = match Confinement::pin(&sandbox, &snapshot.state.cwd) {"
   ],
   [
    "crates/shell-core/src/state/scope.rs",
@@ -218,11 +226,11 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "ceiling: Ceiling,"
+   "ceiling: Confinement,"
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "ceiling: Ceiling::unbounded(),"
+   "ceiling: Confinement::unbounded(),"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -270,7 +278,7 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "pub fn from_fork_image(image: ForkImage, ceiling: Ceiling) -> Self {"
+   "pub fn from_fork_image(image: ForkImage, ceiling: Confinement) -> Self {"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -278,7 +286,7 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "pub fn set_ceiling(&mut self, ceiling: Ceiling) {"
+   "pub fn set_ceiling(&mut self, ceiling: Confinement) {"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -290,15 +298,31 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "sandbox: SandboxPolicy,"
+   "self.active = Confinement::deny_all();"
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "sandbox: SandboxPolicy::default(),"
+   "self.active = ceiling.clone();"
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "self.ceiling = Ceiling::deny_all();"
+   "self.active = narrowed;"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "self.active = self.ceiling.clone();"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "self.active.gate()"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "self.active.ruleset()"
+  ],
+  [
+   "crates/shell-core/src/state/session.rs",
+   "self.ceiling = Confinement::deny_all();"
   ],
   [
    "crates/shell-core/src/state/session.rs",
@@ -322,27 +346,7 @@
   ],
   [
    "crates/shell-core/src/state/session.rs",
-   "self.reconcile_descriptors(&narrowed.policy);"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "self.sandbox = SandboxPolicy::deny_all();"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "self.sandbox = ceiling.policy().clone();"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "self.sandbox = narrowed.policy;"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "self.sandbox = self.ceiling.policy().clone();"
-  ],
-  [
-   "crates/shell-core/src/state/session.rs",
-   "self.sandbox.ruleset(roots.as_deref())"
+   "self.reconcile_descriptors(narrowed.policy());"
   ],
   [
    "crates/shell-core/src/sys/exec.rs",
@@ -502,11 +506,11 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "Ceiling::pin_under(&floor, request, origin)"
+   "CeilingText, CreateParams, ExecParams, ForkOrder, RestoreParams, RpcEvent, RpcRequest,"
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "CeilingText, CreateParams, ExecParams, ForkOrder, RestoreParams, RpcEvent, RpcRequest,"
+   "Confinement::pin_under(&floor, request, origin)"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -514,7 +518,7 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "Some(policy) => Ceiling::pin(policy, origin),"
+   "Some(policy) => Confinement::pin(policy, origin),"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -554,7 +558,7 @@
   ],
   [
    "crates/shell-rpc/src/server.rs",
-   "fn format_ceiling_text(ceiling: &Ceiling) -> Option<CeilingText> {"
+   "fn format_ceiling_text(ceiling: &Confinement) -> Option<CeilingText> {"
   ],
   [
    "crates/shell-rpc/src/server.rs",
@@ -654,16 +658,19 @@
    "const NETWORK_COMMANDS": "393327d4d6eb14a2"
   },
   "crates/shell-core/src/policy/confine.rs": {
-   "Ceiling::narrow": "676046c9f557a7d6",
-   "Ceiling::pin": "94f269c13c2f8100",
-   "Ceiling::pin_under": "988de781a24eca3b",
+   "Confinement::gate": "8a1d00579f084b07",
+   "Confinement::narrow": "e45f60c4cafb7c6f",
+   "Confinement::pin": "94f269c13c2f8100",
+   "Confinement::pin_under": "f267dd936158afe8",
+   "Confinement::ruleset": "79b750a241501096",
+   "Confinement::write_roots": "9f70baf8e8e9bdad",
    "Gate::at": "aa8a03d01647de0d",
    "WriteRoots::open": "41e5bf809293a2e0",
    "enum Gate": "482044ba0754365f",
    "fn open_beneath_ceiling": "6b417945bfd11b37",
    "fn open_dir_no_symlinks": "133547c4dae30eec",
    "fn select_for_narrow": "a56a59e325eae5cf",
-   "struct Ceiling": "4fcf18a4af047e24",
+   "struct Confinement": "cfb58302a5b2edf9",
    "struct WriteRoots": "e935e67d280cad6d"
   },
   "crates/shell-core/src/policy/landlock.rs": {
@@ -696,7 +703,7 @@
   "crates/shell-core/src/state/scope.rs": {
    "ForkImage::origin": "60555ef00fa27fa5",
    "Session::adopt": "bb1876357785eeb8",
-   "Session::adopt_handoff": "f00382b8feaf9d5e",
+   "Session::adopt_handoff": "85ab543fc4289e3e",
    "Session::handoff": "45cdbfba79d306c7",
    "Session::restore": "84560dc7185d6e4d",
    "Session::snapshot": "82c4d16d9a7a44dd",
@@ -705,21 +712,20 @@
    "struct SessionState": "2244b10cbed01d44"
   },
   "crates/shell-core/src/state/session.rs": {
-   "Session::admit_policy": "5da303154a9b4027",
-   "Session::blank": "3def544bdf8d7b26",
-   "Session::ceiling": "d792a694764537c1",
+   "Session::admit_policy": "3546f7acae989fc7",
+   "Session::blank": "0f454be35bfc655f",
+   "Session::ceiling": "ae837b25c2712e8c",
    "Session::confine_process": "f8c6aaa503af1e83",
-   "Session::deny_all": "3cb662ea56f9927a",
-   "Session::end_exec": "dc8a58a67590d40d",
+   "Session::deny_all": "c52b84c0429b15c4",
+   "Session::end_exec": "03727890b77860e9",
    "Session::fork_image": "9b84da7eb1fb328d",
-   "Session::from_fork_image": "21525a713c914918",
-   "Session::gate": "84f98267bfc75356",
-   "Session::landlock_ruleset": "f921438a67316c41",
+   "Session::from_fork_image": "088418fa6597a502",
+   "Session::gate": "325189e89e23550f",
+   "Session::landlock_ruleset": "8cfd9e567ab76786",
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
-   "Session::seal_deny_all": "8da3c35f322818f1",
-   "Session::set_ceiling": "77745cf185846c2a",
-   "Session::write_roots": "edcb83b1bbc37582",
-   "struct Session": "2087f57920125064"
+   "Session::seal_deny_all": "569d50f722e834ea",
+   "Session::set_ceiling": "07a7a2eb06deecde",
+   "struct Session": "75cbae690767eb77"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "3643795ac0e09acb",
@@ -794,9 +800,9 @@
    "fn admit": "e2da8ed29959a641",
    "fn confine": "2cf2a325a341adf5",
    "fn ending": "9de781d00a29e371",
-   "fn format_ceiling_text": "bb962d35bb997e0b",
+   "fn format_ceiling_text": "cfd88cab497617d0",
    "fn new_session": "cca3115c5f878625",
-   "fn pin_ceiling": "49f05daaca1b6cc3",
+   "fn pin_ceiling": "608fe2a06c6ad392",
    "fn take": "3fd3f5768e38ac5b",
    "fn vet": "fa2d1f64c125483d"
   },

@@ -85,9 +85,9 @@ MUTANTS = {
 }
 
 SENSITIVE = re.compile(
-    r"admit_policy\(|set_ceiling\(|end_exec\(|Ceiling::pin\(|Ceiling::pin_under\(|\.narrow\(|deny_all\(|seal_deny_all\(|"
+    r"admit_policy\(|set_ceiling\(|end_exec\(|Confinement::pin\(|Confinement::pin_under\(|\.narrow\(|deny_all\(|seal_deny_all\(|"
     r"reconcile_descriptors\(|fork_image\(|from_fork_image\(|adopt_handoff\(|\.handoff\(\)|"
-    r"Session::(?:new|restore|blank)\(|\.sandbox\s*=[^=]|\.ceiling\s*=[^=]|ceiling:|sandbox:|"
+    r"Session::(?:new|restore|blank)\(|\.active\s*=[^=]|\.ceiling\s*=[^=]|ceiling:|sandbox:|"
     r"ruleset(?:_at)?\(|landlock_ruleset\(|\.gate\(\)|enforceable(?:_at)?\(|SandboxPolicy\s*\{|"
     r"\.restricted\(\)|permits_write\(|same_user\(|check_server\(|policy_variable_set\(|"
     r"refuse_unattachable\(|try_attach_socket\(|Order::(?:Birth|Adopt)|\.claim\(|\.retire\(|"

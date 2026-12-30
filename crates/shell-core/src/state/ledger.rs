@@ -67,6 +67,17 @@ fn resolve(dir: &Path) -> Option<PathBuf> {
         .or_else(|| Some(resolve(dir.parent()?)?.join(dir.file_name()?)))
 }
 
+/// What saving one path did; `walk`: it is a directory whose contents are to be saved too.
+enum Captured {
+    New {
+        walk: bool,
+    },
+    /// Saved before, made by this command, or past the limit.
+    Skipped {
+        walk: bool,
+    },
+}
+
 impl TxRecord {
     fn new(id: String, command: String) -> Self {
         Self {
@@ -122,13 +133,14 @@ impl TxRecord {
         }
     }
 
-    /// Whether the path is new to this record, and whether there is a directory to walk into.
-    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> (bool, bool) {
+    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Captured {
         if let Some(&idx) = self.index.get(path) {
             self.known_postimages.remove(path);
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
             let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-            return (false, was_dir && is_dir);
+            return Captured::Skipped {
+                walk: was_dir && is_dir,
+            };
         }
         // Under what was not a directory the command found nothing: what is there now, it made.
         let made = path.ancestors().skip(1).any(|above| {
@@ -138,11 +150,11 @@ impl TxRecord {
             )
         });
         if made {
-            return (false, false);
+            return Captured::Skipped { walk: false };
         }
         if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
             self.overflow.get_or_insert_with(|| path.to_path_buf());
-            return (false, false);
+            return Captured::Skipped { walk: false };
         }
         let budget = TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(self.copied_bytes);
         let before = save(store, path, budget);
@@ -154,7 +166,7 @@ impl TxRecord {
         }
         self.push(path.to_path_buf(), before);
         self.postimages = Postimages::Pending;
-        (true, is_dir)
+        Captured::New { walk: is_dir }
     }
 
     pub(crate) fn push(&mut self, path: PathBuf, preimage: Preimage) {
@@ -332,12 +344,14 @@ impl Ledger {
         let Some(tx) = self.log.last_mut() else {
             return false;
         };
-        let (fresh, descend) = tx.capture(&mut self.store, path);
-        if fresh {
-            self.redo.clear();
-            self.floor = None;
+        match tx.capture(&mut self.store, path) {
+            Captured::Skipped { walk } => walk,
+            Captured::New { walk } => {
+                self.redo.clear();
+                self.floor = None;
+                walk
+            }
         }
-        descend
     }
 
     fn carry_opaque(&mut self, what: String, unverifiable: bool) {

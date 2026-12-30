@@ -236,7 +236,7 @@ fn the_reach_check_sees_every_way_to_name_shell_code() -> Test {
     Ok(())
 }
 
-const POLICY_TYPES: &[&str] = &["SandboxPolicy", "Ceiling", "Gate", "WriteRoots"];
+const POLICY_TYPES: &[&str] = &["SandboxPolicy", "Confinement", "Gate", "WriteRoots"];
 
 #[derive(Default)]
 struct PolicyNames {
@@ -302,12 +302,12 @@ fn policy_names(file: &syn::File) -> BTreeSet<String> {
 fn the_monitor_never_names_a_policy_type() -> Test {
     let planted = [
         ("use foo::SandboxPolicy;", "SandboxPolicy"),
-        ("fn f(_: Ceiling) {}", "Ceiling"),
+        ("fn f(_: Confinement) {}", "Confinement"),
         ("fn f() { let _ = Gate::Dry; }", "Gate"),
         ("fn f() { WriteRoots::open(&[]); }", "WriteRoots"),
         (
-            "fn f() { assert!(size_of::<Ceiling>() > 0); }",
-            "Ceiling in a macro body",
+            "fn f() { assert!(size_of::<Confinement>() > 0); }",
+            "Confinement in a macro body",
         ),
     ];
     for (code, expected) in planted {
