@@ -5,11 +5,16 @@ use super::common::usage_error;
 use super::undo::{TxRow, tx_result};
 use crate::builtin;
 use shell_core::exec::args::Args;
-use shell_core::exec::builtin::{Run, Signature, TxPolicy};
+use shell_core::exec::builtin::{Flag, Run, Signature, TxPolicy};
 
 static SIGNATURE: Signature = Signature {
     name: "rollback",
     description: "Roll back filesystem state to a specific transaction ID",
+    flags: &[Flag::switch(
+        'f',
+        "force",
+        "go on when the present files cannot be kept for redo, losing them",
+    )],
     columns: <TxRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,
     ..Signature::BASE
@@ -25,6 +30,6 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             "rollback TX_ID",
         ));
     };
-    let count = session.rollback_tx(tx_id)?;
+    let count = session.rollback_tx(tx_id, args.has("force"))?;
     tx_result(Some(((*tx_id).to_string(), count)))
 }

@@ -81,9 +81,9 @@ echo a > f1; definitely-not-a-cmd; undo > /dev/null; echo st=$?; [ -e f1 ] || ec
 st=0
 reverted
 
-#### removing a fifo still makes undo refuse
+#### undo names a removed fifo it cannot bring back and exits 1
 ## setup: mkfifo p
-## stderr: E_TX_OPAQUE
+## stderr: E_ROLLBACK
 echo a > f; rm p; undo; echo st=$?
 ---
 st=1

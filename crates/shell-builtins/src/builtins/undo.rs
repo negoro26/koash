@@ -14,7 +14,7 @@ static SIGNATURE: Signature = Signature {
     flags: &[Flag::switch(
         'f',
         "force",
-        "undo even when a command ran or changed the files after the transaction",
+        "undo even when a command ran or changed the files after the transaction, losing what cannot be kept",
     )],
     columns: <TxRow<'static> as Record>::COLUMNS,
     tx: TxPolicy::Skip,

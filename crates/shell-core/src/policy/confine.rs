@@ -34,7 +34,8 @@ fn open_dir_no_symlinks(path: &Path) -> Result<OwnedFd, StructuredDiagnostic> {
         .map_err(|e| policy_error(format!("writable root `{}`: {}", path.display(), e.desc())))
 }
 
-fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
+/// The path the kernel knows for an open descriptor.
+pub(crate) fn fd_path(fd: &impl AsRawFd) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()
 }
 
@@ -453,6 +454,14 @@ impl Place {
                 base: self.base.clone(),
                 rel: up.to_path_buf(),
             })
+    }
+
+    /// Another name in the same directory.
+    pub(crate) fn sibling(&self, name: impl AsRef<Path>) -> Self {
+        Self {
+            base: self.base.clone(),
+            rel: self.rel.with_file_name(name.as_ref()),
+        }
     }
 
     pub fn mkdir(&self, mode: u32) -> io::Result<()> {

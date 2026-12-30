@@ -1,22 +1,16 @@
 use std::collections::HashMap;
-use std::fs::Permissions;
-use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-
-use nix::fcntl::OFlag;
 
 use crate::value::{Code, StructuredDiagnostic};
 
-use crate::policy::confine::{Gate, Removal};
+use crate::policy::confine::{Gate, fd_path};
+use crate::state::cwd::open_dir;
 use crate::state::postimage::{Fingerprint, Postimages};
-use crate::state::undo_store::{Snapshot, SnapshotError, UndoStore};
+use crate::state::swap::{Failed, Preimage, behind_link, children, save, swap};
+use crate::state::undo_store::UndoStore;
 
-fn rollback_error(e: io::Error) -> StructuredDiagnostic {
-    StructuredDiagnostic::from_io(Code::Rollback, &e, None)
-}
-
-fn tx_error(code: Code, message: String) -> StructuredDiagnostic {
+pub(crate) fn tx_error(code: Code, message: String) -> StructuredDiagnostic {
     StructuredDiagnostic::new(code, message, None, None)
 }
 
@@ -27,108 +21,20 @@ fn push_capped<T>(log: &mut Vec<T>, item: T) {
     log.push(item);
 }
 
-const CAPTURE_LIMIT: &str = "capture limit exceeded";
-
-fn stat_for_capture(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
+/// The failure of a step, or of the whole run of them, with what had been given up by then.
+fn report(mut e: StructuredDiagnostic, lost: &[String]) -> StructuredDiagnostic {
+    if !lost.is_empty() {
+        e.message = format!("{}; cannot bring back {}", e.message, lost.join(", "));
     }
+    e
 }
 
-fn save_state(
-    store: &mut UndoStore,
-    path: &Path,
-    meta: Option<&std::fs::Metadata>,
-    copy_budget: u64,
-) -> Result<Preimage, String> {
-    let Some(meta) = meta else {
-        return Ok(Preimage::Absent);
-    };
-    let mode = meta.mode() & 0o7777;
-    if meta.is_dir() {
-        return Ok(Preimage::Dir { mode });
+fn cannot_restore(lost: &[String]) -> Result<(), StructuredDiagnostic> {
+    if lost.is_empty() {
+        return Ok(());
     }
-    if !meta.is_file() {
-        return Err(format!(
-            "{} is not a regular file or directory",
-            path.display()
-        ));
-    }
-    match store.snapshot(path, copy_budget) {
-        Ok(snapshot) => Ok(Preimage::File { snapshot, mode }),
-        Err(SnapshotError::OverBudget) => Err(CAPTURE_LIMIT.to_string()),
-        Err(SnapshotError::Io(e)) => Err(format!("cannot snapshot {}: {e}", path.display())),
-    }
-}
-
-fn save_replaced(store: &mut UndoStore, txs: &[TxRecord]) -> Option<Vec<(PathBuf, Preimage)>> {
-    store.begin_entry();
-    let mut saved = TxRecord::new(String::new(), String::new());
-    for (root, descend) in absent_paths_first(txs) {
-        walk(vec![root.clone()], |path| {
-            let outcome = saved.capture(store, path)?;
-            Ok(outcome.fresh && outcome.descend && descend)
-        })
-        .ok()?;
-    }
-    Some(saved.preimages)
-}
-
-fn restore_state(gate: &Gate, path: &Path, state: &Preimage) -> Result<(), StructuredDiagnostic> {
-    let place = gate.at(path)?;
-    match state {
-        Preimage::File { snapshot, mode } => {
-            if let Some(parent) = place.parent() {
-                let _ = parent.mkdir_all(0o777);
-            }
-            let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
-            let mut file = place.open(flags, *mode).map_err(rollback_error)?;
-            snapshot.restore(&mut file).map_err(rollback_error)?;
-            file.set_permissions(Permissions::from_mode(*mode))
-                .map_err(rollback_error)
-        }
-        Preimage::Dir { mode } => {
-            place.mkdir_all(*mode).map_err(rollback_error)?;
-            place.chmod(*mode).map_err(rollback_error)
-        }
-        Preimage::Absent => {
-            let removed = match place.metadata(false) {
-                Ok(meta) if meta.is_dir() => {
-                    let mut failed = None;
-                    place.remove_tree(path, &mut |event| {
-                        if let Removal::Failed { error, .. } = event {
-                            failed.get_or_insert(error);
-                        }
-                    });
-                    failed.map_or(Ok(()), Err)
-                }
-                Ok(_) => place.unlink(),
-                Err(e) => Err(e),
-            };
-            match removed {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(rollback_error(e)),
-                _ => Ok(()),
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum Preimage {
-    Absent,
-    File { snapshot: Snapshot, mode: u32 },
-    Dir { mode: u32 },
-}
-
-impl Preimage {
-    fn copied_bytes(&self) -> u64 {
-        match self {
-            Self::File { snapshot, .. } => snapshot.copied_bytes(),
-            Self::Absent | Self::Dir { .. } => 0,
-        }
-    }
+    let e = tx_error(Code::Rollback, "everything else is restored".to_string());
+    Err(report(e, lost))
 }
 
 pub(crate) const TX_CAPTURE_MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
@@ -139,17 +45,26 @@ const LEDGER_MAX_RECORDS: usize = 50;
 pub struct TxRecord {
     pub id: String,
     pub command: String,
+    /// Each path with what [`swap`] makes of it, oldest first. No saved path goes through a link:
+    /// each names the one place it had when it was saved.
     pub preimages: Vec<(PathBuf, Preimage)>,
     pub opaque_after: Option<String>,
-    postimages: Postimages,
+    pub(crate) postimages: Postimages,
     index: HashMap<PathBuf, usize>,
     copied_bytes: u64,
     known_postimages: HashMap<PathBuf, Fingerprint>,
+    /// The first path past the entry limit; it and what follows were not saved.
+    pub(crate) overflow: Option<PathBuf>,
+    /// The directory the command named last and where that is, until something may move.
+    parent: Option<(PathBuf, PathBuf)>,
 }
 
-struct CaptureOutcome {
-    fresh: bool,
-    descend: bool,
+/// Where `dir` is, following every link, also when its last components do not exist. The kernel
+/// walks the path once; `canonicalize` would ask about each component on its own.
+fn resolve(dir: &Path) -> Option<PathBuf> {
+    open_dir(dir)
+        .and_then(|dir| fd_path(&dir))
+        .or_else(|| Some(resolve(dir.parent()?)?.join(dir.file_name()?)))
 }
 
 impl TxRecord {
@@ -161,63 +76,91 @@ impl TxRecord {
         }
     }
 
-    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> Result<CaptureOutcome, String> {
-        let meta = stat_for_capture(path)?;
+    /// An empty record that takes this one's place on the other stack.
+    pub(crate) fn successor(&self, id: String, command: String) -> Self {
+        Self {
+            opaque_after: self.opaque_after.clone(),
+            overflow: self.overflow.clone(),
+            ..Self::new(id, command)
+        }
+    }
+
+    pub(crate) fn saved(&self, path: &Path) -> Option<&Preimage> {
+        self.index.get(path).map(|&i| &self.preimages[i].1)
+    }
+
+    /// `path` with every link above its last component followed.
+    fn real(&mut self, path: PathBuf) -> PathBuf {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return path;
+        };
+        if self.parent.as_ref().is_none_or(|(named, _)| named != dir) {
+            self.parent = resolve(dir).map(|real| (dir.to_path_buf(), real));
+        }
+        match &self.parent {
+            Some((_, real)) if real != dir => real.join(name),
+            _ => path,
+        }
+    }
+
+    /// The one check for changes made by others: `Err` names the paths that no longer hold what
+    /// they did when the record was made, or nothing when that cannot be told.
+    fn unchanged(&self) -> Result<(), Option<String>> {
+        let Some(paths) = self.postimages.drifted(u64::MAX, TX_CAPTURE_MAX_ENTRIES) else {
+            return Err(None);
+        };
+        // What a link now leads to is not what the record saved there; `swap` leaves it alone.
+        let paths: Vec<_> = paths
+            .iter()
+            .filter(|path| !behind_link(path))
+            .map(|path| path.display().to_string())
+            .collect();
+        if paths.is_empty() {
+            Ok(())
+        } else {
+            Err(Some(paths.join(", ")))
+        }
+    }
+
+    /// Whether the path is new to this record, and whether there is a directory to walk into.
+    fn capture(&mut self, store: &mut UndoStore, path: &Path) -> (bool, bool) {
         if let Some(&idx) = self.index.get(path) {
             self.known_postimages.remove(path);
             let was_dir = matches!(self.preimages[idx].1, Preimage::Dir { .. });
-            return Ok(CaptureOutcome {
-                fresh: false,
-                descend: was_dir && meta.is_some_and(|m| m.is_dir()),
-            });
+            let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            return (false, was_dir && is_dir);
+        }
+        // Under what was not a directory the command found nothing: what is there now, it made.
+        let made = path.ancestors().skip(1).any(|above| {
+            matches!(
+                self.saved(above),
+                Some(Preimage::Absent | Preimage::File { .. } | Preimage::Link { .. })
+            )
+        });
+        if made {
+            return (false, false);
         }
         if self.preimages.len() >= TX_CAPTURE_MAX_ENTRIES {
-            return Err(CAPTURE_LIMIT.to_string());
+            self.overflow.get_or_insert_with(|| path.to_path_buf());
+            return (false, false);
         }
         let budget = TX_CAPTURE_MAX_COPY_BYTES.saturating_sub(self.copied_bytes);
-        let pre = save_state(store, path, meta.as_ref(), budget)?;
-        let is_dir = matches!(pre, Preimage::Dir { .. });
-        self.copied_bytes += pre.copied_bytes();
-        self.index.insert(path.to_path_buf(), self.preimages.len());
-        self.preimages.push((path.to_path_buf(), pre));
-        self.postimages = Postimages::Pending;
-        Ok(CaptureOutcome {
-            fresh: true,
-            descend: is_dir,
-        })
-    }
-}
-
-fn absent_paths_first(txs: &[TxRecord]) -> Vec<(&PathBuf, bool)> {
-    let mut roots: Vec<(&PathBuf, bool)> = txs
-        .iter()
-        .flat_map(|t| &t.preimages)
-        .map(|(path, pre)| (path, matches!(pre, Preimage::Absent)))
-        .collect();
-    roots.sort_by_key(|&(_, absent)| !absent);
-    roots
-}
-
-fn walk(
-    roots: Vec<PathBuf>,
-    mut visit: impl FnMut(&Path) -> Result<bool, String>,
-) -> Result<(), String> {
-    let mut pending = roots;
-    while let Some(path) = pending.pop() {
-        if visit(&path)? {
-            let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
-            for entry in std::fs::read_dir(&path).map_err(unreadable)? {
-                pending.push(entry.map_err(unreadable)?.path());
-            }
+        let before = save(store, path, budget);
+        let is_dir = matches!(before, Preimage::Dir { .. });
+        self.copied_bytes += before.copied_bytes();
+        if matches!(before, Preimage::Dir { .. } | Preimage::Link { .. }) {
+            // It may be about to go, and with it where paths lead.
+            self.parent = None;
         }
+        self.push(path.to_path_buf(), before);
+        self.postimages = Postimages::Pending;
+        (true, is_dir)
     }
-    Ok(())
-}
 
-#[derive(Debug)]
-struct RedoRecord {
-    txs: Vec<TxRecord>,
-    replaced: Vec<(PathBuf, Preimage)>,
+    pub(crate) fn push(&mut self, path: PathBuf, preimage: Preimage) {
+        self.index.insert(path.clone(), self.preimages.len());
+        self.preimages.push((path, preimage));
+    }
 }
 
 enum Tx {
@@ -231,7 +174,7 @@ enum Tx {
 
 pub struct Ledger {
     log: Vec<TxRecord>,
-    redo: Vec<RedoRecord>,
+    redo: Vec<Vec<TxRecord>>,
     floor: Option<String>,
     store: UndoStore,
     pub(crate) next_id: usize,
@@ -297,9 +240,18 @@ impl Ledger {
         };
     }
 
-    pub(crate) fn record_preimage(&mut self, path: &Path) -> bool {
-        let captured = self.capture_one(path).map(drop);
-        self.captured(captured)
+    /// Saves a path that is about to be written through: a link and what it leads to.
+    pub(crate) fn record_preimage(&mut self, path: &Path) {
+        let mut next = path.to_path_buf();
+        // The kernel gives up on a chain of 40 links, so the write fails there too.
+        for _ in 0..40 {
+            next = self.real_name(next);
+            self.capture_one(&next);
+            match std::fs::read_link(&next) {
+                Ok(target) => next = next.parent().map_or(target.clone(), |p| p.join(&target)),
+                Err(_) => break,
+            }
+        }
     }
 
     pub(crate) fn record_postimage_hash(&mut self, path: &Path, len: u64, mode: u32, hash: u64) {
@@ -309,45 +261,83 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn record_tree(&mut self, path: &Path) -> bool {
-        let captured = walk(vec![path.to_path_buf()], |next| self.capture_one(next));
-        self.captured(captured)
+    fn real_name(&mut self, path: PathBuf) -> PathBuf {
+        self.materialize();
+        match self.log.last_mut() {
+            Some(tx) => tx.real(path),
+            None => path,
+        }
     }
 
-    pub(crate) fn record_output_target(&mut self, path: &Path) -> bool {
+    /// Saves what `mv src dest` is about to change: both trees, and when `dest` was a directory
+    /// before the command, the names that the new one brings under it.
+    pub(crate) fn record_move(&mut self, src: &Path, dest: &Path) {
+        self.record_tree(src);
+        self.record_tree(dest);
+        let (src, dest) = (
+            self.real_name(src.to_path_buf()),
+            self.real_name(dest.to_path_buf()),
+        );
+        let was = self.log.last().and_then(|tx| tx.saved(&dest));
+        if !matches!(was, Some(Preimage::Dir { .. })) {
+            return;
+        }
+        let mut pending = vec![src.clone()];
+        while let Some(path) = pending.pop() {
+            if let Ok(below) = path.strip_prefix(&src)
+                && !below.as_os_str().is_empty()
+            {
+                self.capture_one(&dest.join(below));
+            }
+            if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                pending.extend(children(&path).unwrap_or_default());
+            }
+        }
+    }
+
+    /// Saves a path that is about to be removed or renamed, with all that is under it.
+    pub(crate) fn record_tree(&mut self, path: &Path) {
+        // Only the top can be named through a link: the walk follows none.
+        let mut pending = vec![self.real_name(path.to_path_buf())];
+        while let Some(path) = pending.pop() {
+            if !self.capture_one(&path) {
+                continue;
+            }
+            match children(&path) {
+                Ok(found) => pending.extend(found),
+                Err(e) => {
+                    if let Some(tx) = self.log.last_mut()
+                        && let Some(&idx) = tx.index.get(&path)
+                    {
+                        tx.preimages[idx].1 = Preimage::Lost(e.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_output_target(&mut self, path: &Path) {
         let stateless = std::fs::metadata(path).is_ok_and(|m| {
             let kind = m.file_type();
             kind.is_char_device() || kind.is_fifo()
         });
-        stateless || self.record_preimage(path)
+        if !stateless {
+            self.record_preimage(path);
+        }
     }
 
-    fn captured(&mut self, result: Result<(), String>) -> bool {
-        result
-            .inspect_err(|reason| self.mark_capture_failed(reason))
-            .is_ok()
-    }
-
-    fn capture_one(&mut self, path: &Path) -> Result<bool, String> {
+    /// Whether there is a directory to walk into.
+    fn capture_one(&mut self, path: &Path) -> bool {
         self.materialize();
         let Some(tx) = self.log.last_mut() else {
-            return Ok(false);
+            return false;
         };
-        let outcome = tx.capture(&mut self.store, path)?;
-        if outcome.fresh {
+        let (fresh, descend) = tx.capture(&mut self.store, path);
+        if fresh {
             self.redo.clear();
             self.floor = None;
         }
-        Ok(outcome.descend)
-    }
-
-    fn mark_capture_failed(&mut self, reason: &str) {
-        let command = self.log.last().map_or("", |t| &t.command);
-        let what = format!("{command}: {reason}");
-        self.mark_opaque(what);
-        if let Some(tx) = self.log.last_mut() {
-            tx.postimages = Postimages::Unverifiable;
-        }
+        descend
     }
 
     fn carry_opaque(&mut self, what: String, unverifiable: bool) {
@@ -359,6 +349,9 @@ impl Ledger {
 
     pub(crate) fn mark_opaque(&mut self, what: String) {
         self.redo.clear();
+        if let Some(tx) = self.log.last_mut() {
+            tx.parent = None;
+        }
         let slot = match (&mut self.tx, self.log.last_mut()) {
             (Tx::Open { opaque, .. }, _) => opaque,
             (_, Some(tx)) => &mut tx.opaque_after,
@@ -403,35 +396,57 @@ impl Ledger {
         &mut self,
         gate: &Gate,
         tx_id: &str,
+        force: bool,
     ) -> Result<usize, StructuredDiagnostic> {
         let pos = self.log.iter().position(|t| t.id == tx_id).ok_or_else(|| {
             tx_error(Code::TxNotFound, format!("transaction `{tx_id}` not found"))
         })?;
-        for (path, _) in self.log[pos..]
-            .iter()
-            .rev()
-            .flat_map(|t| t.preimages.iter().rev())
-        {
-            gate.at(path)?;
+        // One entry after the other: a record leaves the log once all its files are back.
+        let (mut undone, mut lost) = (Vec::new(), Vec::new());
+        let mut failed = None;
+        while self.log.len() > pos && failed.is_none() {
+            let Some(tx) = self.log.pop() else { break };
+            match swap(&mut self.store, gate, &tx, force) {
+                Ok((inverse, gone)) => {
+                    lost.extend(gone);
+                    undone.push(inverse);
+                }
+                Err(e) => {
+                    self.log.push(tx);
+                    failed = Some(e);
+                }
+            }
         }
-        let undone = &self.log[pos..];
-        let replaced = save_replaced(&mut self.store, undone);
+        undone.reverse();
         let restored = undone.iter().map(|t| t.preimages.len()).sum();
-        // The records hold the only copy of the old contents: they stay until every file is
-        // back, so that a rollback that failed half way can be repeated.
-        for (path, pre) in undone.iter().rev().flat_map(|t| t.preimages.iter().rev()) {
-            restore_state(gate, path, pre)?;
+        let ids: Vec<_> = undone.iter().map(|t| t.id.as_str()).collect();
+        let ids = ids.join(", ");
+        if !undone.is_empty() {
+            self.keep_opaque_guard(&undone);
+            push_capped(&mut self.redo, undone);
         }
-        let drained: Vec<TxRecord> = self.log.drain(pos..).collect();
-        self.keep_opaque_guard(&drained);
-        if let Some(replaced) = replaced {
-            let record = RedoRecord {
-                txs: drained,
-                replaced,
-            };
-            push_capped(&mut self.redo, record);
+        match failed {
+            Some(failed) => {
+                let mut e = self.keep_left(failed);
+                let stayed = self.log.iter().rev().find(|t| !t.id.ends_with("_left"));
+                if let Some(stayed) = stayed {
+                    e.message = format!("{}; {} stayed", e.message, stayed.id);
+                }
+                if !ids.is_empty() {
+                    e.message = format!("{}; already undone and in redo: {ids}", e.message);
+                }
+                Err(report(e, &lost))
+            }
+            None => cannot_restore(&lost).map(|()| restored),
         }
-        Ok(restored)
+    }
+
+    /// What a failed swap could not put back stays on the log, where "undo -f" reaches it.
+    fn keep_left(&mut self, failed: Failed) -> StructuredDiagnostic {
+        if let Some(left) = failed.left {
+            push_capped(&mut self.log, *left);
+        }
+        failed.error
     }
 
     fn keep_opaque_guard(&mut self, drained: &[TxRecord]) {
@@ -444,26 +459,41 @@ impl Ledger {
     pub(crate) fn redo_last(
         &mut self,
         gate: &Gate,
+        force: bool,
     ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         self.close();
-        let Some(record) = self.redo.last() else {
+        let Some(group) = self.redo.last() else {
             return Ok(None);
         };
-        for (path, _) in record.replaced.iter().rev() {
-            gate.at(path)?;
+        let first = group.first().map(|t| t.id.clone()).unwrap_or_default();
+        let (mut restored, mut lost) = (0, Vec::new());
+        // What is redone moves to the log at once, so a failure leaves the rest to be repeated.
+        while let Some(tx) = self.redo.last().and_then(|group| group.first()) {
+            if !force && let Err(paths) = tx.unchanged() {
+                let what = paths.map_or_else(
+                    || "cannot tell whether files changed".to_string(),
+                    |paths| format!("{paths} changed"),
+                );
+                let message = format!(
+                    "{what} since the undo; {} is left as it was; -f overwrites it",
+                    tx.id
+                );
+                return Err(report(tx_error(Code::TxOpaque, message), &lost));
+            }
+            match swap(&mut self.store, gate, tx, force) {
+                Ok((inverse, gone)) => {
+                    lost.extend(gone);
+                    restored += inverse.preimages.len();
+                    push_capped(&mut self.log, inverse);
+                    if let Some(group) = self.redo.last_mut() {
+                        group.remove(0);
+                    }
+                }
+                Err(e) => return Err(report(self.keep_left(e), &lost)),
+            }
         }
-        for (path, state) in record.replaced.iter().rev() {
-            restore_state(gate, path, state)?;
-        }
-        let Some(record) = self.redo.pop() else {
-            return Ok(None);
-        };
-        let restored = record.replaced.len();
-        let first = record.txs.first().map(|t| t.id.clone()).unwrap_or_default();
-        self.log.extend(record.txs);
-        if self.log.len() > LEDGER_MAX_RECORDS {
-            self.log.drain(..self.log.len() - LEDGER_MAX_RECORDS);
-        }
+        self.redo.pop();
+        cannot_restore(&lost)?;
         Ok(Some((first, restored)))
     }
 
@@ -483,29 +513,20 @@ impl Ledger {
         };
         if let Some(cmd) = &last.opaque_after
             && !force
+            && let Err(paths) = last.unchanged()
         {
             let id = &last.id;
-            let drifted = last
-                .postimages
-                .drifted(TX_CAPTURE_MAX_COPY_BYTES, TX_CAPTURE_MAX_ENTRIES);
-            match drifted.as_deref() {
-                Some([]) => {}
-                Some(paths) => {
-                    let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
-                    return Err(opaque(format!(
-                        "\"{cmd}\" modified {} after {id}; run \"undo --force\" or \"rollback {id}\" to overwrite external changes",
-                        paths.join(", ")
-                    )));
-                }
-                None => {
-                    return Err(opaque(format!(
-                        "\"{cmd}\" ran after {id} and is not undoable; run \"undo --force\" or \"rollback {id}\" to revert {id} anyway"
-                    )));
-                }
-            }
+            return Err(opaque(match paths {
+                Some(paths) => format!(
+                    "\"{cmd}\" modified {paths} after {id}; run \"undo --force\" or \"rollback {id}\" to overwrite external changes"
+                ),
+                None => format!(
+                    "\"{cmd}\" ran after {id} and is not undoable; run \"undo --force\" or \"rollback {id}\" to revert {id} anyway"
+                ),
+            }));
         }
         let last = last.id.clone();
-        let count = self.rollback(gate, &last)?;
+        let count = self.rollback(gate, &last, force)?;
         Ok(Some((last, count)))
     }
 }

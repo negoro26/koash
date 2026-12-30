@@ -62,7 +62,7 @@ impl From<Cwd> for StoredPath {
     clippy::disallowed_methods,
     reason = "O_PATH holds the current directory itself; nothing is read or written through it"
 )]
-fn open_dir(path: &Path) -> Option<OwnedFd> {
+pub(crate) fn open_dir(path: &Path) -> Option<OwnedFd> {
     OpenOptions::new()
         .read(true)
         .custom_flags(O_PATH | O_DIRECTORY)

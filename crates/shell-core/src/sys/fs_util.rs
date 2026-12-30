@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::io::IoSliceMut;
@@ -268,6 +269,39 @@ pub(crate) fn open_unfollowed(path: &Path) -> io::Result<File> {
 pub(crate) fn unnamed_beside(path: &Path) -> io::Result<File> {
     let (dir, _) = split(path)?;
     dir.unnamed_file()
+}
+
+/// One call that fills a buffer and, given none, says how large it has to be.
+fn sized(call: impl Fn(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
+    let len = Errno::result(call(std::ptr::null_mut(), 0))?;
+    let mut buf = vec![0; len.unsigned_abs()];
+    let len = Errno::result(call(buf.as_mut_ptr(), buf.len()))?;
+    buf.truncate(len.unsigned_abs());
+    Ok(buf)
+}
+
+/// Gives `to` the extended attributes of `from`, its access control list among them.
+pub(crate) fn copy_xattrs(from: &File, to: &File) -> io::Result<()> {
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: `flistxattr` writes at most `len` bytes to `buf`, or none when `len` is 0.
+    let names = sized(|buf, len| unsafe { nix::libc::flistxattr(from, buf.cast(), len) });
+    let names = match names {
+        Err(e) if e.raw_os_error() == Some(nix::libc::ENOTSUP) => return Ok(()),
+        other => other?,
+    };
+    for name in names.split_inclusive(|&b| b == 0) {
+        let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
+        // SAFETY: `name` ends in NUL; `fgetxattr` writes at most `len` bytes to `buf`.
+        let value = sized(|buf, len| unsafe {
+            nix::libc::fgetxattr(from, name.as_ptr(), buf.cast(), len)
+        })?;
+        // SAFETY: `name` ends in NUL and `value` is readable for its length.
+        let set = unsafe {
+            nix::libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+        };
+        Errno::result(set)?;
+    }
+    Ok(())
 }
 
 #[repr(C)]

@@ -72,8 +72,9 @@ fn run(session: &mut Session, args: &[String], _input: Value) -> Run {
             .ancestors()
             .take_while(|a| fs::symlink_metadata(a).is_err())
             .collect();
-        if let Some(top) = missing.last() {
-            session.record_preimage(top);
+        // Outermost first, so that an undo removes what is inside before what holds it.
+        for level in missing.iter().rev() {
+            session.record_preimage(level);
         }
         let mode = session.creation_mode(0o777);
         let created = if parents {

@@ -992,8 +992,8 @@ impl Session {
         self.ledger.mark_opaque(what);
     }
 
-    pub fn record_preimage(&mut self, path: &Path) -> bool {
-        self.ledger.record_preimage(path)
+    pub fn record_preimage(&mut self, path: &Path) {
+        self.ledger.record_preimage(path);
     }
 
     pub fn record_postimage_hash(&mut self, path: &Path, len: u64, mode: u32, hash: u64) {
@@ -1004,17 +1004,21 @@ impl Session {
         crate::state::postimage::hash_slices(slices)
     }
 
-    pub fn record_tree(&mut self, path: &Path) -> bool {
-        self.ledger.record_tree(path)
+    pub fn record_move(&mut self, src: &Path, dest: &Path) {
+        self.ledger.record_move(src, dest);
     }
 
-    pub fn record_output_target(&mut self, path: &Path) -> bool {
-        self.ledger.record_output_target(path)
+    pub fn record_tree(&mut self, path: &Path) {
+        self.ledger.record_tree(path);
     }
 
-    pub fn rollback_tx(&mut self, tx_id: &str) -> Result<usize, StructuredDiagnostic> {
+    pub fn record_output_target(&mut self, path: &Path) {
+        self.ledger.record_output_target(path);
+    }
+
+    pub fn rollback_tx(&mut self, tx_id: &str, force: bool) -> Result<usize, StructuredDiagnostic> {
         let gate = self.gate()?;
-        self.ledger.rollback(&gate, tx_id)
+        self.ledger.rollback(&gate, tx_id, force)
     }
 
     pub fn undo_last(
@@ -1025,9 +1029,12 @@ impl Session {
         self.ledger.undo_last(&gate, force)
     }
 
-    pub fn redo_last(&mut self) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
+    pub fn redo_last(
+        &mut self,
+        force: bool,
+    ) -> Result<Option<(String, usize)>, StructuredDiagnostic> {
         let gate = self.gate()?;
-        self.ledger.redo_last(&gate)
+        self.ledger.redo_last(&gate, force)
     }
 
     pub fn sandbox(&self) -> &SandboxPolicy {

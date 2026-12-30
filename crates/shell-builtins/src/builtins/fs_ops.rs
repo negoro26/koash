@@ -633,6 +633,8 @@ pub(super) fn move_operand(
         src_label,
         dest_label,
     } = transfer;
+    // without a final slash, which would look through a link
+    let src = src.components().as_path();
     let Some(src_place) = writable(session, src) else {
         return false;
     };
@@ -644,6 +646,17 @@ pub(super) fn move_operand(
         Err(e) => return fail_io(session, code, format!("cannot stat '{src_label}'"), &e),
     };
     let src_is_dir = src_meta.is_dir();
+    if !src_is_dir
+        && [src_label, dest_label]
+            .iter()
+            .any(|name| name.ends_with('/'))
+    {
+        return fail(
+            session,
+            code,
+            format!("cannot move '{src_label}' to '{dest_label}': Not a directory"),
+        );
+    }
     let dest_meta = dest_place.metadata(false).ok();
     if let Some(existing) = &dest_meta {
         if same_file(src, dest, false) {
@@ -674,8 +687,7 @@ pub(super) fn move_operand(
             format!("cannot move '{src_label}' to '{dest_label}': Device or resource busy"),
         );
     }
-    session.record_tree(src);
-    session.record_tree(dest);
+    session.record_move(src, dest);
     let moved = match src_place.rename_to(&dest_place) {
         Err(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => {
             move_across_devices(session, code, transfer, src_is_dir, out)
