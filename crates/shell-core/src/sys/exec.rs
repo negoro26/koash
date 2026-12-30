@@ -16,8 +16,9 @@ use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 
 use crate::state::io::Endpoint;
+use crate::state::jobs::{Job, JobState};
 use crate::state::kill::wait_child;
-use crate::state::session::{Job, JobState, Session};
+use crate::state::session::Session;
 use crate::sys::job_signals::{ForegroundWait, ending_signal, forget_signal, signal_foreground};
 
 #[derive(Debug, Clone, Copy)]
@@ -713,7 +714,6 @@ pub fn resume_group(pgid: Pid) {
 }
 
 const STOP_CHECK: u16 = 50;
-const FINISHED_JOBS_KEPT: usize = 4096;
 
 fn poll_job(job: &mut Job) -> Option<Status> {
     for pid in job.pids.clone() {
@@ -747,6 +747,7 @@ fn poll_job(job: &mut Job) -> Option<Status> {
 pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
     let done: Vec<(usize, Status, String)> = session
         .jobs
+        .live_mut()
         .iter_mut()
         .filter_map(|job| {
             let code = poll_job(job)?;
@@ -762,29 +763,22 @@ pub fn reap_background_jobs(session: &mut Session) -> Vec<String> {
         session.retire_job(id, code, true);
         notices.push(notice);
     }
-    let excess = session
-        .finished_jobs
-        .len()
-        .saturating_sub(FINISHED_JOBS_KEPT);
-    session.finished_jobs.drain(..excess);
+    session.jobs.forget_oldest();
     notices
 }
 
 pub fn reap_background_jobs_silent(session: &mut Session) {
-    if session.jobs.is_empty() {
+    if session.jobs.live().is_empty() {
         return;
     }
     let done: Vec<(usize, Status)> = session
         .jobs
+        .live_mut()
         .iter_mut()
         .filter_map(|job| Some((job.id, poll_job(job)?)))
         .collect();
     for (id, code) in done {
         session.retire_job(id, code, false);
     }
-    let excess = session
-        .finished_jobs
-        .len()
-        .saturating_sub(FINISHED_JOBS_KEPT);
-    session.finished_jobs.drain(..excess);
+    session.jobs.forget_oldest();
 }

@@ -82,10 +82,10 @@ fn list_jobs(session: &mut Session, args: &[String]) -> Run {
     let listing = select(session, &args);
     let shell = session.shell();
     let shown = |of: u32, id: usize| of == shell && listing.shown.contains(&id);
-    for job in &mut session.jobs {
+    for job in session.jobs.live_mut() {
         job.noticed |= shown(job.shell, job.id);
     }
-    for job in &mut session.finished_jobs {
+    for job in session.jobs.finished_mut() {
         job.noticed |= shown(job.shell, job.id);
     }
     for message in listing.missing {
@@ -105,7 +105,8 @@ fn select(session: &Session, args: &Args) -> Listing {
     let shell = session.shell();
     let live = session.visible_jobs();
     let finished: Vec<&FinishedJob> = session
-        .finished_jobs
+        .jobs
+        .finished()
         .iter()
         .filter(|job| job.shell == shell && !job.waited && !job.noticed)
         .collect();

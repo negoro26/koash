@@ -2,6 +2,7 @@ pub mod budget;
 pub mod cwd;
 pub mod history;
 pub mod io;
+pub mod jobs;
 pub mod kill;
 pub mod ledger;
 pub mod options;

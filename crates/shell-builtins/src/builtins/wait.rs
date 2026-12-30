@@ -180,6 +180,7 @@ fn wait_each(
     if operands.is_empty() {
         let running: Vec<usize> = session
             .jobs
+            .live()
             .iter()
             .filter(|j| {
                 j.shell == session.shell() && !j.disowned && (how.through_stops || running(j.state))
@@ -228,7 +229,8 @@ fn wait_next(
         let of_interest = |id: usize| wanted.is_empty() || wanted.contains(&id);
         let next = known.or_else(|| {
             session
-                .finished_jobs
+                .jobs
+                .finished()
                 .iter()
                 .find(|job| job.shell == shell && !job.waited && of_interest(job.id))
                 .map(|job| job.id)
@@ -236,7 +238,7 @@ fn wait_next(
         if let Some(id) = next {
             return Ok(collect(session, id));
         }
-        let pending = session.jobs.iter().any(|job| {
+        let pending = session.jobs.live().iter().any(|job| {
             job.shell == shell
                 && !job.disowned
                 && of_interest(job.id)
@@ -261,11 +263,16 @@ fn running(state: JobState) -> bool {
 }
 
 fn finished(session: &Session, id: usize) -> Option<&FinishedJob> {
-    session.finished_jobs.iter().rev().find(|job| job.id == id)
+    session
+        .jobs
+        .finished()
+        .iter()
+        .rev()
+        .find(|job| job.id == id)
 }
 
 fn collect(session: &mut Session, id: usize) -> Collected {
-    let mut jobs = session.finished_jobs.iter_mut().rev();
+    let mut jobs = session.jobs.finished_mut().iter_mut().rev();
     match jobs.find(|job| job.id == id) {
         Some(job) => {
             job.waited = true;
@@ -303,10 +310,12 @@ fn resolve(session: &Session, sink: &Sink, operand: &str) -> Result<usize, Statu
     let shell = session.shell();
     let of_shell = session
         .jobs
+        .live()
         .iter()
         .filter(|job| job.shell == shell && !job.disowned);
     let mut done = session
-        .finished_jobs
+        .jobs
+        .finished()
         .iter()
         .rev()
         .filter(|job| job.shell == shell);
@@ -339,6 +348,7 @@ fn resolve(session: &Session, sink: &Sink, operand: &str) -> Result<usize, Statu
 fn report_stopped(session: &Session, sink: &Sink, id: usize, code: Status) -> Status {
     let command = session
         .jobs
+        .live()
         .iter()
         .find(|j| j.id == id)
         .map(|j| j.command.as_str())
@@ -351,7 +361,7 @@ fn wait_for(session: &mut Session, id: usize, how: Waiting<'_>) -> Outcome {
     if session.traps_children() {
         return wait_firing(session, id, how);
     }
-    let Some(job) = session.jobs.iter().find(|j| j.id == id) else {
+    let Some(job) = session.jobs.live().iter().find(|j| j.id == id) else {
         return Outcome::Finished(Status::NOT_FOUND);
     };
     let (pids, last) = (job.pids.clone(), job.last);
@@ -362,7 +372,7 @@ fn wait_for(session: &mut Session, id: usize, how: Waiting<'_>) -> Outcome {
     match outcome {
         Outcome::Finished(code) => session.retire_job(id, code, true),
         Outcome::Stopped(_) => {
-            if let Some(job) = session.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(job) = session.jobs.live_mut().iter_mut().find(|j| j.id == id) {
                 job.state = JobState::Stopped;
             }
         }
@@ -378,7 +388,7 @@ fn wait_firing(session: &mut Session, id: usize, how: Waiting<'_>) -> Outcome {
         if let Some(job) = finished(session, id) {
             return Outcome::Finished(job.status);
         }
-        let Some(job) = session.jobs.iter().find(|job| job.id == id) else {
+        let Some(job) = session.jobs.live().iter().find(|job| job.id == id) else {
             return Outcome::Finished(Status::NOT_FOUND);
         };
         if !how.through_stops && !running(job.state) {

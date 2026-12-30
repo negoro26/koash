@@ -73,12 +73,13 @@ fn run_disown(session: &mut Session, args: &[String], sink: &Sink) -> Status {
     let shell = session.shell();
     let jobs: Vec<&Job> = session
         .jobs
+        .live()
         .iter()
         .filter(|job| job.shell == shell && !job.disowned)
         .collect();
     let ended = || {
         let unseen = |job: &&FinishedJob| job.shell == shell && !job.waited && !job.noticed;
-        session.finished_jobs.iter().rev().filter(unseen)
+        session.jobs.finished().iter().rev().filter(unseen)
     };
     let ended_named = |spec: &str| {
         let number = |text: &str| text.parse::<usize>().ok();

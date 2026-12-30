@@ -18,12 +18,12 @@ static SIGNATURE: Signature = Signature {
 alone!(Fg, &SIGNATURE, run_fg);
 
 fn run_fg(session: &mut Session, args: &[String], sink: &Sink) -> Status {
-    let default = session.jobs.len().checked_sub(1);
+    let default = session.jobs.live().len().checked_sub(1);
     let Some(idx) = job_index(session, args.first(), default) else {
         sink.stderr_line("fg: no current job");
         return Status::FAILURE;
     };
-    let job = session.jobs[idx].clone();
+    let job = session.jobs.live()[idx].clone();
     sink.stderr_line(&job.command);
     session.give_terminal(job.pgid);
     session.kill.track(job.pgid);

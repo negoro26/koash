@@ -446,7 +446,7 @@ impl<'r> Runner<'r, '_, '_> {
             spell::pipeline(self.plan.ctx, pipeline),
             JobState::Running,
         );
-        if let Some(job) = session.jobs.last_mut() {
+        if let Some(job) = session.jobs.live_mut().last_mut() {
             job.processes = pipeline.commands.len();
         }
         if session.shell() == 0 && (session.interactive() || !session.owns_process) {

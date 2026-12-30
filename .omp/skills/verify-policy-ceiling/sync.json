@@ -703,7 +703,7 @@
   "crates/shell-core/src/state/scope.rs": {
    "ForkImage::origin": "60555ef00fa27fa5",
    "Session::adopt": "bb1876357785eeb8",
-   "Session::adopt_handoff": "85ab543fc4289e3e",
+   "Session::adopt_handoff": "3f83432c4c60bf9a",
    "Session::handoff": "45cdbfba79d306c7",
    "Session::restore": "84560dc7185d6e4d",
    "Session::snapshot": "82c4d16d9a7a44dd",
@@ -713,7 +713,7 @@
   },
   "crates/shell-core/src/state/session.rs": {
    "Session::admit_policy": "3546f7acae989fc7",
-   "Session::blank": "0f454be35bfc655f",
+   "Session::blank": "32769f636ff9368b",
    "Session::ceiling": "ae837b25c2712e8c",
    "Session::confine_process": "f8c6aaa503af1e83",
    "Session::deny_all": "c52b84c0429b15c4",
@@ -725,7 +725,7 @@
    "Session::reconcile_descriptors": "e95a8252bfdc78bc",
    "Session::seal_deny_all": "569d50f722e834ea",
    "Session::set_ceiling": "07a7a2eb06deecde",
-   "struct Session": "75cbae690767eb77"
+   "struct Session": "d2699bacaf9dea87"
   },
   "crates/shell-core/src/sys/exec.rs": {
    "fn prepare": "3643795ac0e09acb",

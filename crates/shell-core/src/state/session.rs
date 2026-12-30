@@ -13,7 +13,6 @@ use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::stat::{Mode, umask};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
 use nix::unistd::{Pid, getpgrp, isatty, setpgid, tcgetpgrp, tcsetpgrp};
-use serde::{Deserialize, Serialize};
 use shell_syntax::ast::{Command, CompoundKind, FunctionDef, FunctionName, ListOp, Name};
 
 use crate::policy::confine::{Confinement, Gate};
@@ -21,6 +20,7 @@ use crate::policy::landlock::SandboxPolicy;
 use crate::state::budget::Pool;
 use crate::state::cwd::{Cwd, deleted_process_cwd};
 use crate::state::io::{Endpoint, Fds};
+use crate::state::jobs::{Job, JobNote, JobState, Jobs, Last, Shells};
 use crate::state::kill::KillSwitch;
 use crate::state::ledger::Ledger;
 use crate::state::options::{OptionId, Options};
@@ -198,101 +198,11 @@ pub struct Reports {
     pub downstream: Status,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobState {
-    Running,
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Last {
-    None,
-    Live(Pid),
-    Exited(Pid, Status),
-}
-
-impl Last {
-    pub fn new(pid: Option<Pid>, status: Option<Status>) -> Self {
-        match (pid, status) {
-            (Some(pid), Some(status)) => Self::Exited(pid, status),
-            (Some(pid), None) => Self::Live(pid),
-            (None, _) => Self::None,
-        }
-    }
-
-    pub fn pid(self) -> Option<Pid> {
-        match self {
-            Self::None => None,
-            Self::Live(pid) | Self::Exited(pid, _) => Some(pid),
-        }
-    }
-
-    pub fn status(self) -> Option<Status> {
-        match self {
-            Self::Exited(_, status) => Some(status),
-            Self::None | Self::Live(_) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Job {
-    pub id: usize,
-    pub pgid: Pid,
-    pub pids: Vec<Pid>,
-    pub last: Last,
-    pub command: String,
-    pub state: JobState,
-    pub shell: u32,
-    pub disowned: bool,
-    pub noticed: bool,
-    pub(crate) processes: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct JobNote {
-    id: usize,
-    pid: i32,
-    command: String,
-    stopped: bool,
-}
-
 pub(crate) struct Coproc {
     pub(crate) job: usize,
     pub(crate) shell: u32,
     pub(crate) names: [Name; 2],
     pub(crate) ends: [(u32, Weak<OwnedFd>); 2],
-}
-
-#[derive(Debug, Clone)]
-pub struct FinishedJob {
-    pub id: usize,
-    pub pid: Pid,
-    pub status: Status,
-    pub shell: u32,
-    pub waited: bool,
-    pub command: String,
-    pub noticed: bool,
-    pub disowned: bool,
-    pub(crate) unsignaled: usize,
-}
-
-impl Job {
-    pub fn leader(&self, shell_pgid: Pid) -> Pid {
-        match self.pids.first() {
-            Some(&pid) if self.pgid == shell_pgid => pid,
-            _ => self.pgid,
-        }
-    }
-    pub fn exited(&mut self, pid: Pid, code: Status) -> Option<Status> {
-        self.pids.retain(|&p| p != pid);
-        if self.last == Last::Live(pid) {
-            self.last = Last::Exited(pid, code);
-        }
-        self.pids
-            .is_empty()
-            .then(|| self.last.status().unwrap_or(code))
-    }
 }
 
 pub(crate) struct Terminal {
@@ -338,17 +248,11 @@ pub struct Session {
     pub(crate) command: shell_syntax::Span,
     pub shell_pgid: Pid,
     pub(crate) terminal: Option<Terminal>,
-    pub jobs: Vec<Job>,
+    pub jobs: Jobs,
     pub(crate) coprocs: Vec<Coproc>,
-    pub finished_jobs: Vec<FinishedJob>,
     pub(crate) ended_children: usize,
     pub(crate) functions_name_pid: bool,
-    pub next_job_id: usize,
-    pub(crate) shell: u32,
-    pub(crate) shells: u32,
-    pub(crate) shell_chain: Vec<u32>,
-    pub(crate) jobs_from: usize,
-    pub(crate) inherited_jobs: Vec<Job>,
+    pub(crate) shells: Shells,
     pub(crate) trace_depth: u32,
     pub(crate) trace_shown: bool,
     pub(crate) exit_request: Option<Status>,
@@ -412,17 +316,11 @@ impl Session {
             command: shell_syntax::Span::empty(0),
             shell_pgid: getpgrp(),
             terminal: None,
-            jobs: Vec::new(),
+            jobs: Jobs::new(),
             coprocs: Vec::new(),
-            finished_jobs: Vec::new(),
             ended_children: 0,
             functions_name_pid: false,
-            next_job_id: 1,
-            shell: 0,
-            shells: 0,
-            shell_chain: vec![0],
-            jobs_from: 0,
-            inherited_jobs: Vec::new(),
+            shells: Shells::new(),
             trace_depth: 0,
             trace_shown: false,
             exit_request: None,
@@ -815,15 +713,15 @@ impl Session {
     }
 
     pub fn shell(&self) -> u32 {
-        self.shell
+        self.shells.current()
     }
 
     pub fn visible_jobs(&self) -> Vec<&Job> {
-        let shells = &self.shell_chain[self.jobs_from..];
-        let inherited = self.inherited_jobs.iter().filter(|_| self.jobs_from == 0);
-        let own = self.jobs.iter();
+        let from_outside = !self.shells.hides_outer_jobs();
+        let inherited = self.jobs.inherited().iter().filter(|_| from_outside);
+        let own = self.jobs.live().iter();
         inherited
-            .chain(own.filter(|job| !job.disowned && shells.contains(&job.shell)))
+            .chain(own.filter(|job| !job.disowned && self.shells.shows_jobs_of(job.shell)))
             .collect()
     }
 
@@ -834,46 +732,9 @@ impl Session {
         out
     }
 
-    pub(crate) fn hide_outer_jobs(&mut self) {
-        self.jobs_from = self.shell_chain.len() - 1;
-    }
-
     pub(crate) fn job_notes(&self) -> Vec<JobNote> {
-        let note = |job: &Job| JobNote {
-            id: job.id,
-            pid: job.leader(self.shell_pgid).as_raw(),
-            command: job.command.clone(),
-            stopped: job.state == JobState::Stopped,
-        };
-        self.visible_jobs().into_iter().map(note).collect()
-    }
-
-    pub(crate) fn inherit_jobs(&mut self, notes: Vec<JobNote>) {
-        self.inherited_jobs = notes
-            .into_iter()
-            .map(|note| Job {
-                id: note.id,
-                pgid: Pid::from_raw(note.pid),
-                pids: vec![Pid::from_raw(note.pid)],
-                last: Last::None,
-                command: note.command,
-                state: if note.stopped {
-                    JobState::Stopped
-                } else {
-                    JobState::Running
-                },
-                shell: 0,
-                disowned: false,
-                processes: 0,
-                noticed: true,
-            })
-            .collect();
-        self.next_job_id = self
-            .inherited_jobs
-            .iter()
-            .map(|job| job.id + 1)
-            .max()
-            .unwrap_or(1);
+        let jobs = self.visible_jobs().into_iter();
+        jobs.map(|job| job.note(self.shell_pgid)).collect()
     }
 
     pub fn function(&self, name: &str) -> Option<&Arc<Function>> {
@@ -1151,7 +1012,7 @@ impl Session {
         self.owns_process
             && !self.interactive()
             && !self.traps.used()
-            && self.jobs.is_empty()
+            && self.jobs.live().is_empty()
             && self.coprocs.is_empty()
     }
 
@@ -1163,20 +1024,9 @@ impl Session {
         command: String,
         state: JobState,
     ) -> usize {
-        let id = self.next_job_id;
-        self.next_job_id += 1;
-        self.jobs.push(Job {
-            processes: pids.len(),
-            id,
-            pgid,
-            pids,
-            last,
-            command,
-            state,
-            shell: self.shell,
-            disowned: false,
-            noticed: state == JobState::Stopped,
-        });
+        let id = self
+            .jobs
+            .add(self.shell(), pgid, pids, last, command, state);
         self.publish_job_groups();
         id
     }
@@ -1195,7 +1045,7 @@ impl Session {
     }
 
     pub(crate) fn retire_coprocs(&mut self) {
-        let (shell, jobs) = (self.shell, &self.jobs);
+        let (shell, jobs) = (self.shell(), self.jobs.live());
         let over = |coproc: &mut Coproc| {
             coproc.shell == shell && !jobs.iter().any(|job| job.id == coproc.job)
         };
@@ -1211,64 +1061,26 @@ impl Session {
     }
 
     pub fn remove_job(&mut self, id: usize) -> Option<Job> {
-        let at = self.jobs.iter().position(|j| j.id == id)?;
-        let job = self.jobs.remove(at);
+        let job = self.jobs.remove(id)?;
         self.publish_job_groups();
         Some(job)
     }
 
     pub fn retire_job(&mut self, id: usize, code: Status, noticed: bool) {
-        if let Some(job) = self.remove_job(id)
-            && let Some(last) = job.last.pid()
-            && !job.disowned
-        {
-            self.finished_jobs.push(FinishedJob {
-                id,
-                pid: last,
-                status: code,
-                shell: job.shell,
-                waited: false,
-                noticed,
-                disowned: false,
-                unsignaled: job.processes,
-                command: job.command,
-            });
+        if let Some(job) = self.remove_job(id) {
+            self.jobs.finish(job, code, noticed);
         }
     }
 
     pub fn disown_job(&mut self, id: usize, keep_pid: bool) {
-        let shell = self.shell;
-        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else {
-            let mine = |job: &FinishedJob| job.shell == shell && job.id == id;
-            if keep_pid {
-                for job in self.finished_jobs.iter_mut().filter(|job| mine(job)) {
-                    (job.waited, job.disowned) = (true, true);
-                }
-            } else {
-                self.finished_jobs.retain(|job| !mine(job));
-            }
-            return;
-        };
-        job.disowned = true;
-        if keep_pid && let Some(pid) = job.last.pid() {
-            self.finished_jobs.push(FinishedJob {
-                id,
-                pid,
-                status: Status::OK,
-                shell: job.shell,
-                waited: true,
-                noticed: true,
-                disowned: true,
-                unsignaled: 0,
-                command: job.command.clone(),
-            });
-        }
+        self.jobs.disown(self.shell(), id, keep_pid);
     }
 
     pub fn publish_job_groups(&self) {
         let own = self.shell_pgid;
         crate::sys::job_signals::publish(
             self.jobs
+                .live()
                 .iter()
                 .filter(|j| j.pgid != own)
                 .map(|j| j.pgid.as_raw()),

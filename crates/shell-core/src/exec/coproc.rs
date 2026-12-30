@@ -44,7 +44,7 @@ pub(super) fn start(
             return Outcome::of(err.status);
         }
     };
-    let before = session.next_job_id;
+    let before = session.jobs.next_id();
     let outer = session.fds.clone();
     session.fds.set(0, Endpoint::File(Arc::new(child_in)));
     session.fds.set(1, Endpoint::File(Arc::new(child_out)));
@@ -53,7 +53,7 @@ pub(super) fn start(
     let Some(pid) = session.vars.last_background() else {
         return end;
     };
-    if session.next_job_id == before {
+    if session.jobs.next_id() == before {
         return end;
     }
     let mut free = (3..=HIGHEST_FD)
